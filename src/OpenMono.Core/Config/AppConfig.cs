@@ -158,11 +158,47 @@ public sealed class WebConfig
     // engine after the DuckDuckGo chain fails (ahead of the keyless Mojeek tier).
     public string? BraveApiKey { get; set; }
 
+    // Minimum usable SearXNG hits required before the answer is treated as complete.
+    // Unset or non-positive uses the default of 3.
+    public int? SearchMinResults { get; set; }
+
+    // Fraction of usable SearXNG hits that must have zero overlap with meaningful
+    // query terms (stopwords excluded) before the answer is treated as weak.
+    // Default 0.9 (nearly all). A normal on-topic answer should never reach this.
+    public double? SearchWeakOverlapThreshold { get; set; }
+
+    // Fraction of usable SearXNG hits that may sit on the SAME registrable host before
+    // the answer is treated as weak (a single generic/repeating domain masquerading as a
+    // rich answer). Default 0.8 — deliberately high so a normal mixed-host answer, and
+    // a focused small set of docs results, are never flagged.
+    public double? SearchWeakSameHostRatio { get; set; }
+
     public bool? SearchEnabled => Truthy(Search);
     public bool? ScrapeEnabled => Truthy(Scrape);
 
     // Null (unset) means default-on; only an explicit truthy-false disables it.
     public bool WikipediaAnchorEnabled => Truthy(WikipediaAnchor) ?? true;
+
+    public int SearchMinResultsOrDefault =>
+        SearchMinResults is > 0 ? Math.Min(SearchMinResults.Value, 20) : 3;
+
+    public double SearchWeakOverlapThresholdOrDefault
+    {
+        get
+        {
+            var v = SearchWeakOverlapThreshold;
+            return v is > 0 and <= 1 ? v.Value : 0.9;
+        }
+    }
+
+    public double SearchWeakSameHostRatioOrDefault
+    {
+        get
+        {
+            var v = SearchWeakSameHostRatio;
+            return v is > 0 and <= 1 ? v.Value : 0.8;
+        }
+    }
 
     public void MergeFrom(WebConfig source)
     {
@@ -171,6 +207,9 @@ public sealed class WebConfig
         if (!string.IsNullOrEmpty(source.Scrape)) Scrape = source.Scrape;
         if (!string.IsNullOrEmpty(source.WikipediaAnchor)) WikipediaAnchor = source.WikipediaAnchor;
         if (!string.IsNullOrEmpty(source.BraveApiKey)) BraveApiKey = source.BraveApiKey;
+        if (source.SearchMinResults is > 0) SearchMinResults = source.SearchMinResults;
+        if (source.SearchWeakOverlapThreshold is > 0) SearchWeakOverlapThreshold = source.SearchWeakOverlapThreshold;
+        if (source.SearchWeakSameHostRatio is > 0) SearchWeakSameHostRatio = source.SearchWeakSameHostRatio;
     }
 
     private static bool? Truthy(string? value) =>

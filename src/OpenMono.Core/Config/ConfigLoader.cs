@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 
 namespace OpenMono.Config;
@@ -260,6 +261,14 @@ public static class ConfigLoader
         var braveApiKey = Environment.GetEnvironmentVariable("OPENMONO_BRAVE_API_KEY");
         if (!string.IsNullOrEmpty(braveApiKey))
             config.Web.BraveApiKey = braveApiKey;
+
+        var searchMin = Environment.GetEnvironmentVariable("OPENMONO_WEB_SEARCH_MIN_RESULTS");
+        if (int.TryParse(searchMin, NumberStyles.Integer, CultureInfo.InvariantCulture, out var minResults) && minResults > 0)
+            config.Web.SearchMinResults = minResults;
+
+        var weakOverlap = Environment.GetEnvironmentVariable("OPENMONO_WEB_SEARCH_WEAK_OVERLAP");
+        if (double.TryParse(weakOverlap, NumberStyles.Float, CultureInfo.InvariantCulture, out var overlap) && overlap > 0)
+            config.Web.SearchWeakOverlapThreshold = overlap;
 
         var workspace = Environment.GetEnvironmentVariable("OPENMONO_WORKSPACE");
         if (!string.IsNullOrEmpty(workspace))
