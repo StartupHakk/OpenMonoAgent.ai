@@ -321,7 +321,7 @@ public sealed class LocalToolExecutor : IToolExecutor
                 await heartbeat;
             }
 
-            if (result.Class == ResultClass.Success && result.ModelPreview.Length > _artifactStore.LargeOutputThreshold)
+            if (result.ModelPreview.Length > _artifactStore.LargeOutputThreshold)
             {
                 result = _artifactStore.PersistAndReplace(result, call.Name);
                 Log.Debug($"Tool output persisted as artifact: {call.Name}");

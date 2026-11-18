@@ -51,6 +51,14 @@ public interface IAcpEventSink
     // no call survived). Lets the frontend show a warning banner.
     Task OnOutputTruncatedAsync(string toolName);
 
+    // Richer variant of OnOutputTruncatedAsync. When reason == "thinking_only" no parsed
+    // tool call survived the truncation at all — the model burned its entire output budget
+    // on reasoning and the turn was retried. thinkingChars is how much reasoning the model
+    // produced before the budget ran out. Default forwards to the original method so
+    // existing implementors compile unchanged.
+    Task OnOutputTruncatedAsync(string toolName, string? reason, int thinkingChars)
+        => OnOutputTruncatedAsync(toolName);
+
     // Emitted when a playbook abort / doom-loop escalation ends the turn with a
     // User-role stop barrier. Harness must surface to the user and wait for
     // direction before sending the next turn (see SessionMetadata.AwaitingEscalationAck).

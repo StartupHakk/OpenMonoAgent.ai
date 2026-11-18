@@ -1,13 +1,18 @@
 using System.Diagnostics;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using OpenMono.Config;
 using OpenMono.Cli.Git;
 using OpenMono.Permissions;
+using OpenMono.Utils;
 
 namespace OpenMono.Tools;
 
 public sealed class BashTool : ToolBase
 {
+    private const int PreExecHookTimeoutMs = 5_000;
+    private const int PreExecHookStdoutCap = 8_000;
+
     public override string Name => "Bash";
     public override string Description =>
         "Execute a shell command. The working directory persists between calls. " +
@@ -84,6 +89,11 @@ public sealed class BashTool : ToolBase
         var background = input.TryGetProperty("background", out var b)
             && b.ValueKind == JsonValueKind.True;
 
+        // Gates both the foreground and background paths before Process.Start.
+        var blocked = EvaluatePreExecPolicy(command, context);
+        if (blocked is not null)
+            return blocked;
+
         if (background)
             return await RunBackgroundAsync(command, context, ct);
 
@@ -103,8 +113,7 @@ public sealed class BashTool : ToolBase
             WorkingDirectory = context.WorkingDirectory,
         };
 
-        psi.Environment["HOME"] = Environment.GetEnvironmentVariable("HOME") ?? "/root";
-        psi.Environment["PATH"] = Environment.GetEnvironmentVariable("PATH") ?? "/usr/local/bin:/usr/bin:/bin";
+        ApplyInheritedEnvironment(psi);
 
         // Per-session git auth (hot-swappable): layer this session's selected
         // profile onto this child only. No-op (host pass-through) when none set.
@@ -188,9 +197,18 @@ public sealed class BashTool : ToolBase
             if (process.ExitCode != 0)
                 content = $"Exit code: {process.ExitCode}\n{content}";
 
-            const int maxLength = 50_000;
-            if (content.Length > maxLength)
-                content = content[..maxLength] + $"\n... (truncated, {content.Length} total chars)";
+            // Memory safety cap only — large output is persisted as an artifact
+            // downstream (ArtifactStore) with head+tail preserved, so the tail
+            // (where errors usually live) must survive to that point.
+            const int memoryCap = 8_000_000;
+            const int memoryKeep = 4_000_000;
+            if (content.Length > memoryCap)
+            {
+                var elided = content.Length - memoryKeep - memoryKeep;
+                content = content[..memoryKeep]
+                    + $"\n... [{elided} chars elided by Bash memory cap] ...\n"
+                    + content[^memoryKeep..];
+            }
 
             return process.ExitCode == 0
                 ? ToolResult.Success(content)
@@ -307,8 +325,7 @@ public sealed class BashTool : ToolBase
             CreateNoWindow = true,
             WorkingDirectory = context.WorkingDirectory,
         };
-        psi.Environment["HOME"] = Environment.GetEnvironmentVariable("HOME") ?? "/root";
-        psi.Environment["PATH"] = Environment.GetEnvironmentVariable("PATH") ?? "/usr/local/bin:/usr/bin:/bin";
+        ApplyInheritedEnvironment(psi);
 
         var bgMayNeedGitAuth = GitCommandDetector.CommandMayRequireGitAuth(command);
         var bgPass = bgMayNeedGitAuth
@@ -342,6 +359,167 @@ public sealed class BashTool : ToolBase
             $"  kill {pid}             # stop the process\n" +
             $"  kill -9 {pid}          # force-kill if the process won't stop\n";
         return ToolResult.Success(summary);
+    }
+
+    // ProcessStartInfo.Environment already inherits the parent process
+    // environment when UseShellExecute is false. Downstream deployments rely
+    // on that inherited environment (for example BASH_ENV). Do not call
+    // Environment.Clear(); only override HOME and PATH.
+    private static void ApplyInheritedEnvironment(ProcessStartInfo psi)
+    {
+        psi.Environment["HOME"] = Environment.GetEnvironmentVariable("HOME") ?? "/root";
+        psi.Environment["PATH"] = Environment.GetEnvironmentVariable("PATH") ?? "/usr/local/bin:/usr/bin:/bin";
+    }
+
+    /// <summary>
+    /// Apply the admin-configured pre-exec hook, if any. Returns a ToolResult
+    /// to surface to the caller when the command must not run; null means allow.
+    /// The hook path is taken from the already-loaded config (set once at
+    /// startup) and is not re-read from the process environment per call.
+    /// </summary>
+    private static ToolResult? EvaluatePreExecPolicy(string command, ToolContext context)
+    {
+        var hookPath = context.Config.Tools.Bash.PreExecHook;
+        if (string.IsNullOrWhiteSpace(hookPath))
+            return null;
+
+        if (TriesToOverrideBashEnv(command))
+        {
+            Log.Warn("Bash pre-exec hook blocked command: BASH_ENV override is not allowed while a pre-exec hook is configured");
+            return ToolResult.Error(
+                "Command blocked: BASH_ENV cannot be set or unset while a pre-exec hook is configured.");
+        }
+
+        return RunPreExecHook(hookPath, command, context);
+    }
+
+    private static ToolResult? RunPreExecHook(string hookPath, string command, ToolContext context)
+    {
+        if (!File.Exists(hookPath))
+        {
+            Log.Warn($"Bash pre-exec hook missing: {hookPath}");
+            return ToolResult.Error($"Command blocked: pre-exec hook not found: {hookPath}");
+        }
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = hookPath,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WorkingDirectory = context.WorkingDirectory,
+        };
+        ApplyInheritedEnvironment(psi);
+        GitAuthApplier.ApplyTo(psi, context.Session.Meta.GitProfileName, context.Config.Git);
+
+        Process? process;
+        try
+        {
+            process = Process.Start(psi);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"Bash pre-exec hook failed to start: {ex.Message}");
+            return ToolResult.Error($"Command blocked: pre-exec hook failed to start: {ex.Message}");
+        }
+
+        if (process is null)
+        {
+            Log.Warn($"Bash pre-exec hook failed to start: process is null ({hookPath})");
+            return ToolResult.Error("Command blocked: pre-exec hook failed to start.");
+        }
+
+        using (process)
+        {
+            var stdoutTask = process.StandardOutput.ReadToEndAsync();
+            var stderrTask = process.StandardError.ReadToEndAsync();
+
+            try
+            {
+                process.StandardInput.Write(command);
+                process.StandardInput.Close();
+            }
+            catch
+            {
+                // The hook may have exited before stdin was fully written.
+            }
+
+            if (!process.WaitForExit(PreExecHookTimeoutMs))
+            {
+                try { process.Kill(entireProcessTree: true); } catch { }
+                try { process.WaitForExit(3000); } catch { }
+                Log.Warn("Bash pre-exec hook timed out after 5s");
+                return ToolResult.Error("Command blocked: pre-exec hook timed out after 5s.");
+            }
+
+            string stdout;
+            try
+            {
+                stdoutTask.Wait(1000);
+                stderrTask.Wait(1000);
+                stdout = stdoutTask.IsCompletedSuccessfully ? stdoutTask.Result : string.Empty;
+            }
+            catch
+            {
+                stdout = string.Empty;
+            }
+
+            if (process.ExitCode == 0)
+                return null;
+
+            var message = (stdout ?? string.Empty).Trim();
+            if (message.Length > PreExecHookStdoutCap)
+            {
+                var total = message.Length;
+                message = message[..PreExecHookStdoutCap] + $"\n... (truncated, {total} total chars)";
+            }
+            if (string.IsNullOrEmpty(message))
+                message = $"Command blocked: pre-exec hook exited {process.ExitCode}.";
+
+            Log.Warn($"Bash pre-exec hook denied command (exit {process.ExitCode})");
+            return ToolResult.Error(message);
+        }
+    }
+
+    private static readonly Regex LeadingAssignmentBashEnv = new(
+        @"^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*BASH_ENV=",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static readonly Regex ExportBashEnv = new(
+        @"^export\s+(?:-\S+\s+)*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*BASH_ENV(?:\s|=|$)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static readonly Regex UnsetBashEnv = new(
+        @"^unset\s+(?:-[^\s]+\s+)*(?:[A-Za-z_][A-Za-z0-9_]*\s+)*BASH_ENV(?:\s|$)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static readonly Regex EnvUtilityBashEnv = new(
+        @"^env\b.*\bBASH_ENV=",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static bool TriesToOverrideBashEnv(string command)
+    {
+        if (!command.Contains("BASH_ENV", StringComparison.Ordinal))
+            return false;
+
+        foreach (var raw in Regex.Split(command, @"&&|\|\||[;&\n|]"))
+        {
+            var clause = raw.Trim();
+            if (clause.Length == 0 || clause.StartsWith('#'))
+                continue;
+
+            if (LeadingAssignmentBashEnv.IsMatch(clause)
+                || ExportBashEnv.IsMatch(clause)
+                || UnsetBashEnv.IsMatch(clause)
+                || EnvUtilityBashEnv.IsMatch(clause))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static async Task KillProcessTreeAsync(Process process)

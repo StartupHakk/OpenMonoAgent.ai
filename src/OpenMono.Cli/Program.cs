@@ -365,6 +365,7 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
     }
     var tools = new ToolRegistry();
     tools.Register(new FileReadTool());
+    tools.Register(new ReadOutputTool());
     tools.Register(new FileWriteTool());
     tools.Register(new FileEditTool());
     tools.Register(new GlobTool());

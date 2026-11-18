@@ -175,11 +175,13 @@ public static class ConfigLoader
             if (overrides is null) return;
 
             config.Llm.MergeFrom(overrides.Llm);
+            config.MergeFrom(overrides);
             config.Agents.MergeFrom(overrides.Agents);
             config.Web.MergeFrom(overrides.Web);
             config.Inference.MergeFrom(overrides.Inference);
             if (trustGitSection)
                 config.Git.MergeFrom(overrides.Git);
+            config.IdenticalOutput.MergeFrom(overrides.IdenticalOutput);
 
             foreach (var (tool, rules) in overrides.Permissions.Tools)
             {
@@ -228,8 +230,16 @@ public static class ConfigLoader
         config.Llm.MergeFrom(active.Value);
     }
 
-    private static void ApplyEnvironmentOverrides(AppConfig config)
+    internal static void ApplyEnvironmentOverrides(AppConfig config)
     {
+        var identWarn = Environment.GetEnvironmentVariable("OPENMONO_IDENTICAL_OUTPUT_WARN_AFTER");
+        if (identWarn is not null && int.TryParse(identWarn, out var identWarnVal) && identWarnVal >= 0)
+            config.IdenticalOutput.WarnAfter = identWarnVal;
+
+        var identBlock = Environment.GetEnvironmentVariable("OPENMONO_IDENTICAL_OUTPUT_BLOCK_AFTER");
+        if (identBlock is not null && int.TryParse(identBlock, out var identBlockVal) && identBlockVal >= 0)
+            config.IdenticalOutput.BlockAfter = identBlockVal;
+
         var endpoint = Environment.GetEnvironmentVariable("OPENMONO_ENDPOINT");
         if (!string.IsNullOrEmpty(endpoint))
             config.Llm.Endpoint = endpoint;
@@ -293,6 +303,10 @@ public static class ConfigLoader
         if (!string.IsNullOrEmpty(maxOutput) && int.TryParse(maxOutput, out var maxOutVal) && maxOutVal > 0)
             config.Llm.MaxOutputTokens = maxOutVal;
 
+        var stallRetries = Environment.GetEnvironmentVariable("OPENMONO_STALL_RECOVERY_RETRIES");
+        if (!string.IsNullOrEmpty(stallRetries) && int.TryParse(stallRetries, out var stallRetriesVal) && stallRetriesVal >= 0)
+            config.Llm.StallRecoveryRetries = stallRetriesVal;
+
         var topP = Environment.GetEnvironmentVariable("OPENMONO_TOP_P");
         if (!string.IsNullOrEmpty(topP) && double.TryParse(topP, out var topPVal) && topPVal > 0)
             config.Llm.TopP = topPVal;
@@ -332,10 +346,27 @@ public static class ConfigLoader
             ps.Active = true;
         }
 
+        // Explore/read budget knobs. Explicit 0 disables the stage, so "0" must pass through.
+        var exploreNudge = Environment.GetEnvironmentVariable("OPENMONO_EXPLORE_NUDGE_AFTER");
+        if (!string.IsNullOrEmpty(exploreNudge) && int.TryParse(exploreNudge, out var nudgeVal) && nudgeVal >= 0)
+            config.ExploreNudgeAfter = nudgeVal;
+
+        var exploreFinish = Environment.GetEnvironmentVariable("OPENMONO_EXPLORE_FINISH_AFTER");
+        if (!string.IsNullOrEmpty(exploreFinish) && int.TryParse(exploreFinish, out var finishVal) && finishVal >= 0)
+            config.ExploreFinishAfter = finishVal;
+
+        var postSuccessFinish = Environment.GetEnvironmentVariable("OPENMONO_POST_SUCCESS_FINISH_AFTER");
+        if (!string.IsNullOrEmpty(postSuccessFinish) && int.TryParse(postSuccessFinish, out var psVal) && psVal >= 0)
+            config.PostSuccessFinishAfter = psVal;
+
         // Per-session git auth profile selection (openmono agent --git-profile).
         // Transient: never written back to settings.json.
         var gitProfile = Environment.GetEnvironmentVariable("OPENMONO_GIT_PROFILE");
         if (!string.IsNullOrEmpty(gitProfile))
             config.Git.SessionProfile = gitProfile;
+
+        var bashPreExecHook = Environment.GetEnvironmentVariable("OPENMONO_BASH_PREEXEC_HOOK");
+        if (!string.IsNullOrEmpty(bashPreExecHook))
+            config.Tools.Bash.PreExecHook = bashPreExecHook;
     }
 }

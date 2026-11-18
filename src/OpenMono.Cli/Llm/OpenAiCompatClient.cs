@@ -196,10 +196,24 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
 
             var streamStarted = System.Diagnostics.Stopwatch.StartNew();
             var chunkCount = 0;
+            var streamResetRetry = false;
+            var sawDone = false;
 
             using (response)
             {
-            using var stream = await response.Content.ReadAsStreamAsync(ct);
+            Stream stream;
+            try
+            {
+                stream = await response.Content.ReadAsStreamAsync(ct);
+            }
+            catch (Exception ex) when (ex is IOException or HttpRequestException && !ct.IsCancellationRequested)
+            {
+                // Reset before the body was even opened — nothing yielded, safe to retry.
+                Log.Warn($"[OMA_STREAM_RESET] Stream reset before body — retryable: {ex.Message}");
+                lastException = ex;
+                pendingRetryAfter = null;
+                continue;
+            }
             using var reader = new StreamReader(stream);
 
             var toolCalls = new Dictionary<int, ToolCallAccumulator>();
@@ -209,8 +223,37 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
             var outputTruncated = false;
 
             string? line;
-            while ((line = await reader.ReadLineAsync(ct)) is not null)
+            while (true)
             {
+                try
+                {
+                    line = await reader.ReadLineAsync(ct);
+                }
+                catch (Exception ex) when (ex is IOException or HttpRequestException && !ct.IsCancellationRequested)
+                {
+                    // Mid-stream connection reset (IOException / HttpIOException /
+                    // HttpRequestException). Once output has reached the caller, silently
+                    // re-issuing the request could duplicate tool calls already dispatched
+                    // from the partial stream — surface a distinct, non-retried failure.
+                    if (yieldedToCaller)
+                    {
+                        Log.Warn($"[OMA_STREAM_RESET] Stream reset after partial output — NOT retrying (would duplicate tool calls): {ex.Message}");
+                        OnDebug?.Invoke("[LLM] Stream reset after partial output — throwing LlmStreamResetException");
+                        throw new LlmStreamResetException(
+                            $"Connection reset while streaming after partial output: {ex.Message}",
+                            partialOutputReceived: true, inner: ex);
+                    }
+
+                    // Nothing yielded yet — identical to a failed POST: retryable, capped by MaxRetries.
+                    Log.Warn($"[OMA_STREAM_RESET] Stream reset before any output — retryable: {ex.Message}");
+                    OnDebug?.Invoke("[LLM] Stream reset before first chunk — retrying");
+                    lastException = ex;
+                    pendingRetryAfter = null;
+                    streamResetRetry = true;
+                    break;
+                }
+
+                if (line is null) break;
                 ct.ThrowIfCancellationRequested();
 
                 if (string.IsNullOrEmpty(line)) continue;
@@ -219,21 +262,28 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
                 var data = line["data: ".Length..];
                 if (data == "[DONE]")
                 {
+                    sawDone = true;
                     foreach (var tc in toolCalls.Values.Where(t => t.IsComplete))
                     {
-                        var args = tc.Arguments.ToString();
+                        var decision = DecideToolCall(tc.Name, tc.Arguments.ToString(), outputTruncated);
 
-                        // If the model hit max_tokens mid-JSON, the accumulated arguments are
-                        // truncated. Storing broken JSON in history makes the next request 400,
-                        // so drop the call and flag truncation instead.
-                        if (outputTruncated || !MessageSanitizer.IsValidJsonObject(args))
+                        if (decision.Disposition == ToolCallDisposition.Report)
                         {
+                            // Not valid JSON: do NOT execute it and do NOT store it as an
+                            // executable tool call (broken JSON in history 400s the next
+                            // request). Report it explicitly so the loop/user sees which
+                            // named call was truncated mid-arguments.
                             outputTruncated = true;
-                            OnDebug?.Invoke($"[SSE] tool_call DROPPED (truncated/invalid JSON): {tc.Name}");
-                            Log.Warn($"[OMA_TOOLCALL] Dropping truncated tool call: {tc.Name} args_len={args.Length}");
+                            OnDebug?.Invoke($"[SSE] tool_call TRUNCATED (invalid JSON): {tc.Name}");
+                            Log.Warn($"[OMA_TOOLCALL] Truncated tool call (invalid JSON): {tc.Name} args_len={decision.ArgsLength}");
+                            yield return new StreamChunk
+                            {
+                                TruncatedToolCall = new TruncatedToolCallInfo(decision.Name, decision.ArgsLength),
+                            };
                             continue;
                         }
 
+                        var args = decision.Arguments!;
                         OnDebug?.Invoke($"[SSE] tool_call: {tc.Name} {{ {args[..Math.Min(100, args.Length)]} }}");
                         Log.Info($"[OMA_TOOLCALL] LLM generated tool call: {tc.Name} args={args[..Math.Min(200, args.Length)]}");
 
@@ -276,7 +326,7 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
                     }
 
                     if (outputTruncated)
-                        Log.Warn("[OMA_LLM] Output truncated at max_tokens — incomplete tool calls dropped");
+                        Log.Warn("[OMA_LLM] Output truncated at max_tokens — tool calls with broken arguments were reported, not executed");
 
                     yield return new StreamChunk { IsComplete = true, OutputTruncated = outputTruncated };
                     yield break;
@@ -458,11 +508,36 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
             }
             }
 
+            if (streamResetRetry)
+                continue;
+
             if (visionStripRequested)
             {
                 visionStripRequested = false;
                 attempt--; // recovery, not a retry — does not burn a retry slot
                 continue;
+            }
+
+            // Truncated SSE: the body ended cleanly (or was RST into EOF) before the [DONE]
+            // sentinel — a mid-stream reset that surfaced as EOF instead of an exception.
+            if (!sawDone)
+            {
+                if (yieldedToCaller)
+                {
+                    Log.Warn("[OMA_STREAM_RESET] SSE ended without [DONE] after partial output — NOT retrying (would duplicate tool calls)");
+                    OnDebug?.Invoke("[LLM] Truncated SSE after partial output — throwing LlmStreamResetException");
+                    throw new LlmStreamResetException(
+                        "The response stream ended prematurely (no [DONE] sentinel) after partial output.",
+                        partialOutputReceived: true);
+                }
+
+                if (attempt < MaxRetries)
+                {
+                    Log.Warn("[OMA_STREAM_RESET] SSE ended without [DONE] before any output — retryable");
+                    lastException = new IOException("Response stream ended prematurely (no [DONE] sentinel) before any output.");
+                    pendingRetryAfter = null;
+                    continue;
+                }
             }
 
             if (retryableStreamError is not null)
@@ -630,6 +705,39 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
     }
 
     public void Dispose() => _http.Dispose();
+
+    /// <summary>What to do with a finished tool-call accumulator whose arguments may or may not
+    /// be complete JSON.</summary>
+    internal enum ToolCallDisposition
+    {
+        /// <summary>Arguments are a valid JSON object — execute/store normally.</summary>
+        Keep,
+        /// <summary>Arguments are not valid JSON — report the partial (name + args length), never execute.</summary>
+        Report,
+    }
+
+    internal readonly record struct ToolCallDecision(
+        ToolCallDisposition Disposition,
+        string Name,
+        string? Arguments,
+        int ArgsLength);
+
+    /// <summary>
+    /// Decides the fate of one accumulated tool call at stream end. A well-formed JSON object
+    /// is kept even when the stream also hit the output token limit — max_tokens alone is not
+    /// a reason to discard a complete call. Anything that is not a valid JSON object is
+    /// reported rather than executed or silently dropped. We deliberately do NOT try to
+    /// "conservatively complete" broken arguments: the truncation point almost always sits
+    /// inside a string payload (e.g. a FileWrite body), so closing the braces would invent
+    /// content.
+    /// </summary>
+    internal static ToolCallDecision DecideToolCall(string name, string args, bool outputTruncated)
+    {
+        if (MessageSanitizer.IsValidJsonObject(args))
+            return new ToolCallDecision(ToolCallDisposition.Keep, name, args, args.Length);
+
+        return new ToolCallDecision(ToolCallDisposition.Report, name, null, args.Length);
+    }
 
     private sealed class ToolCallAccumulator
     {

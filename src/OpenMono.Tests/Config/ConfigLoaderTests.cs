@@ -19,6 +19,7 @@ public class ConfigLoaderTests : IDisposable
         "OPENMONO_DATA_DIR", "OPENMONO_CONTEXT_SIZE", "OPENMONO_MAX_OUTPUT_TOKENS", "OPENMONO_TOP_P",
         "OPENMONO_TOP_K", "OPENMONO_PRESENCE_PENALTY", "OPENMONO_MIN_P", "OPENMONO_REPETITION_PENALTY",
         "OPENMONO_MODEL_PRESET", "OPENMONO_PROVIDER", "OPENMONO_VISION_ENABLED",
+        "OPENMONO_BASH_PREEXEC_HOOK",
         "OPENMONO_REASONING_EFFORT",
     ];
 
@@ -386,4 +387,31 @@ public class ConfigLoaderTests : IDisposable
 
         AppConfig.ParsePropsVision(doc.RootElement).Should().BeNull();
     }
+
+    [Fact]
+    public void Load_MergesToolsBashPreExecHook()
+    {
+        WriteProjectSettings("{ \"tools\": { \"bash\": { \"pre_exec_hook\": \"/opt/policy/bash-hook\" } } }");
+
+        var config = ConfigLoader.Load(_tempDir);
+
+        config.Tools.Bash.PreExecHook.Should().Be("/opt/policy/bash-hook");
+    }
+
+    [Fact]
+    public void Load_EnvironmentOverridesToolsBashPreExecHook()
+    {
+        WriteProjectSettings("{ \"tools\": { \"bash\": { \"pre_exec_hook\": \"/opt/policy/from-file\" } } }");
+        Environment.SetEnvironmentVariable("OPENMONO_BASH_PREEXEC_HOOK", "/opt/policy/from-env");
+        try
+        {
+            var config = ConfigLoader.Load(_tempDir);
+            config.Tools.Bash.PreExecHook.Should().Be("/opt/policy/from-env");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("OPENMONO_BASH_PREEXEC_HOOK", null);
+        }
+    }
+
 }

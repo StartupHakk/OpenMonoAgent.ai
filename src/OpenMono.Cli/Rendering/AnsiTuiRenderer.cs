@@ -105,7 +105,7 @@ public sealed class AnsiTuiRenderer : IRenderer
     public void ClearToolProgress()            => _painter.ClearToolProgress();
 
     private static readonly HashSet<string> _silentTools =
-        ["Glob", "FileRead", "FileWrite", "ListDirectory", "ToolSearch", "Grep"];
+        ["Glob", "FileRead", "ReadOutput", "FileWrite", "ListDirectory", "ToolSearch", "Grep"];
 
     public void WriteWelcome(string model, string endpoint) => _painter.WriteWelcome();
     public void WriteMarkdown(string md)                    => _painter.WriteMarkdown(md);

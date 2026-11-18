@@ -45,11 +45,13 @@ public sealed class ConversationLoop : IDisposable
     private readonly Func<string?>? _popPendingModeAction;
 
     private readonly DoomLoopDetector _doomLoop = new();
+    private readonly IdenticalOutputGuard _identicalOutput;
 
     /// <summary>Tiered escalation state for the doom loop (nudge → strong nudge → escalate).</summary>
     private readonly DoomLoopState _doomLoopState = new();
 
-    private const int LargeResultThreshold = 20_000;
+    /// <summary>Explore/read budget + post-success wrap-up guard (nudge → finish per turn).</summary>
+    private readonly ExploreBudgetTracker _exploreBudget;
 
     private readonly int _maxIterations;
     private readonly int _agentDepth;
@@ -120,8 +122,12 @@ public sealed class ConversationLoop : IDisposable
             _input = adapter;
             _permissions = new PermissionEngine(config, output, adapter, store: store);
         }
+        _exploreBudget = new ExploreBudgetTracker(config);
         _liveFeedback = liveFeedback;
         _config = config;
+        _identicalOutput = new IdenticalOutputGuard(
+            config.IdenticalOutput.WarnAfterOrDefault,
+            config.IdenticalOutput.BlockAfterOrDefault);
         _session = session;
         _compactor = compactor ?? new Compactor(llm, ContextSize);
         _checkpointer = checkpointer ?? new Checkpointer(llm, ContextSize);
@@ -165,6 +171,8 @@ public sealed class ConversationLoop : IDisposable
     {
         _doomLoop.Reset();
         _doomLoopState.Reset();
+        _identicalOutput.Reset();
+        _exploreBudget.Reset();
         // A fresh user message acknowledges any pending escalation barrier.
         _session.Meta.AwaitingEscalationAck = false;
         _session.AddMessage(new Message {
@@ -240,16 +248,16 @@ public sealed class ConversationLoop : IDisposable
                 // Permission was granted; the caller seeded the decision so this does
                 // not re-prompt. Execute for real and capture the actual result.
                 var tool = _tools.Resolve(call.Name);
-                result = await _executor.ExecuteAsync(call, tool, context, ct);
+                result = await ExecuteGuardedAsync(call, tool, context, ct);
             }
 
+            // Non-local executors can produce unbounded output; persist it as an
+            // artifact so history keeps the ArtifactStore head+tail preview
+            // instead of a head-only cut that loses the tail (where errors live).
+            if (result.ModelPreview.Length > _artifactStore.LargeOutputThreshold)
+                result = _artifactStore.PersistAndReplace(result, call.Name);
+
             var content = result.ContentForModel;
-            if (content.Length > LargeResultThreshold)
-            {
-                var refPath = await StoreContentReplacementAsync(call.Name, content, ct);
-                content = $"[Result truncated — {content.Length} chars. Full output stored at: {refPath}]\n" +
-                          content[..Math.Min(2000, content.Length)] + "\n... (truncated)";
-            }
 
             _session.AddMessage(new Message
             {
@@ -304,7 +312,7 @@ public sealed class ConversationLoop : IDisposable
         Tools.ToolResult result;
         try
         {
-            result = await _executor.ExecuteAsync(call, tool, context, ct);
+            result = await ExecuteGuardedAsync(call, tool, context, ct);
         }
         catch (OperationCanceledException)
         {
@@ -358,6 +366,7 @@ public sealed class ConversationLoop : IDisposable
     private async Task RunTurnInternalAsync(CancellationToken ct)
     {
         _doomLoop.Reset();
+        _exploreBudget.Reset();
         _liveFeedback?.BeginTurn();
         // TokenTracker is the single source of truth for cumulative token totals; mirror them
         // into the session-level counter so persistence, /status and exporters stay in sync.
@@ -442,6 +451,13 @@ public sealed class ConversationLoop : IDisposable
 
         var maxIterations = _maxIterations;
         var overflowRecoveredThisTurn = false;
+        // Thinking-only stall recovery (see the outputTruncated branch below): how many
+        // recovery retries this turn has already spent, and the downgraded options used
+        // for the single retry round that follows a stall.
+        var stallRecoveries = 0;
+        var stallRecoveryCap = _config.Llm.StallRecoveryRetries;
+        LlmOptions? degradedOptions = null;
+        var streamResetRecoveredThisTurn = false;
         // Truncation retries are bounded per turn: a model stuck on a payload
         // larger than max_tokens must not burn the whole iteration budget
         // re-emitting the same discarded call forever.
@@ -632,6 +648,14 @@ public sealed class ConversationLoop : IDisposable
             var ttft = TimeSpan.Zero;
             var hasUsage = false;
             var outputTruncated = false;
+            // For the thinking-only stall case below: reasoning chars produced before the
+            // budget cut in, and whether any ToolCallDelta arrived before the cut (in which
+            // case this is a plain mid-tool-call truncation, not a thinking-only stall).
+            var thinkingDeltaChars = 0;
+            var sawToolCallDelta = false;
+            // Named tool calls the client reported as cut off mid-arguments (never executed,
+            // never stored as executable arguments) — surfaced to the user below.
+            var reportedTruncatedCalls = new List<TruncatedToolCallInfo>();
             var accumPromptTokens = 0;
             var accumCompletionTokens = 0;
             var accumPredictedTokens = 0;
@@ -647,9 +671,12 @@ public sealed class ConversationLoop : IDisposable
                 if (!t.IsCanceled) { _output.ShowWaitingIndicator(); indicatorShown = true; }
             }, TaskScheduler.Default);
 
+            var roundOptions = degradedOptions ?? options;
+            degradedOptions = null;
+
             try
             {
-            await foreach (var chunk in _llm.StreamChatAsync(contextWindow, toolDefs, options, ct))
+            await foreach (var chunk in _llm.StreamChatAsync(contextWindow, toolDefs, roundOptions, ct))
             {
                 if (!indicatorCts.IsCancellationRequested)
                 {
@@ -663,6 +690,7 @@ public sealed class ConversationLoop : IDisposable
                     thinkingBuffer.Append(chunk.ThinkingDelta);
                     thinkingStarted = true;
                     thinkingChars += chunk.ThinkingDelta.Length;
+                    thinkingDeltaChars += chunk.ThinkingDelta.Length;
                     if (_sink is not null) await _sink.OnThinkingDeltaAsync(chunk.ThinkingDelta);
                     continue;
                 }
@@ -672,6 +700,19 @@ public sealed class ConversationLoop : IDisposable
                     _output.ShowToolProgress(chunk.ToolCallProgress == "CreatePlan"
                         ? "Writing plan"
                         : $"Preparing {chunk.ToolCallProgress}");
+                    continue;
+                }
+
+                // A named tool call whose arguments were cut off by the output limit. The client
+                // refused to execute it (invalid JSON) instead of silently dropping it; surface
+                // it here so the user sees which call was truncated and why it did not run.
+                if (chunk.TruncatedToolCall is { } partialCall)
+                {
+                    outputTruncated = true;
+                    reportedTruncatedCalls.Add(partialCall);
+                    _output.WriteWarning($"⚠ Tool call {partialCall.Name} was cut off mid-arguments by the output token limit ({partialCall.ArgsLength} chars of partial arguments) — it was NOT executed.");
+                    Log.Warn($"[OMA_TOOLCALL] Surfacing truncated tool call: {partialCall.Name} args_len={partialCall.ArgsLength}");
+                    if (_sink is not null) await _sink.OnOutputTruncatedAsync(partialCall.Name);
                     continue;
                 }
 
@@ -700,6 +741,7 @@ public sealed class ConversationLoop : IDisposable
                 if (chunk.ToolCallDelta is not null)
                 {
                     _output.ClearToolProgress();
+                    sawToolCallDelta = true;
                     var call = chunk.ToolCallDelta;
 
                     // Defense in depth: even if a client failed to flag truncation, never store
@@ -721,7 +763,7 @@ public sealed class ConversationLoop : IDisposable
 
 
                         inFlightTasks[call.Id] = Task.Run(
-                            () => _executor.ExecuteAsync(call, tool, context, siblingAbortCts.Token),
+                            () => ExecuteGuardedAsync(call, tool, context, siblingAbortCts.Token),
                             siblingAbortCts.Token);
                     }
                 }
@@ -754,6 +796,20 @@ public sealed class ConversationLoop : IDisposable
                 await RunCompactionAsync(preRetryEstimate, customInstructions: null, ct, reason: "auto");
                 _doomLoop.Reset();
                 i = -1;
+                continue;
+            }
+            catch (LlmStreamResetException reset) when (!streamResetRecoveredThisTurn)
+            {
+                // Mid-stream connection reset after partial output (see OpenAiCompatClient).
+                // Partial text was never committed to history and no tool calls ran from this
+                // iteration, so one clean retry from the last completed tool batch is safe.
+                streamResetRecoveredThisTurn = true;
+                Log.Warn($"[OMA_STREAM_RESET] generation stream reset — continuing the turn once: {reset.Message}");
+                _output.WriteWarning("⚠ Generation stream reset — continuing from the last completed tool batch...");
+                var resetNotice = "[System: The generation stream reset (connection dropped mid-response). The partial assistant message was discarded and no tool calls from it executed. Continue from the last completed tool batch — do NOT invent tool calls or results. Re-issue the next single intended tool call, or answer in text.]";
+                _session.AddMessage(new Message { Role = MessageRole.User, Content = resetNotice });
+                if (_sink is not null) _ = _sink.OnSubAgentLogAsync(resetNotice);
+                _doomLoop.Reset();
                 continue;
             }
             finally
@@ -794,11 +850,70 @@ public sealed class ConversationLoop : IDisposable
 
             if (outputTruncated)
             {
+                var thinkingOnlyStall = toolCalls.Count == 0 && !sawToolCallDelta && reportedTruncatedCalls.Count == 0;
+
+                if (thinkingOnlyStall && stallRecoveries >= stallRecoveryCap)
+                {
+                    // Recovery budget spent. Stop the iteration loop instead of nudging again —
+                    // the model kept burning the output budget on reasoning without ever
+                    // emitting a tool call. End the turn with a distinct journal reason.
+                    _output.WriteWarning($"⚠ Stall recovery exhausted after {stallRecoveryCap} attempt(s) — the model produced only reasoning, no tool call. Ending the turn.");
+                    Log.Warn($"[OMA_STALL] Stall recovery exhausted: {stallRecoveries} recovery attempt(s) used, cap={stallRecoveryCap} (thinking_chars={thinkingChars})");
+                    _journal.FinishTurn("stall_recovery_exhausted");
+                    await EmitTurnUsageAsync();
+                    return;
+                }
+
+                if (thinkingOnlyStall)
+                {
+                    // Thinking-only stall: the output budget ran out while the model was
+                    // still reasoning — no tool call ever reached the parser. Surface it
+                    // loudly and separately from the generic "incomplete tool calls were
+                    // dropped" case below, which implies a call WAS started.
+                    _output.WriteWarning($"⚠ Response hit the output token limit — no parsed tool call was produced (thinking-only stall, {thinkingChars} reasoning chars). Retrying with a smaller response.");
+                    Log.Warn($"[OMA_STALL] Thinking-only truncation: output token budget exhausted with no parsed tool call (thinking_chars={thinkingChars})");
+                    if (_sink is not null) await _sink.OnOutputTruncatedAsync("unknown", "thinking_only", thinkingChars);
+
+                    stallRecoveries++;
+
+                    // Recovery for a thinking-only stall: a targeted nudge (stop reasoning,
+                    // emit the tool call) plus a one-round downgrade of the reasoning budget —
+                    // thinking off / effort none where the provider path supports it, and a
+                    // smaller output ceiling so the model cannot burn the whole budget again.
+                    degradedOptions = roundOptions with
+                    {
+                        EnableThinking = false,
+                        ReasoningEffort = "none",
+                        PreserveThinking = false,
+                        MaxTokens = Math.Max(1024, roundOptions.MaxTokens / 2),
+                    };
+                    Log.Warn($"[OMA_STALL] Stall recovery {stallRecoveries}/{stallRecoveryCap}: thinking off, effort=none, max_tokens={degradedOptions.MaxTokens}");
+
+                    var stallAssistantContent = assistantMsg.Content ?? "[Response was truncated by the output token limit before any text could be produced.]";
+                    _session.AddMessage(new Message
+                    {
+                        Role = MessageRole.User,
+                        Content = "[System: Your previous response hit the output token limit while you were still reasoning — it produced no tool call at all. Stop reasoning and emit the tool call now: keep any thinking extremely short and output the tool call immediately.]",
+                    });
+                    _session.AddMessage(new Message
+                    {
+                        Role = MessageRole.Assistant,
+                        Content = stallAssistantContent,
+                        ThinkingContent = thinkingBuffer.Length > 0 ? thinkingBuffer.ToString() : null,
+                    });
+                    continue;
+                }
+
                 // Tell the model its output was cut off so it retries with smaller content —
                 // e.g. split a large FileWrite into chunks instead of one huge call.
-                _output.WriteWarning("⚠ Response hit the output token limit — incomplete tool calls were dropped. Retrying with smaller content.");
-                Log.Warn($"[OMA_LLM] Output truncated: {toolCalls.Count} tool call(s) survived");
-                if (_sink is not null) await _sink.OnOutputTruncatedAsync(toolCalls.Count == 0 ? "unknown" : toolCalls[^1].Name);
+                var droppedNames = reportedTruncatedCalls.Count > 0
+                    ? " " + string.Join(", ", reportedTruncatedCalls.Select(t => $"{t.Name} ({t.ArgsLength} chars)")) + " did not run at all."
+                    : "";
+                _output.WriteWarning($"⚠ Response hit the output token limit — incomplete tool calls were dropped.{droppedNames} Retrying with smaller content.");
+                Log.Warn($"[OMA_LLM] Output truncated: {toolCalls.Count} tool call(s) survived, {reportedTruncatedCalls.Count} reported as truncated");
+                if (_sink is not null) await _sink.OnOutputTruncatedAsync(reportedTruncatedCalls.Count > 0
+                    ? reportedTruncatedCalls[^1].Name
+                    : toolCalls.Count == 0 ? "unknown" : toolCalls[^1].Name);
 
                 var assistantContent = assistantMsg.Content ?? "";
                 if (string.IsNullOrEmpty(assistantContent))
@@ -919,16 +1034,25 @@ public sealed class ConversationLoop : IDisposable
             }
             Log.Info($"[OMA_MODE_DETECT] ExecuteToolCallsWithInflightAsync returned normally");
 
-            foreach (var (call, result) in toolCalls.Zip(results))
+            if (results.Any(r => r.ContentForModel.Contains(IdenticalOutputGuard.ReflectMessage, StringComparison.Ordinal)))
             {
-
-            var content = result.ContentForModel;
-                if (content.Length > LargeResultThreshold)
+                _session.AddMessage(new Message
                 {
-                    var refPath = await StoreContentReplacementAsync(call.Name, content, ct);
-                    content = $"[Result truncated — {content.Length} chars. Full output stored at: {refPath}]\n" +
-                              content[..Math.Min(2000, content.Length)] + "\n... (truncated)";
-                }
+                    Role = MessageRole.User,
+                    Content = IdenticalOutputGuard.ReflectMessage,
+                });
+            }
+
+            foreach (var (call, rawResult) in toolCalls.Zip(results))
+            {
+                // Same artifact pipeline as LocalToolExecutor: results still over
+                // the artifact threshold here (e.g. from a non-local executor) are
+                // persisted and replaced with the head+tail ArtifactStore preview.
+                var result = rawResult;
+                if (result.ModelPreview.Length > _artifactStore.LargeOutputThreshold)
+                    result = _artifactStore.PersistAndReplace(result, call.Name);
+
+                var content = result.ContentForModel;
 
                 _session.AddMessage(new Message
                 {
@@ -944,6 +1068,37 @@ public sealed class ConversationLoop : IDisposable
                     var artifactId = result.Artifacts.Count > 0 ? result.Artifacts[0].Id : null;
                     await _sink.OnToolResultPreviewAsync(call.Id, result.ModelPreview, artifactId);
                 }
+            }
+
+            // Explore/read budget + post-success wrap-up: after each executed tool batch,
+            // nudge the model when it explores without acting, or when it keeps wandering
+            // after a successful edit + passing targeted test — and finish the turn once
+            // the allowance is exhausted.
+            var budgetAction = _exploreBudget.OnBatch(toolCalls, results);
+            if (budgetAction != ExploreBudgetAction.None)
+            {
+                var budgetMsg = budgetAction switch
+                {
+                    ExploreBudgetAction.Nudge => ExploreBudgetPrompts.Nudge(_exploreBudget.NudgeAfter),
+                    ExploreBudgetAction.Finish => ExploreBudgetPrompts.Finish(_exploreBudget.NudgeAfter + _exploreBudget.FinishAfter),
+                    ExploreBudgetAction.PostSuccessNudge => ExploreBudgetPrompts.PostSuccessNudge(),
+                    ExploreBudgetAction.PostSuccessFinish => ExploreBudgetPrompts.PostSuccessFinish(),
+                    _ => "",
+                };
+                _output.WriteWarning(budgetMsg);
+                if (_sink is not null) _ = _sink.OnSubAgentLogAsync(budgetMsg);
+
+                if (budgetAction is ExploreBudgetAction.Finish or ExploreBudgetAction.PostSuccessFinish)
+                {
+                    await siblingAbortCts.CancelAsync();
+                    _session.AddMessage(new Message { Role = MessageRole.User, Content = budgetMsg });
+                    _journal.FinishTurn(budgetAction == ExploreBudgetAction.Finish
+                        ? "explore_without_act" : "post_success_wander");
+                    await EmitTurnUsageAsync();
+                    return;
+                }
+
+                _session.AddMessage(new Message { Role = MessageRole.User, Content = budgetMsg });
             }
 
             // Agent-initiated mode change (EnterPlanMode / ExitPlanMode): keep both frontends
@@ -1141,19 +1296,6 @@ public sealed class ConversationLoop : IDisposable
         _output.WriteInfo("  /compact    — summarise history to free context space before continuing");
         _output.WriteInfo("  /checkpoint — compress older turns and continue with a fresh window");
         _output.WriteInfo("  /clear      — wipe the session and start fresh");
-    }
-
-    private async Task<string> StoreContentReplacementAsync(
-        string toolName, string content, CancellationToken ct)
-    {
-        var dir = Path.Combine(_config.DataDirectory, "content-cache");
-        Directory.CreateDirectory(dir);
-
-        var guid = Guid.NewGuid().ToString("N")[..8];
-        var fileName = $"{toolName}_{DateTime.UtcNow:yyyyMMdd_HHmmss}_{guid}.txt";
-        var path = Path.Combine(dir, fileName);
-        await File.WriteAllTextAsync(path, content, ct);
-        return path;
     }
 
     public async Task RunManualCompactionAsync(string? customInstructions, CancellationToken ct)
@@ -1357,7 +1499,7 @@ public sealed class ConversationLoop : IDisposable
         {
             await Task.WhenAll(parallel.Select(async item =>
             {
-                var result = await _executor.ExecuteAsync(item.Call, item.Tool, context, ct);
+                var result = await ExecuteGuardedAsync(item.Call, item.Tool, context, ct);
                 results[item.Index] = result;
             }));
         }
@@ -1370,7 +1512,7 @@ public sealed class ConversationLoop : IDisposable
                 continue;
             }
 
-            results[item.Index] = await _executor.ExecuteAsync(item.Call, item.Tool, context, ct);
+            results[item.Index] = await ExecuteGuardedAsync(item.Call, item.Tool, context, ct);
         }
 
         return [.. results];
@@ -1420,7 +1562,7 @@ public sealed class ConversationLoop : IDisposable
         foreach (var item in parallelPending)
         {
             inFlightTasks[item.Call.Id] = Task.Run(
-                () => _executor.ExecuteAsync(item.Call, item.Tool, context, siblingAbortCts.Token),
+                () => ExecuteGuardedAsync(item.Call, item.Tool, context, siblingAbortCts.Token),
                 siblingAbortCts.Token);
         }
 
@@ -1472,7 +1614,7 @@ public sealed class ConversationLoop : IDisposable
 
             try
             {
-                results[item.Index] = await _executor.ExecuteAsync(item.Call, item.Tool, context, ct);
+                results[item.Index] = await ExecuteGuardedAsync(item.Call, item.Tool, context, ct);
             }
             catch (PendingUserResponseException)
             {
@@ -1545,4 +1687,30 @@ public sealed class ConversationLoop : IDisposable
         Interaction = _interaction,
         AgentDepth = _agentDepth,
     };
+
+    private async Task<ToolResult> ExecuteGuardedAsync(ToolCall call, ITool? tool, ToolContext context, CancellationToken ct)
+    {
+        if (tool is null)
+            return ToolResult.Error($"Unknown tool: {call.Name}");
+
+        var key = IdenticalOutputGuard.KeyFor(call);
+        var nearKey = IdenticalOutputGuard.NearKeyFor(call);
+        if (_identicalOutput.CheckBefore(key, nearKey) == IdenticalOutputAction.Block)
+        {
+            Log.Warn($"[IDENTICAL_OUTPUT] blocked {call.Name} — exact/near-identical call not executed");
+            return ToolResult.Error($"Blocked: identical output unchanged; {call.Name} not executed. " +
+                                    IdenticalOutputGuard.HintFor(call.Arguments, _config.WorkingDirectory));
+        }
+
+        var result = await _executor.ExecuteAsync(call, tool, context, ct);
+        var action = _identicalOutput.RecordAfter(key, IdenticalOutputGuard.OutputForCompare(result.Content), nearKey);
+        if (action != IdenticalOutputAction.Warn)
+            return result;
+        Log.Warn($"[IDENTICAL_OUTPUT] warn {call.Name} — {_identicalOutput.ConsecutiveIdentical} identical/near-identical results");
+        var hint = IdenticalOutputGuard.HintFor(call.Arguments, _config.WorkingDirectory);
+        return result with
+        {
+            RetryHint = string.IsNullOrEmpty(result.RetryHint) ? hint : result.RetryHint + "\n" + hint,
+        };
+    }
 }

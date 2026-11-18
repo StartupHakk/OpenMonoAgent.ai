@@ -16,12 +16,33 @@ public sealed class AppConfig
     public HookConfig Hooks { get; set; } = new();
     public PlaybookConfig Playbooks { get; set; } = new();
     public AgentConfig Agents { get; set; } = new();
+    // Explore/read budget: consecutive non-act (read/explore) tool calls in a turn before a
+    // nudge, additional calls before the turn is finished, and — once a successful write and a
+    // passing targeted test exist — how many further wander calls are tolerated before the turn
+    // ends. 0 disables the respective stage (nullable so MergeFrom can distinguish "unset" from
+    // an explicit 0; null falls back to the defaults below).
+    public int? ExploreNudgeAfter { get; set; }
+    public int? ExploreFinishAfter { get; set; }
+    public int? PostSuccessFinishAfter { get; set; }
+    public int ExploreNudgeAfterValue => ExploreNudgeAfter ?? 15;
+    public int ExploreFinishAfterValue => ExploreFinishAfter ?? 15;
+    public int PostSuccessFinishAfterValue => PostSuccessFinishAfter ?? 8;
+
+    public void MergeFrom(AppConfig source)
+    {
+        if (source.ExploreNudgeAfter.HasValue) ExploreNudgeAfter = source.ExploreNudgeAfter;
+        if (source.ExploreFinishAfter.HasValue) ExploreFinishAfter = source.ExploreFinishAfter;
+        if (source.PostSuccessFinishAfter.HasValue) PostSuccessFinishAfter = source.PostSuccessFinishAfter;
+    }
+
+    public ToolsConfig Tools { get; set; } = new();
     public Dictionary<string, ProviderSettings> Providers { get; set; } = [];
     public Dictionary<string, ModelPresetSettings> ModelPresets { get; set; } = [];
     public Dictionary<string, McpServerSettings> McpServers { get; set; } = [];
     public AcpServerSettings? AcpServer { get; set; }
     public InferenceConfig Inference { get; set; } = new();
     public GitConfig Git { get; set; } = new();
+    public IdenticalOutputConfig IdenticalOutput { get; set; } = new();
     public bool AutoDetectCodeGraph { get; set; } = true;
     public bool Verbose { get; set; } = false;
     public bool ShowDetail { get; set; } = false;
@@ -96,6 +117,10 @@ public class LlmConfig
     public string? ApiKey { get; set; }
     public int ContextSize { get; set; } = 196608;
     public int MaxOutputTokens { get; set; } = 16384;
+    // Bounded retry attempts within one turn when the model stalls by burning the whole
+    // output budget on reasoning and never emits a tool call (thinking-only truncation).
+    // Set to 0 to disable recovery entirely.
+    public int StallRecoveryRetries { get; set; } = 2;
     public int MaxConcurrentRequests { get; set; } = 2;
     public double Temperature { get; set; } = 0.7;
     public double TopP { get; set; } = 0.8;
@@ -125,6 +150,7 @@ public class LlmConfig
         if (!string.IsNullOrEmpty(source.ApiKey)) ApiKey = source.ApiKey;
         if (source.ContextSize > 0) ContextSize = source.ContextSize;
         if (source.MaxOutputTokens > 0) MaxOutputTokens = source.MaxOutputTokens;
+        if (source.StallRecoveryRetries > 0) StallRecoveryRetries = source.StallRecoveryRetries;
         if (source.Temperature > 0) Temperature = source.Temperature;
         if (source.TopP > 0) TopP = source.TopP;
         if (source.TopK > 0) TopK = source.TopK;
@@ -312,5 +338,28 @@ public sealed class InferenceConfig
     {
         if (source.CtxSize > 0) CtxSize = source.CtxSize;
         if (source.VisionEnabled.HasValue) VisionEnabled = source.VisionEnabled;
+    }
+}
+
+public sealed class ToolsConfig
+{
+    public BashToolSettings Bash { get; set; } = new();
+
+    public void MergeFrom(ToolsConfig? source)
+    {
+        if (source is null) return;
+        Bash.MergeFrom(source.Bash);
+    }
+}
+
+public sealed class BashToolSettings
+{
+    public string? PreExecHook { get; set; }
+
+    public void MergeFrom(BashToolSettings? source)
+    {
+        if (source is null) return;
+        if (!string.IsNullOrEmpty(source.PreExecHook))
+            PreExecHook = source.PreExecHook;
     }
 }

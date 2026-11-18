@@ -1311,6 +1311,9 @@ public sealed class AcpTurnRunner : IAcpEventSink
     public Task OnOutputTruncatedAsync(string toolName)
         => _writer.WriteEventAsync("output_truncated", new { tool_name = toolName });
 
+    public Task OnOutputTruncatedAsync(string toolName, string? reason, int thinkingChars)
+        => _writer.WriteEventAsync("output_truncated", new { tool_name = toolName, reason, thinking_chars = thinkingChars });
+
     public Task OnEscalatedAsync(string kind, string scope, string? errorCode = null)
         => _writer.WriteEventAsync("escalated", new { kind, scope, error_code = errorCode });
 }
