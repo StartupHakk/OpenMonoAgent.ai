@@ -1,30 +1,13 @@
 <!DOCTYPE html>
 <html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>OpenMono Control Panel</title>
-  <style>
-    :root { color-scheme: light dark; }
-    body { font-family: "Segoe UI", sans-serif; margin: 2rem auto; max-width: 40rem; line-height: 1.45; }
-    h1 { font-size: 1.4rem; }
-    pre { white-space: pre-wrap; }
-  </style>
-</head>
-<body>
-  <h1>OpenMono Control Panel</h1>
-  <p id="status">Connecting</p>
-  <pre id="boot"></pre>
-  <script>
-    fetch("/api/v1/panel/bootstrap")
-      .then(function (res) { return res.json(); })
-      .then(function (body) {
-        document.getElementById("status").textContent = "The panel is answering.";
-        document.getElementById("boot").textContent = JSON.stringify(body, null, 2);
-      })
-      .catch(function () {
-        document.getElementById("status").textContent = "The panel is not answering.";
-      });
-  </script>
-</body>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OpenMono Control Panel</title>
+    <script type="module" crossorigin src="/assets/index-CwtD6ZUc.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-ChUb5rOx.css">
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
 </html>
