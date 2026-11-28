@@ -43,6 +43,7 @@ public static class AcpServer
         builder.Services.AddSingleton(settings);
 
         var app = builder.Build();
+        app.UseMiddleware<LoopbackGuardMiddleware>();
         AcpEndpoints.Map(app);
         return app;
     }
