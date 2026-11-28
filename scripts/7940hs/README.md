@@ -51,6 +51,7 @@ bandwidth. Flags, threads and batch sizes barely move it (see
 | Offload | `-ngl 99` (whole model on the iGPU) | Proven |
 | Batch | `-b 2048 -ub 512` | Proven |
 | Prompt cache | `-cram 2048` (host prompt cache capped at 2 GiB) | Proven |
+| Context checkpoints | `-ctxcp 8` (max 8 SWA snapshots per slot, about 2.6 GiB) | Proven |
 | Loading | `--no-host --load-mode mmap` | Proven |
 | Reasoning | `--reasoning off`, `reasoning_effort: none` | Proven |
 | Kernel | `amdgpu.gttsize=28672 ttm.pages_limit=7340032 ttm.page_pool_size=7340032` (28 GiB GTT) via a GRUB drop-in | Proven |
@@ -60,6 +61,11 @@ bandwidth. Flags, threads and batch sizes barely move it (see
 
 Full hashes live in [`profile.conf`](profile.conf), which is the single place
 the recipe is pinned.
+
+On this model each SWA context checkpoint is about 164 MiB, and llama.cpp's
+default of 32 per slot grew host RAM by about 7 GiB on a 2-slot setup.
+`-ctxcp 8` caps that at about 2.6 GiB with no quality cost. The only cost is
+a rare full re-prefill when a prompt rewinds past the kept checkpoints.
 
 Not used, on purpose:
 

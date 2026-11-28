@@ -49,6 +49,8 @@ args=(
 [[ -n "${OMA_TEMPLATE_KWARGS:-}" ]] && args+=(--chat-template-kwargs "$OMA_TEMPLATE_KWARGS")
 # Host prompt cache cap in MiB (-cram). Keeps RAM flat on long agent sessions.
 [[ -n "${OMA_CACHE_RAM:-}" ]] && args+=(-cram "$OMA_CACHE_RAM")
+# SWA context-checkpoint cap per slot (-ctxcp). See profile.conf.
+[[ -n "${OMA_CTX_CHECKPOINTS:-}" ]] && args+=(-ctxcp "$OMA_CTX_CHECKPOINTS")
 if [[ -n "${OMA_EXTRA_ARGS:-}" ]]; then
     # shellcheck disable=SC2206  # word splitting of free-form extra flags is intended
     extra=( $OMA_EXTRA_ARGS )

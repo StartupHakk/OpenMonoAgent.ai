@@ -241,7 +241,7 @@ write_conf() {
 # Edit values here, then: sudo systemctl restart ${OMA_UNIT}
 # Re-running install regenerates this file from profile.conf and the env.
 $(for v in OMA_LLAMA_TAG OMA_MODEL_ALIAS OMA_HOST OMA_PORT OMA_PARALLEL OMA_CTX \
-           OMA_CACHE_K OMA_CACHE_V OMA_FLASH_ATTN OMA_NGL OMA_BATCH OMA_UBATCH OMA_CACHE_RAM \
+           OMA_CACHE_K OMA_CACHE_V OMA_FLASH_ATTN OMA_NGL OMA_BATCH OMA_UBATCH OMA_CACHE_RAM OMA_CTX_CHECKPOINTS \
            OMA_LOAD_MODE OMA_REASONING OMA_TEMPLATE_KWARGS OMA_EXTRA_ARGS OMA_ENV_EXTRA \
            OMA_GPU_GUARD_MIN_MIB OMA_KEY_FILE OMA_UNIT; do
     printf '%s=%q\n' "$v" "${!v}"
