@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>OpenMono.Panel</RootNamespace>
+    <AssemblyName>OpenMono.Panel</AssemblyName>
+    <Description>Control Panel services: settings, health probes, and allowlisted openmono jobs. No Kestrel types.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\OpenMono.Core\OpenMono.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="wwwroot\**\*" CopyToOutputDirectory="PreserveNewest" />
+    <InternalsVisibleTo Include="OpenMono.Tests" />
+  </ItemGroup>
+
+</Project>

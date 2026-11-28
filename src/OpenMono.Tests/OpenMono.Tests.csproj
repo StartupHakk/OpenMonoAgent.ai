@@ -18,6 +18,7 @@
   <ItemGroup>
     <ProjectReference Include="..\OpenMono.Core\OpenMono.Core.csproj" />
     <ProjectReference Include="..\OpenMono.Cli\OpenMono.Cli.csproj" />
+    <ProjectReference Include="..\cc\OpenMono.Panel\OpenMono.Panel.csproj" />
     <ProjectReference Include="..\OpenMono.HostBridge\OpenMono.HostBridge.csproj" />
   </ItemGroup>
 

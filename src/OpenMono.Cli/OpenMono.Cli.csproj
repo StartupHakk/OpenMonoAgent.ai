@@ -11,6 +11,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\OpenMono.Core\OpenMono.Core.csproj" />
+    <ProjectReference Include="..\cc\OpenMono.Panel\OpenMono.Panel.csproj" />
     <PackageReference Include="Spectre.Console" Version="0.50.0" />
     <PackageReference Include="Spectre.Console.Json" Version="0.50.0" />
     <PackageReference Include="Markdig" Version="0.40.0" />

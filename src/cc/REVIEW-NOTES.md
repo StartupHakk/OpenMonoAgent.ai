@@ -17,3 +17,5 @@ Spencer's review commit `21301d0` is the authority when these documents disagree
 6. **Not installed.** `openmono panel` (the bash command) exits with "OpenMono is not installed on this computer. Install it first, then start the panel." when it cannot find a source tree or a published agent binary. A running panel never offers Install. Jobs return `424` `cli_missing`.
 
 7. **HTTP mapping lives in the CLI.** The folder sketch lists `PanelEndpointMapper` inside `OpenMono.Panel`. The dependency rule says that library must not reference Kestrel. The library is plain C#. `src/OpenMono.Cli/Panel/PanelEndpoints.cs` maps `/api/v1/panel/*`.
+
+8. **`Panel` is already a Spectre.Console type.** Adding the `OpenMono.Panel` namespace makes an unqualified `Panel` inside `namespace OpenMono` resolve to that namespace. `TerminalRenderer` constructs `Spectre.Console.Panel` by its full name. A using-alias does not win over the enclosing namespace.
