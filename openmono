@@ -515,6 +515,7 @@ cmd_help() {
     echo ""
     echo "Agent box (run the coding agent):"
     printf "  %-14s %s\n" "agent"    "Run the coding agent in the current directory [--host|--sandbox]"
+    printf "  %-14s %s\n" "panel"    "Open the control panel [--no-browser]"
     printf "  %-14s %s\n" "graph"    "Build the code-review-graph for a project"
     printf "  %-14s %s\n" "graphify" "Build the graphify knowledge graph for a project"
     echo ""
@@ -2636,6 +2637,99 @@ cmd_tunnel() {
     esac
 }
 
+cmd_panel() {
+    local no_browser=false
+    local forward=()
+    local a
+    for a in "$@"; do
+        case "$a" in
+            --no-browser) no_browser=true ;;
+            *) forward+=("$a") ;;
+        esac
+    done
+
+    local proj="$REPO_DIR/src/OpenMono.Cli/OpenMono.Cli.csproj"
+    local bin=""
+    local candidate
+    for candidate in \
+        "/usr/local/bin/openmono/openmono" \
+        "$HOME/openmono.ai/bin/openmono" \
+        "$HOME/.openmono/bin/openmono"
+    do
+        if [[ -f "$candidate" && -x "$candidate" ]]; then
+            local magic
+            magic="$(head -c 2 "$candidate" 2>/dev/null || true)"
+            if [[ "$magic" != "#!" ]]; then
+                bin="$candidate"
+                break
+            fi
+        fi
+    done
+
+    if [[ ! -f "$proj" && -z "$bin" ]]; then
+        err "OpenMono is not installed on this computer. Install it first, then start the panel."
+        exit 1
+    fi
+
+    if ! command -v dotnet >/dev/null 2>&1 && [[ -x "$HOME/.dotnet/dotnet" ]]; then
+        export PATH="$HOME/.dotnet:$PATH"
+        export DOTNET_ROOT="${DOTNET_ROOT:-$HOME/.dotnet}"
+    fi
+
+    _panel_launch() {
+        if [[ -n "$bin" && ! -f "$proj" ]]; then
+            "$bin" --panel ${no_browser:+--no-browser} "${forward[@]+"${forward[@]}"}"
+        else
+            dotnet run --project "$proj" -- --panel ${no_browser:+--no-browser} "${forward[@]+"${forward[@]}"}"
+        fi
+    }
+
+    local desktop=false
+    if [[ "$no_browser" == false ]]; then
+        if [[ "$(uname -s)" == "Darwin" && -z "${SSH_CONNECTION:-}${SSH_TTY:-}" ]]; then
+            desktop=true
+        elif [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" && -z "${SSH_CONNECTION:-}${SSH_TTY:-}" ]]; then
+            desktop=true
+        fi
+    fi
+
+    if [[ "$desktop" == false ]]; then
+        _panel_launch
+        return $?
+    fi
+
+    _panel_launch &
+    local pid=$!
+    local url=""
+    local i port body
+    for i in $(seq 1 40); do
+        for port in $(seq 7475 7485); do
+            body="$(curl -sf --max-time 1 "http://127.0.0.1:${port}/api/v1/panel/bootstrap" 2>/dev/null || true)"
+            if [[ -n "$body" ]]; then
+                url="http://127.0.0.1:${port}"
+                break
+            fi
+        done
+        [[ -n "$url" ]] && break
+        if ! kill -0 "$pid" 2>/dev/null; then
+            wait "$pid"
+            return $?
+        fi
+        sleep 0.5
+    done
+
+    if [[ -n "$url" ]]; then
+        if [[ "$(uname -s)" == "Darwin" ]]; then
+            open "$url" >/dev/null 2>&1 || warn "Could not open a browser. Open $url"
+        else
+            xdg-open "$url" >/dev/null 2>&1 || warn "Could not open a browser. Open $url"
+        fi
+    else
+        warn "The panel did not answer within 20 seconds."
+    fi
+    wait "$pid"
+}
+
 AGENT_FORWARD=()
 POSITIONAL=()
 for arg in "$@"; do
@@ -2667,6 +2761,7 @@ case "$COMMAND" in
     stop)           cmd_stop "$@" ;;
     restart)        cmd_restart "$@" ;;
     agent)          cmd_agent "${AGENT_FORWARD[@]+"${AGENT_FORWARD[@]}"}" "$@" ;;
+    panel)          cmd_panel "$@" ;;
     host)           cmd_host "$@" ;;
     logs)           cmd_logs ;;
     status)         cmd_status ;;

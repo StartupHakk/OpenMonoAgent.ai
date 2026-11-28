@@ -118,6 +118,22 @@ public sealed class AcpSessionStore : IDisposable
             _sessions.DeleteAsync(id, CancellationToken.None).GetAwaiter().GetResult();
     }
 
+    public bool AnyTurnBusy()
+    {
+        foreach (var session in _live.Values)
+        {
+            if (session.TurnLock.CurrentCount == 0)
+                return true;
+        }
+        return false;
+    }
+
+    public void CancelActiveTurns()
+    {
+        foreach (var session in _live.Values)
+            session.CancelTurn();
+    }
+
     /// <summary>
     /// Get (or create) the per-session diff stager for the given session id, backed by
     /// the shared data directory. Used by the diffs/undo/redo endpoints.

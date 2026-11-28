@@ -7,6 +7,7 @@ using OpenMono.Config;
 using OpenMono.HostBridge;
 using OpenMono.Session;
 using OpenMono.Utils;
+using OpenMono.Panel;
 
 namespace OpenMono.Acp;
 
@@ -281,6 +282,13 @@ public static class AcpEndpoints
                 ctx.Response.StatusCode = StatusCodes.Status204NoContent;
                 session.LastActivityAt = DateTime.UtcNow;
                 store.Save(session);
+                return;
+            }
+
+            if (ctx.RequestServices.GetService(typeof(PanelRuntime)) is PanelRuntime { Accepting: false })
+            {
+                ctx.Response.StatusCode = StatusCodes.Status409Conflict;
+                await ctx.Response.WriteAsJsonAsync(new { error = "agent_stopped" }, ctx.RequestAborted);
                 return;
             }
 

@@ -13,6 +13,7 @@ using OpenMono.Permissions;
 using OpenMono.Playbooks;
 using OpenMono.Rendering;
 using OpenMono.Session;
+using OpenMono.Panel;
 using OpenMono.Tools;
 using OpenMono.Utils;
 
@@ -23,6 +24,8 @@ bool? useTui = null;
 var noAcp = false;
 int? acpPort = null;
 var acpOnly = false;
+var panel = false;
+var noBrowser = false;
 
 if (EnvFlag_Truthy(Environment.GetEnvironmentVariable("OPENMONO_ACP_ONLY")))
     acpOnly = true;
@@ -51,6 +54,13 @@ for (var i = 0; i < args.Length; i++)
                 if (consumed) i++;
                 break;
             }
+        case "--panel":
+            panel = true;
+            acpOnly = true;
+            break;
+        case "--no-browser":
+            noBrowser = true;
+            break;
         case "--help" or "-h":
             Console.WriteLine("OpenMono.ai — Local Coding Agent");
             Console.WriteLine();
@@ -70,6 +80,8 @@ for (var i = 0; i < args.Length; i++)
             Console.WriteLine("  --acp-only [bool]  Run the ACP server only — no TUI. Bare or `--acp-only true` forces");
             Console.WriteLine("                     it on (container default); `--acp-only false` runs the interactive TUI.");
             Console.WriteLine("                     Without the flag, ACP stays off unless acpServer.enabled = true in config.");
+            Console.WriteLine("  --panel            Serve the control panel on the ACP port, with no TUI.");
+            Console.WriteLine("  --no-browser       With --panel, skip the browser. The exe never opens one.");
             Console.WriteLine("  --help, -h         Show this help message");
             Console.WriteLine("  --version          Show version");
             Console.WriteLine();
@@ -106,13 +118,13 @@ for (var i = 0; i < args.Length; i++)
     }
 }
 
-await RunAgentAsync(endpoint, model, workdir, configPath, verbose, showDetail, useTui, noAcp, acpPort, acpOnly);
-return 0;
+await RunAgentAsync(endpoint, model, workdir, configPath, verbose, showDetail, useTui, noAcp, acpPort, acpOnly, panel, noBrowser);
+return Environment.ExitCode;
 
 static bool EnvFlag_Truthy(string? v) =>
     v is not null && (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
 
-static async Task RunAgentAsync(string? endpoint, string? model, string? workdir, string? configPath, bool verbose = false, bool showDetail = false, bool? useTui = null, bool noAcp = false, int? acpPort = null, bool acpOnly = false)
+static async Task RunAgentAsync(string? endpoint, string? model, string? workdir, string? configPath, bool verbose = false, bool showDetail = false, bool? useTui = null, bool noAcp = false, int? acpPort = null, bool acpOnly = false, bool panel = false, bool noBrowser = false)
 {
 
     IRenderer renderer = new TerminalRenderer();
@@ -283,6 +295,21 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
         var runningInDocker = File.Exists("/.dockerenv");
         acp.BindAllInterfaces = runningInDocker;
 
+        if (panel)
+        {
+            acp.ServePanel = true;
+            try
+            {
+                acp.Port = await PanelPortChooser.ChooseAsync(acp.Port, PanelPortChooser.ProbeAsync, CancellationToken.None);
+            }
+            catch (Exception ex) when (ex is PanelAlreadyRunningException or PanelPortExhaustedException)
+            {
+                renderer.WriteError(ex.Message);
+                Environment.ExitCode = 1;
+                return;
+            }
+        }
+
         Environment.SetEnvironmentVariable("HOST_WORKSPACE_PATH",
             hostWorkspaceExternal ?? config.WorkingDirectory);
         Environment.SetEnvironmentVariable("HOST_ACP_PORT",
@@ -305,6 +332,15 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
         acpServices.AddSingleton<ILiveFeedback>(renderer);
 
         acpServices.AddSingleton(new AcpSessionStore(config, acp));
+        if (panel)
+        {
+            var panelEnv = new SystemPanelEnvironment();
+            acpServices.AddSingleton<IPanelEnvironment>(panelEnv);
+            acpServices.AddSingleton(new PanelStateStore(config.DataDirectory));
+            acpServices.AddSingleton(new PanelRuntime());
+            acpServices.AddSingleton(new PanelHealthService());
+            acpServices.AddSingleton(new PanelCommandRunner(panelEnv));
+        }
         var lockFileWriter = new AcpLockFileWriter(acp, lockWorkspaceMount);
         acpServices.AddSingleton(lockFileWriter);
         acpServices.AddSingleton(playbookRegistry);
@@ -331,6 +367,17 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
             await acpHost.StartAsync(acpCts.Token);
             renderer.WriteInfo($"ACP server listening on http://127.0.0.1:{acp.Port}");
             renderer.WriteInfo($"Lock file: {lockFileWriter.LockFilePath}");
+            if (panel)
+            {
+                var panelStore = new PanelStateStore(config.DataDirectory);
+                var panelState = panelStore.Load();
+                panelState.Port = acp.Port;
+                panelState.Bind = "loopback";
+                panelStore.Save(panelState);
+                renderer.WriteInfo($"Control panel: http://127.0.0.1:{acp.Port}");
+                if (noBrowser)
+                    renderer.WriteInfo("Not opening a browser.");
+            }
         }
         catch (Exception ex)
         {
