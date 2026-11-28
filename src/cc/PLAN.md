@@ -47,7 +47,7 @@ Rules:
 
 - `TargetFramework` inherited.
 - `ProjectReference` to `src/OpenMono.Core/OpenMono.Core.csproj`.
-- No `FrameworkReference` to ASP.NET unless a type in this library must mention `WebApplication`. Prefer keeping `Map` methods that take `WebApplication` in the CLI, and keep this library free of Kestrel types. `PanelServices` is plain C#: start a process, write JSON, probe a URL.
+- No `FrameworkReference` to ASP.NET unless a type in this library must mention `WebApplication`. `Map` methods that take `WebApplication` stay in the CLI (`src/OpenMono.Cli/Panel/PanelEndpoints.cs`). The library stays free of Kestrel types. `PanelServices` is plain C#: start a process, write JSON, probe a URL. The `PanelEndpointMapper.cs` name in the tree above is that CLI file, not a type inside the class library.
 - `wwwroot/**` as `Content` with `CopyToOutputDirectory` PreserveNewest, and as an embedded fallback so a single-file publish still has the UI. The first code PR can use copy-to-output only. Embedded resources are a packaging task, not a blocker for the wizard.
 
 CLI files the first code PR touches:
@@ -261,7 +261,7 @@ If 7475 is taken, bind 7476, then 7477, up to 7485. Write the winner into `panel
 
 Implemented in `LoopbackGuardMiddleware` for every request, and in `PanelCommandRunner` for jobs. Tests are listed in section 8. The threat list is in the product design; this is the checklist.
 
-1. Kestrel binds `ListenLocalhost` unless `panel.json` `bind` is `lan`.
+1. Binding stays the ACP bind from section 3.2. Outside a container that is loopback. Inside Docker, `BindAllInterfaces` stays on so the published port works the way the VS Code extension already uses it. `panel.json` `bind: lan` is stored intent until phase 2. The process does not open a clear-text port on every interface because the file says `lan`.
 2. `Host` must be `127.0.0.1`, `localhost`, or `[::1]`, with the actual port. Anything else is `421` with an empty body. In LAN mode the allowed hosts are those plus the configured names in `panel.json` `allowed_hosts`.
 3. If `Origin` is present it must equal `http://127.0.0.1:{port}` or `http://localhost:{port}` (and `https` when TLS is on). Else `403` `{ "error": "bad_origin" }`.
 4. If `Origin` is absent, the request is not from a browser page and passes the Origin and header checks. Do not check the peer address: inside Docker the extension's requests arrive from the bridge network, not loopback. This keeps the extension, curl, and the host bridge working unchanged. LAN mode's bearer token (rule 6) is what stops a non-browser client on the network.

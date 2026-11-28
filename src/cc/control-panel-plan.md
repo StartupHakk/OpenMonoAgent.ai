@@ -293,12 +293,11 @@ The panel never stores the inference key in the SPA's local storage. The browser
 
 ### 7.1 First run
 
-The first page is a wizard, not a JSON editor.
+The first page is a wizard, not a JSON editor. Three steps, matching [screens.md](screens.md). The panel never installs OpenMono.
 
 1. **What is this computer?** "It runs the model", "It runs the agent", or "It does both". Windows only offers the agent. The choice only decides which cards the page shows. It does not install anything.
-2. **Where is the model?** This computer, another computer I own, OpenAI, Anthropic, or Ollama. Local and Strata stay the default when this computer has a GPU the installer recognizes. Hosted providers are the existing `providers.<name>.active` switch. Keys are entered once, then masked.
-3. **Test.** A button. Success is "the model answered". Failure is the sentence from section 6.3.
-4. **Which folder should the agent work in?** Recent folders, a path, and on Windows a native folder dialog from the tray. The wizard refuses the home directory and the drive root unless the person confirms. New chats start in Plan mode, with one sentence: the agent will look and propose before it changes files.
+2. **Where is the model?** This computer, another computer I own, OpenAI, Anthropic, or Ollama. Local and Strata stay the default when this computer has a GPU the installer recognizes. Hosted providers are the existing `providers.<name>.active` switch. Keys are entered once, then masked. Test is a button on this step. Success is "the model answered". Failure is the sentence from section 6.3. The wizard cannot advance while the last test is not ok.
+3. **Which folder should the agent work in?** Recent folders, a path, and on Windows a native folder dialog from the tray. The wizard refuses the home directory and the drive root unless the person confirms. New chats start in Plan mode, with one sentence: the agent will look and propose before it changes files.
 
 The checklist stays in the sidebar until those steps are done. It is dismissible.
 
@@ -391,7 +390,7 @@ The panel can start and stop services, start a shell-capable agent, and hold API
 |---|---|---|
 | CSRF against loopback | Another site issues `POST /api/v1/sessions/{id}/turn` or a panel job | Bind `127.0.0.1`. Require a custom header on every state-changing request (browsers will not set it on a cross-site form POST). Reject any `Origin` that is not the panel's own origin. A request with no `Origin` is not from a browser page and is allowed, which is how the extension, curl, and the host bridge talk to ACP today. The sender's address is not checked, because in Docker the extension's requests come from the bridge network |
 | DNS rebinding | An attacker's name resolves to `127.0.0.1` after the browser's check, so the page is "same origin" as the panel | Allow only `Host: 127.0.0.1` and `Host: localhost` (and the configured port). This is the Canvas loopback rule. A reverse proxy hostname has to be listed, the way `OH_ALLOWED_HOSTS` is |
-| Binding all interfaces by accident | Docker already sets `BindAllInterfaces` and `ASPNETCORE_URLS=http://0.0.0.0:7475` | The panel defaults to loopback even inside the container, and the published port on the host stays `127.0.0.1` unless LAN mode is on. LAN mode requires the token and TLS. Discovery does not include the token |
+| Binding all interfaces by accident | Docker already sets `BindAllInterfaces` and `ASPNETCORE_URLS=http://0.0.0.0:7475` | `--panel` does not change that bind. Outside a container the listener is loopback. Inside Docker it stays on all interfaces so the published port reaches the panel the same way it reaches ACP for the extension. The loopback guard still rejects a foreign `Host` or `Origin`. LAN mode (token and TLS) is phase 2 and does not open a clear-text port. Discovery does not include the token |
 | Token leakage | Token in a query string, in a log, or in the SPA bundle | Show once, store mode `0600`, exchange for a cookie, never return it from GET. Do not inject it into HTML the way a loopback-only session key can be. When the bind is not loopback, the operator pastes it |
 | A website drives the shell | Approving a tool, or a confused deputy calling panel jobs | Same-origin plus the header check. Stop/upgrade/rotate are allowlisted names with a confirm step. No request body is passed to a shell. Sub-agents still cannot approve themselves |
 | Host bridge from the chat | `POST .../host` with `action: on` escalates out of the sandbox | Off on the wizard path. The advanced switch still shows `HostConsent` cards, including as-root. The panel does not auto-answer them |

@@ -293,6 +293,26 @@ Prefix `/api/v1/panel`. All of them require the loopback guard. They exist only 
 
 `role` is `agent`, `inference`, `full`, or `unknown`. `os` is `windows`, `linux`, or `macos`. `inference_supported` is false on Windows. `cli_present` is true when the bash `openmono` was found. No keys.
 
+`version` on this route is the `VERSION` file when it can be read, otherwise the agent version string. `revision` is the short git revision when `git` can answer, otherwise empty. `GET /api/v1/discovery` keeps today's `version` of `1.0.0` so the extension and `scripts/acp-smoke.sh` stay on the contract they already parse.
+
+### `PUT /api/v1/panel/bootstrap`
+
+The wizard writes the role here. [screens.md](screens.md) requires that write, and no earlier route carried it.
+
+```json
+{ "role": "agent" }
+```
+
+`role` is `agent`, `inference`, or `full`. On Windows, `inference` and `full` are `400` `{ "error": "not_on_windows", "detail": "The model runs on another computer." }`. The response is the GET shape.
+
+Finish sends:
+
+```json
+{ "wizard_complete": true }
+```
+
+`409` `{ "error": "wizard_incomplete" }` unless a project folder is saved and the last model test was `ok`. Sending `role` and `wizard_complete` together applies both. Omitted fields stay as they are.
+
 ### `GET /api/v1/panel/health`
 
 `200`
