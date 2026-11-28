@@ -274,7 +274,15 @@ setting is a separate drop-in, so `/etc/default/grub` itself is never edited.
   (`--parallel 3 -c 98304`) works: 27.2 tok/s total, 9.4 per user.
 - **Long prompts are slow to read.** Prefill runs at about 145 tok/s at 8K,
   112 at 32K and 88 at 60K, so a 60K prompt takes about 11 minutes before the
-  first token. Prompt caching makes follow-up turns fast.
+  first token. Prompt caching makes follow-up turns fast, but only if the
+  system prompt stays stable. OMA used to prepend a fresh mode banner onto
+  the live, persisted system message on every request (`ConversationLoop`
+  wrote into the list `Checkpointer.BuildContextWindow` returns when no
+  checkpoint exists). That shifted the prefix, so llama kept only about 27%
+  of the prompt (`f_keep` 0.275) and a typical 25K-token agent step spent
+  about 4 minutes on prefill. The fix copies the context window before
+  prepending the banner. After the fix, `f_keep` was 0.991 and prefill fell
+  to about 4 seconds per step.
 - **Thinking off.** Inkling 2 still writes a short `reasoning_content` with
   reasoning off; the scored runs had the same behavior.
 - **`openmono status` / `openmono logs`** still describe the container. Use

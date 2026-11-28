@@ -458,7 +458,8 @@ public sealed class ConversationLoop : IDisposable
             if (i > 0)
                 _output.WriteDebug($"[Turn] Iteration {i + 1}/{maxIterations}");
 
-            var contextWindow = _checkpointer.BuildContextWindow(_session);
+            // bannerfix: copy the window so the per-turn mode banner is prepended to a throwaway copy, not to the live session.Messages (which stacked one banner per request and broke llama's prompt cache)
+            var contextWindow = new List<Message>(_checkpointer.BuildContextWindow(_session));
 
             // Recompute the tool set EACH iteration so a mid-turn mode flip (e.g. ImplementPlan
             // switching Plan→Build) immediately changes which tools the model is offered — the
