@@ -47,6 +47,29 @@ public sealed class SseWriterTests
     }
 
     [Fact]
+    public async Task WriteExistingAsync_prefixes_the_id_line()
+    {
+        var ms = new MemoryStream();
+        var writer = new SseWriter(ms, CancellationToken.None);
+
+        await writer.WriteExistingAsync(17, "text_delta", "{\"content\":\"hi\"}");
+
+        Encoding.UTF8.GetString(ms.ToArray())
+            .Should().Be("id: 17\nevent: text_delta\ndata: {\"content\":\"hi\"}\n\n");
+    }
+
+    [Fact]
+    public async Task WriteCommentAsync_is_a_comment_frame()
+    {
+        var ms = new MemoryStream();
+        var writer = new SseWriter(ms, CancellationToken.None);
+
+        await writer.WriteCommentAsync("ping");
+
+        Encoding.UTF8.GetString(ms.ToArray()).Should().Be(": ping\n\n");
+    }
+
+    [Fact]
     public async Task Concurrent_WriteEventAsync_calls_are_serialized()
     {
         var stream = new ConcurrencyDetectingStream();

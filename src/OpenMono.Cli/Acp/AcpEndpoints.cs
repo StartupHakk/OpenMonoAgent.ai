@@ -24,6 +24,8 @@ public static class AcpEndpoints
         app.MapPost("/api/v1/sessions", PostSession);
         app.MapGet("/api/v1/sessions/{id}", GetSession);
         app.MapGet("/api/v1/sessions/{id}/messages", GetMessages);
+        app.MapGet("/api/v1/sessions/{id}/events", GetEvents);
+        app.MapGet("/api/v1/sessions/{id}/turn", GetTurnState);
         app.MapPost("/api/v1/sessions/{id}/turn", PostTurn);
         app.MapPost("/api/v1/sessions/{id}/host", ToggleHost);
         app.MapDelete("/api/v1/sessions/{id}", DeleteSession);
@@ -289,49 +291,60 @@ public static class AcpEndpoints
                 return;
             }
 
-            // Turn-wide CTS: linked to the SSE disconnect so a dropped connection
-            // aborts the turn, and registered on the session so abort:true /
-            // session delete can cancel it from outside the lock.
-            using var turnCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
+            // Absent X-OpenMono-Detach: the turn dies with the HTTP connection, which
+            // is what the extension, the smoke test, and the host bridge rely on.
+            // Header value 1: the turn keeps a session-owned token. Closing this
+            // response only drops the subscriber.
+            var detach = HeaderIsOne(ctx, "X-OpenMono-Detach");
+            using var turnCts = detach
+                ? new CancellationTokenSource()
+                : CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
             session.RegisterTurn(turnCts);
             var ct = turnCts.Token;
+            SseWriter? writer = null;
 
             try
             {
                 if (root.TryGetProperty("message", out var msgEl))
                 {
                     StartSseResponse(ctx);
-                    var runner = runners.Create(session, new SseWriter(ctx.Response.Body, ctx.RequestAborted));
+                    writer = OpenTurnWriter(ctx, session, detach);
+                    var runner = runners.Create(session, writer);
                     await runner.RunUserMessageAsync(msgEl.GetString() ?? "", ct);
                 }
                 else if (root.TryGetProperty("permission", out var permEl))
                 {
                     StartSseResponse(ctx);
-                    var runner = runners.Create(session, new SseWriter(ctx.Response.Body, ctx.RequestAborted));
+                    writer = OpenTurnWriter(ctx, session, detach);
+                    var runner = runners.Create(session, writer);
                     await runner.ResumeWithPermissionAsync(permEl, ct);
                 }
                 else if (root.TryGetProperty("user_input", out var uinEl))
                 {
                     StartSseResponse(ctx);
-                    var runner = runners.Create(session, new SseWriter(ctx.Response.Body, ctx.RequestAborted));
+                    writer = OpenTurnWriter(ctx, session, detach);
+                    var runner = runners.Create(session, writer);
                     await runner.ResumeWithUserInputAsync(uinEl, ct);
                 }
                 else if (root.TryGetProperty("playbookPermission", out var pbkEl))
                 {
                     StartSseResponse(ctx);
-                    var runner = runners.Create(session, new SseWriter(ctx.Response.Body, ctx.RequestAborted));
+                    writer = OpenTurnWriter(ctx, session, detach);
+                    var runner = runners.Create(session, writer);
                     await runner.ResumeWithPlaybookApprovalAsync(pbkEl, ct);
                 }
                 else if (root.TryGetProperty("plan_decision", out var pdEl))
                 {
                     StartSseResponse(ctx);
-                    var runner = runners.Create(session, new SseWriter(ctx.Response.Body, ctx.RequestAborted));
+                    writer = OpenTurnWriter(ctx, session, detach);
+                    var runner = runners.Create(session, writer);
                     await runner.ResumeWithPlanDecisionAsync(pdEl.GetString() ?? "keep", ct);
                 }
                 else if (root.TryGetProperty("toggle_mode", out var tmEl))
                 {
                     StartSseResponse(ctx);
-                    var runner = runners.Create(session, new SseWriter(ctx.Response.Body, ctx.RequestAborted));
+                    writer = OpenTurnWriter(ctx, session, detach);
+                    var runner = runners.Create(session, writer);
                     await runner.ResumeWithToggleModeAsync(tmEl, ct);
                 }
                 else if (root.TryGetProperty("mode", out var modeEl))
@@ -368,7 +381,7 @@ public static class AcpEndpoints
             {
                 if (ctx.Response.HasStarted)
                 {
-                    var writer = new SseWriter(ctx.Response.Body, ctx.RequestAborted);
+                    writer ??= OpenTurnWriter(ctx, session, detach);
                     await writer.WriteEventAsync("error", new { message = ex.Message });
                 }
                 else
@@ -379,6 +392,8 @@ public static class AcpEndpoints
             }
             finally
             {
+                if (writer is not null && detach)
+                    session.ReleaseEventWriter(writer);
                 session.ClearTurn();
                 session.LastActivityAt = DateTime.UtcNow;
                 store.Save(session);
@@ -452,11 +467,140 @@ public static class AcpEndpoints
 
 
 
+    internal static TimeSpan EventStreamHeartbeat = TimeSpan.FromSeconds(15);
+
+    private static bool HeaderIsOne(HttpContext ctx, string name)
+        => string.Equals(ctx.Request.Headers[name].ToString(), "1", StringComparison.Ordinal);
+
+    private static SseWriter OpenTurnWriter(HttpContext ctx, AcpSession session, bool detach)
+        => detach
+            ? session.OpenEventWriter(ctx.Response.Body, ctx.RequestAborted)
+            : new SseWriter(ctx.Response.Body, ctx.RequestAborted);
+
+    private static IResult GetTurnState(string id, AcpSessionStore store)
+    {
+        var session = store.TryGet(id);
+        if (session is null) return Results.NotFound();
+        var pending = session.SnapshotPending()
+            .Select(p => new { id = p.Id, kind = PendingKindWire(p.Kind) })
+            .ToArray();
+        return Results.Ok(new
+        {
+            busy = session.TurnLock.CurrentCount == 0,
+            last_seq = session.Events.LastSeq,
+            pending,
+        });
+    }
+
+    private static string PendingKindWire(PendingResponseKind kind) => kind switch
+    {
+        PendingResponseKind.Permission => "permission",
+        PendingResponseKind.UserInput => "user_input",
+        PendingResponseKind.ToggleMode => "toggle_mode",
+        PendingResponseKind.PlaybookApproval => "playbook_approval",
+        _ => "permission",
+    };
+
+    private static async Task GetEvents(HttpContext ctx, string id, AcpSessionStore store)
+    {
+        var session = store.TryGet(id);
+        if (session is null)
+        {
+            ctx.Response.StatusCode = StatusCodes.Status404NotFound;
+            return;
+        }
+
+        if (!TryResolveAfter(ctx, out var after))
+        {
+            ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+            await ctx.Response.WriteAsJsonAsync(new { error = "invalid_after" }, ctx.RequestAborted);
+            return;
+        }
+
+        if (!session.Events.TryReadAfter(after, out var replay, out var oldest))
+        {
+            ctx.Response.StatusCode = StatusCodes.Status409Conflict;
+            await ctx.Response.WriteAsJsonAsync(
+                new { error = "events_expired", oldest_seq = oldest },
+                ctx.RequestAborted);
+            return;
+        }
+
+        StartSseResponse(ctx);
+        var writer = new SseWriter(ctx.Response.Body, ctx.RequestAborted);
+        var cursor = after;
+        try
+        {
+            foreach (var ev in replay)
+            {
+                await writer.WriteExistingAsync(ev.Seq, ev.Name, ev.DataJson);
+                cursor = ev.Seq;
+            }
+
+            while (!ctx.RequestAborted.IsCancellationRequested)
+            {
+                var newer = await Task.Run(
+                    () => session.Events.WaitForNewer(cursor, EventStreamHeartbeat, ctx.RequestAborted),
+                    ctx.RequestAborted);
+
+                if (ctx.RequestAborted.IsCancellationRequested)
+                    break;
+
+                if (!newer)
+                {
+                    await writer.WriteCommentAsync("ping");
+                    continue;
+                }
+
+                if (!session.Events.TryReadAfter(cursor, out var more, out _))
+                    break;
+
+                foreach (var ev in more)
+                {
+                    await writer.WriteExistingAsync(ev.Seq, ev.Name, ev.DataJson);
+                    cursor = ev.Seq;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (IOException)
+        {
+        }
+    }
+
+    private static bool TryResolveAfter(HttpContext ctx, out long after)
+    {
+        after = 0;
+        if (ctx.Request.Query.ContainsKey("after"))
+        {
+            return long.TryParse(
+                ctx.Request.Query["after"].ToString(),
+                System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out after) && after >= 0;
+        }
+
+        if (ctx.Request.Headers.TryGetValue("Last-Event-ID", out var last)
+            && !string.IsNullOrEmpty(last.ToString()))
+        {
+            return long.TryParse(
+                last.ToString(),
+                System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out after) && after >= 0;
+        }
+
+        return true;
+    }
+
     private static void StartSseResponse(HttpContext ctx)
     {
         ctx.Response.ContentType = "text/event-stream";
         ctx.Response.Headers["Cache-Control"] = "no-cache";
         ctx.Response.Headers["X-Accel-Buffering"] = "no";
+        ctx.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>()?.DisableBuffering();
     }
 
 
