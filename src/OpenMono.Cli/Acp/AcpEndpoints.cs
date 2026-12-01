@@ -33,6 +33,10 @@ public static class AcpEndpoints
         app.MapPost("/api/v1/sessions/{id}/git", SetGit);
         app.MapPost("/api/v1/sessions/{id}/thinking", SetThinking);
         app.MapGet("/api/v1/git", GetGitProfiles);
+        app.MapGet("/api/v1/git/ssh-keys", ListGitSshKeys);
+        app.MapPost("/api/v1/git/profiles", CreateGitProfile);
+        app.MapPut("/api/v1/git/profiles/{name}/default", SetDefaultGitProfile);
+        app.MapDelete("/api/v1/git/profiles/{name}", DeleteGitProfile);
         app.MapDelete("/api/v1/sessions/{id}", DeleteSession);
 
         app.MapGet("/api/v1/sessions/{id}/diffs", GetDiffs);
@@ -491,6 +495,9 @@ public static class AcpEndpoints
                 return new
                 {
                     name = kv.Key,
+                    // Friendly label; falls back to the derived id for pre-existing
+                    // profiles that predate the label field, so nothing renders blank.
+                    label = string.IsNullOrWhiteSpace(p.Label) ? kv.Key : p.Label,
                     type = p.Type,
                     host = p.Type == "https" ? p.Host : null,
                     user = p.User,
@@ -498,11 +505,218 @@ public static class AcpEndpoints
                     has_credential = hasCred,
                 };
             })
-            .OrderBy(p => p.name, StringComparer.OrdinalIgnoreCase)
+            .OrderBy(p => p.label, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
         return Results.Ok(new { profiles = list, @default = config.Git.Default });
     }
+
+    /// <summary>
+    /// Lists private-key candidates under <c>~/.ssh</c> so the extension's add-profile
+    /// form can offer a dropdown instead of a free-text path. Same filter as the TUI
+    /// wizard (<see cref="GitProfileValidator.ListSshKeys"/>). Key <em>paths</em> are not
+    /// secret (the directory is mounted read-only into the container); key contents never
+    /// leave the filesystem. Wire contract: 200 with <c>{ keys: ["~/.ssh/&lt;name&gt;"] }</c>.
+    /// </summary>
+    private static IResult ListGitSshKeys()
+        => Results.Ok(new { keys = GitProfileValidator.ListSshKeys() });
+
+    /// <summary>
+    /// Creates or edits a git auth profile from the extension's git panel —
+    /// the ACP equivalent of the TUI <c>/git add</c> wizard. Persists through the
+    /// same <see cref="ConfigStore.UpsertGitProfile"/> path, so the extension and the
+    /// TUI share one source of truth (<c>settings.json</c>). Secret-free by design:
+    /// SSH profiles store only a key path under <c>~/.ssh</c> (already mounted
+    /// read-only into the container); HTTPS profiles store only the host + identity
+    /// — never a token (the PAT is entered masked at run time, see the roadmap).
+    ///
+    /// Edit mode is signalled by a non-empty <c>id</c>: the storage id is fixed to it
+    /// (a rename changes only the label, never the id — ids key the container mount and
+    /// the <c>git-profiles/&lt;id&gt;/</c> key dir, so churning them would orphan both),
+    /// and an omitted <c>ssh_key</c> / https <c>host</c> keeps what is already stored so
+    /// an edit never has to re-pick the key file. Create mode keeps rejecting an
+    /// existing id as a duplicate.
+    /// Wire contract: 200 with <c>{ ok, name, label, error? }</c>; validation failures come
+    /// back as <c>ok:false</c> with a readable <c>error</c> (matching the /git and
+    /// /host guidance style rather than 4xx). Never echoes secret material.
+    /// </summary>
+    private static async Task<IResult> CreateGitProfile(
+        HttpContext ctx,
+        AppConfig config,
+        CancellationToken ct)
+    {
+        CreateGitProfileBody? body;
+        try
+        {
+            body = await ctx.Request.ReadFromJsonAsync<CreateGitProfileBody>(
+                cancellationToken: ct);
+        }
+        catch (JsonException ex)
+        {
+            return Results.BadRequest(new { error = "invalid_json", detail = ex.Message });
+        }
+
+        if (body is null)
+            return Results.BadRequest(new { error = "empty_body" });
+
+        // The body "name" is now the user's friendly label (spaces allowed). The
+        // storage id is derived from it by slug so the user never sees or types an id;
+        // labels that slug-collide are treated as duplicates (see below). On an edit the
+        // caller sends the id it is editing, so the id is fixed and only the label moves.
+        var label = (body.Name ?? "").Trim();
+        var editingId = (body.Id ?? "").Trim();
+        var editing = editingId.Length > 0;
+        var derivedId = GitProfileValidator.DeriveId(label);
+        var name = editing ? editingId : derivedId;
+        var type = (body.Type ?? "").Trim().ToLowerInvariant();
+        var host = (body.Host ?? "").Trim();
+
+        GitProfile? existing = null;
+        string? error = null;
+        if (!GitProfileValidator.IsValidLabel(label))
+            error = "profile name needs at least one letter or number (max 64 chars)";
+        else if (name.Length == 0)
+            error = "profile name needs letters or numbers to identify it";
+        else if (!GitProfileValidator.IsValidName(name))
+            error = "profile name is too complex to identify — keep it under 33 letters/numbers";
+        else if (editing)
+        {
+            if (!config.Git.Profiles.TryGetValue(editingId, out existing))
+                error = $"no profile named \"{label}\" to edit";
+            // Renaming onto another profile's id is a duplicate; renaming in place is not.
+            else if (derivedId != editingId && config.Git.Profiles.ContainsKey(derivedId))
+                error = $"a profile named \"{label}\" already exists";
+        }
+        else if (config.Git.Profiles.ContainsKey(name))
+            error = $"a profile named \"{label}\" already exists";
+        else if (type != "ssh" && type != "https")
+            error = "type must be 'ssh' or 'https'";
+
+        GitProfile? profile = null;
+        if (error is null)
+        {
+            profile = new GitProfile { Label = label, Type = type, User = Trim(body.User), Email = Trim(body.Email) };
+
+            if (type == "ssh")
+            {
+                var keyInput = (body.SshKey ?? "").Trim();
+                if (keyInput.Length == 0 && existing is not null &&
+                    string.Equals(existing.Type, "ssh", StringComparison.OrdinalIgnoreCase))
+                {
+                    // No new key picked on an ssh→ssh edit: keep the stored path. The UI
+                    // never receives key paths, so it cannot resupply one on every edit.
+                    profile.SshKey = existing.SshKey;
+                }
+                else
+                {
+                    var (normalized, keyError) = GitProfileValidator.NormalizeSshKey(keyInput);
+                    if (normalized is null)
+                        error = keyError;
+                    else
+                    {
+                        profile.SshKey = normalized;
+                        // A key passphrase is never stored. When the key is protected it is
+                        // collected at use-time via the protected secret channel (mirrors
+                        // sudo 'ask'), so this endpoint never sees or persists one.
+                    }
+                }
+            }
+            else // https — never stores a token; host defaults to github.com
+            {
+                if (host.Length == 0 && existing is not null &&
+                    string.Equals(existing.Type, "https", StringComparison.OrdinalIgnoreCase))
+                    host = existing.Host ?? GitProfileValidator.DefaultHost;
+                else if (host.Length == 0)
+                    host = GitProfileValidator.DefaultHost;
+                if (!GitProfileValidator.IsValidHost(host))
+                    error = "enter a plain hostname, e.g. github.com or gitlab.example.com";
+                else
+                    profile.Host = host;
+            }
+        }
+
+        if (error is not null)
+            return Results.Ok(new { ok = false, name = (string?)null, label = (string?)null, error });
+
+        try
+        {
+            ConfigStore.UpsertGitProfile(config, name, profile!);
+            if (body.SetDefault)
+                ConfigStore.SetDefaultGitProfile(config, name);
+        }
+        catch (Exception ex)
+        {
+            return Results.Ok(new { ok = false, name = (string?)null, label = (string?)null, error = $"could not save settings.json: {ex.Message}" });
+        }
+
+        // Reflect in the live config so the picker + /git list update without a restart.
+        config.Git.Profiles[name] = profile!;
+        if (body.SetDefault)
+            config.Git.Default = name;
+
+        Log.Info($"git auth: profile '{name}' (\"{label}\", {type}) {(editing ? "updated" : "created")} via ACP");
+        return Results.Ok(new { ok = true, name, label, error = (string?)null });
+    }
+
+    /// <summary>
+    /// Points <c>git.default</c> (the profile new sessions/containers start with) at
+    /// <paramref name="name"/> — the extension git panel's "Set default" button, so the
+    /// default is changeable after create instead of only via the add-form checkbox.
+    /// Guidance-style contract like the other /git routes: 200 with <c>{ ok, default, error? }</c>.
+    /// </summary>
+    private static IResult SetDefaultGitProfile(string name, AppConfig config)
+    {
+        if (!GitProfileValidator.IsValidName(name) || !config.Git.Profiles.ContainsKey(name))
+            return Results.Ok(new { ok = false, @default = config.Git.Default, error = $"git profile '{name}' not found" });
+
+        try
+        {
+            ConfigStore.SetDefaultGitProfile(config, name);
+        }
+        catch (Exception ex)
+        {
+            return Results.Ok(new { ok = false, @default = config.Git.Default, error = $"could not save settings.json: {ex.Message}" });
+        }
+
+        config.Git.Default = name;
+        Log.Info($"git auth: default profile → '{name}' via ACP");
+        return Results.Ok(new { ok = true, @default = name, error = (string?)null });
+    }
+
+    /// <summary>
+    /// Removes a git auth profile (the extension git panel's ✕). Refuses while a live
+    /// session references it — a running session must never be left pointing at a ghost
+    /// profile. <see cref="ConfigStore.RemoveGitProfile"/> also drops <c>git.default</c>
+    /// when it named this profile. Guidance-style contract: 200 with <c>{ ok, error? }</c>.
+    /// </summary>
+    private static IResult DeleteGitProfile(string name, AppConfig config, AcpSessionStore store)
+    {
+        if (!GitProfileValidator.IsValidName(name) || !config.Git.Profiles.ContainsKey(name))
+            return Results.Ok(new { ok = false, error = $"git profile '{name}' not found" });
+
+        var inUse = store.LiveGitProfileNames()
+            .Any(p => string.Equals(p, name, StringComparison.Ordinal));
+        if (inUse)
+            return Results.Ok(new { ok = false, error = "an active session is using this profile — switch that session to another profile first" });
+
+        try
+        {
+            ConfigStore.RemoveGitProfile(config, name);
+        }
+        catch (Exception ex)
+        {
+            return Results.Ok(new { ok = false, error = $"could not save settings.json: {ex.Message}" });
+        }
+
+        config.Git.Profiles.Remove(name);
+        if (string.Equals(config.Git.Default, name, StringComparison.Ordinal))
+            config.Git.Default = null;
+
+        Log.Info($"git auth: profile '{name}' removed via ACP");
+        return Results.Ok(new { ok = true, error = (string?)null });
+    }
+
+    private static string? Trim(string? s) => string.IsNullOrWhiteSpace(s) ? null : s.Trim();
 
 
 
@@ -639,6 +853,12 @@ public static class AcpEndpoints
                     var runner = runners.Create(session, new SseWriter(ctx.Response.Body, ctx.RequestAborted));
                     await runner.ResumeWithUserInputAsync(uinEl, ct);
                 }
+                else if (root.TryGetProperty("secret", out var secEl))
+                {
+                    StartSseResponse(ctx);
+                    var runner = runners.Create(session, new SseWriter(ctx.Response.Body, ctx.RequestAborted));
+                    await runner.ResumeWithSecretAsync(secEl, ct);
+                }
                 else if (root.TryGetProperty("playbookPermission", out var pbkEl))
                 {
                     StartSseResponse(ctx);
@@ -737,6 +957,9 @@ public static class AcpEndpoints
         var session = store.TryGet(id);
         if (session is null) return Results.NoContent();
         session.CancelTurn();
+        // Wipe any use-time SSH passphrase held in memory for this session — session
+        // end is a hard wipe boundary; nothing secret outlives the session.
+        OpenMono.Cli.Git.SessionSecretRegistry.ClearSession(id);
         store.Delete(id);
         return Results.NoContent();
     }
@@ -787,11 +1010,20 @@ public static class AcpEndpoints
     // ── Backend (inference endpoint) management ──────────────────────────────
 
     /// <summary>
+    /// Refreshes the registry from <c>backends.json</c> when the file changed on disk
+    /// (e.g. <c>openmono config set llm.endpoint</c> ran in another process), so the
+    /// extension's Models page reflects the edit the next time it's opened.
+    /// </summary>
+    private static void TryReloadBackends(BackendRegistry registry, AppConfig config)
+        => registry.ReloadIfChanged(Path.Combine(config.DataDirectory, "backends.json"));
+
+    /// <summary>
     /// Lists all configured inference backends. Returns names, endpoints, default
     /// models, and whether a key is currently stored in memory. Never exposes key values.
     /// </summary>
     private static IResult GetBackends(BackendRegistry registry, AppConfig config)
     {
+        TryReloadBackends(registry, config);
         var list = registry.All
             .Select(b => new
             {
@@ -828,9 +1060,15 @@ public static class AcpEndpoints
         AppConfig config,
         CancellationToken ct)
     {
+        // The session is OPTIONAL. With a session, rows carry that session's active
+        // backend/model and clicking switches it. Without one (no session started, or
+        // the extension shows the Models tab standalone) the registry default is the
+        // "active" marker so the tab is identical in both states — only the click-to-
+        // switch action differs, and the client gates that on having a session.
         var sessionId = ctx.Request.Query["session"].ToString();
         var session = string.IsNullOrWhiteSpace(sessionId) ? null : store.TryGet(sessionId);
-        if (session is null) return Results.NotFound();
+
+        TryReloadBackends(registry, config);
 
         var backends = registry.All.ToList();
         var probes = await ModelCatalog.ProbeAsync(
@@ -844,9 +1082,15 @@ public static class AcpEndpoints
                 b.Endpoint, registry.GetKey(b.Name), ct)))))
             .ToDictionary(x => x.Name, x => x.Slots, StringComparer.OrdinalIgnoreCase);
 
-        var activeBackend = string.IsNullOrWhiteSpace(session.State.ActiveBackend)
-            ? BackendRegistry.DefaultBackendName
-            : session.State.ActiveBackend;
+        var defaultBackend = registry.DefaultName ?? BackendRegistry.DefaultBackendName;
+        var activeBackend = string.IsNullOrWhiteSpace(session?.State.ActiveBackend)
+            ? defaultBackend
+            : session!.State.ActiveBackend;
+        // With no session the "active" model is the registry default's; with a session
+        // it is the session's current model (blank means the backend default).
+        var activeModel = string.IsNullOrWhiteSpace(session?.State.Model)
+            ? (registry.Get(defaultBackend)?.DefaultModel ?? config.Llm.Model)
+            : session!.State.Model;
 
         var rows = new List<object>();
         foreach (var b in backends)
@@ -862,9 +1106,9 @@ public static class AcpEndpoints
             foreach (var model in modelNames)
             {
                 var isActive = string.Equals(b.Name, activeBackend, StringComparison.OrdinalIgnoreCase)
-                    && (string.IsNullOrWhiteSpace(session.State.Model)
+                    && (string.IsNullOrWhiteSpace(activeModel)
                         || model is null
-                        || string.Equals(model, session.State.Model, StringComparison.OrdinalIgnoreCase));
+                        || string.Equals(model, activeModel, StringComparison.OrdinalIgnoreCase));
                 var isDefault = string.Equals(b.Name, registry.DefaultName, StringComparison.OrdinalIgnoreCase)
                     && (string.IsNullOrWhiteSpace(b.DefaultModel)
                         || model is null
@@ -891,16 +1135,16 @@ public static class AcpEndpoints
             }
         }
 
-        var defaultModel = registry.Get(registry.DefaultName)?.DefaultModel ?? config.Llm.Model;
+        var defaultModel = registry.Get(defaultBackend)?.DefaultModel ?? config.Llm.Model;
 
         return Results.Ok(new
         {
-            session_id = session.Id,
+            session_id = session?.Id ?? "",
             // Report the EFFECTIVE backend/model, not the raw (possibly unset) session fields —
             // a fresh session has neither, and the extension hides the model chip when both
             // arrive null, so the "Model:" card vanished until the first explicit pick.
             active_backend = activeBackend,
-            active_model = string.IsNullOrWhiteSpace(session.State.Model) ? defaultModel : session.State.Model,
+            active_model = activeModel,
             default_backend = registry.DefaultName,
             default_model = defaultModel,
             models = rows,
@@ -1448,5 +1692,19 @@ public static class AcpEndpoints
     {
         [JsonPropertyName("model")] public string? Model { get; set; }
         [JsonPropertyName("backend")] public string? Backend { get; set; }
+    }
+
+    private sealed class CreateGitProfileBody
+    {
+        [JsonPropertyName("name")] public string? Name { get; set; }
+        /// <summary>Non-empty = edit this existing profile id (label-only rename; see
+        /// <see cref="CreateGitProfile"/>). Absent/empty = create, id derived from name.</summary>
+        [JsonPropertyName("id")] public string? Id { get; set; }
+        [JsonPropertyName("type")] public string? Type { get; set; }
+        [JsonPropertyName("host")] public string? Host { get; set; }
+        [JsonPropertyName("ssh_key")] public string? SshKey { get; set; }
+        [JsonPropertyName("user")] public string? User { get; set; }
+        [JsonPropertyName("email")] public string? Email { get; set; }
+        [JsonPropertyName("set_default")] public bool SetDefault { get; set; }
     }
 }

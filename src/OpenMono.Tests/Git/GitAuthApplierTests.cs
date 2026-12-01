@@ -147,6 +147,32 @@ public class GitAuthApplierTests : IDisposable
     }
 
     [Fact]
+    public void SshProfile_WithEphemeralPassphrase_UsesAskpassNotBatchMode()
+    {
+        // Use-time passphrase: no BatchMode, and the askpass helper + env are wired.
+        // The passphrase is the EPHEMERAL argument, never a profile property.
+        var profile = new GitProfile { Type = "ssh", SshKey = "~/.ssh/id_ed25519_work" };
+        var vars = GitAuthApplier.BuildEnvVars(profile, "s3cret");
+
+        vars.Should().ContainKey("GIT_SSH_COMMAND");
+        vars["GIT_SSH_COMMAND"].Should().NotContain("BatchMode");
+        vars.Should().ContainKey("SSH_ASKPASS");
+        vars["SSH_ASKPASS_REQUIRE"].Should().Be("force");
+        vars["OPENMONO_SSH_PASS"].Should().Be("s3cret");
+    }
+
+    [Fact]
+    public void SshProfile_WithoutPassphrase_KeepsBatchMode()
+    {
+        var profile = new GitProfile { Type = "ssh", SshKey = "~/.ssh/id_ed25519_work" };
+        var vars = GitAuthApplier.BuildEnvVars(profile, null);
+
+        vars["GIT_SSH_COMMAND"].Should().Contain("BatchMode=yes");
+        vars.Should().NotContainKey("OPENMONO_SSH_PASS");
+        vars.Should().NotContainKey("SSH_ASKPASS");
+    }
+
+    [Fact]
     public void SshProfile_IdentityVars_Emitted()
     {
         var vars = GitAuthApplier.ResolveEnvVars(Config(new GitProfile
@@ -252,6 +278,53 @@ public class GitAuthApplierTests : IDisposable
         var profile = new GitProfile { Type = "https", User = "octocat", Token = "ghp_secret" };
         GitAuthApplier.ResolveEnvVarsFor("work", Config(profile))
             .Should().BeEquivalentTo(GitAuthApplier.BuildEnvVars(profile));
+    }
+
+    [Fact]
+    public void ResolveSshKeyFor_NullName_ReturnsNull()
+    {
+        GitAuthApplier.ResolveSshKeyFor(null, Config(new GitProfile { Type = "ssh", SshKey = "~/.ssh/k" }))
+            .Should().BeNull();
+    }
+
+    [Fact]
+    public void ResolveSshKeyFor_UnknownName_ReturnsNull()
+    {
+        GitAuthApplier.ResolveSshKeyFor("ghost", Config(new GitProfile { Type = "ssh", SshKey = "~/.ssh/k" }))
+            .Should().BeNull();
+    }
+
+    [Fact]
+    public void ResolveSshKeyFor_NonSshProfile_ReturnsNull()
+    {
+        GitAuthApplier.ResolveSshKeyFor("work", Config(new GitProfile { Type = "https", Token = "t" }))
+            .Should().BeNull();
+    }
+
+    [Fact]
+    public void ResolveSshKeyFor_SshProfile_ReturnsExpandedKeyPath()
+    {
+        GitAuthApplier.ResolveSshKeyFor("work", Config(new GitProfile { Type = "ssh", SshKey = "~/.ssh/id_ed25519_work" }))
+            .Should().Be(Path.Combine(_tempHome, ".ssh", "id_ed25519_work"));
+    }
+
+    [Fact]
+    public void ResolveSshKeyFor_ResolvesSessionMetaName_ThatEnvPathCannotSee()
+    {
+        // Regression: an extension-set profile lives on session meta (ACP POST
+        // /sessions/{id}/git), NOT the OPENMONO_GIT_PROFILE env or git.default. The
+        // env-only ResolveSelectedSshKey is blind to it and returned null, which
+        // silently skipped the passphrase pause so a protected key fell through to
+        // BatchMode and died with "Permission denied (publickey)". ResolveSshKeyFor
+        // must resolve the key by the session's chosen name even when the env path
+        // resolves nothing — the whole point of the fix.
+        var config = new GitConfig
+        {
+            Profiles = { ["shgl"] = new GitProfile { Type = "ssh", SshKey = "~/.ssh/id_ed25519_shgl" } }
+        };
+        GitAuthApplier.ResolveSelectedSshKey(config).Should().BeNull();
+        GitAuthApplier.ResolveSshKeyFor("shgl", config)
+            .Should().Be(Path.Combine(_tempHome, ".ssh", "id_ed25519_shgl"));
     }
 
     [Fact]

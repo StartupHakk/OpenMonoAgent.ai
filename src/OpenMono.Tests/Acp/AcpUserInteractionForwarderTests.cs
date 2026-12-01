@@ -288,6 +288,7 @@ public sealed class AcpUserInteractionForwarderTests
         public List<PlaybookToolPlan> PlaybookApprovalCalls { get; } = new();
         public List<string> ToggleModeCalls { get; } = new();
         public List<string> UserInputCalls { get; } = new();
+        public List<string> SecretCalls { get; } = new();
 
         public Task<(bool Allow, string Scope)> RequestPermissionAsync(
             string toolName, string summary, bool dangerous, CancellationToken ct,
@@ -313,6 +314,12 @@ public sealed class AcpUserInteractionForwarderTests
         {
             UserInputCalls.Add(question);
             return Task.FromResult(UserInputResult);
+        }
+
+        public Task RequestSecretAsync(string title, string profileName, string keyPath, CancellationToken ct)
+        {
+            SecretCalls.Add($"{title}|{profileName}|{keyPath}");
+            return Task.CompletedTask;
         }
     }
 }

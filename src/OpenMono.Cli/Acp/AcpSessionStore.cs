@@ -130,6 +130,21 @@ public sealed class AcpSessionStore : IDisposable
             return _sessions.ListSessionsAsync(limit, CancellationToken.None).GetAwaiter().GetResult();
     }
 
+    /// <summary>
+    /// Git profile names referenced by sessions currently loaded in this process.
+    /// The git-profile delete endpoint refuses to remove a profile a live session is
+    /// using; sessions that only exist on disk do not block deletion — on resume they
+    /// already degrade gracefully to host git credentials (see GitProfileSelection).
+    /// </summary>
+    public IReadOnlyList<string> LiveGitProfileNames()
+    {
+        var names = new List<string>();
+        foreach (var session in _live.Values)
+            if (!string.IsNullOrEmpty(session.State.Meta.GitProfileName))
+                names.Add(session.State.Meta.GitProfileName!);
+        return names;
+    }
+
     public void Save(AcpSession session)
     {
         _live[session.Id] = session;

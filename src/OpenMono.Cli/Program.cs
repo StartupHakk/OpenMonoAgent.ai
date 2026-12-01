@@ -222,6 +222,8 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
     // keep working unchanged.
     if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("OPENMONO_HOST_WORKSPACE")))
         backendRegistry.RemapLoopbackEndpoints("host.docker.internal");
+    // NOTE: backends.json freshness is handled by BackendRegistry.ReloadIfChanged,
+    // called from the ACP read handlers (GET /backends, /models).
     if (!backendRegistry.Has(BackendRegistry.DefaultBackendName))
     {
         backendRegistry.Add(new BackendDefinition

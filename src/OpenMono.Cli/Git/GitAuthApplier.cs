@@ -48,6 +48,146 @@ public static class GitAuthApplier
     }
 
     /// <summary>
+    /// Resolve the selected profile's SSH key path (for use-time passphrase
+    /// detection). Returns null when no profile / no ssh key is selected, so the
+    /// caller skips passphrase handling entirely. Throws for a malformed ssh key
+    /// (same contract as <see cref="BuildEnvVars"/>).
+    /// </summary>
+    public static string? ResolveSelectedSshKey(GitConfig config)
+    {
+        var (profile, error) = config.ResolveSelectedProfile();
+        if (error is not null || profile is null)
+            return null;
+        if (profile.Type != "ssh")
+            return null;
+        return ResolveSshKey(profile);
+    }
+
+    /// <summary>
+    /// Resolve the SSH key path for an EXPLICIT profile name — the session's
+    /// selected profile, which may come from the ACP <c>POST /sessions/{id}/git</c>
+    /// endpoint (session meta) rather than the <c>OPENMONO_GIT_PROFILE</c> env. The
+    /// env-only <see cref="ResolveSelectedSshKey"/> cannot see a session-meta
+    /// selection, so per-child passphrase detection must resolve by the same name
+    /// <see cref="ApplyTo"/> applies, or a passphrase-protected key silently falls
+    /// through to BatchMode and fails with "Permission denied (publickey)".
+    /// Mirrors <see cref="ResolveEnvVarsFor"/>: null/unknown name or a non-ssh
+    /// profile returns null so the caller skips passphrase handling entirely.
+    /// </summary>
+    public static string? ResolveSshKeyFor(string? name, GitConfig git)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            return null;
+        if (!git.Profiles.TryGetValue(name!, out var profile))
+            return null;
+        if (profile.Type != "ssh")
+            return null;
+        return ResolveSshKey(profile);
+    }
+
+    /// <summary>
+    /// Whether <paramref name="keyPath"/> is a private key protected by a
+    /// passphrase. Uses <c>ssh-keygen -y -P "" -f &lt;key&gt;</c>: a passphrase-less
+    /// (or public) key prints the public key and exits 0; a passphrase-protected key
+    /// fails with "Bad passphrase". A missing binary, unreadable key, or any other
+    /// failure returns false so we fall through to the existing BatchMode path
+    /// instead of nagging for a passphrase we cannot verify.
+    /// </summary>
+    public static bool KeyNeedsPassphrase(string keyPath)
+    {
+        if (string.IsNullOrWhiteSpace(keyPath) || !File.Exists(keyPath))
+            return false;
+        var (exit, _, stderr) = RunSshKeygen($"-y -P '' -f {ShellQuote(keyPath)}");
+        if (exit is null)
+            return false;                       // ssh-keygen unavailable / failed to run
+        if (exit == 0)
+            return false;                        // unlocked without a passphrase
+        return stderr.Contains("passphrase", StringComparison.OrdinalIgnoreCase)
+            || stderr.Contains("bad", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Verify a candidate passphrase against <paramref name="keyPath"/> using
+    /// <c>ssh-keygen -y -P &lt;pass&gt; -f &lt;key&gt;</c>. True only on exit 0. The
+    /// passphrase is passed on the command line to ssh-keygen only for the duration
+    /// of this one verify (never logged); callers wipe their own copy after.
+    /// </summary>
+    public static bool VerifyPassphrase(string keyPath, string passphrase)
+    {
+        if (string.IsNullOrWhiteSpace(keyPath) || !File.Exists(keyPath))
+            return false;
+        var (exit, _, _) = RunSshKeygen($"-y -P {ShellQuote(passphrase)} -f {ShellQuote(keyPath)}");
+        return exit == 0;
+    }
+
+    /// <summary>Run ssh-keygen with the given args. exit = process exit code, or
+    /// null if ssh-keygen could not be located / started.</summary>
+    private static (int? Exit, string Stdout, string Stderr) RunSshKeygen(string args)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = "ssh-keygen",
+            ArgumentList = { },
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        foreach (var a in SplitArgs(args))
+            psi.ArgumentList.Add(a);
+
+        try
+        {
+            using var proc = Process.Start(psi);
+            if (proc is null)
+                return (null, "", "");
+            string outp = proc.StandardOutput.ReadToEnd();
+            string errp = proc.StandardError.ReadToEnd();
+            proc.WaitForExit(10_000);
+            return proc.HasExited ? (proc.ExitCode, outp, errp) : (null, outp, errp);
+        }
+        catch
+        {
+            return (null, "", "");               // ssh-keygen not installed
+        }
+    }
+
+    // Minimal splitter for the fixed, trusted arg forms we build above: tokens are
+    // either single-quoted (may contain spaces) or bare. No user input reaches here
+    // un-quoted.
+    private static IEnumerable<string> SplitArgs(string args)
+    {
+        var tokens = new List<string>();
+        var i = 0;
+        while (i < args.Length)
+        {
+            while (i < args.Length && char.IsWhiteSpace(args[i])) i++;
+            if (i >= args.Length) break;
+            if (args[i] == '\'')
+            {
+                var end = args.IndexOf('\'', i + 1);
+                if (end < 0) { tokens.Add(args[(i + 1)..]); break; }
+                tokens.Add(args[(i + 1)..end]);
+                i = end + 1;
+            }
+            else
+            {
+                var end = i;
+                while (end < args.Length && !char.IsWhiteSpace(args[end])) end++;
+                tokens.Add(args[i..end]);
+                i = end;
+            }
+        }
+        return tokens;
+    }
+
+    // POSIX single-quote escaping so the value survives as one shell word when it is
+    // later used inside GIT_SSH_COMMAND (we only quote for the split above, but
+    // ShellQuote keeps the literal safe to embed).
+    private static string ShellQuote(string value)
+        => "'" + value.Replace("'", "'\\''") + "'";
+
+    /// <summary>
     /// Resolve an explicit profile name against the config. Returns empty on null
     /// or unknown/malformed — the per-child and hot-swap paths treat "no valid
     /// selection" as a silent no-op (legacy pass-through) rather than an error, so
@@ -55,6 +195,17 @@ public static class GitAuthApplier
     /// every git command.
     /// </summary>
     public static IReadOnlyDictionary<string, string> ResolveEnvVarsFor(string? name, GitConfig git)
+        => ResolveEnvVarsFor(name, git, sshPassphrase: null);
+
+    /// <summary>
+    /// Resolve an explicit profile name, optionally layering an EPHEMERAL (use-time,
+    /// never-persisted) SSH key passphrase. SSH + non-empty passphrase → drop
+    /// BatchMode and unlock via the askpass helper; null/empty → BatchMode path
+    /// (aborts cleanly if the key is protected). The caller must collect + verify the
+    /// passphrase BEFORE passing it here (see SshPassphraseFlow / the ACP resume).
+    /// </summary>
+    public static IReadOnlyDictionary<string, string> ResolveEnvVarsFor(
+        string? name, GitConfig git, string? sshPassphrase)
     {
         if (string.IsNullOrWhiteSpace(name))
             return Empty;
@@ -63,7 +214,7 @@ public static class GitAuthApplier
         if (string.IsNullOrWhiteSpace(profile.Type) ||
             (profile.Type != "ssh" && profile.Type != "https"))
             return Empty;
-        return BuildEnvVars(profile);
+        return BuildEnvVars(profile, sshPassphrase);
     }
 
     /// <summary>
@@ -75,11 +226,19 @@ public static class GitAuthApplier
     /// back to the host's own credentials instead of failing to launch.
     /// </summary>
     public static void ApplyTo(ProcessStartInfo psi, string? name, GitConfig git)
+        => ApplyTo(psi, name, git, sshPassphrase: null);
+
+    /// <summary>
+    /// Layer the named profile's env onto <paramref name="psi"/>, optionally with an
+    /// ephemeral SSH passphrase collected at use-time. See the other overload for the
+    /// no-op / pass-through rules.
+    /// </summary>
+    public static void ApplyTo(ProcessStartInfo psi, string? name, GitConfig git, string? sshPassphrase)
     {
         IReadOnlyDictionary<string, string> vars;
         try
         {
-            vars = ResolveEnvVarsFor(name, git);
+            vars = ResolveEnvVarsFor(name, git, sshPassphrase);
         }
         catch (ArgumentException)
         {
@@ -95,6 +254,9 @@ public static class GitAuthApplier
     /// credential helper, then add this profile's credential + identity entries.
     /// </summary>
     public static IReadOnlyDictionary<string, string> BuildEnvVars(GitProfile profile)
+        => BuildEnvVars(profile, sshPassphrase: null);
+
+    public static IReadOnlyDictionary<string, string> BuildEnvVars(GitProfile profile, string? sshPassphrase)
     {
         var entries = new List<(string Key, string Value)>();
 
@@ -118,6 +280,8 @@ public static class GitAuthApplier
                 entries.RemoveAt(i);
 
         string? sshCommand = null;
+        string? askpass = null;
+        var extraEnv = new Dictionary<string, string>(StringComparer.Ordinal);
 
         switch (profile.Type)
         {
@@ -133,8 +297,24 @@ public static class GitAuthApplier
             case "ssh":
             {
                 var key = ResolveSshKey(profile);
-                sshCommand =
-                    $"ssh -i {key} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new";
+                // No passphrase is ever stored on the profile. When the caller has
+                // supplied an EPHEMERAL, already-verified passphrase (collected at
+                // use-time like sudo 'ask'), unlock through the askpass helper;
+                // otherwise use BatchMode, which aborts cleanly on the prompt.
+                if (string.IsNullOrEmpty(sshPassphrase))
+                {
+                    sshCommand =
+                        $"ssh -i {key} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new";
+                }
+                else
+                {
+                    sshCommand =
+                        $"ssh -i {key} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new";
+                    askpass = EnsureAskpassHelper();
+                    extraEnv["SSH_ASKPASS"] = askpass;
+                    extraEnv["SSH_ASKPASS_REQUIRE"] = "force";
+                    extraEnv["OPENMONO_SSH_PASS"] = sshPassphrase!;
+                }
                 break;
             }
         }
@@ -153,8 +333,35 @@ public static class GitAuthApplier
         }
         if (sshCommand is not null)
             result["GIT_SSH_COMMAND"] = sshCommand;
+        foreach (var (k, v) in extraEnv)
+            result[k] = v;
 
         return result;
+    }
+
+    // A tiny askpass helper (created once per process, 0700) that echoes the
+    // passphrase the applier exports as OPENMONO_SSH_PASS. The secret itself only
+    // lives in the child's environment, never in the script.
+    private static string? _askpassPath;
+    private static readonly object AskpassLock = new();
+
+    private static string EnsureAskpassHelper()
+    {
+        lock (AskpassLock)
+        {
+            if (_askpassPath is not null && File.Exists(_askpassPath)) return _askpassPath;
+            var dir = Path.Combine(Path.GetTempPath(), "openmono-git");
+            Directory.CreateDirectory(dir);
+            var path = Path.Combine(dir, "askpass.sh");
+            File.WriteAllText(path, "#!/bin/sh\nprintf '%s\\n' \"$OPENMONO_SSH_PASS\"\n");
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(path,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }
+            _askpassPath = path;
+            return path;
+        }
     }
 
     private static string ResolveToken(GitProfile profile, string host)
@@ -180,6 +387,25 @@ public static class GitAuthApplier
             throw new ArgumentException("git auth: ssh profile has no 'ssh_key' set");
 
         var expanded = profile.SshKey!;
+
+        // openmono://git-profiles/<rel> — a key the extension copied into the shared
+        // data dir (host ~/.openmono, mounted into the container as OPENMONO_DATA_DIR).
+        // Resolved per-environment so the same settings.json works on host and in the
+        // sandbox; ~/.ssh itself is never mounted.
+        if (expanded.StartsWith("openmono://", StringComparison.Ordinal))
+        {
+            var rel = expanded["openmono://".Length..].Replace('/', Path.DirectorySeparatorChar);
+            var dataDir = Environment.GetEnvironmentVariable("OPENMONO_DATA_DIR");
+            if (string.IsNullOrWhiteSpace(dataDir))
+                dataDir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".openmono");
+            var keyPath = Path.GetFullPath(Path.Combine(dataDir, rel));
+            if (!File.Exists(keyPath))
+                throw new ArgumentException(
+                    $"git auth: ssh_key '{profile.SshKey}' not found at {keyPath} — re-add the profile from the Git panel");
+            return keyPath;
+        }
+
         if (expanded.StartsWith("~/", StringComparison.Ordinal))
             expanded = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
@@ -190,8 +416,8 @@ public static class GitAuthApplier
         if (!expanded.StartsWith(sshDir + Path.DirectorySeparatorChar, StringComparison.Ordinal))
         {
             throw new ArgumentException(
-                $"git auth: ssh_key '{expanded}' must live under ~/.ssh (the launcher mounts that " +
-                "directory read-only into the container)");
+                $"git auth: ssh_key '{expanded}' must live under ~/.ssh or the OpenMono data dir " +
+                "(git-profiles)");
         }
         return expanded;
     }

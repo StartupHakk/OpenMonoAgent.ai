@@ -1,3 +1,4 @@
+using OpenMono.Cli.Git;
 using OpenMono.Config;
 using OpenMono.Utils;
 
@@ -53,7 +54,13 @@ public sealed class GitCommand : ICommand
                     : prof.Type == "https"
                         ? (string.IsNullOrWhiteSpace(prof.Host) ? "github.com" : prof.Host)
                         : "";
-                context.Renderer.WriteInfo($"  {marker} {name}  [{kind}]{(detail.Length > 0 ? $" — {detail}" : "")}");
+                // Show the friendly label; append the id only when /git <id> would
+                // need it because the label isn't the id (spaces/case differ).
+                var shown = string.IsNullOrWhiteSpace(prof.Label) ||
+                            string.Equals(prof.Label, name, StringComparison.Ordinal)
+                    ? name
+                    : $"{prof.Label} ({name})";
+                context.Renderer.WriteInfo($"  {marker} {shown}  [{kind}]{(detail.Length > 0 ? $" — {detail}" : "")}");
             }
             context.Renderer.WriteInfo("");
             context.Renderer.WriteInfo("Switch with: /git <name>   or   /git off   ·   New profile: /git add");
@@ -107,26 +114,30 @@ public sealed class GitCommand : ICommand
         var git = context.Config.Git;
         renderer.WriteInfo("New git auth profile — press Enter to accept the default in [brackets].");
 
-        // 1. Name
-        var name = "";
+        // 1. Name — a free-text friendly label (spaces allowed). The storage id is
+        // derived from it by slug so the id never has to be typed; labels that slug-
+        // collide reuse one id, which the overwrite check below turns into a confirm.
+        string label, name;
         while (true)
         {
             ct.ThrowIfCancellationRequested();
-            name = (await renderer.AskUserAsync(
+            label = (await renderer.AskUserAsync(
                 $"Profile name [{prefill ?? SuggestName(git)}]", ct)).Trim();
-            if (name.Length == 0) name = prefill ?? SuggestName(git); // accept the default
-            if (IsValidName(name)) break;
-            renderer.WriteWarning("Use letters, digits, '-' or '_' (no spaces).");
+            if (label.Length == 0) label = prefill ?? SuggestName(git); // accept the default
+            name = GitProfileValidator.DeriveId(label);
+            if (GitProfileValidator.IsValidLabel(label) && name.Length > 0) break;
+            renderer.WriteWarning("Use a name with at least one letter or number (max 64 chars).");
         }
         while (git.Profiles.ContainsKey(name))
         {
-            renderer.WriteInfo($"'{name}' already exists.");
+            renderer.WriteInfo($"'{label}' already exists.");
             var overwrite = await renderer.AskUserAsync("Overwrite it? [y/N]", ct);
             if (overwrite.Equals("y", StringComparison.OrdinalIgnoreCase))
                 break;
             ct.ThrowIfCancellationRequested();
-            name = (await renderer.AskUserAsync("Profile name [new]", ct)).Trim();
-            if (name.Length == 0 || !IsValidName(name))
+            label = (await renderer.AskUserAsync("Profile name [new]", ct)).Trim();
+            name = GitProfileValidator.DeriveId(label);
+            if (label.Length == 0 || !GitProfileValidator.IsValidLabel(label) || name.Length == 0)
             {
                 renderer.WriteInfo("Cancelled.");
                 return;
@@ -147,7 +158,7 @@ public sealed class GitCommand : ICommand
             renderer.WriteWarning("Enter 1 (ssh) or 2 (https).");
         }
 
-        var profile = new GitProfile { Type = type };
+        var profile = new GitProfile { Label = label, Type = type };
 
         if (type == "ssh")
         {
@@ -297,10 +308,6 @@ public sealed class GitCommand : ICommand
     private static string SuggestName(GitConfig git)
         => git.Profiles.Count == 0 ? "default" : $"{git.Profiles.Count + 1}";
 
-    private static bool IsValidName(string name) =>
-        name.Length > 0 && name.Length <= 32 &&
-        name.All(c => char.IsLetterOrDigit(c) || c is '-' or '_');
-
     private static bool IsValidEnvName(string name) =>
         name.Length > 0 && char.IsLetter(name[0]) &&
         name.All(c => char.IsLetterOrDigit(c) || c == '_');
@@ -312,46 +319,10 @@ public sealed class GitCommand : ICommand
     /// through the applier.
     /// </summary>
     private static (string? Normalized, string? Error) NormalizeSshKey(string input)
-    {
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        var expanded = input;
-        if (expanded.StartsWith("~/", StringComparison.Ordinal))
-            expanded = Path.Combine(home, expanded[2..]);
-        else if (!Path.IsPathRooted(expanded))
-            expanded = Path.Combine(home, ".ssh", expanded);
-
-        var sshDir = Path.TrimEndingDirectorySeparator(Path.Combine(home, ".ssh"));
-        if (!expanded.StartsWith(sshDir + Path.DirectorySeparatorChar, StringComparison.Ordinal))
-            return (null, $"the key must live under ~/.ssh (the launcher mounts that directory read-only)");
-        if (!File.Exists(expanded))
-            return (null, $"no such file: {input} — create the key first (or check the path)");
-
-        var rel = expanded[(sshDir.Length + 1)..].Replace('\\', '/');
-        return ($"~/.ssh/{rel}", null);
-    }
+        => GitProfileValidator.NormalizeSshKey(input);
 
     /// <summary>Existing private keys under ~/.ssh, as "~/.ssh/&lt;name&gt;" paths.</summary>
-    private static List<string> ListSshKeys()
-    {
-        var sshDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ssh");
-        if (!Directory.Exists(sshDir))
-            return [];
-        try
-        {
-            return Directory.EnumerateFiles(sshDir)
-                .Select(Path.GetFileName)
-                .Where(n => n is not null && !n.StartsWith('.')
-                            && !n.EndsWith(".pub", StringComparison.OrdinalIgnoreCase))
-                .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
-                .Select(n => $"~/.ssh/{n}")
-                .ToList()!;
-        }
-        catch
-        {
-            return [];
-        }
-    }
+    private static List<string> ListSshKeys() => GitProfileValidator.ListSshKeys();
 
     private static async Task<(string? Name, string? Email)> ReadHostIdentityAsync(CancellationToken ct)
     {

@@ -27,6 +27,17 @@ public sealed class BackendRegistry : IDisposable
     private readonly ConcurrentDictionary<string, string> _keys =
         new(StringComparer.OrdinalIgnoreCase);
 
+    // Host-gateway alias captured by RemapLoopbackEndpoints so ReloadIfChanged can
+    // re-apply it to entries that (re)appear from a file reload. Null outside a container.
+    private string? _loopbackAlias;
+
+    // File tracked by ReloadIfChanged, plus the LastWriteTime seen on the last read
+    // and the entry names that came from it (so in-memory seeds from config/env are
+    // never mistaken for deleted file entries).
+    private string? _trackedFile;
+    private DateTime _trackedMtime;
+    private HashSet<string> _fileBackends = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>Default backend name — the one a session uses when no backend is set.</summary>
     public const string DefaultBackendName = "default";
 
@@ -93,6 +104,116 @@ public sealed class BackendRegistry : IDisposable
             if (!uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) && uri.Host != "127.0.0.1")
                 continue;
             _backends[name] = def with { Endpoint = def.Endpoint.Replace(uri.Host, hostAlias, StringComparison.OrdinalIgnoreCase) };
+        }
+        _loopbackAlias = hostAlias;
+    }
+
+    /// <summary>
+    /// Re-reads <paramref name="path"/> when its mtime advanced since the last call,
+    /// applying definitions, persisted keys and the default marker WITHOUT clearing the
+    /// registry (in-memory-only backends/keys seeded from config or env survive). A file
+    /// entry that disappears was deleted on disk, so it is removed here too. Loopback
+    /// remap (container) is re-applied to new/changed local endpoints. Best-effort: a
+    /// failed reload keeps the current state. First call for a path only records the
+    /// mtime — it assumes the caller already loaded the file (see LoadFromFile).
+    /// </summary>
+    public void ReloadIfChanged(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) { _trackedFile = null; return; }
+            if (!string.Equals(_trackedFile, path, StringComparison.Ordinal))
+            {
+                _trackedFile = path;
+                _trackedMtime = default;
+            }
+            var mtime = File.GetLastWriteTimeUtc(path);
+            if (mtime == _trackedMtime) return;
+            _trackedMtime = mtime;
+
+            var doc = JsonDocument.Parse(File.ReadAllText(path));
+
+            string? legacyDefault = null;
+            if (doc.RootElement.TryGetProperty("_default_backend", out var defEl)
+                && defEl.ValueKind == JsonValueKind.String
+                && !string.IsNullOrWhiteSpace(defEl.GetString()))
+            {
+                legacyDefault = defEl.GetString();
+            }
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string? flaggedDefault = null;
+            foreach (var prop in doc.RootElement.EnumerateObject())
+            {
+                if (string.IsNullOrWhiteSpace(prop.Name)) continue;
+                if (prop.Value.ValueKind != JsonValueKind.Object) continue;
+                var name = prop.Name;
+                seen.Add(name);
+
+                if (flaggedDefault is null
+                    && prop.Value.TryGetProperty("default", out var dEl)
+                    && dEl.ValueKind == JsonValueKind.True)
+                {
+                    flaggedDefault = name;
+                }
+
+                var def = new BackendDefinition
+                {
+                    Name = name,
+                    Endpoint = prop.Value.TryGetProperty("endpoint", out var epEl)
+                        ? epEl.GetString() ?? ""
+                        : "",
+                    DefaultModel = prop.Value.TryGetProperty("default_model", out var dmEl)
+                        ? dmEl.GetString()
+                        : null,
+                    ProviderType = prop.Value.TryGetProperty("provider_type", out var ptEl)
+                        ? ptEl.GetString() ?? "openai-compat"
+                        : "openai-compat",
+                    IsLocal = prop.Value.TryGetProperty("is_local", out var ilEl)
+                        ? ilEl.GetBoolean()
+                        : false,
+                    Nickname = prop.Value.TryGetProperty("nickname", out var nEl)
+                        ? nEl.GetString()
+                        : null,
+                };
+                if (string.IsNullOrWhiteSpace(def.Endpoint)) continue;
+
+                // Re-apply the container loopback remap so a fresh read doesn't point
+                // local backends back at the (unreachable) container's own loopback.
+                if (_loopbackAlias is not null && def.IsLocal
+                    && Uri.TryCreate(def.Endpoint, UriKind.Absolute, out var uri)
+                    && (uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) || uri.Host == "127.0.0.1"))
+                {
+                    def = def with { Endpoint = def.Endpoint.Replace(uri.Host, _loopbackAlias, StringComparison.OrdinalIgnoreCase) };
+                }
+
+                Add(def);
+
+                if (prop.Value.TryGetProperty("api_key", out var keyEl)
+                    && keyEl.ValueKind == JsonValueKind.String
+                    && !string.IsNullOrEmpty(keyEl.GetString()))
+                {
+                    SetKey(name, keyEl.GetString()!);
+                }
+            }
+
+            // Entries that came from the file before but are gone now were deleted
+            // externally (e.g. the config command's remove path) — drop them.
+            // Entries that were only ever in memory (seeded from config/env) survive.
+            foreach (var name in _fileBackends)
+                if (!seen.Contains(name)) Remove(name);
+            _fileBackends = seen;
+
+            var resolvedDefault = flaggedDefault ?? legacyDefault;
+            if (!string.IsNullOrWhiteSpace(resolvedDefault)
+                && _backends.TryGetValue(resolvedDefault!, out _))
+            {
+                lock (_backends) _defaultName = resolvedDefault!;
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"BackendRegistry: reload of {path} failed: {ex.Message}");
         }
     }
 

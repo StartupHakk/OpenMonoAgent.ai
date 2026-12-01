@@ -27,4 +27,16 @@ public interface IAcpUserInteraction
     Task<bool> RequestToggleModeAsync(string reason, CancellationToken ct);
 
     Task<string?> RequestUserInputAsync(string question, CancellationToken ct);
+
+    /// <summary>
+    /// Request a protected, never-persisted secret at use-time — the SSH key
+    /// passphrase analogue of sudo 'ask'. Registers a Secret pause and emits a
+    /// <c>secret_request</c> SSE event; the client opens the same protected modal
+    /// and returns the value on a <c>secret_response</c> (field name
+    /// <c>password</c>, so it is masked in logs). Like every other interaction on
+    /// the ACP surface this THROWS <see cref="PendingUserResponseException"/> to
+    /// suspend the turn; the resume branch verifies the value and re-drives the
+    /// tool. Never returns inline.
+    /// </summary>
+    Task RequestSecretAsync(string title, string profileName, string keyPath, CancellationToken ct);
 }

@@ -542,12 +542,35 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task GetModels_404s_for_unknown_or_missing_session()
+    public async Task GetModels_works_without_a_session_for_the_standalone_tab()
     {
-        (await _client.GetAsync("/api/v1/models?session=sess_nope")).StatusCode
-            .Should().Be(HttpStatusCode.NotFound);
-        (await _client.GetAsync("/api/v1/models")).StatusCode
-            .Should().Be(HttpStatusCode.NotFound);
+        // The Models tab is unified: with no active session it still returns the full
+        // flat menu (one row per backend/model) with the registry default marked active,
+        // so managing/adding/default-setting works identically in and out of a session.
+        var registry = _app.Services.GetRequiredService<OpenMono.Llm.BackendRegistry>();
+        registry.Add(new OpenMono.Llm.BackendDefinition
+        {
+            Name = "default",
+            Endpoint = "http://127.0.0.1:1",
+            DefaultModel = "gpt-4o",
+            IsLocal = true,
+        });
+
+        var res = await _client.GetAsync("/api/v1/models");
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        var root = doc.RootElement;
+        // No session → empty session id, but the registry default is reported active.
+        root.GetProperty("session_id").GetString().Should().BeEmpty();
+        root.GetProperty("active_backend").GetString().Should().Be("default");
+        root.GetProperty("active_model").GetString().Should().Be("gpt-4o");
+
+        var rows = root.GetProperty("models").EnumerateArray().ToList();
+        rows.Should().NotBeEmpty();
+        var defRow = rows.First(r => r.GetProperty("backend").GetString() == "default");
+        defRow.GetProperty("is_active").GetBoolean().Should().BeTrue();
+        defRow.GetProperty("is_default").GetBoolean().Should().BeTrue();
     }
 
     [Fact]
@@ -733,6 +756,397 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
     {
         var res = await _client.PostAsJsonAsync("/api/v1/sessions/sess_missing/thinking", new { level = "low" });
         res.StatusCode.Should().Be(HttpStatusCode.NotFound);
+    }
+
+    // --- POST /api/v1/git/profiles (create a profile from the extension) ---
+
+    private string SettingsPath() =>
+        ConfigStore.UserSettingsPath(_app.Services.GetRequiredService<AppConfig>());
+
+    /// <summary>Run <paramref name="body"/> against a temp HOME containing an existing
+    /// <c>~/.ssh/id_test</c> key so the server-side SSH path check passes.</summary>
+    private async Task<(HttpStatusCode, JsonDocument)> PostProfileAsync(
+        object body, string? sshKeyName = "id_test")
+    {
+        var (home, _) = await CreateHomeAsync(_tempDir, sshKeyName);
+        OpenMono.Cli.Git.GitProfileValidator.HomeOverrideForTests = home;
+        try
+        {
+            var res = await _client.PostAsJsonAsync("/api/v1/git/profiles", body);
+            return (res.StatusCode, JsonDocument.Parse(await res.Content.ReadAsStringAsync()));
+        }
+        finally
+        {
+            OpenMono.Cli.Git.GitProfileValidator.HomeOverrideForTests = null;
+        }
+    }
+
+    /// <summary>Same as <see cref="PostProfileAsync"/> but pins the profile to an
+    /// <paramref name="existingHome"/> the caller already created, so several profiles
+    /// can be written into one settings.json file.</summary>
+    private async Task<JsonDocument> PostProfileInHomeAsync(string existingHome, object body)
+    {
+        OpenMono.Cli.Git.GitProfileValidator.HomeOverrideForTests = existingHome;
+        try
+        {
+            var res = await _client.PostAsJsonAsync("/api/v1/git/profiles", body);
+            return JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        }
+        finally
+        {
+            OpenMono.Cli.Git.GitProfileValidator.HomeOverrideForTests = null;
+        }
+    }
+
+    private static Task<(string home, string sshDir)> CreateHomeAsync(
+        string tempDir, string? sshKeyName = "id_test")
+    {
+        var home = Path.Combine(tempDir, $"home-{Guid.NewGuid():N}");
+        var ssh = Path.Combine(home, ".ssh");
+        Directory.CreateDirectory(ssh);
+        if (sshKeyName is not null)
+            File.WriteAllText(Path.Combine(ssh, sshKeyName), "fake-key");
+        return Task.FromResult((home, ssh));
+    }
+
+    [Fact]
+    public async Task CreateGitProfile_ssh_persists_normalized_key_and_never_a_token()
+    {
+        var cfg = _app.Services.GetRequiredService<AppConfig>();
+        var path = SettingsPath();
+        var existedBefore = File.Exists(path);
+
+        var (status, doc) = await PostProfileAsync(new
+        {
+            name = "corp", type = "ssh", ssh_key = "~/.ssh/id_test",
+            user = "Jane", email = "j@e.com",
+        });
+
+        status.Should().Be(HttpStatusCode.OK);
+        doc.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+        doc.RootElement.GetProperty("name").GetString().Should().Be("corp");
+
+        using var saved = JsonDocument.Parse(File.ReadAllText(path));
+        var p = saved.RootElement.GetProperty("git").GetProperty("profiles").GetProperty("corp");
+        p.GetProperty("type").GetString().Should().Be("ssh");
+        p.GetProperty("ssh_key").GetString().Should().Be("~/.ssh/id_test");
+        p.TryGetProperty("token", out _).Should().BeFalse();
+        p.TryGetProperty("token_env", out _).Should().BeFalse();
+
+        // New settings file (this fixture's dir starts without one) is locked to 0600.
+        if (!existedBefore && !OperatingSystem.IsWindows())
+        {
+            var mode = File.GetUnixFileMode(path);
+            mode.HasFlag(UnixFileMode.GroupRead).Should().BeFalse();
+            mode.HasFlag(UnixFileMode.OtherRead).Should().BeFalse();
+        }
+    }
+
+    [Fact]
+    public async Task CreateGitProfile_https_stores_host_only_no_secret()
+    {
+        var (_, doc) = await PostProfileAsync(new
+        {
+            name = "gh", type = "https", host = "gitlab.example.com", email = "j@e.com",
+        });
+        doc.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+
+        using var saved = JsonDocument.Parse(File.ReadAllText(SettingsPath()));
+        var p = saved.RootElement.GetProperty("git").GetProperty("profiles").GetProperty("gh");
+        p.GetProperty("host").GetString().Should().Be("gitlab.example.com");
+        p.TryGetProperty("token", out _).Should().BeFalse();
+        p.TryGetProperty("token_env", out _).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task CreateGitProfile_rejects_ssh_key_outside_dot_ssh()
+    {
+        var (status, doc) = await PostProfileAsync(
+            new { name = "bad", type = "ssh", ssh_key = "/etc/passwd" },
+            sshKeyName: null);
+
+        status.Should().Be(HttpStatusCode.OK); // guidance style, not 4xx
+        doc.RootElement.GetProperty("ok").GetBoolean().Should().BeFalse();
+        doc.RootElement.GetProperty("error").GetString().Should().Contain("~/.ssh");
+    }
+
+    [Fact]
+    public async Task CreateGitProfile_set_default_updates_git_default()
+    {
+        var cfg = _app.Services.GetRequiredService<AppConfig>();
+
+        var (_, doc) = await PostProfileAsync(new
+        {
+            name = "dflt", type = "https", host = "github.com", set_default = true,
+        });
+        doc.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+
+        using var saved = JsonDocument.Parse(File.ReadAllText(SettingsPath()));
+        saved.RootElement.GetProperty("git").GetProperty("default").GetString().Should().Be("dflt");
+        cfg.Git.Default.Should().Be("dflt");
+    }
+
+    [Fact]
+    public async Task CreateGitProfile_rejects_invalid_label_and_type()
+    {
+        // A friendly label is now allowed to contain spaces; a label with no letters/
+        // numbers (cannot derive an id) is the invalid case.
+        var (_, badName) = await PostProfileAsync(new { name = "???", type = "ssh", ssh_key = "id_test" });
+        badName.RootElement.GetProperty("ok").GetBoolean().Should().BeFalse();
+
+        var (_, badType) = await PostProfileAsync(new { name = "ok", type = "ftp", ssh_key = "id_test" });
+        badType.RootElement.GetProperty("ok").GetBoolean().Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task CreateGitProfile_accepts_friendly_label_and_derives_id()
+    {
+        var (status, doc) = await PostProfileAsync(new
+        {
+            name = "Work key", type = "https", host = "github.com",
+        });
+
+        status.Should().Be(HttpStatusCode.OK);
+        doc.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+        // The id (storage key) is the slug; the response also echoes the friendly label.
+        doc.RootElement.GetProperty("name").GetString().Should().Be("work-key");
+        doc.RootElement.GetProperty("label").GetString().Should().Be("Work key");
+
+        using var saved = JsonDocument.Parse(File.ReadAllText(SettingsPath()));
+        var p = saved.RootElement.GetProperty("git").GetProperty("profiles").GetProperty("work-key");
+        p.GetProperty("label").GetString().Should().Be("Work key");
+
+        // GET /git exposes the label so the UI never has to show the slug.
+        var list = await _client.GetAsync("/api/v1/git");
+        using var listDoc = JsonDocument.Parse(await list.Content.ReadAsStringAsync());
+        var row = listDoc.RootElement.GetProperty("profiles")
+            .EnumerateArray().First(e => e.GetProperty("name").GetString() == "work-key");
+        row.GetProperty("label").GetString().Should().Be("Work key");
+    }
+
+    [Fact]
+    public async Task CreateGitProfile_rejects_duplicate_labels_that_slug_to_one_id()
+    {
+        var first = await PostProfileAsync(new { name = "Work key", type = "https", host = "github.com" });
+        first.Item2.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+
+        // "work-key" slugs to the same id as "Work key" — treated as a duplicate, not
+        // silently overwriting the first profile.
+        var dup = await PostProfileAsync(new { name = "work-key", type = "https", host = "github.com" });
+        dup.Item2.RootElement.GetProperty("ok").GetBoolean().Should().BeFalse();
+        dup.Item2.RootElement.GetProperty("error").GetString().Should().Contain("already exists");
+    }
+
+    // --- Edit an existing profile (POST /api/v1/git/profiles with an explicit id) ---
+
+    [Fact]
+    public async Task EditGitProfile_updates_label_and_keeps_existing_ssh_key_when_no_new_key_picked()
+    {
+        var created = await PostProfileAsync(new
+        {
+            name = "Corp key", type = "ssh", ssh_key = "~/.ssh/id_test", email = "old@e.com",
+        });
+        created.Item2.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+        created.Item2.RootElement.GetProperty("name").GetString().Should().Be("corp-key");
+
+        // The UI never receives key paths, so an edit resends nothing for ssh_key and
+        // the stored path must survive; label + email move.
+        var edited = await PostProfileAsync(new { name = "Corp key (new)", id = "corp-key", type = "ssh" });
+        edited.Item2.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+        edited.Item2.RootElement.GetProperty("name").GetString().Should().Be("corp-key");
+        edited.Item2.RootElement.GetProperty("label").GetString().Should().Be("Corp key (new)");
+
+        using var saved = JsonDocument.Parse(File.ReadAllText(SettingsPath()));
+        var p = saved.RootElement.GetProperty("git").GetProperty("profiles").GetProperty("corp-key");
+        p.GetProperty("label").GetString().Should().Be("Corp key (new)");
+        p.GetProperty("ssh_key").GetString().Should().Be("~/.ssh/id_test");
+        p.TryGetProperty("email", out _).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task EditGitProfile_renames_label_without_changing_id()
+    {
+        var created = await PostProfileAsync(new { name = "Typo key", type = "https", host = "github.com" });
+        created.Item2.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+        created.Item2.RootElement.GetProperty("name").GetString().Should().Be("typo-key");
+
+        var edited = await PostProfileAsync(new { name = "Work key", id = "typo-key", type = "https", host = "gitlab.com" });
+        edited.Item2.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+        // The id is fixed on edit — it keys the container mount and the key dir.
+        edited.Item2.RootElement.GetProperty("name").GetString().Should().Be("typo-key");
+        edited.Item2.RootElement.GetProperty("label").GetString().Should().Be("Work key");
+
+        using var saved = JsonDocument.Parse(File.ReadAllText(SettingsPath()));
+        var profiles = saved.RootElement.GetProperty("git").GetProperty("profiles");
+        profiles.TryGetProperty("work-key", out _).Should().BeFalse();
+        profiles.GetProperty("typo-key").GetProperty("host").GetString().Should().Be("gitlab.com");
+    }
+
+    [Fact]
+    public async Task EditGitProfile_rejects_unknown_id()
+    {
+        var res = await PostProfileAsync(new { name = "Nope", id = "ghost", type = "https", host = "github.com" });
+        res.Item2.RootElement.GetProperty("ok").GetBoolean().Should().BeFalse();
+        res.Item2.RootElement.GetProperty("error").GetString().Should().Contain("to edit");
+    }
+
+    [Fact]
+    public async Task EditGitProfile_rejects_rename_that_collides_with_existing_profile()
+    {
+        // "work" already exists in the fixture config.
+        var created = await PostProfileAsync(new { name = "Mine", type = "https", host = "github.com" });
+        created.Item2.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+        created.Item2.RootElement.GetProperty("name").GetString().Should().Be("mine");
+
+        var res = await PostProfileAsync(new { name = "Work", id = "mine", type = "https", host = "github.com" });
+        res.Item2.RootElement.GetProperty("ok").GetBoolean().Should().BeFalse();
+        res.Item2.RootElement.GetProperty("error").GetString().Should().Contain("already exists");
+
+        // The collided-with profile is untouched.
+        var list = await _client.GetAsync("/api/v1/git");
+        using var listDoc = JsonDocument.Parse(await list.Content.ReadAsStringAsync());
+        listDoc.RootElement.GetProperty("profiles")
+            .EnumerateArray().Count(e => e.GetProperty("name").GetString() == "work").Should().Be(1);
+    }
+
+    // --- PUT /api/v1/git/profiles/{name}/default + DELETE /api/v1/git/profiles/{name} ---
+
+    [Fact]
+    public async Task SetDefaultGitProfile_updates_git_default()
+    {
+        var cfg = _app.Services.GetRequiredService<AppConfig>();
+        // Dedicated profile so the shared fixture profiles are never mutated.
+        var created = await PostProfileAsync(new { name = "Set Def", type = "https", host = "github.com" });
+        created.Item2.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+
+        var res = await _client.PutAsync("/api/v1/git/profiles/set-def/default", null);
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+        doc.RootElement.GetProperty("default").GetString().Should().Be("set-def");
+
+        cfg.Git.Default.Should().Be("set-def");
+        using var saved = JsonDocument.Parse(File.ReadAllText(SettingsPath()));
+        saved.RootElement.GetProperty("git").GetProperty("default").GetString().Should().Be("set-def");
+        // The profile itself is untouched by a default change.
+        saved.RootElement.GetProperty("git").GetProperty("profiles").GetProperty("set-def")
+            .GetProperty("host").GetString().Should().Be("github.com");
+    }
+
+    [Fact]
+    public async Task SetDefaultGitProfile_rejects_unknown_name()
+    {
+        var res = await _client.PutAsync("/api/v1/git/profiles/ghost/default", null);
+        res.StatusCode.Should().Be(HttpStatusCode.OK); // guidance style, not 4xx
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("ok").GetBoolean().Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task DeleteGitProfile_removes_profile_and_clears_dangling_default()
+    {
+        var cfg = _app.Services.GetRequiredService<AppConfig>();
+        // Same-home helper so both profiles land in one settings.json file.
+        var (home, _) = await CreateHomeAsync(_tempDir);
+        await PostProfileInHomeAsync(home, new
+        {
+            name = "Del Me", type = "https", host = "github.com", set_default = true,
+        });
+        var kept = await PostProfileInHomeAsync(home, new { name = "Keep Key", type = "https", host = "github.com" });
+        kept.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+        cfg.Git.Default.Should().Be("del-me");
+
+        var res = await _client.DeleteAsync("/api/v1/git/profiles/del-me");
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+
+        cfg.Git.Profiles.ContainsKey("del-me").Should().BeFalse();
+        cfg.Git.Default.Should().BeNull();
+
+        using var saved = JsonDocument.Parse(File.ReadAllText(SettingsPath()));
+        var git = saved.RootElement.GetProperty("git");
+        git.GetProperty("profiles").TryGetProperty("del-me", out _).Should().BeFalse();
+        git.TryGetProperty("default", out _).Should().BeFalse();
+        // Everything else survives.
+        git.GetProperty("profiles").TryGetProperty("keep-key", out _).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task DeleteGitProfile_rejects_unknown_name()
+    {
+        var res = await _client.DeleteAsync("/api/v1/git/profiles/ghost");
+        res.StatusCode.Should().Be(HttpStatusCode.OK); // guidance style, not 4xx
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("ok").GetBoolean().Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task DeleteGitProfile_refused_while_session_uses_profile()
+    {
+        var cfg = _app.Services.GetRequiredService<AppConfig>();
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+
+        var created = await PostProfileAsync(new { name = "Busy Key", type = "https", host = "github.com" });
+        created.Item2.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+
+        var sid = await CreateSessionAsync();
+        store.TryGet(sid)!.State.Meta.GitProfileName = "busy-key";
+
+        var res = await _client.DeleteAsync("/api/v1/git/profiles/busy-key");
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("ok").GetBoolean().Should().BeFalse();
+        doc.RootElement.GetProperty("error").GetString().Should().Contain("session");
+
+        cfg.Git.Profiles.ContainsKey("busy-key").Should().BeTrue();
+    }
+
+    // --- GET /api/v1/git/ssh-keys (dropdown source for the extension form) ---
+
+    [Fact]
+    public async Task ListGitSshKeys_returns_only_private_keys_tilde_prefixed()
+    {
+        var home = Path.Combine(_tempDir, $"home-{Guid.NewGuid():N}");
+        var ssh = Path.Combine(home, ".ssh");
+        Directory.CreateDirectory(ssh);
+        File.WriteAllText(Path.Combine(ssh, "id_ed25519"), "fake");
+        File.WriteAllText(Path.Combine(ssh, "id_ed25519.pub"), "pub");
+        File.WriteAllText(Path.Combine(ssh, "known_hosts"), "hosts");
+        File.WriteAllText(Path.Combine(ssh, ".keep"), "dot");
+        File.WriteAllText(Path.Combine(ssh, "deploy.key"), "fake");
+
+        OpenMono.Cli.Git.GitProfileValidator.HomeOverrideForTests = home;
+        try
+        {
+            var res = await _client.GetAsync("/api/v1/git/ssh-keys");
+            res.StatusCode.Should().Be(HttpStatusCode.OK);
+            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+            var keys = doc.RootElement.GetProperty("keys").EnumerateArray()
+                .Select(e => e.GetString()).ToList();
+            keys.Should().BeEquivalentTo(["~/.ssh/deploy.key", "~/.ssh/id_ed25519"]);
+        }
+        finally
+        {
+            OpenMono.Cli.Git.GitProfileValidator.HomeOverrideForTests = null;
+        }
+    }
+
+    [Fact]
+    public async Task ListGitSshKeys_missing_dot_ssh_returns_empty_list()
+    {
+        OpenMono.Cli.Git.GitProfileValidator.HomeOverrideForTests =
+            Path.Combine(_tempDir, $"none-{Guid.NewGuid():N}");
+        try
+        {
+            var res = await _client.GetAsync("/api/v1/git/ssh-keys");
+            res.StatusCode.Should().Be(HttpStatusCode.OK);
+            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+            doc.RootElement.GetProperty("keys").GetArrayLength().Should().Be(0);
+        }
+        finally
+        {
+            OpenMono.Cli.Git.GitProfileValidator.HomeOverrideForTests = null;
+        }
     }
 
     private async Task<string> CreateSessionAsync()

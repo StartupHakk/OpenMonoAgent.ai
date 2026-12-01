@@ -31,9 +31,20 @@ public static class ConfigStore
         var git = root["git"] as JsonObject ?? new JsonObject();
         var profiles = git["profiles"] as JsonObject ?? new JsonObject();
 
+        // Self-heal any profile rewritten here: drop a legacy stored passphrase
+        // (pre-use-time-passphrase builds wrote one). Replacing the node below
+        // also drops it for THIS profile; this clears it from the other profiles
+        // the user touches without needing a separate migration or read path.
+        if (profiles is JsonObject existingProfiles)
+            foreach (var (_, pEl) in existingProfiles)
+                if (pEl is JsonObject po) po.Remove("passphrase");
+
         var node = new JsonObject();
+        if (!string.IsNullOrEmpty(profile.Label)) node["label"] = profile.Label;
         node["type"] = profile.Type;
         if (!string.IsNullOrEmpty(profile.SshKey)) node["ssh_key"] = profile.SshKey;
+        // A key passphrase is NEVER persisted (see GitProfile.Passphrase removal):
+        // it is collected at use-time like sudo 'ask' and kept only in memory.
         if (!string.IsNullOrEmpty(profile.Token)) node["token"] = profile.Token;
         if (!string.IsNullOrEmpty(profile.TokenEnv)) node["token_env"] = profile.TokenEnv;
         if (!string.IsNullOrEmpty(profile.Host)) node["host"] = profile.Host;
@@ -47,6 +58,53 @@ public static class ConfigStore
         File.WriteAllText(path, root.ToJsonString(JsonOptions.Indented));
         // A freshly created settings file may soon hold a PAT — lock it down.
         // Never touch the mode of a pre-existing file (it may be managed elsewhere).
+        if (isNewFile && !OperatingSystem.IsWindows())
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+    }
+
+    /// <summary>
+    /// Remove one profile from git.profiles. When <c>git.default</c> points at the
+    /// removed profile the key is dropped too, so the file can never point at a ghost.
+    /// Preserves every other section and key, exactly like <see cref="UpsertGitProfile"/>.
+    /// Returns false when no profile of that name existed (nothing changed).
+    /// </summary>
+    public static bool RemoveGitProfile(AppConfig config, string name)
+    {
+        var path = UserSettingsPath(config);
+        if (!File.Exists(path)) return false;
+
+        var root = LoadRoot(path);
+        if (root["git"] is not JsonObject git) return false;
+        if (git["profiles"] is not JsonObject profiles) return false;
+        if (profiles[name] is null) return false;
+
+        profiles.Remove(name);
+        if (git.TryGetPropertyValue("default", out var def) &&
+            def?.GetValueKind() == JsonValueKind.String &&
+            def.GetValue<string>() == name)
+            git.Remove("default");
+
+        File.WriteAllText(path, root.ToJsonString(JsonOptions.Indented));
+        return true;
+    }
+
+    /// <summary>
+    /// Set the git.default key in the user-level settings file (the profile selected
+    /// for new sessions/containers). Preserves every other section and key, exactly
+    /// like <see cref="UpsertGitProfile"/>.
+    /// </summary>
+    public static void SetDefaultGitProfile(AppConfig config, string name)
+    {
+        var path = UserSettingsPath(config);
+        Directory.CreateDirectory(config.DataDirectory);
+        var isNewFile = !File.Exists(path);
+
+        var root = LoadRoot(path);
+        var git = root["git"] as JsonObject ?? new JsonObject();
+        git["default"] = name;
+        root["git"] = git;
+
+        File.WriteAllText(path, root.ToJsonString(JsonOptions.Indented));
         if (isNewFile && !OperatingSystem.IsWindows())
             File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
     }

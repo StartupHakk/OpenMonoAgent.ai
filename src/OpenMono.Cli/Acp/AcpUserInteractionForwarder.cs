@@ -172,6 +172,36 @@ public sealed class AcpUserInteractionForwarder : IAcpUserInteraction
         throw new PendingUserResponseException(id, PendingResponseKind.UserInput);
     }
 
+    public async Task RequestSecretAsync(string title, string profileName, string keyPath, CancellationToken ct)
+    {
+        // No caching of secrets — every locked key prompts fresh (a passphrase is
+        // verified per submission, not remembered as a decision). The verified
+        // passphrase is held separately in SessionSecretRegistry for the session.
+        var id = "sec_" + Guid.NewGuid().ToString("N")[..12];
+        var contextKey = SecretContextKey(profileName);
+        _session.RegisterPause(id, PendingResponseKind.Secret, contextKey);
+        _session.RegisterSecretPause(id, contextKey, keyPath, profileName);
+
+        await _writer.WriteEventAsync("secret_request", new
+        {
+            id,
+            kind = "ssh_passphrase",
+            title,
+            profile = profileName,
+            // The webview renders the SAME protected modal as sudo 'ask'; the value
+            // rides back on a secret_response under `password` so existing masking
+            // applies. keyPath is never shown to the user.
+        });
+
+        DesktopNotifier.Alert(
+            "OpenMono — key passphrase needed",
+            $"The agent needs the passphrase for the git SSH key ({profileName}).");
+
+        throw new PendingUserResponseException(id, PendingResponseKind.Secret);
+    }
+
+    public static string SecretContextKey(string profileName) => "git_secret:" + profileName;
+
 
     // Cache by tool name only so one Allow covers all invocations of a tool in a
     // session. Caching by {toolName}|{summary} required a separate dialog for every

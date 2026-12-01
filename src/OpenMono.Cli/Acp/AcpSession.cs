@@ -65,6 +65,14 @@ public sealed class AcpSession
     /// </summary>
     public string? PendingHostAction { get; set; }
 
+    /// <summary>
+    /// When a tool call pauses for a SECRET (use-time SSH passphrase) mid-execution,
+    /// the permission grant already given for that call is held here instead of being
+    /// forgotten, so the secret-resume can re-drive the same tool call without
+    /// re-prompting for permission. Consumed by ResumeWithSecretAsync.
+    /// </summary>
+    public (string ContextKey, bool IsCaching)? PreservedGrant { get; set; }
+
     private CancellationTokenSource? _turnCts;
     private readonly object _turnCtsGate = new();
 
@@ -165,6 +173,23 @@ public sealed class AcpSession
     public (PendingResponseKind Kind, string ContextKey)? LookupPauseContext(string id)
         => _pending.TryGetValue(id, out var pp) ? (pp.Kind, pp.ContextKey) : null;
 
+    /// <summary>Register a Secret pause (use-time SSH key passphrase) carrying the
+    /// key path + profile the resumer needs to verify the passphrase and key the
+    /// grant. Reuses the generic SudoAttempt counter for its attempt loop.</summary>
+    public void RegisterSecretPause(string id, string contextKey, string keyPath, string profile)
+    {
+        if (_pending.TryGetValue(id, out var pp))
+        {
+            pp.SecretKeyPath = keyPath;
+            pp.SecretProfile = profile;
+        }
+    }
+
+    public (string KeyPath, string Profile)? LookupSecretContext(string id)
+        => _pending.TryGetValue(id, out var pp) && pp.SecretKeyPath is not null && pp.SecretProfile is not null
+            ? (pp.SecretKeyPath, pp.SecretProfile)
+            : null;
+
     /// <summary>
     /// The pending-timeout (session GC) deadline for this pause. Each in-place
     /// sudo-password attempt refreshes it so an actively-typed modal is never
@@ -177,6 +202,12 @@ public sealed class AcpSession
     }
 
     public IReadOnlyCollection<string> PendingIds => _pending.Keys.ToArray();
+
+    /// <summary>True when at least one unresolved pause is a Secret (use-time
+    /// passphrase) pause — used to decide whether a permission grant must be
+    /// preserved across the pause instead of forgotten.</summary>
+    public bool HasPendingSecret()
+        => _pending.Any(kv => kv.Value.Kind == PendingResponseKind.Secret);
 
     public void CancelAllPending()
     {
@@ -235,6 +266,10 @@ public sealed class AcpSession
         // Elevated (root) permission pause: the permission response must carry
         // a sudo password, verified by the resumer before the pause resolves.
         public bool Elevated;
+        // Secret pause (SSH key passphrase): the key path + profile the resumer
+        // verifies the submitted passphrase against, and attaches on success.
+        public string? SecretKeyPath;
+        public string? SecretProfile;
     }
 }
 
@@ -243,5 +278,10 @@ public abstract record AcpPauseResponse;
 public sealed record AcpPermissionResponse(bool Allow) : AcpPauseResponse;
 
 public sealed record AcpUserInputResponse(string Value) : AcpPauseResponse;
+
+/// <summary>Secret pause resume marker. The verified passphrase never rides this
+/// object — it is verified + attached to SessionSecretRegistry by the resumer
+/// before the pause resolves, so nothing secret flows through the pause channel.</summary>
+public sealed record AcpSecretResponse() : AcpPauseResponse;
 
 public sealed record AcpCancelledResponse() : AcpPauseResponse;

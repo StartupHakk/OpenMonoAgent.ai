@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using OpenMono.Cli.Git;
 using OpenMono.Config;
 using OpenMono.HostBridge;
 using OpenMono.Llm;
@@ -593,9 +594,15 @@ public sealed class AcpTurnRunner : IAcpEventSink
             }
             finally
             {
-                // Strict "once": the temporary grant only ever covers the resumed execution.
-                if (!isCaching)
+                // Strict "once": the temporary grant only ever covers the resumed
+                // execution — UNLESS the resumed tool call then paused mid-body for
+                // a SECRET (use-time SSH passphrase). In that case the permission
+                // grant must survive so the secret-resume can re-drive the same
+                // call without a redundant permission card.
+                if (!isCaching && !_acpSession.HasPendingSecret())
                     _acpSession.Store.Forget(ctx.ContextKey);
+                else if (!isCaching)
+                    _acpSession.PreservedGrant = (ctx.ContextKey, false);
             }
 
             // Check if there are queued permissions to process
@@ -669,6 +676,169 @@ public sealed class AcpTurnRunner : IAcpEventSink
         // A user_input answer is genuine user direction.
         _acpSession.State.Meta.AwaitingEscalationAck = false;
         await DriveLoopAsync(ct);
+    }
+
+    /// <summary>
+    /// Resume a SECRET pause (use-time SSH key passphrase) — the git analogue of the
+    /// elevated-sudo password flow. The submitted passphrase is verified with
+    /// ssh-keygen BEFORE the pause resolves; a wrong passphrase re-enters the SAME
+    /// pause (attempt event, pause stays pending, the model never continues
+    /// mid-prompt); a terminal failure attaches a Refused grant so the re-driven
+    /// Bash tool reports the honest reason. A verified passphrase is attached to the
+    /// session-scoped SessionSecretRegistry (never logged/persisted) and the same
+    /// tool call is re-driven with the permission grant preserved.
+    /// </summary>
+    public async Task ResumeWithSecretAsync(JsonElement payload, CancellationToken ct)
+    {
+        var id = payload.GetProperty("id").GetString()
+            ?? throw new InvalidOperationException("secret_response missing `id`");
+
+        var ctx = _acpSession.LookupPauseContext(id)
+            ?? throw new InvalidOperationException($"secret_response for unknown or already-resolved pause id: {id}");
+        if (ctx.Kind != PendingResponseKind.Secret)
+            throw new InvalidOperationException($"pause {id} is not a Secret pause (was {ctx.Kind})");
+
+        var secretCtx = _acpSession.LookupSecretContext(id)
+            ?? throw new InvalidOperationException($"secret pause {id} is missing its key/profile context");
+        var (keyPath, profile) = secretCtx;
+
+        var passphrase = payload.TryGetProperty("password", out var pwEl) && pwEl.ValueKind == JsonValueKind.String
+            ? pwEl.GetString()
+            : null;
+
+        // The user cancelled the modal (no value at all) — terminal refusal.
+        if (passphrase is null)
+        {
+            SessionSecretRegistry.Attach(_acpSession.Id, profile, SshPassphraseGrant.Refused(
+                $"The user dismissed the SSH key passphrase prompt for profile '{profile}' (no passphrase was " +
+                "submitted). The git command did NOT run. Do NOT retry this call — ask the user how to proceed, " +
+                "or switch git profiles."));
+            await _writer.WriteEventAsync("secret_attempt", new
+            {
+                id, ok = false, terminal = true, attempt = 1, max = SshPassphraseFlow.MaxAttempts,
+            });
+            await ResolveSecretPauseAndResumeAsync(id, ct);
+            return;
+        }
+
+        // Verify the submitted passphrase against the key with ssh-keygen.
+        var verified = GitAuthApplier.VerifyPassphrase(keyPath, passphrase);
+        if (verified)
+        {
+            SessionSecretRegistry.Attach(_acpSession.Id, profile, SshPassphraseGrant.Unlocked(passphrase));
+            var attemptNo = (_acpSession.LookupSudoAttemptState(id)?.SudoAttempt ?? 0) + 1;
+            await _writer.WriteEventAsync("secret_attempt", new
+            {
+                id, ok = true, attempt = attemptNo, max = SshPassphraseFlow.MaxAttempts,
+            });
+            Utils.Log.Info(
+                $"[OMA_GITPASS] secret pause {id}: passphrase verified on attempt {attemptNo}; " +
+                "session-scoped unlock attached");
+            await ResolveSecretPauseAndResumeAsync(id, ct);
+            return;
+        }
+
+        // Wrong passphrase: bump the attempt counter; re-enter the SAME pause unless
+        // we have exhausted MaxAttempts.
+        _acpSession.TouchPauseActivity(id);
+        var nextAttempt = (_acpSession.LookupSudoAttemptState(id)?.SudoAttempt ?? 0) + 1;
+        _acpSession.RecordSudoAttempt(id, nextAttempt, null);
+
+        if (nextAttempt < SshPassphraseFlow.MaxAttempts)
+        {
+            await _writer.WriteEventAsync("secret_attempt", new
+            {
+                id, ok = false, attempt = nextAttempt, max = SshPassphraseFlow.MaxAttempts,
+            });
+            Utils.Log.Info(
+                $"[OMA_GITPASS] secret pause {id}: attempt {nextAttempt}/{SshPassphraseFlow.MaxAttempts} " +
+                "failed; pause remains pending");
+            return; // pause stays pending — no loop resume, no card churn
+        }
+
+        SessionSecretRegistry.Attach(_acpSession.Id, profile, SshPassphraseGrant.Refused(
+            $"SSH key unlock failed after {SshPassphraseFlow.MaxAttempts} attempts for profile '{profile}' — the " +
+            "git command did NOT run and any passphrase material was wiped. Do NOT retry this call. Ask the user " +
+            "to re-check the key, or switch git profiles."));
+        await _writer.WriteEventAsync("secret_attempt", new
+        {
+            id, ok = false, terminal = true, attempt = nextAttempt, max = SshPassphraseFlow.MaxAttempts,
+        });
+        await ResolveSecretPauseAndResumeAsync(id, ct);
+    }
+
+    /// <summary>Resolve a Secret pause and re-drive the suspended Bash call with the
+    /// preserved permission grant, so the unlock is consumed by the very command that
+    /// triggered the prompt (mirrors the elevated-sudo permission resume).</summary>
+    private async Task ResolveSecretPauseAndResumeAsync(string id, CancellationToken ct)
+    {
+        if (!_acpSession.TryResolvePause(id, new AcpSecretResponse()))
+            throw new InvalidOperationException($"failed to resolve secret pause id: {id}");
+
+        var sessionState = _acpSession.State;
+        sessionState.Meta.TokenTracker ??= new TokenTracker();
+        var preserved = _acpSession.PreservedGrant;
+        _acpSession.PreservedGrant = null;
+
+        using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store);
+        try
+        {
+            // Re-drive the suspended Bash call. Its permission grant was deliberately
+            // NOT forgotten when it paused for this secret, so the store still covers
+            // it; in the rare case the entry is gone, seed a temporary "once" grant so
+            // this execution does not re-prompt. A non-caching ("once") grant is then
+            // forgotten after the re-drive exactly like the normal permission resume,
+            // so it cannot wrongly auto-allow a later Bash call; a session grant stays.
+            var preserveKey = preserved?.ContextKey;
+            var preserveWasOnce = preserved is not null && !preserved.Value.IsCaching;
+            var seeded = preserveWasOnce
+                && _acpSession.Store.TryResolve(preserveKey!) is not { Allow: true };
+            if (seeded)
+                _acpSession.Store.Remember(preserveKey!, true, GrantScope.Once);
+
+            try
+            {
+                await loop.ResolvePendingToolCallsAsync(true, ct);
+            }
+            finally
+            {
+                if (preserveWasOnce)
+                    _acpSession.Store.Forget(preserveKey!);
+            }
+
+            var nextQueued = _acpSession.DequeueNextPermission();
+            if (nextQueued.HasValue)
+            {
+                var next = nextQueued.Value;
+                var nextTcs = _acpSession.RegisterPause(next.Id, PendingResponseKind.Permission,
+                    AcpUserInteractionForwarder.PermissionContextKey(next.ToolName, next.Summary));
+                if (next.Elevated) _acpSession.MarkPauseElevated(next.Id);
+                await _writer.WriteEventAsync("permission_request", new
+                {
+                    id = next.Id,
+                    tool = next.ToolName,
+                    summary = next.Summary,
+                    dangerous = next.Dangerous,
+                    elevated = next.Elevated,
+                    needs_password = next.Elevated,
+                    command = next.Command,
+                });
+                return;
+            }
+
+            await loop.ContinueTurnAsync(ct);
+            await _writer.WriteEventAsync("done", new { });
+        }
+        catch (PendingUserResponseException)
+        {
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+        catch (Exception e)
+        {
+            await _writer.WriteEventAsync("error", new { message = e.Message });
+        }
     }
 
     public async Task ResumeWithPlanDecisionAsync(string decision, string? planId, CancellationToken ct)

@@ -49,4 +49,4 @@ public sealed class PendingUserResponseException : Exception
     }
 }
 
-public enum PendingResponseKind { Permission, UserInput, ToggleMode, PlaybookApproval }
+public enum PendingResponseKind { Permission, UserInput, ToggleMode, PlaybookApproval, Secret }
