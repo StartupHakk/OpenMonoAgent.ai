@@ -108,7 +108,11 @@ public sealed class BashTool : ToolBase
 
         // Per-session git auth (hot-swappable): layer this session's selected
         // profile onto this child only. No-op (host pass-through) when none set.
-        var gitPass = await ResolveGitPassphraseAsync(context, ct);
+        // The passphrase PAUSE is gated on the command actually consulting git
+        // auth — `dotnet build` and local-only git must never nag for the key.
+        var gitPass = GitCommandDetector.CommandMayRequireGitAuth(command)
+            ? await ResolveGitPassphraseAsync(context, ct)
+            : ((string? Passphrase, string? Refusal)) (null, null);
         if (gitPass.Refusal is not null)
             return ToolResult.PermissionDenied(gitPass.Refusal);
         GitAuthApplier.ApplyTo(psi, context.Session.Meta.GitProfileName, context.Config.Git, gitPass.Passphrase);
@@ -229,7 +233,9 @@ public sealed class BashTool : ToolBase
         catch (ArgumentException ex)
         {
             return (null, $"git SSH key for profile '{profileName}' could not be resolved: {ex.Message} " +
-                "The git command did NOT run. Do NOT retry — switch git profiles or ask the user.");
+                "The git command did NOT run. Do NOT retry — switch git profiles or ask the user. " +
+                "Local-only git (status, add, commit, log, diff, branch, checkout, stash) runs " +
+                "unlocked and does NOT need this key.");
         }
         if (string.IsNullOrEmpty(keyPath))
             return (null, null); // https profile / no ssh key — no passphrase concept
@@ -251,7 +257,8 @@ public sealed class BashTool : ToolBase
             return afterPause switch
             {
                 null => (null, $"No passphrase was supplied for git profile '{profileName}'. The git command did " +
-                    "NOT run. Re-send so the user can unlock the key."),
+                    "NOT run. Re-send so the user can unlock the key. Local-only git (status, add, commit, log, " +
+                    "diff, branch, checkout, stash) runs unlocked and does NOT need this key."),
                 { IsUnlocked: true } => (afterPause.Passphrase, null),
                 _ => (null, afterPause.Failure),
             };
@@ -300,7 +307,9 @@ public sealed class BashTool : ToolBase
         psi.Environment["HOME"] = Environment.GetEnvironmentVariable("HOME") ?? "/root";
         psi.Environment["PATH"] = Environment.GetEnvironmentVariable("PATH") ?? "/usr/local/bin:/usr/bin:/bin";
 
-        var bgPass = await ResolveGitPassphraseAsync(context, ct);
+        var bgPass = GitCommandDetector.CommandMayRequireGitAuth(command)
+            ? await ResolveGitPassphraseAsync(context, ct)
+            : ((string? Passphrase, string? Refusal)) (null, null);
         if (bgPass.Refusal is not null)
             return ToolResult.PermissionDenied(bgPass.Refusal);
         GitAuthApplier.ApplyTo(psi, context.Session.Meta.GitProfileName, context.Config.Git, bgPass.Passphrase);
