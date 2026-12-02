@@ -30,7 +30,9 @@ internal sealed class AnsiInputReader(
 
     // Images stashed by a binary-clipboard paste (Ctrl+V with an image in the
     // clipboard). Drained by the caller after ReadInput() via GetPendingImageParts().
+    // The input thread adds; the main thread drains — both sides take the lock.
     private readonly List<ImagePart> _pendingImageParts = [];
+    private readonly object _pendingImagePartsLock = new();
 
     private (int scroll, string? paste, int wordMove, int lineMove) TryReadEscapeSequence()
     {
@@ -956,11 +958,7 @@ internal sealed class AnsiInputReader(
                     (k.Key == ConsoleKey.Insert && k.Modifiers.HasFlag(ConsoleModifiers.Shift)))
                 {
                     if (PasteImage())
-                    {
-                        buf.Clear(); cur = 0;
-                        painter.DrawInputText("", 0);
                         continue;
-                    }
                     var p = ReadClipboard();
                     if (p is not null)
                     {
@@ -1458,8 +1456,8 @@ internal sealed class AnsiInputReader(
     /// Supports X11 (<c>xclip</c>) and Wayland (<c>wl-paste</c>), enumerating
     /// available targets and, if an <c>image/*</c> target is present, fetching
     /// its bytes. Returns (mimeType, bytes) or null if the clipboard holds no
-    /// image / the tooling is unavailable. This is the path that makes Ctrl+V
-    /// with an image work.
+    /// image / the tooling is unavailable / the image is oversized. This is the
+    /// path that makes Ctrl+V with an image work.
     /// </summary>
     private static (string mime, byte[] bytes)? ReadBinaryClipboard()
     {
@@ -1469,30 +1467,24 @@ internal sealed class AnsiInputReader(
             if (!string.IsNullOrEmpty(env))
                 return TryReadBinaryClipboardWayland();
 
-            ProcessStartInfo psi = new("xclip", "-selection clipboard -t") { RedirectStandardOutput = true, UseShellExecute = false };
-            var p = Process.Start(psi);
+            // -t TARGETS -o lists the available targets; plain `-t` (no target
+            // argument) makes xclip error out, which used to kill every X11 paste.
+            ProcessStartInfo psi = new("xclip", new[] { "-selection", "clipboard", "-t", "TARGETS", "-o" }) { RedirectStandardOutput = true, UseShellExecute = false };
+            using var p = Process.Start(psi);
             if (p is null) return null;
             var targets = p.StandardOutput.ReadToEnd();
             p.WaitForExit(2000);
 
-            string? mime = null;
-            foreach (var line in targets.Split('\n'))
-            {
-                var t = line.Trim();
-                if (t.StartsWith("image/", StringComparison.Ordinal))
-                {
-                    mime = t;
-                    break;
-                }
-            }
+            var mime = FirstImageMime(targets);
             if (mime is null) return null;
 
-            // Fetch the raw bytes for that MIME target.
-            ProcessStartInfo psi2 = new("xclip", $"-selection clipboard -t {mime} -o") { RedirectStandardOutput = true, UseShellExecute = false };
-            var p2 = Process.Start(psi2);
+            // Fetch the raw bytes for that MIME target (ArgumentList so the
+            // MIME can never be shell-interpolated).
+            ProcessStartInfo psi2 = new("xclip", new[] { "-selection", "clipboard", "-t", mime, "-o" }) { RedirectStandardOutput = true, UseShellExecute = false };
+            using var p2 = Process.Start(psi2);
             if (p2 is null) return null;
             var bytes = ReadOutputBytes(p2);
-            return (mime, bytes);
+            return bytes.Length > 0 ? (mime, bytes) : null;
         }
         catch { return null; }
     }
@@ -1501,41 +1493,73 @@ internal sealed class AnsiInputReader(
     {
         try
         {
-            ProcessStartInfo psi = new("wl-paste", "--types") { RedirectStandardOutput = true, UseShellExecute = false };
-            var p = Process.Start(psi);
+            ProcessStartInfo psi = new("wl-paste", new[] { "--types" }) { RedirectStandardOutput = true, UseShellExecute = false };
+            using var p = Process.Start(psi);
             if (p is null) return null;
             var targets = p.StandardOutput.ReadToEnd();
             p.WaitForExit(2000);
 
-            string? mime = null;
-            foreach (var line in targets.Split('\n'))
-            {
-                var t = line.Trim();
-                if (t.StartsWith("image/", StringComparison.Ordinal))
-                {
-                    mime = t;
-                    break;
-                }
-            }
+            var mime = FirstImageMime(targets);
             if (mime is null) return null;
 
-            ProcessStartInfo psi2 = new("wl-paste", $"--type {mime}") { RedirectStandardOutput = true, UseShellExecute = false };
-            var p2 = Process.Start(psi2);
+            ProcessStartInfo psi2 = new("wl-paste", new[] { "--type", mime }) { RedirectStandardOutput = true, UseShellExecute = false };
+            using var p2 = Process.Start(psi2);
             if (p2 is null) return null;
             var bytes = ReadOutputBytes(p2);
-            return (mime, bytes);
+            return bytes.Length > 0 ? (mime, bytes) : null;
         }
         catch { return null; }
     }
 
+    private static string? FirstImageMime(string targets)
+    {
+        foreach (var line in targets.Split('\n'))
+        {
+            var t = line.Trim();
+            if (t.StartsWith("image/", StringComparison.Ordinal))
+                return t;
+        }
+        return null;
+    }
+
+    // Hard cap so a huge clipboard image cannot OOM the TUI; reads also carry a
+    // wall-clock timeout — a hung xclip/wl-paste is killed instead of blocking
+    // the input thread forever.
+    private const int MaxClipboardImageBytes = 20 * 1024 * 1024;
+    private const int ClipboardReadTimeoutMs = 2000;
+
     /// <summary>
     /// Reads the process standard output as raw bytes (not text), preserving
-    /// binary image data. Reads until EOF, then returns the buffer.
+    /// binary image data. Bounded by <see cref="MaxClipboardImageBytes"/> and a
+    /// <see cref="ClipboardReadTimeoutMs"/> timeout; on either limit the process
+    /// is killed and an empty array is returned.
     /// </summary>
     private static byte[] ReadOutputBytes(Process p)
     {
         using var ms = new MemoryStream();
-        p.StandardOutput.BaseStream.CopyTo(ms);
+        var stream = p.StandardOutput.BaseStream;
+        var buffer = new byte[81920];
+        var deadline = Environment.TickCount64 + ClipboardReadTimeoutMs;
+        try
+        {
+            while (true)
+            {
+                var remainingMs = deadline - Environment.TickCount64;
+                if (remainingMs <= 0) return Array.Empty<byte>();
+                var readTask = stream.ReadAsync(buffer, 0, buffer.Length);
+                if (!readTask.Wait((int)Math.Min(remainingMs, int.MaxValue - 1))) return Array.Empty<byte>();
+                var n = readTask.Result;
+                if (n <= 0) break;
+                ms.Write(buffer, 0, n);
+                if (ms.Length > MaxClipboardImageBytes)
+                    return Array.Empty<byte>();
+            }
+        }
+        catch { return Array.Empty<byte>(); }
+        finally
+        {
+            try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
+        }
         return ms.ToArray();
     }
 
@@ -1546,15 +1570,19 @@ internal sealed class AnsiInputReader(
     /// </summary>
     public IReadOnlyList<ImagePart>? GetPendingImageParts()
     {
-        var count = _pendingImageParts.Count;
-        var outParts = count > 0 ? _pendingImageParts.ToArray() : null;
-        _pendingImageParts.Clear();
-        return outParts;
+        lock (_pendingImagePartsLock)
+        {
+            var count = _pendingImageParts.Count;
+            var outParts = count > 0 ? _pendingImageParts.ToArray() : null;
+            _pendingImageParts.Clear();
+            return outParts;
+        }
     }
 
     private void StashImagePart(string mime, byte[] bytes)
     {
-        _pendingImageParts.Add(new ImagePart($"data:{mime};base64,{Convert.ToBase64String(bytes)}"));
+        lock (_pendingImagePartsLock)
+            _pendingImageParts.Add(new ImagePart($"data:{mime};base64,{Convert.ToBase64String(bytes)}"));
         painter.ShowToast($"[image] pasted ({mime}, {bytes.Length / 1024}KB) — send with Enter");
     }
 
