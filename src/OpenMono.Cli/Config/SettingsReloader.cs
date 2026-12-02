@@ -55,6 +55,10 @@ public sealed class SettingsReloader : IDisposable
             };
             _watcher.Changed += OnChanged;
             _watcher.Created += OnChanged;
+            // ConfigStore saves atomically (write temp + rename), which raises
+            // Renamed and NOT Changed — without this subscription, our own
+            // `openmono config set` writes never hot-reload.
+            _watcher.Renamed += OnChanged;
             _watcher.EnableRaisingEvents = true;
         }
         catch (Exception ex)
@@ -68,12 +72,15 @@ public sealed class SettingsReloader : IDisposable
 
     private void Schedule()
     {
+        // _debounce.Change must be inside the lock: Dispose() disposes the timer
+        // under the same lock, so Change outside it can race and throw
+        // ObjectDisposedException on the watcher thread.
         lock (_lock)
         {
             if (_disposed) return;
             _scheduled = true;
+            _debounce.Change(150, Timeout.Infinite);
         }
-        _debounce.Change(150, Timeout.Infinite);
     }
 
     private async void DebounceElapsed()

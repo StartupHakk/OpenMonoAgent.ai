@@ -583,7 +583,12 @@ public static class AcpEndpoints
 
         GitProfile? existing = null;
         string? error = null;
-        if (!GitProfileValidator.IsValidLabel(label))
+        // type is validated for creates AND edits: the previous chain put this
+        // check behind `else if (editing)`, so an edit carrying a bogus type
+        // wrote a corrupt profile into settings.json.
+        if (type != "ssh" && type != "https")
+            error = "type must be 'ssh' or 'https'";
+        else if (!GitProfileValidator.IsValidLabel(label))
             error = "profile name needs at least one letter or number (max 64 chars)";
         else if (name.Length == 0)
             error = "profile name needs letters or numbers to identify it";
@@ -599,8 +604,6 @@ public static class AcpEndpoints
         }
         else if (config.Git.Profiles.ContainsKey(name))
             error = $"a profile named \"{label}\" already exists";
-        else if (type != "ssh" && type != "https")
-            error = "type must be 'ssh' or 'https'";
 
         GitProfile? profile = null;
         if (error is null)
@@ -718,7 +721,7 @@ public static class AcpEndpoints
             return Results.Ok(new { ok = false, error = $"could not save settings.json: {ex.Message}" });
         }
 
-        config.Git.Profiles.Remove(name);
+        config.Git.Profiles.TryRemove(name, out _);
         if (string.Equals(config.Git.Default, name, StringComparison.Ordinal))
             config.Git.Default = null;
 
@@ -770,7 +773,9 @@ public static class AcpEndpoints
                 session.CancelTurn();
                 ctx.Response.StatusCode = StatusCodes.Status204NoContent;
                 session.LastActivityAt = DateTime.UtcNow;
-                store.Save(session);
+                // No store.Save here: the active turn still holds TurnLock and is
+                // appending to session.Messages — saving now races it
+                // ("Collection was modified"). The turn's own finally saves.
                 return;
             }
 
@@ -938,24 +943,33 @@ public static class AcpEndpoints
             }
             finally
             {
-                session.ClearTurn();
-                // A host toggle parked mid-turn is applied now — the model is no
-                // longer streaming and the old pairing has no in-flight exec.
-                var pending = session.PendingHostAction;
-                session.PendingHostAction = null;
-                if (pending is not null)
+                // Release MUST happen even if the queued host action or the save
+                // throws — otherwise the session is stuck in 409 session_busy
+                // until a server restart.
+                try
                 {
-                    Log.Info($"[HOSTGATEWAY] session {session.Id}: applying queued host '{pending}' at end of turn");
-                    var (pOk, pEnabled, _, _, pErr) = await ApplyHostActionAsync(session, store, pending, CancellationToken.None);
-                    if (pOk is null)
-                        Log.Warn($"[HOSTGATEWAY] session {session.Id}: queued host '{pending}' failed — {pErr}");
-                    // No SSE push: this turn's stream is ending anyway — the
-                    // extension re-reads GET /sessions/{id} after done, which
-                    // now reports the live host state.
+                    session.ClearTurn();
+                    // A host toggle parked mid-turn is applied now — the model is no
+                    // longer streaming and the old pairing has no in-flight exec.
+                    var pending = session.PendingHostAction;
+                    session.PendingHostAction = null;
+                    if (pending is not null)
+                    {
+                        Log.Info($"[HOSTGATEWAY] session {session.Id}: applying queued host '{pending}' at end of turn");
+                        var (pOk, pEnabled, _, _, pErr) = await ApplyHostActionAsync(session, store, pending, CancellationToken.None);
+                        if (pOk is null)
+                            Log.Warn($"[HOSTGATEWAY] session {session.Id}: queued host '{pending}' failed — {pErr}");
+                        // No SSE push: this turn's stream is ending anyway — the
+                        // extension re-reads GET /sessions/{id} after done, which
+                        // now reports the live host state.
+                    }
+                    session.LastActivityAt = DateTime.UtcNow;
+                    store.Save(session);
                 }
-                session.LastActivityAt = DateTime.UtcNow;
-                store.Save(session);
-                session.TurnLock.Release();
+                finally
+                {
+                    session.TurnLock.Release();
+                }
             }
         }
     }

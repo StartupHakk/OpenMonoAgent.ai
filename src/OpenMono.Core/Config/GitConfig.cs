@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json.Serialization;
 
 namespace OpenMono.Config;
@@ -12,7 +13,15 @@ namespace OpenMono.Config;
 public sealed class GitConfig
 {
     public string? Default { get; set; }
-    public Dictionary<string, GitProfile> Profiles { get; set; } = [];
+
+    /// <summary>
+    /// ConcurrentDictionary on purpose: the extension git panel mutates profiles
+    /// (add/remove/set-default) while turn workers enumerate them to layer env
+    /// onto every spawned child — a plain Dictionary threw
+    /// "Collection modified" mid-iteration.
+    /// </summary>
+    public ConcurrentDictionary<string, GitProfile> Profiles { get; set; } =
+        new(StringComparer.Ordinal);
 
     // Transient: set from OPENMONO_GIT_PROFILE at load time, never serialized
     // or merged from files (a session selection must not leak into settings).

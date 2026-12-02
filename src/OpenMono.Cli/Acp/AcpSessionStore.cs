@@ -157,10 +157,35 @@ public sealed class AcpSessionStore : IDisposable
 
     public void Delete(string id)
     {
-        _live.TryRemove(id, out _);
+        if (_live.TryRemove(id, out var session))
+        {
+            session?.CancelTurn();
+            // Session end is a hard wipe boundary regardless of who deletes it
+            // (HTTP DELETE or the TTL reaper): in-memory SSH passphrases,
+            // elevation grants, and host pairings (heartbeat timers + sockets)
+            // must not outlive the session.
+            OpenMono.Cli.Git.SessionSecretRegistry.ClearSession(id);
+            OpenMono.Session.HostElevationRegistry.Clear(id);
+            CleanupHostPairing(id);
+        }
         if (!IsValidId(id)) return;
         lock (_ioLock)
             _sessions.DeleteAsync(id, CancellationToken.None).GetAwaiter().GetResult();
+    }
+
+    /// <summary>Unpair + dispose the session's host gateway (token revoked on the
+    /// daemon, heartbeat stopped, socket freed). Best-effort: the reaper runs this
+    /// without a request context, so a dead daemon is tolerated.</summary>
+    private static void CleanupHostPairing(string id)
+    {
+        var gw = OpenMono.Session.HostGatewayRegistry.Get(id);
+        OpenMono.Session.HostGatewayRegistry.Unregister(id);
+        if (gw is null) return;
+        _ = Task.Run(async () =>
+        {
+            try { await gw.UnpairAsync().ConfigureAwait(false); } catch { }
+            gw.Dispose();
+        });
     }
 
     /// <summary>

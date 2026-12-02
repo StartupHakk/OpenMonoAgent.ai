@@ -263,6 +263,11 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
     // Seed the routing client with the process-wide key so the default backend (when no
     // per-backend key has been supplied at runtime) keeps working exactly as before.
     var routingLlm = new RoutingLlmClient(session, backendRegistry, clientPool, llm);
+    // The process-wide fallback client we currently own (the original `llm`, or
+    // the most recently rebuilt one). Each settings reload that rebuilds the
+    // client must dispose exactly this one — disposing only when it still
+    // matches `llm` leaked every rebuild after the first.
+    ILlmClient ownedFallback = llm;
     ansiTui?.SetBackendsProvider(() => backendRegistry.All);
 
     // ── Settings hot-reload ────────────────────────────────────────────────────────
@@ -332,8 +337,9 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
             if (rebuilt is AnthropicClient ant) ant.OnDebug = debugCallback;
             var oldFallback = routing.Fallback;
             routing.SetFallback(rebuilt);
-            if (ReferenceEquals(oldFallback, llm))
-                llm.Dispose(); // the process-wide client is replaced; free its HttpClient.
+            if (ReferenceEquals(oldFallback, ownedFallback))
+                ownedFallback.Dispose(); // free the HttpClient of the fallback we just replaced
+            ownedFallback = rebuilt;
             clientPool.Invalidate(BackendRegistry.DefaultBackendName);
             renderer.WriteInfo($"Applied settings change: {config.Llm.Endpoint} (takes effect on your next message).");
         }
