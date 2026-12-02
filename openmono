@@ -2386,16 +2386,20 @@ _om_upgrade_set_llama_image_env() {
 }
 
 # Refresh a pinned docker image for a service if it is installed and the pin
-# changed. $1 = service name, $2 = catalog key, $3 = box component id.
+# changed. $1 = container name (probe), $2 = compose SERVICE name (recreate),
+# $3 = catalog key, $4 = box component id. `docker compose up` takes service
+# names (caddy, searxng), NOT container names (openmono-gateway, ...).
 _om_upgrade_refresh_image_service() {
-    local service="$1" key="$2" comp="$3" target current_img
+    local container="$1" service="$2" key="$3" comp="$4" target current_img
     target="$(vp_effective_image "$key" "$comp")"
     [[ -n "$target" ]] || return 1
-    current_img="$(docker ps -a --filter "name=${service}" --format '{{.Image}}' 2>/dev/null | head -1 || true)"
-    if [[ -n "$current_img" && "$current_img" == "$target" ]]; then
+    current_img="$(docker ps -a --filter "name=${container}" --format '{{.Image}}' 2>/dev/null | head -1 || true)"
+    # Never pull/recreate a component that was never installed on this box.
+    [[ -n "$current_img" ]] || return 1
+    if [[ "$current_img" == "$target" ]]; then
         return 1
     fi
-    info "Updating ${service} image: ${current_img:-not installed} → $target"
+    info "Updating ${service} image: ${current_img} → $target"
     (cd "$DOCKER_DIR" && docker pull "$target" >/dev/null 2>&1) \
         && (cd "$DOCKER_DIR" && docker compose up -d --force-recreate "$service" >/dev/null 2>&1) \
         || warn "${service} refresh incomplete — run: openmono start"
@@ -2404,15 +2408,91 @@ _om_upgrade_refresh_image_service() {
     return 0
 }
 
+# A component the user has pinned is only reported when it is actually present
+# on the box — pinning a component that isn't installed should not produce a
+# line in the report. (Defined here so both the reconciler and the read-only
+# --check report can use it.)
+_om_upgrade_present() {
+    local role
+    role="$(vp_box_role)"
+    case "$1" in
+        frp)      [[ "$role" != "agent" ]] && _om_upgrade_has_frpc ;;
+        llama)    [[ "$role" == "agent" ]] && return 1
+                if [[ "$NATIVE_INFERENCE" == "true" ]]; then
+                    # Native macOS: present when the Prism checkout exists.
+                    [[ -d "${HOME}/.openmono/prism-llama.cpp" ]]
+                else
+                    docker ps -a --filter "name=llama-server" --format '{{.Image}}' 2>/dev/null | grep -q .
+                fi
+                return $? ;;
+        strata)   [[ "$role" != "agent" && "$(_inference_backend 2>/dev/null)" == "strata" ]] ;;
+        agent)    command -v docker &>/dev/null \
+                      && docker ps -a --filter "name=openmono-agent" --format '{{.Image}}' 2>/dev/null | grep -q . ;;
+        caddy)    [[ "$role" != "agent" && "$NATIVE_INFERENCE" != "true" ]] \
+                      && docker ps -a --filter "name=openmono-gateway" --format '{{.Image}}' 2>/dev/null | grep -q . ;;
+        searxng)  [[ "$role" != "agent" && "$NATIVE_INFERENCE" != "true" ]] \
+                      && docker ps -a --filter "name=openmono-searxng" --format '{{.Image}}' 2>/dev/null | grep -q . ;;
+        scrapling) [[ "$role" != "agent" && "$NATIVE_INFERENCE" != "true" ]] \
+                      && docker ps -a --filter "name=openmono-scrapling" --format '{{.Image}}' 2>/dev/null | grep -q . ;;
+        *) return 1 ;;
+    esac
+}
+
+# Read-only component report for `openmono upgrade --check`: classify every
+# component present on this box as up to date, behind, or user-locked. Writes
+# NOTHING — no pull, no recreate, no versions.json edit. $1 = "true" when the
+# code itself is behind upstream (agent image would need a rebuild).
+_om_upgrade_check_report() {
+    local code_changed="$1" comp current target flavor key
+    echo ""
+    echo "  Component report (read-only):"
+    for comp in frp llama strata agent caddy searxng scrapling; do
+        _om_upgrade_present "$comp" || continue
+        if vp_box_locked "$comp"; then
+            printf "    %-14s locked (skipped — see ~/.openmono/versions.json)\n" "$comp"
+            continue
+        fi
+        case "$comp" in
+            agent)
+                if [[ "$code_changed" == "true" ]]; then
+                    printf "    %-14s rebuild required\n" "$comp"
+                else
+                    printf "    %-14s up to date\n" "$comp"
+                fi
+                continue ;;
+            strata)
+                printf "    %-14s up to date (refreshed by strata.sh update)\n" "$comp"
+                continue ;;
+            llama)
+                if [[ "$NATIVE_INFERENCE" == "true" ]]; then
+                    printf "    %-14s up to date (native — managed manually)\n" "$comp"
+                    continue
+                fi
+                flavor="$(_om_upgrade_llama_flavor)"
+                key="$(_om_upgrade_llama_catalog_key "$flavor")"
+                target="$(vp_effective_image "$key" llama)" ;;
+            frp)
+                target="$(vp_effective_frp)" ;;
+            caddy|searxng|scrapling)
+                target="$(vp_effective_image "$comp" "$comp")" ;;
+        esac
+        current="$(_om_upgrade_installed_ref "$comp")"
+        if [[ -n "$target" && -n "$current" && "$current" != "$target" ]]; then
+            printf "    %-14s update available (%s → %s)\n" "$comp" "$current" "$target"
+        else
+            printf "    %-14s up to date\n" "$comp"
+        fi
+    done
+}
+
 # Refresh the Caddy gateway image if it is installed and the pin changed.
 _om_upgrade_refresh_caddy() {
-    _om_upgrade_refresh_image_service "openmono-gateway" caddy caddy
+    _om_upgrade_refresh_image_service "openmono-gateway" caddy caddy caddy
 }
 
 # Refresh SearXNG if the search service is installed and the pin changed.
 _om_upgrade_refresh_searxng() {
-    (cd "$DOCKER_DIR" && docker compose ps --services 2>/dev/null | grep -q '^searxng$') || return 1
-    _om_upgrade_refresh_image_service "openmono-searxng" searxng searxng
+    _om_upgrade_refresh_image_service "openmono-searxng" searxng searxng searxng
 }
 
 # Restart the agent container after its image is rebuilt.
@@ -2501,12 +2581,19 @@ cmd_upgrade() {
         behind="$(git -C "$REPO_DIR" rev-list --count HEAD..@{u} 2>/dev/null || echo '?')"
         info "Update available: ${behind} new commit(s) on ${upstream_ref}"
         git -C "$REPO_DIR" log --oneline --no-decorate HEAD..@{u} 2>/dev/null | head -10 | sed 's/^/    /' || true
+    fi
 
-        if [[ "$check_only" == "true" ]]; then
-            echo ""
-            info "Run 'openmono upgrade' to apply."
-            return 0
-        fi
+    # --check must never mutate the box — even when HEAD == @{u} and the pull
+    # branch above was skipped. Print the read-only component report and stop
+    # before the reconciler (no pull, no recreate, no versions.json writes).
+    if [[ "$check_only" == "true" ]]; then
+        _om_upgrade_check_report "$code_changed"
+        echo ""
+        info "Dry run — nothing changed. Run 'openmono upgrade' to apply."
+        return 0
+    fi
+
+    if [[ "$code_changed" == "true" ]]; then
         if [[ -n "$(git -C "$REPO_DIR" status --porcelain 2>/dev/null)" ]]; then
             err "Local changes in $REPO_DIR would block a clean update."
             err "Stash or discard them, then retry:"
@@ -2540,33 +2627,6 @@ cmd_upgrade() {
     local _r_updated=() _r_current=() _r_locked=() _r_skipped=()
     local comp
 
-    # A component the user has pinned is only reported when it is actually
-    # present on the box — pinning a component that isn't installed should not
-    # produce a line in the report.
-    _om_upgrade_present() {
-        case "$1" in
-            frp)      [[ "$role" != "agent" ]] && _om_upgrade_has_frpc ;;
-            llama)    [[ "$role" == "agent" ]] && return 1
-                    if [[ "$NATIVE_INFERENCE" == "true" ]]; then
-                        # Native macOS: present when the Prism checkout exists.
-                        [[ -d "${HOME}/.openmono/prism-llama.cpp" ]]
-                    else
-                        docker ps -a --filter "name=llama-server" --format '{{.Image}}' 2>/dev/null | grep -q .
-                    fi
-                    return $? ;;
-            strata)   [[ "$role" != "agent" && "$(_inference_backend 2>/dev/null)" == "strata" ]] ;;
-            agent)    command -v docker &>/dev/null \
-                          && docker ps -a --filter "name=openmono-agent" --format '{{.Image}}' 2>/dev/null | grep -q . ;;
-            caddy)    [[ "$role" != "agent" && "$NATIVE_INFERENCE" != "true" ]] \
-                          && docker ps -a --filter "name=openmono-gateway" --format '{{.Image}}' 2>/dev/null | grep -q . ;;
-            searxng)  [[ "$role" != "agent" && "$NATIVE_INFERENCE" != "true" ]] \
-                          && docker ps -a --filter "name=openmono-searxng" --format '{{.Image}}' 2>/dev/null | grep -q . ;;
-            scrapling) [[ "$role" != "agent" && "$NATIVE_INFERENCE" != "true" ]] \
-                          && docker ps -a --filter "name=openmono-scrapling" --format '{{.Image}}' 2>/dev/null | grep -q . ;;
-            *) return 1 ;;
-        esac
-    }
-
     # Report components the user explicitly locked (status: "pinned").
     # Auto-refreshed components (frp/caddy/searxng) keep status "latest" after
     # the reconciler records the catalog pin, so they are NOT listed here —
@@ -2595,17 +2655,21 @@ cmd_upgrade() {
         fi
     fi
 
-    # Caddy gateway + SearXNG — present when those services exist.
+    # Caddy gateway + SearXNG — only when actually installed on this box.
     if [[ "$role" != "agent" && "$NATIVE_INFERENCE" != "true" ]]; then
-        if _om_upgrade_refresh_caddy; then
-            _r_updated+=("caddy")
-        else
-            _r_current+=("caddy")
+        if _om_upgrade_present caddy; then
+            if _om_upgrade_refresh_caddy; then
+                _r_updated+=("caddy")
+            else
+                _r_current+=("caddy")
+            fi
         fi
-        if _om_upgrade_refresh_searxng; then
-            _r_updated+=("searxng")
-        else
-            _r_current+=("searxng")
+        if _om_upgrade_present searxng; then
+            if _om_upgrade_refresh_searxng; then
+                _r_updated+=("searxng")
+            else
+                _r_current+=("searxng")
+            fi
         fi
     fi
 
@@ -2628,8 +2692,9 @@ cmd_upgrade() {
         warn "Install Docker, then run: cd \"$DOCKER_DIR\" && docker compose build agent"
     fi
 
-    # Strata — host-native backend, refreshed via strata.sh update.
-    if [[ "$role" != "agent" ]] && [[ "$(_inference_backend 2>/dev/null)" == "strata" ]]; then
+    # Strata — host-native backend, refreshed via strata.sh update, but only
+    # when the user has NOT locked it (a lock already reported it above).
+    if [[ "$role" != "agent" ]] && [[ "$(_inference_backend 2>/dev/null)" == "strata" ]] && ! vp_box_locked strata; then
         if bash "$REPO_DIR/scripts/strata.sh" update >/dev/null 2>&1; then
             _r_updated+=("strata")
         else

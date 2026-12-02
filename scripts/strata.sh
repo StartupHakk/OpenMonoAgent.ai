@@ -800,6 +800,15 @@ cmd_logs() {
 }
 
 cmd_update() {
+    # The RTX 3060 12GB profile has no Strata git clone — its terminal lives in
+    # ~/.local/share/strata/terminal and its 10 GB model was downloaded from the
+    # release feed. A git-pull update would clone the wrong (70 GB) Flash-Next
+    # tree, so route the CLI flavor to the profile script (no-op refresh).
+    load_env
+    if use_rtx3060_cli; then
+        ok "Strata CLI (RTX 3060 profile) is pinned by scripts/rtx3060-12gb.sh — nothing to update."
+        return 0
+    fi
     ensure_clone
     info "Updating Strata (git pull + ./update.sh, server not started) ..."
     (cd "$STRATA_DIR" && git pull --ff-only || warn "git pull failed — continuing with ./update.sh")

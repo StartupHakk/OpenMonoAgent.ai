@@ -25,6 +25,10 @@ set -euo pipefail
 FEED="https://github.com/Niko1221/Strata/releases/download/v0.2.22"
 MODEL_URL="https://huggingface.co/strata-engine/Inkling-2-Mini-Strata/resolve/main/Inkling-2-Mini-SQ-10.strata"
 MODEL_SHA="ac4d452ad03e4930abd9d46f9c5eec22b2f75a1da45a1e49bd24ccd58b065934"
+# Pinned SHA-256 of the v0.2.22 release's install.sh — verified before the
+# downloaded installer is executed (same discipline as MODEL_SHA). Update this
+# pin together with FEED when the release feed changes.
+INSTALL_SHA="d67f9fb21904dad2f19909452e67b79ba7f0fc93454b9447c3a02b91fc0002e4"
 MODEL_BYTES=10471526400
 MODEL_FILE_NAME="Inkling-2-Mini-SQ-10.strata"
 
@@ -138,7 +142,11 @@ install_terminal() {
     work="$(mktemp -d "${TMPDIR:-/tmp}/rtx3060-strata.XXXXXX")"
     curl -fsSL --connect-timeout 15 --max-time 120 -o "$work/install.sh" "$FEED/install.sh" \
         || die "Could not download the Strata 0.2.22 installer"
-    info "Installing Strata terminal from the 0.2.22 release (signed installer)"
+    if ! printf '%s  %s\n' "$INSTALL_SHA" "$work/install.sh" | sha256sum -c --status -; then
+        rm -rf "$work"
+        die "Strata installer checksum mismatch — refusing to run an unverified installer (expected $INSTALL_SHA)"
+    fi
+    info "Installing Strata terminal from the 0.2.22 release (checksum-verified installer)"
     if ! STRATA_FEED="$FEED" sh "$work/install.sh"; then
         rm -rf "$work"
         die "Strata 0.2.22 installer failed"
@@ -195,6 +203,51 @@ read_api_key() {
     if [[ -z "$key" && -f "$SETTINGS" ]] && command -v jq >/dev/null 2>&1; then
         key="$(jq -r '.llm.api_key // empty' "$SETTINGS" 2>/dev/null || true)"
     fi
+    printf '%s' "$key"
+}
+
+# Read LLAMA_API_KEY like the regular install flow does — and when it is
+# missing, GENERATE + PERSIST one (openssl rand, mirroring openmono's
+# _ensure_llama_key) into docker/.env and mirror it into settings.json
+# (llm.api_key) so the agent dials with the same bearer. Prints the key on
+# stdout; empty stdout means the env file could not be written, which callers
+# must treat as "fall back to a loopback bind" rather than serving the LAN
+# keyless.
+ensure_api_key() {
+    local key
+    key="$(read_api_key)"
+    if [[ -n "$key" ]]; then
+        printf '%s' "$key"
+        return 0
+    fi
+    key="$(openssl rand -hex 24 2>/dev/null || head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    [[ -n "$key" ]] || return 0
+    # Persist atomically, 0600 — same shape as openmono's _env_set.
+    if mkdir -p "$(dirname "$DOCKER_ENV")" 2>/dev/null && touch "$DOCKER_ENV" 2>/dev/null; then
+        local tmp="$DOCKER_ENV.tmp"
+        grep -v '^LLAMA_API_KEY=' "$DOCKER_ENV" > "$tmp" 2>/dev/null || true
+        printf 'LLAMA_API_KEY=%s\n' "$key" >> "$tmp"
+        if mv "$tmp" "$DOCKER_ENV" 2>/dev/null; then
+            chmod 0600 "$DOCKER_ENV" 2>/dev/null || true
+        else
+            rm -f "$tmp"
+            return 0
+        fi
+    else
+        return 0
+    fi
+    # Mirror into settings.json only when that file already exists (setup
+    # writes the key itself when it does not — same rule as openmono).
+    if [[ -f "$SETTINGS" ]] && command -v jq >/dev/null 2>&1; then
+        local stmp="$SETTINGS.tmp"
+        if jq '.llm = (.llm // {}) | .llm.api_key = '"$(printf '%s' "$key" | jq -Rs .)" \
+                "$SETTINGS" > "$stmp" 2>/dev/null; then
+            mv "$stmp" "$SETTINGS" 2>/dev/null || rm -f "$stmp"
+        else
+            rm -f "$stmp"
+        fi
+    fi
+    info "Generated LLAMA_API_KEY (shared gateway bearer)"
     printf '%s' "$key"
 }
 
@@ -319,7 +372,7 @@ cmd_serve() {
         info "Strata already serving on 127.0.0.1:${port}"
         return 0
     fi
-    key="$(read_api_key)"
+    key="$(ensure_api_key)" || true
     local -a args
     args=(
         "$bin" launch
@@ -332,17 +385,22 @@ cmd_serve() {
         --parallel "${INFERENCE_PARALLEL:-1}"
         --drafting "${STRATA_DRAFTING:-auto}"
         --tune skip
-        --access lan
         --port "$port"
         --feed "${STRATA_FEED:-$FEED}"
         --restart --yes --no-tui
     )
     if [[ -n "$key" ]]; then
+        # Regular install flow: LAN-bound with the shared bearer, exactly like
+        # llama.cpp on every other box — the key is generated + persisted when
+        # missing so the server is never left open on the LAN.
         export LLAMA_API_KEY="$key"
-        args+=(--api-key-env LLAMA_API_KEY)
+        args+=(--access lan --api-key-env LLAMA_API_KEY)
     else
-        warn "No LLAMA_API_KEY yet — starting without an API key. Run openmono start once so a key is generated, then restart Strata."
-        args+=(--no-api-key)
+        # Last-resort fallback (docker/.env not writable AND no key anywhere):
+        # never expose an unauthenticated endpoint to the LAN — bind loopback
+        # only. The agent container cannot reach it until a key is available.
+        warn "Could not persist an LLAMA_API_KEY (docker/.env not writable) — binding LOOPBACK only; the agent container cannot reach this server. Fix docker/.env and restart Strata."
+        args+=(--access local --no-api-key)
     fi
     mkdir -p "$STATE_DIR"
     info "Starting Inkling SQ-10 (context $(context_flag "$ctx"), KV $kv, 1 slot, auto drafter)"
