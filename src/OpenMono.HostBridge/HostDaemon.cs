@@ -579,8 +579,7 @@ public sealed class HostDaemon : IAsyncDisposable
         // there). Neither → fail closed.
         var elevation = _executor.RequiresElevation(req.Request);
         var perExecPassword = elevation && !_identity.HasPassword
-            && !string.IsNullOrWhiteSpace(req.Password);
-        if (elevation && _identity.Sudo != SudoPolicy.Allow && !perExecPassword)
+            && !string.IsNullOrWhiteSpace(req.Password);        if (elevation && _identity.Sudo != SudoPolicy.Allow && !perExecPassword)
         {
             AuditLog.WriteCommand(_identity.RunAsUser, req.Request.AsRoot, req.Request.Command,
                 -1, 0, false, "sudo refused by daemon (no human at daemon; allow_sudo not allow and no per-exec password)");
@@ -595,19 +594,22 @@ public sealed class HostDaemon : IAsyncDisposable
 
         // No prompter: a command that blocks on a stdin secret cannot be served
         // unattended; the executor's prompt loop fails fast with guidance.
-        // The per-exec password rides the identity for this exec ONLY and is
-        // wiped on every return path — never cached, logged, or persisted.
-        if (perExecPassword)
-            _identity.SetPassword(req.Password!.ToCharArray());
+        // The per-exec password is threaded straight into ExecuteAsync — it is
+        // NEVER set on the shared _identity, so concurrent elevated requests
+        // from different sessions cannot see or wipe each other's password. The
+        // executor wipes the char[] in its finally; we re-wipe here defensively
+        // (clearing is idempotent) so every return path leaves nothing behind.
+        char[]? oneShotPassword = perExecPassword ? req.Password!.ToCharArray() : null;
         string output;
         try
         {
-            output = await _executor.ExecuteAsync(req.Request, _config.TimeoutMs, _cts.Token, prompter: null);
+            output = await _executor.ExecuteAsync(req.Request, _config.TimeoutMs, _cts.Token,
+                prompter: null, oneShotPassword: oneShotPassword);
         }
         finally
         {
-            if (perExecPassword)
-                _identity.ForgetPassword();
+            if (oneShotPassword is not null)
+                Array.Clear(oneShotPassword, 0, oneShotPassword.Length);
         }
         var denied = output.StartsWith("ERROR:", StringComparison.Ordinal);
         if (perExecPassword && HostExecutor.IsPasswordFailure(output))

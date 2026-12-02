@@ -121,8 +121,11 @@ public sealed class AcpSession
     public OpenMono.Permissions.PermissionStore Store { get; } = new();
 
     // Permission queue: max 1 permission in flight per session
-    // Additional permissions queued until current one resolves
-    private readonly Queue<(string Id, string ToolName, string Summary, bool Dangerous, bool Elevated, string? Command)> _permissionQueue = new();
+    // Additional permissions queued until current one resolves. The queue and
+    // _currentPermissionId are mutated from concurrent HTTP resume handlers, so
+    // every access goes through _permissionGate.
+    private readonly object _permissionGate = new();
+    private readonly Queue<(string Id, string ToolName, string Summary, bool Dangerous, bool Elevated, string? Command, string? ContextKey)> _permissionQueue = new();
     private string? _currentPermissionId;
 
     public TaskCompletionSource<AcpPauseResponse> RegisterPause(
@@ -213,38 +216,114 @@ public sealed class AcpSession
     {
         foreach (var kv in _pending) kv.Value.Tcs.TrySetCanceled();
         _pending.Clear();
-        _currentPermissionId = null;
-        _permissionQueue.Clear();
+        lock (_permissionGate)
+        {
+            _currentPermissionId = null;
+            _permissionQueue.Clear();
+        }
     }
 
     // Permission queue management (Phase 2 feature)
     public bool TryEnqueuePermission(string id, string toolName, string summary, bool dangerous,
-        bool elevated = false, string? command = null)
+        bool elevated = false, string? command = null, string? contextKey = null)
     {
-        // If no permission currently in flight, process immediately
-        if (_currentPermissionId == null)
+        lock (_permissionGate)
         {
-            _currentPermissionId = id;
-            return true; // Process immediately
-        }
+            // If no permission currently in flight, process immediately
+            if (_currentPermissionId == null)
+            {
+                _currentPermissionId = id;
+                return true; // Process immediately
+            }
 
-        // Otherwise queue it
-        _permissionQueue.Enqueue((id, toolName, summary, dangerous, elevated, command));
-        return false; // Queued, don't process yet
+            // Otherwise queue it
+            _permissionQueue.Enqueue((id, toolName, summary, dangerous, elevated, command, contextKey));
+            return false; // Queued, don't process yet
+        }
     }
 
     public (string Id, string ToolName, string Summary, bool Dangerous, bool Elevated, string? Command)? DequeueNextPermission()
     {
-        _currentPermissionId = null;
-
-        if (_permissionQueue.Count > 0)
+        lock (_permissionGate)
         {
-            var next = _permissionQueue.Dequeue();
-            _currentPermissionId = next.Id;
-            return next;
-        }
+            _currentPermissionId = null;
 
-        return null;
+            if (_permissionQueue.Count > 0)
+            {
+                var (id, toolName, summary, dangerous, elevated, command, _) = _permissionQueue.Dequeue();
+                _currentPermissionId = id;
+                return (id, toolName, summary, dangerous, elevated, command);
+            }
+
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Find a queued (not yet carded) permission for the same contextKey — a
+    /// re-driven tool call must reuse its existing queue entry instead of
+    /// minting a second one, or the orphan would later surface as a phantom
+    /// card. Returns null when nothing matches.
+    /// </summary>
+    public (string Id, string ToolName, string Summary, bool Dangerous, bool Elevated, string? Command)?
+        TryFindQueuedPermission(string contextKey)
+    {
+        lock (_permissionGate)
+        {
+            foreach (var e in _permissionQueue)
+                if (e.ContextKey == contextKey)
+                    return (e.Id, e.ToolName, e.Summary, e.Dangerous, e.Elevated, e.Command);
+            return null;
+        }
+    }
+
+    /// <summary>Remove a specific queued entry and claim the in-flight slot for
+    /// it (the point where its card is finally emitted).</summary>
+    public bool ClaimQueuedPermission(string id)
+    {
+        lock (_permissionGate)
+        {
+            var matches = _permissionQueue.ToList();
+            for (var i = 0; i < matches.Count; i++)
+            {
+                if (matches[i].Id == id)
+                {
+                    // Queue is FIFO; rebuilding minus the match preserves order.
+                    _permissionQueue.Clear();
+                    for (var j = 0; j < matches.Count; j++)
+                        if (j != i)
+                            _permissionQueue.Enqueue(matches[j]);
+                    _currentPermissionId = id;
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Clear the in-flight marker for a permission whose pause just resolved
+    /// (idempotent — only clears when it still names that id), and drop any
+    /// queue entry for the same id. The resume path MUST call this BEFORE
+    /// re-driving pending tool calls: otherwise the next tool's
+    /// RequestPermissionAsync sees a stale _currentPermissionId, queues the
+    /// request without emitting a permission_request card, and the turn
+    /// deadlocks (card never shown, queue never drained).
+    /// </summary>
+    public void ClearPermissionInFlight(string id)
+    {
+        lock (_permissionGate)
+        {
+            if (_currentPermissionId == id)
+                _currentPermissionId = null;
+            var matches = _permissionQueue.ToList();
+            if (matches.TrueForAll(e => e.Id != id))
+                return;
+            _permissionQueue.Clear();
+            foreach (var e in matches)
+                if (e.Id != id)
+                    _permissionQueue.Enqueue(e);
+        }
     }
 
     private sealed class PendingPause

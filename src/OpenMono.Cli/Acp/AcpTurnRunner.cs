@@ -578,6 +578,14 @@ public sealed class AcpTurnRunner : IAcpEventSink
 
         Log.Info($"[OMA_PERM] Resolved: id={id} decision={decision} scope={scope} caching={isCaching} contextKey={ctx.ContextKey}");
 
+        // Clear the in-flight marker BEFORE re-driving pending tool calls. The
+        // next unanswered tool in the batch calls RequestPermissionAsync during
+        // ResolvePendingToolCallsAsync; if the slot still named THIS id, that
+        // request would queue silently (no card) and the pending-pause throw
+        // would skip the dequeue below entirely — the turn deadlocks with a
+        // tool stuck awaiting a permission the user was never asked for.
+        _acpSession.ClearPermissionInFlight(id);
+
         // Execute-on-resume: actually run (or, if denied, refuse) the pending tool call and
         // feed the REAL result back to the model. This replaces the old "re-issue the tool
         // call" handshake, which never executed the tool (file unwritten) and let the model

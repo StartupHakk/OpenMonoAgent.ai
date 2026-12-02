@@ -62,8 +62,35 @@ public sealed class AcpUserInteractionForwarder : IAcpUserInteraction
 
         var id = "perm_" + Guid.NewGuid().ToString("N")[..12];
 
+        // A re-driven tool call whose earlier request was queued (concurrent
+        // batch) must reuse its existing queue entry rather than mint a second
+        // id: claim it, register the pause, and emit the card now.
+        if (_session.TryFindQueuedPermission(contextKey) is { } queued
+            && _session.ClaimQueuedPermission(queued.Id))
+        {
+            Utils.Log.Info($"[OMA_PERM_QUEUE] Claiming queued pause id={queued.Id} for contextKey={contextKey}");
+            _session.RegisterPause(queued.Id, PendingResponseKind.Permission, contextKey);
+            if (queued.Elevated) _session.MarkPauseElevated(queued.Id);
+            await _writer.WriteEventAsync("permission_request", new
+            {
+                id = queued.Id,
+                tool = queued.ToolName,
+                summary = queued.Summary,
+                dangerous = queued.Dangerous,
+                elevated = queued.Elevated,
+                needs_password = queued.Elevated,
+                command = queued.Command,
+            });
+            DesktopNotifier.Alert(
+                queued.Elevated ? "OpenMono — ELEVATED permission needed" : "OpenMono — permission needed",
+                queued.Elevated
+                    ? $"The agent needs root (sudo) on the host to run: {queued.Command}"
+                    : $"The agent needs your permission to run {queued.ToolName}.");
+            throw new PendingUserResponseException(queued.Id, PendingResponseKind.Permission);
+        }
+
         // Try to process immediately, or queue if another permission is in flight
-        bool shouldProcess = _session.TryEnqueuePermission(id, toolName, summary, dangerous, elevated, command);
+        bool shouldProcess = _session.TryEnqueuePermission(id, toolName, summary, dangerous, elevated, command, contextKey);
 
         if (shouldProcess)
         {
