@@ -10,6 +10,7 @@ Commands are grouped by which box they run on.
 |---------|-------------|
 | `openmono setup [--full\|--inference\|--agent] [--gpu\|--cpu] [--model=NAME] [--vision=on\|off] [--options]` | Install and configure a box role |
 | `openmono config <list\|get\|set\|unset> [key] [value]` | Read/write `~/.openmono/settings.json` |
+| `openmono config backends <list\|add\|remove\|set-default\|set-key>` | Read/write `~/.openmono/backends.json` (inference backends) |
 | `openmono help` | Show help |
 
 ### Agent box

@@ -387,16 +387,38 @@ default model is adopted automatically (you can still override the model name wi
 
 ### Non-interactive CLI (scripts, setup)
 
+Runs on the **host** via the `openmono` launcher (pure bash + jq) — the same
+commands exist inside the sandbox container's agent binary, but you do not need
+one; both paths edit the identical shared file.
+
 ```
 openmono config backends list
-openmono config backends add <name> --endpoint <url> [--model <m>] [--nickname <n>] [--key <k>] [--local true]
+openmono config backends add <name> --endpoint <url> [--model <m>] [--nickname <n>] [--key <k>] [--local true|false]
 openmono config backends remove <name>
 openmono config backends set-default <name>   # make it the default for new sessions
-openmono config backends set-key <name> <key>     # omit <key> to clear
+openmono config backends set-key <name> <key>     # pass an empty <key> to clear
 ```
 
+With `--model` omitted, `add` probes `<endpoint>/v1/models`: a **single** advertised model is
+stored as `default_model` automatically (which is the normal llama.cpp / llama-swap-per-port
+case); a multi-model server or an unreachable endpoint leaves it blank and the Models tab shows
+the backend until it is reachable. `is_local` is derived from the endpoint host (loopback,
+`localhost`, `host.docker.internal` → local, no key required); `--local false` overrides.
+
 Writes directly to `~/.openmono/backends.json` (0600) — useful for provisioning relays from
-setup scripts. A running agent picks up file changes on its next restart.
+setup scripts. The host `~/.openmono` directory is bind-mounted into the sandbox container,
+so host and container commands operate on the same file.
+
+#### Where each door lives, and what it persists
+
+| Door | Runs on | Writes `backends.json`? | Visible to a running agent when |
+|------|---------|--------------------------|--------------------------------|
+| `openmono config backends …` (launcher) | host (bash + jq) | yes, immediately | the ACP server reloads on its next `/backends` or `/models` read; TUI sees it at next start |
+| `openmono config backends …` (container agent binary) | inside the container | yes, immediately | same file, same reload behavior |
+| TUI `/models add` | inside the running agent | **no** — in-memory only | already active; lost on restart unless also added via CLI/extension |
+| VS Code / Cursor extension | host, via the agent's ACP HTTP API | yes (`SaveToFile` on create) | immediately (same process) |
+| `openmono config set llm.endpoint …` | host (launcher) | mirrors into the `default` entry (see below) | next agent start; ACP read handlers reload on demand |
+
 
 `openmono config set llm.endpoint <url>` / `openmono config set llm.api_key <key>` address a
 different surface: they rewrite `settings.json`, which seeds the `default` backend when

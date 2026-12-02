@@ -105,7 +105,7 @@ and `/status`.
 `openmono status` shows desired vs applied values. To check without changing
 anything: `bash scripts/apply_settings.sh --check` (exit 2 = drift).
 Parallel slots are asked during install only **with `--options`**; otherwise the
-default is 1 (`openmono config set inference.parallel N` changes it later).
+default is 1 (`openmono config set inference.parallel_slots N` changes it later).
 
 Strata's slots are **not** a share of the context. `"parallel": N` is the
 engine's `--batch`/`--slots`: the configured context stays whole and **every

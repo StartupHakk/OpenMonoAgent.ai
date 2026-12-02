@@ -533,7 +533,7 @@ cmd_help() {
     printf "  %-14s %s\n" "setup"   "Install (--full|--inference|--agent) [--gpu|--cpu] [--model=bonsai-pq2|bonsai-ptq1|qwen]"
     printf "  %-14s %s\n" "upgrade" "Update to the latest version + rebuild the agent (--check to preview)"
     printf "  %-14s %s\n" "uninstall" "Remove OpenMono (--dry-run to preview; --deep also removes system packages)"
-    printf "  %-14s %s\n" "config"  "Read/write ~/.openmono/settings.json (e.g. llm.endpoint, llm.api_key)"
+    printf "  %-14s %s\n" "config"  "Read/write ~/.openmono settings + backends (config backends --help)"
     printf "  %-14s %s\n" "host"    "Host-bridge daemon for whole-machine mode [daemon|stop|status]"
     printf "  %-14s %s\n" "version" "Print the CLI version"
     printf "  %-14s %s\n" "help"    "Show this help"
@@ -2728,6 +2728,313 @@ _openmono_host_key_to_jq() {
     esac
 }
 
+# ── openmono config backends — manage ~/.openmono/backends.json ────────────────
+# Same file the agent's BackendRegistry reads/writes and the extension reads off
+# disk. Running agents pick up changes live (ReloadIfChanged). Keys mirror the
+# C# writer: one object per backend (name, endpoint, default_model, nickname,
+# provider_type, is_local, api_key, default flag) plus a legacy
+# "_default_backend" pointer; exactly one entry carries "default": true; file
+# mode 0600. jq rewrites preserve unknown fields, same as the C# side.
+_cmd_config_backends() {
+    local backends="$HOME/.openmono/backends.json"
+    local settings="$HOME/.openmono/settings.json"
+
+    _backends_usage() {
+        cat <<'USAGE'
+openmono config backends <list|add|remove|set-default|set-key>
+
+  list                                  list backends; '*' marks the default
+  add <name> --endpoint <url>           add or update a backend
+      [--model <m>]                     default model for the backend — omit it
+                                        to auto-fill from the server's /v1/models
+                                        (single-model servers only; multi-model
+                                        servers and offline ones stay blank)
+      [--nickname <n>]                  display label shown in menus
+      [--key <k>]                       persist the API key (0600)
+      [--provider-type <t>]             openai-compat (default) | anthropic
+      [--local true|false]              override the loopback-based local flag
+  remove <name>                         remove a backend (not 'default' while it is the default)
+  set-default <name>                    make <name> the default for new sessions
+  set-key <name> <key>                  persist (or clear, with an empty key) a backend's API key
+
+Examples:
+  openmono config backends add local --endpoint http://localhost:7474
+  openmono config backends add relay --endpoint http://relay.openmonoagent.ai:10422 --key <key>
+
+File: ~/.openmono/backends.json — shared with the agent and the extension.
+USAGE
+    }
+
+    # Name the registry treats as default: the entry flagged "default": true,
+    # else the legacy "_default_backend" string, else the seeded name 'default'.
+    _backends_active_default() {
+        [[ -f "$backends" ]] || { echo "default"; return 0; }
+        local name
+        name="$(jq -r '([to_entries[] | select((.value|type)=="object" and .value.default==true) | .key][0]
+                        // (._default_backend // empty) // "default")' "$backends" 2>/dev/null || echo "default")"
+        echo "$name"
+    }
+
+    # True if the file contains a 'default' backend object.
+    _backends_has_default_entry() {
+        [[ -f "$backends" ]] && jq -e '((.default // empty) | type) == "object"' "$backends" >/dev/null 2>&1
+    }
+
+    # Portable lowercasing (macOS bash 3.2 has no ${var,,}).
+    _backends_lower() { echo "$1" | tr '[:upper:]' '[:lower:]'; }
+
+    # Refuse to operate on a corrupt file; treat missing as not-present.
+    _backends_ensure_valid() {
+        [[ -f "$backends" ]] || return 0
+        if ! jq -e 'type == "object"' "$backends" >/dev/null 2>&1; then
+            err "$backends is not a valid JSON object — refusing to modify it"
+            return 1
+        fi
+        return 0
+    }
+
+    # Ensure the file exists (seeded with an empty object) before a jq rewrite.
+    _backends_seed() {
+        mkdir -p "$(dirname "$backends")"
+        [[ -f "$backends" ]] || echo '{}' > "$backends"
+    }
+
+    # Probe <endpoint>/v1/models and print one model id per line, like the
+    # agent's ModelCatalog.FetchAsync. Nonzero when unreachable or it advertises
+    # nothing (gateways/anthropic-style endpoints have no /v1/models — the
+    # Models UI then falls back to a TCP check, we just leave the field blank).
+    _backends_probe_models() {
+        local ep="${1%/}" key="${2:-}" json="" ids=""
+        if [[ -n "$key" ]]; then
+            json="$(curl -sf --max-time 4 -H "Authorization: Bearer $key" "$ep/v1/models" 2>/dev/null || true)"
+        else
+            json="$(curl -sf --max-time 4 "$ep/v1/models" 2>/dev/null || true)"
+        fi
+        [[ -n "$json" ]] || return 1
+        ids="$(printf '%s' "$json" | jq -r '[.data[]? | .id // empty] | .[]' 2>/dev/null || true)"
+        [[ -n "$ids" ]] || return 1
+        printf '%s\n' "$ids"
+    }
+
+    local sub="${1:-help}"
+    shift || true
+
+    case "$sub" in
+        help|--help|-h)
+            _backends_usage
+            return 0
+            ;;
+        list)
+            if [[ ! -f "$backends" && ! -f "$settings" ]]; then
+                echo "no backends configured — add one:"
+                echo "  openmono config backends add <name> --endpoint <url>"
+                echo "  (or set llm.endpoint in settings.json to seed the 'default' backend)"
+                return 0
+            fi
+            if [[ -f "$backends" ]] && ! jq -e 'type == "object"' "$backends" >/dev/null 2>&1; then
+                err "$backends is not a valid JSON object"
+                return 1
+            fi
+            # Mirror the agent-side list: entries from backends.json plus the
+            # implicit 'default' backend synthesized from settings.json.
+            local def_ep="" def_model="" def_key=""
+            if [[ -f "$settings" ]]; then
+                def_ep="$(jq -r '.llm.endpoint // empty' "$settings" 2>/dev/null || true)"
+                def_model="$(jq -r '.llm.default_model // .llm.model // empty' "$settings" 2>/dev/null || true)"
+                if jq -e '((.llm.api_key // "") | length) > 0' "$settings" >/dev/null 2>&1; then
+                    def_key="set"
+                fi
+            fi
+            local active
+            active="$(_backends_active_default)"
+            echo "Backend (inference endpoint):"
+            if [[ -f "$backends" ]]; then
+                jq -r --arg def "$active" '
+                    def pad($n): . as $s | $s + (" " * ([$n - ($s|length), 0] | max));
+                    to_entries
+                    | map(select((.value|type)=="object"))
+                    | sort_by(.key | ascii_downcase)
+                    | .[]
+                    | . as $e | ($e.value) as $v
+                    | ((if ($v.nickname // "") != "" then "\($e.key) \"\($v.nickname)\"" else $e.key end) | pad(27)) as $label
+                    | "  \(if ($e.key|ascii_downcase) == ($def|ascii_downcase) then "*" else " " end) \($label)  endpoint=\(($v.endpoint // "-") | pad(40)) model=\(($v.default_model // "-") | pad(32))" +
+                      (if (($v.api_key // "") | length) > 0 then "key=set" elif $v.is_local == true then "(local)" else "key=NONE" end)
+                ' "$backends"
+            fi
+            if ! _backends_has_default_entry; then
+                # No 'default' entry in backends.json — show the one implied by
+                # settings.json (llm.endpoint), exactly like the agent does.
+                local keycol
+                if [[ -n "$def_key" ]]; then keycol="key=set"
+                elif [[ -z "$def_ep" ]]; then keycol="key=NONE"
+                else keycol="(local)"; fi
+                printf '    %s  endpoint=%s model=%s %s\n' \
+                    "default                    " \
+                    "$(printf '%-40s' "${def_ep:--}")" "$(printf '%-32s' "${def_model:--}")" "$keycol"
+            fi
+            echo ""
+            echo "file: $backends"
+            ;;
+        add)
+            local name="${1:-}"; shift || true
+            local endpoint="" model="" nickname="" key="" provider_type="openai-compat" is_local="false"
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    --endpoint)      endpoint="${2:-}"; shift 2 || true ;;
+                    --model)         model="${2:-}"; shift 2 || true ;;
+                    --nickname)      nickname="${2:-}"; shift 2 || true ;;
+                    --key)           key="${2:-}"; shift 2 || true ;;
+                    --provider-type) provider_type="${2:-}"; shift 2 || true ;;
+                    --local)         case "${2:-}" in 1|true|yes|TRUE|True) is_local="true" ;; *) is_local="false" ;; esac; shift 2 || true ;;
+                    *) err "unknown flag '$1' — see: openmono config backends"; return 2 ;;
+                esac
+            done
+            if [[ -z "$name" || -z "$endpoint" ]]; then
+                err "usage: openmono config backends add <name> --endpoint <url> [--model <m>] [--nickname <n>] [--key <k>] [--provider-type <t>] [--local true|false]"
+                return 2
+            fi
+            # Derive is_local from the endpoint host (same rule ModelsCommand
+            # uses) unless --local overrode it.
+            if [[ "$is_local" == "false" ]]; then
+                case "$(echo "$endpoint" | tr '[:upper:]' '[:lower:]')" in
+                    http://localhost:*|http://127.0.0.1:*|http://[::1]:*|http://host.docker.internal:*)
+                        is_local="true" ;;
+                esac
+            fi
+            # --model omitted? fill it from a live probe (exactly one advertised
+            # model → store it; multi-model or unreachable → stay blank).
+            if [[ -z "$model" ]]; then
+                local probe_ids probe_n
+                if probe_ids="$(_backends_probe_models "$endpoint" "$key")"; then
+                    probe_n="$(printf '%s\n' "$probe_ids" | wc -l | tr -d '[:space:]')"
+                    if [[ "$probe_n" == "1" ]]; then
+                        model="$(printf '%s\n' "$probe_ids" | head -1)"
+                        info "probed $endpoint/v1/models: single model — default_model set to '$model'"
+                    else
+                        info "note: $endpoint advertises $probe_n models — default_model left blank (pass --model to pick one)"
+                    fi
+                else
+                    info "note: $endpoint/v1/models unreachable — default_model left blank (it shows offline in the Models tab until reachable)"
+                fi
+            fi
+            if [[ -f "$backends" ]] && jq -e --arg n "$name" '((.[$n] // empty) | type) == "object"' "$backends" >/dev/null 2>&1; then
+                err "backend '$name' already exists — remove it first, or set fields with set-key/set-default"
+                return 1
+            fi
+            if ! _backends_ensure_valid; then
+                return 1
+            fi
+            _backends_seed
+            if ! jq --arg name "$name" --arg endpoint "$endpoint" --arg ptype "$provider_type" \
+                    --argjson local "$is_local" --arg model "$model" --arg nickname "$nickname" --arg key "$key" '
+                (. + {})
+                | .[$name] = (
+                    ((.[$name] // {}) | if type == "object" then . else {} end)
+                    + { name: $name, endpoint: $endpoint, provider_type: $ptype, is_local: $local }
+                    + (if $model    != "" then { default_model: $model }    else {} end)
+                    + (if $nickname != "" then { nickname: $nickname }      else {} end)
+                    + (if $key      != "" then { api_key: $key }            else {} end)
+                )
+            ' "$backends" > "$backends.tmp"; then
+                rm -f "$backends.tmp"
+                err "could not write $backends"
+                return 1
+            fi
+            mv "$backends.tmp" "$backends"
+            chmod 0600 "$backends"
+            ok "added backend '$name' -> $endpoint$([[ -n "$key" ]] && echo ' (key persisted)')  [$backends]"
+            ;;
+        remove)
+            local name="${1:-}"
+            if [[ -z "$name" ]]; then
+                err "usage: openmono config backends remove <name>"
+                return 2
+            fi
+            [[ -f "$backends" ]] || { err "backend '$name' not found."; return 1; }
+            if ! _backends_ensure_valid; then
+                return 1
+            fi
+            local active active_l name_l
+            active="$(_backends_active_default)"
+            active_l="$(_backends_lower "$active")"; name_l="$(_backends_lower "$name")"
+            if [[ "$name_l" == "default" && "$active_l" == "default" ]]; then
+                err "the 'default' backend (from llm.endpoint) cannot be removed while it is the default; move the default first: openmono config backends set-default <name>"
+                return 1
+            fi
+            if ! jq -e --arg n "$name" '((.[$n] // empty) | type) == "object"' "$backends" >/dev/null 2>&1; then
+                err "backend '$name' not found."
+                return 1
+            fi
+            if ! jq --arg n "$name" 'del(.[$n])' "$backends" > "$backends.tmp"; then
+                rm -f "$backends.tmp"
+                err "could not write $backends"
+                return 1
+            fi
+            mv "$backends.tmp" "$backends"
+            chmod 0600 "$backends"
+            ok "removed backend '$name'  [$backends]"
+            ;;
+        set-default)
+            local name="${1:-}"
+            if [[ -z "$name" ]]; then
+                err "usage: openmono config backends set-default <name>"
+                return 2
+            fi
+            if [[ ! -f "$backends" ]] || ! jq -e --arg n "$name" '((.[$n] // empty) | type) == "object"' "$backends" >/dev/null 2>&1; then
+                err "backend '$name' not found in $backends — add it first: openmono config backends add $name --endpoint <url>"
+                return 1
+            fi
+            if ! _backends_ensure_valid; then
+                return 1
+            fi
+            if ! jq --arg n "$name" '
+                ((.[] | select(type == "object") | .default) = false)
+                | .[$n].default = true
+                | ._default_backend = $n
+            ' "$backends" > "$backends.tmp"; then
+                rm -f "$backends.tmp"
+                err "could not write $backends"
+                return 1
+            fi
+            mv "$backends.tmp" "$backends"
+            chmod 0600 "$backends"
+            ok "default backend is now '$name'  [$backends]"
+            ;;
+        set-key)
+            local name="${1:-}"; shift || true
+            local key="${*:-}"
+            if [[ -z "$name" || $# -eq 0 && -z "$key" ]]; then
+                err "usage: openmono config backends set-key <name> <key>"
+                return 2
+            fi
+            if [[ ! -f "$backends" ]] || ! jq -e --arg n "$name" '((.[$n] // empty) | type) == "object"' "$backends" >/dev/null 2>&1; then
+                err "backend '$name' not found — add it first: openmono config backends add $name --endpoint <url>"
+                return 1
+            fi
+            if ! _backends_ensure_valid; then
+                return 1
+            fi
+            if [[ -z "$key" ]]; then
+                if ! jq --arg n "$name" 'del(.[$n].api_key)' "$backends" > "$backends.tmp"; then
+                    rm -f "$backends.tmp"; err "could not write $backends"; return 1
+                fi
+                mv "$backends.tmp" "$backends"; chmod 0600 "$backends"
+                ok "cleared key for '$name'  [$backends]"
+            else
+                if ! jq --arg n "$name" --arg key "$key" '.[$n].api_key = $key' "$backends" > "$backends.tmp"; then
+                    rm -f "$backends.tmp"; err "could not write $backends"; return 1
+                fi
+                mv "$backends.tmp" "$backends"; chmod 0600 "$backends"
+                ok "set key for '$name' (persisted, 0600)  [$backends]"
+            fi
+            ;;
+        *)
+            err "unknown backend subcommand '$sub' — see: openmono config backends"
+            return 2
+            ;;
+    esac
+}
+
 cmd_config() {
     local settings="$HOME/.openmono/settings.json"
     local bridgecfg="$HOME/.openmono/host-bridge.json"
@@ -2740,8 +3047,11 @@ cmd_config() {
         echo "  set <key> <value>   Write a setting (type-aware: number/bool/array)"
         echo "  unset <key>         Remove a setting"
         echo "  list                Print the whole settings file (default)"
+        echo "  backends <sub>      Manage inference backends (list|add|remove|set-default|set-key)"
         echo ""
-        echo "Settings file: ~/.openmono/settings.json"
+        echo "Settings file:  ~/.openmono/settings.json  (get/set/unset/list)"
+        echo "Backend file:   ~/.openmono/backends.json  (backends; shared with the"
+        echo "                agent and the extension — running agents pick up changes live)"
         echo ""
         echo "Host-bridge settings (openmono agent --host) live in"
         echo "~/.openmono/host-bridge.json and use host.* keys:"
@@ -2852,6 +3162,10 @@ cmd_config() {
     }
 
     case "${1:-}" in
+        backends)
+            shift || true
+            _cmd_config_backends "$@"
+            ;;
         get)
             if [[ -z "${2:-}" ]]; then
                 err "Usage: openmono config get <key>"
