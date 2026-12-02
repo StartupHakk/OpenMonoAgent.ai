@@ -2773,6 +2773,28 @@ _openmono_jq_path() {
     echo ".$(echo "$p" | sed 's/\./.\"/g; s/$/\"/; s/^\.\"/./')"
 }
 
+# jq prelude: recursively mask leaf values under secret-ish property names,
+# mirroring the agent-side ConfigCommand RedactSecrets (word-aware split on
+# _ and -: api_key / access-token / token_env hit; bare "key"/"keys" do not).
+_openmono_redact_filter() {
+    cat <<'JQ'
+def secretname:
+    if . == "key" or . == "keys" then false
+    else (ascii_downcase | gsub("[_-]"; " ") | split(" ")
+          | any(. as $w | ["api_key","apikey","key","token","secret"] | index($w) != null))
+    end;
+def redact:
+    if type == "object" then
+        with_entries(
+            (.value|type) as $t
+            | if (.key|secretname) and $t != "object" and $t != "array"
+              then .value = "(masked)"
+              else .value |= redact end)
+    elif type == "array" then map(redact)
+    else . end;
+JQ
+}
+
 # host.* config lives in the bridge's own file (~/.openmono/host-bridge.json),
 # NOT settings.json (which is owned by the typed AppConfig). Keys:
 #   host.exec_default  ask|allow|deny        -> .host_exec.default
@@ -3241,9 +3263,10 @@ cmd_config() {
                 file="$bridgecfg"
             else
                 file="$settings"
+                target="$(_openmono_jq_path "$key")"
             fi
             [[ -f "$file" ]] || { echo "(missing: $file — run 'openmono agent --host' or 'openmono config set $key <value>')"; return 1; }
-            jq -r "$target // empty" "$file"
+            jq -r "$(_openmono_redact_filter) redact | $target // empty" "$file"
             ;;
         set)
             if [[ -z "${2:-}" || -z "${3:-}" ]]; then
@@ -3319,7 +3342,7 @@ cmd_config() {
             ;;
         list|"")
             [[ -f "$settings" ]] || echo '{}' > "$settings"
-            jq . "$settings"
+            jq "$(_openmono_redact_filter) redact" "$settings"
             ;;
         *)
             err "Unknown config subcommand: $1"
