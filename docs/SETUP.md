@@ -288,7 +288,7 @@ Intel Macs have no Metal GPU and no unified memory, so native inference is unsup
 
 ## RTX 3060 12GB
 
-This branch installs the configuration measured on echo21 (Ubuntu, RTX 3060 12GB, 32 GB RAM) when `nvidia-smi` reports that card. A 3060 Ti, a 3060 with 8 GB, and every other GPU keep the stock installer. Pass `--options` or `--model=qwen` to keep the stock model on the 3060 as well.
+This branch installs the configuration measured on a reference box (Ubuntu, RTX 3060 12GB, 32 GB RAM) when `nvidia-smi` reports that card. A 3060 Ti, a 3060 with 8 GB, and every other GPU keep the stock installer. Pass `--options` or `--model=qwen` to keep the stock model on the 3060 as well.
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/StartupHakk/OpenMonoAgent.ai/refs/heads/3060-12GB/get-openmono.sh) 3060-12GB --full
@@ -311,7 +311,7 @@ The SQ-10 pack does not fit entirely in 12 GB. Strata keeps about **8.6 GB of ex
 
 Strata listens on the LAN (`--access lan`, port 7474) with the same API key as `docker/.env`, so the agent container reaches it through `host.docker.internal`. `INFERENCE_BACKEND=strata` and `~/.openmono/rtx3060-12gb.env` mean `openmono agent` will not start the old llama.cpp container when the endpoint is loopback and nothing is listening. That container's Qwen 27B does not fit this card.
 
-### Measured on echo21 (32 GB, stock 170 W)
+### Measured on the reference box (32 GB, stock 170 W)
 
 | | |
 |--|--|

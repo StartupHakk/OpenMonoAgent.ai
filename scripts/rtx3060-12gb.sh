@@ -2,7 +2,7 @@
 # OpenMono.ai — RTX 3060 12GB profile (Ubuntu).
 #
 # Applied only when nvidia-smi lists an RTX 3060 with 12 GB. Other GPUs are
-# untouched. Measured on echo21 (32 GB RAM, stock 170 W, then the overclock
+# untouched. Measured on a reference box (32 GB RAM, stock 170 W, then the overclock
 # below): Inkling 2 Mini SQ-10, Strata 0.2.22, KV k8v8, 1 slot, reasoning
 # effort low, Strata's auto drafter on. The engine keeps about 8.6 GB of
 # experts in host RAM by itself; this script does not pin that split.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """RTX 3060 12GB overclock helper. Run as root (the installer grants sudo only for this program).
 
-Measured stable on echo21 (Ubuntu, driver 580, stock 170 W): power limit 212 W,
+Measured stable on a reference box (Ubuntu, driver 580, stock 170 W): power limit 212 W,
 core +150 MHz, memory +2000 MHz. A 10-minute soak passed 235/235 checks with no
 Xid and a 68 C peak. Core +200 MHz crashed (Xid 13 and 43) and is not used.
 

@@ -522,7 +522,7 @@ secret is read from the bind-mounted `~/.openmono/host-bridge.json`.
 ```bash
 openmono config set host.sudo_policy allow      # escalation policy
 openmono config set host.exec_default ask       # default policy for host commands
-openmono config set host.run_as dimnd           # account host commands run as
+openmono config set host.run_as myuser           # account host commands run as
 openmono config set host.allow_list "git *,docker *,systemctl status *"
 openmono config set host.deny_list "rm *,dd *,mkfs *"
 openmono config set host.timeout_ms 600000      # foreground command timeout

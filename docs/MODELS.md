@@ -351,9 +351,9 @@ one named `default` (seeded from `llm.endpoint` in `settings.json`) is used.
     "default": true                              // flag on any entry makes it the
                                                  // default for NEW sessions
   },
-  "echo15": {
-    "name": "echo15",
-    "nickname": "echo15",                        // optional display name shown in menus
+  "remote-gpu": {
+    "name": "remote-gpu",
+    "nickname": "remote-gpu",                     // optional display name shown in menus
     "endpoint": "http://relay.example:10070",
     "default_model": "qwen3.8-flash-next-iq3_s",
     "api_key": "..."
