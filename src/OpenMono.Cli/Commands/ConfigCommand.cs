@@ -49,7 +49,14 @@ public static class ConfigCommand
         if (err is not null) return (err, 1);
 
         if (rest.Length == 0)
-            return (root.ToJsonString(Indented), 0);
+        {
+            // Whole-file print must never dump secrets to the terminal (and by
+            // extension to logs) — redact secret-keyed leaves recursively on a
+            // clone, mirroring what `config get <key>` already masks.
+            var redacted = JsonNode.Parse(root.ToJsonString())!;
+            RedactSecrets(redacted);
+            return (redacted.ToJsonString(Indented), 0);
+        }
 
         if (rest.Length > 1) return ("usage: openmono config get [key]", 2);
 
@@ -79,7 +86,9 @@ public static class ConfigCommand
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path) ?? ".");
-            File.WriteAllText(path, root.ToJsonString(Indented));
+            // settings.json holds API keys and Git PATs: write atomically and
+            // owner-only (0600) so a pasted secret is never world-readable.
+            OpenMono.Config.ConfigStore.WriteAtomicPrivate(path, root.ToJsonString(Indented));
         }
         catch (Exception ex)
         {
@@ -428,6 +437,51 @@ public static class ConfigCommand
     {
         var last = keyPath.Split('.').Last().ToLowerInvariant();
         return SecretKeyFragments.Contains(last);
+    }
+
+    /// <summary>
+    /// Word-aware secret detection for a single JSON property name: a name is
+    /// secret-ish when any of its '_'/'-'-separated words equals a known
+    /// fragment (api_key, brave_api_key, access-token → hit; endpoint, monkey →
+    /// miss).
+    /// </summary>
+    private static bool IsSecretName(string name)
+    {
+        // "key" is itself a fragment, so bare "key"/"keys" must not trip the
+        // word check — that would mask llm.keys or an object named keys.
+        if (name is "key" or "keys")
+            return false;
+        var lower = name.ToLowerInvariant();
+        foreach (var word in lower.Split('_', '-'))
+            if (SecretKeyFragments.Contains(word))
+                return true;
+        return SecretKeyFragments.Contains(lower);
+    }
+
+    private static void RedactSecrets(JsonNode node)
+    {
+        if (node is JsonObject obj)
+        {
+            foreach (var (name, child) in obj)
+            {
+                if (child is null) continue;
+                if (IsSecretName(name) && child is not JsonObject && child is not JsonArray)
+                {
+                    if (child is JsonValue v && v.TryGetValue<string>(out var s) && s.Length > 0)
+                        obj[name] = "(masked)";
+                    else
+                        obj[name] = "(masked)";
+                    continue;
+                }
+                RedactSecrets(child);
+            }
+        }
+        else if (node is JsonArray arr)
+        {
+            foreach (var item in arr)
+                if (item is not null)
+                    RedactSecrets(item);
+        }
     }
 
     private static string OrDash(string? s) => string.IsNullOrWhiteSpace(s) ? "-" : s;

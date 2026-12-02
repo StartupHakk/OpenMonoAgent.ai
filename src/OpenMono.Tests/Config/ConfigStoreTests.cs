@@ -140,18 +140,24 @@ public sealed class ConfigStoreTests : IDisposable
     }
 
     [Fact]
-    public void Upsert_PrefersExistingFileMode_Untouched()
+    public void Upsert_ExistingFileMode_IsTightenedToPrivate()
     {
         if (OperatingSystem.IsWindows()) return;
         var cfg = Cfg(_dir);
         var path = ConfigStore.UserSettingsPath(cfg);
         File.WriteAllText(path, "{}");
         File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite
-            | UnixFileMode.GroupRead); // deliberately looser
+            | UnixFileMode.GroupRead); // deliberately looser (e.g. a 0644 default)
 
         ConfigStore.UpsertGitProfile(cfg, "work", new GitProfile { Type = "https" });
 
+        // AUDIT #6: settings.json routinely already exists at 0644 and holds a
+        // PAT — a write via UpsertGitProfile must tighten it to owner-only, not
+        // leave a world-readable secret in place.
         var mode = File.GetUnixFileMode(path);
-        mode.HasFlag(UnixFileMode.GroupRead).Should().BeTrue("a pre-existing file's mode must not be tightened or loosened");
+        mode.HasFlag(UnixFileMode.GroupRead).Should().BeFalse("the settings file must be tightened to owner-only");
+        mode.HasFlag(UnixFileMode.OtherRead).Should().BeFalse();
+        mode.HasFlag(UnixFileMode.UserRead).Should().BeTrue();
+        mode.HasFlag(UnixFileMode.UserWrite).Should().BeTrue();
     }
 }

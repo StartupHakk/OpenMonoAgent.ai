@@ -25,7 +25,6 @@ public static class ConfigStore
     {
         var path = UserSettingsPath(config);
         Directory.CreateDirectory(config.DataDirectory);
-        var isNewFile = !File.Exists(path);
 
         var root = LoadRoot(path);
         var git = root["git"] as JsonObject ?? new JsonObject();
@@ -55,11 +54,11 @@ public static class ConfigStore
         git["profiles"] = profiles;
         root["git"] = git;
 
-        File.WriteAllText(path, root.ToJsonString(JsonOptions.Indented));
-        // A freshly created settings file may soon hold a PAT — lock it down.
-        // Never touch the mode of a pre-existing file (it may be managed elsewhere).
-        if (isNewFile && !OperatingSystem.IsWindows())
-            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        // The file may gain a PAT through this path — the whole settings file is
+        // written owner-only (0600), atomically via temp+rename so a concurrent
+        // reader never sees a truncated file and the secret never exists under
+        // a wider mode, even transiently.
+        WriteAtomicPrivate(path, root.ToJsonString(JsonOptions.Indented));
     }
 
     /// <summary>
@@ -84,7 +83,7 @@ public static class ConfigStore
             def.GetValue<string>() == name)
             git.Remove("default");
 
-        File.WriteAllText(path, root.ToJsonString(JsonOptions.Indented));
+        WriteAtomicPrivate(path, root.ToJsonString(JsonOptions.Indented));
         return true;
     }
 
@@ -97,16 +96,38 @@ public static class ConfigStore
     {
         var path = UserSettingsPath(config);
         Directory.CreateDirectory(config.DataDirectory);
-        var isNewFile = !File.Exists(path);
 
         var root = LoadRoot(path);
         var git = root["git"] as JsonObject ?? new JsonObject();
         git["default"] = name;
         root["git"] = git;
 
-        File.WriteAllText(path, root.ToJsonString(JsonOptions.Indented));
-        if (isNewFile && !OperatingSystem.IsWindows())
-            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        WriteAtomicPrivate(path, root.ToJsonString(JsonOptions.Indented));
+    }
+
+    /// <summary>
+    /// Write <paramref name="content"/> to <paramref name="path"/> atomically
+    /// (temp file in the same directory + rename) with owner-only mode (0600)
+    /// applied to the temp file BEFORE the rename, so the settings file — which
+    /// routinely holds API keys and Git PATs — is never world-readable and is
+    /// never observed half-written.
+    /// </summary>
+    public static void WriteAtomicPrivate(string path, string content)
+    {
+        var dir = Path.GetDirectoryName(path) ?? ".";
+        var tmp = Path.Combine(dir, $".{Path.GetFileName(path)}.tmp-{Guid.NewGuid():N}");
+        try
+        {
+            File.WriteAllText(tmp, content);
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(tmp, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch
+        {
+            try { File.Delete(tmp); } catch { /* best effort */ }
+            throw;
+        }
     }
 
     private static JsonObject LoadRoot(string path)
