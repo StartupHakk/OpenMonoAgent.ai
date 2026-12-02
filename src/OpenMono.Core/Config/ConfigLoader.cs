@@ -44,13 +44,17 @@ public static class ConfigLoader
         if (!string.IsNullOrEmpty(dataDirOverride))
             config.DataDirectory = dataDirOverride;
         userConfigPath = Path.Combine(config.DataDirectory, "settings.json");
-        MergeFromFile(config, userConfigPath, warn);
+        MergeFromFile(config, userConfigPath, warn, trustGitSection: true);
 
         var projectConfigPath = Path.Combine(cwd, ".openmono", "settings.json");
-        MergeFromFile(config, projectConfigPath, warn);
+        // The project-level file lives inside a cloned (possibly untrusted) repo: it
+        // may NOT define git auth profiles — a repo could otherwise plant a profile
+        // pointing at an attacker-controlled key path and have an agent authenticate
+        // with it. Profiles come only from user settings.json (or the ACP git API).
+        MergeFromFile(config, projectConfigPath, warn, trustGitSection: false);
 
         if (configPath is not null)
-            MergeFromFile(config, configPath, warn);
+            MergeFromFile(config, configPath, warn, trustGitSection: true);
 
         ApplyEnvironmentOverrides(config);
         config.ResolveVision();
@@ -159,7 +163,7 @@ public static class ConfigLoader
         File.Delete(probe);
     }
 
-    private static void MergeFromFile(AppConfig config, string path, Action<string>? warn)
+    private static void MergeFromFile(AppConfig config, string path, Action<string>? warn, bool trustGitSection)
     {
         if (!File.Exists(path)) return;
 
@@ -173,7 +177,8 @@ public static class ConfigLoader
             config.Agents.MergeFrom(overrides.Agents);
             config.Web.MergeFrom(overrides.Web);
             config.Inference.MergeFrom(overrides.Inference);
-            config.Git.MergeFrom(overrides.Git);
+            if (trustGitSection)
+                config.Git.MergeFrom(overrides.Git);
 
             foreach (var (tool, rules) in overrides.Permissions.Tools)
             {

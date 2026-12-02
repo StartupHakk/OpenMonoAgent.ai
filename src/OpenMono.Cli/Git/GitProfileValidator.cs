@@ -106,15 +106,18 @@ public static class GitProfileValidator
                 return (null, "invalid git-profiles key path");
             if (!File.Exists(fullIn))
                 return (null, $"the copied key is missing: {input} — re-pick the key file");
-            return ($"openmono://git-profiles/{input["openmono://git-profiles/".Length..]}".Replace('\\', '/'), null);
+            var relNorm = fullIn[(profilesDir.Length + 1)..].Replace(Path.DirectorySeparatorChar, '/');
+            return ($"openmono://git-profiles/{relNorm}", null);
         }
 
-        var home = HomeOverrideForTests ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var home = Path.GetFullPath(
+            HomeOverrideForTests ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
         var expanded = input;
         if (expanded.StartsWith("~/", StringComparison.Ordinal))
             expanded = Path.Combine(home, expanded[2..]);
         else if (!Path.IsPathRooted(expanded))
             expanded = Path.Combine(home, ".ssh", expanded);
+        expanded = Path.GetFullPath(expanded);
 
         var underSsh = expanded.StartsWith(sshDir + Path.DirectorySeparatorChar, StringComparison.Ordinal);
         var underProfiles = expanded.StartsWith(profilesDir + Path.DirectorySeparatorChar, StringComparison.Ordinal);

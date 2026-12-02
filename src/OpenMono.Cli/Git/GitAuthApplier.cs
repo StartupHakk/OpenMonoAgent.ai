@@ -97,7 +97,7 @@ public static class GitAuthApplier
     {
         if (string.IsNullOrWhiteSpace(keyPath) || !File.Exists(keyPath))
             return false;
-        var (exit, _, stderr) = RunSshKeygen($"-y -P '' -f {ShellQuote(keyPath)}");
+        var (exit, _, stderr) = RunSshKeygen("-y", "-P", "", "-f", keyPath);
         if (exit is null)
             return false;                       // ssh-keygen unavailable / failed to run
         if (exit == 0)
@@ -116,24 +116,28 @@ public static class GitAuthApplier
     {
         if (string.IsNullOrWhiteSpace(keyPath) || !File.Exists(keyPath))
             return false;
-        var (exit, _, _) = RunSshKeygen($"-y -P {ShellQuote(passphrase)} -f {ShellQuote(keyPath)}");
+        var (exit, _, _) = RunSshKeygen("-y", "-P", passphrase, "-f", keyPath);
         return exit == 0;
     }
 
     /// <summary>Run ssh-keygen with the given args. exit = process exit code, or
-    /// null if ssh-keygen could not be located / started.</summary>
-    private static (int? Exit, string Stdout, string Stderr) RunSshKeygen(string args)
+    /// null if ssh-keygen could not be located / started / timed out. Args go
+    /// through ArgumentList verbatim — no shell, no quoting round-trip — so a
+    /// passphrase containing quotes/spaces cannot split or break out. stdin is
+    /// redirected and closed (EOF, never a prompt), and both output streams are
+    /// drained concurrently so a chatty child cannot deadlock on a full pipe.</summary>
+    private static (int? Exit, string Stdout, string Stderr) RunSshKeygen(params string[] args)
     {
         var psi = new ProcessStartInfo
         {
             FileName = "ssh-keygen",
-            ArgumentList = { },
+            RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
             CreateNoWindow = true,
         };
-        foreach (var a in SplitArgs(args))
+        foreach (var a in args)
             psi.ArgumentList.Add(a);
 
         try
@@ -141,10 +145,15 @@ public static class GitAuthApplier
             using var proc = Process.Start(psi);
             if (proc is null)
                 return (null, "", "");
-            string outp = proc.StandardOutput.ReadToEnd();
-            string errp = proc.StandardError.ReadToEnd();
-            proc.WaitForExit(10_000);
-            return proc.HasExited ? (proc.ExitCode, outp, errp) : (null, outp, errp);
+            var outTask = proc.StandardOutput.ReadToEndAsync();
+            var errTask = proc.StandardError.ReadToEndAsync();
+            proc.StandardInput.Close();
+            if (!proc.WaitForExit(10_000))
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                return (null, "", "");
+            }
+            return (proc.ExitCode, outTask.GetAwaiter().GetResult(), errTask.GetAwaiter().GetResult());
         }
         catch
         {
@@ -152,38 +161,8 @@ public static class GitAuthApplier
         }
     }
 
-    // Minimal splitter for the fixed, trusted arg forms we build above: tokens are
-    // either single-quoted (may contain spaces) or bare. No user input reaches here
-    // un-quoted.
-    private static IEnumerable<string> SplitArgs(string args)
-    {
-        var tokens = new List<string>();
-        var i = 0;
-        while (i < args.Length)
-        {
-            while (i < args.Length && char.IsWhiteSpace(args[i])) i++;
-            if (i >= args.Length) break;
-            if (args[i] == '\'')
-            {
-                var end = args.IndexOf('\'', i + 1);
-                if (end < 0) { tokens.Add(args[(i + 1)..]); break; }
-                tokens.Add(args[(i + 1)..end]);
-                i = end + 1;
-            }
-            else
-            {
-                var end = i;
-                while (end < args.Length && !char.IsWhiteSpace(args[end])) end++;
-                tokens.Add(args[i..end]);
-                i = end;
-            }
-        }
-        return tokens;
-    }
-
-    // POSIX single-quote escaping so the value survives as one shell word when it is
-    // later used inside GIT_SSH_COMMAND (we only quote for the split above, but
-    // ShellQuote keeps the literal safe to embed).
+    // POSIX single-quote escaping: the value is embedded in GIT_SSH_COMMAND, which
+    // git later runs through a shell, so each token must survive as one word.
     private static string ShellQuote(string value)
         => "'" + value.Replace("'", "'\\''") + "'";
 
@@ -304,12 +283,12 @@ public static class GitAuthApplier
                 if (string.IsNullOrEmpty(sshPassphrase))
                 {
                     sshCommand =
-                        $"ssh -i {key} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new";
+                        $"ssh -i {ShellQuote(key)} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new";
                 }
                 else
                 {
                     sshCommand =
-                        $"ssh -i {key} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new";
+                        $"ssh -i {ShellQuote(key)} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new";
                     askpass = EnsureAskpassHelper();
                     extraEnv["SSH_ASKPASS"] = askpass;
                     extraEnv["SSH_ASKPASS_REQUIRE"] = "force";
@@ -399,20 +378,24 @@ public static class GitAuthApplier
             if (string.IsNullOrWhiteSpace(dataDir))
                 dataDir = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".openmono");
+            dataDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dataDir));
             var keyPath = Path.GetFullPath(Path.Combine(dataDir, rel));
+            if (!keyPath.StartsWith(dataDir + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+                throw new ArgumentException(
+                    $"git auth: ssh_key '{profile.SshKey}' resolves outside the OpenMono data dir");
             if (!File.Exists(keyPath))
                 throw new ArgumentException(
                     $"git auth: ssh_key '{profile.SshKey}' not found at {keyPath} — re-add the profile from the Git panel");
             return keyPath;
         }
 
+        var home = Path.GetFullPath(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
         if (expanded.StartsWith("~/", StringComparison.Ordinal))
-            expanded = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                expanded[2..]);
+            expanded = Path.Combine(home, expanded[2..]);
+        expanded = Path.GetFullPath(expanded);
 
-        var sshDir = Path.TrimEndingDirectorySeparator(Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ssh"));
+        var sshDir = Path.TrimEndingDirectorySeparator(Path.Combine(home, ".ssh"));
         if (!expanded.StartsWith(sshDir + Path.DirectorySeparatorChar, StringComparison.Ordinal))
         {
             throw new ArgumentException(

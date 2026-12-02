@@ -141,7 +141,7 @@ public class GitAuthApplierTests : IDisposable
 
         vars.Should().ContainKey("GIT_SSH_COMMAND");
         vars["GIT_SSH_COMMAND"].Should()
-            .Be($"ssh -i {Path.Combine(_tempHome, ".ssh", "id_ed25519_work")} " +
+            .Be($"ssh -i '{Path.Combine(_tempHome, ".ssh", "id_ed25519_work")}' " +
                 "-o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new");
         vars["GIT_CONFIG_COUNT"].Should().Be("0");
     }
