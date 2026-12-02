@@ -620,9 +620,12 @@ public sealed class AcpTurnRunner : IAcpEventSink
                 var next = nextQueued.Value;
                 Log.Info($"[OMA_PERM_QUEUE] Processing next queued permission: id={next.Id} tool={next.ToolName}");
 
-                // Register the next permission pause
+                // Register the next permission pause. Use the ORIGINAL contextKey
+                // carried on the queue entry — an elevated entry must keep its
+                // ":elevated" suffix so its one-shot grant can't clobber the
+                // plain HostExec session grant.
                 var nextTcs = _acpSession.RegisterPause(next.Id, PendingResponseKind.Permission,
-                    AcpUserInteractionForwarder.PermissionContextKey(next.ToolName, next.Summary));
+                    next.ContextKey ?? AcpUserInteractionForwarder.PermissionContextKey(next.ToolName, next.Summary));
                 if (next.Elevated) _acpSession.MarkPauseElevated(next.Id);
 
                 // Emit the next permission_request (elevated fields included so a
@@ -819,7 +822,7 @@ public sealed class AcpTurnRunner : IAcpEventSink
             {
                 var next = nextQueued.Value;
                 var nextTcs = _acpSession.RegisterPause(next.Id, PendingResponseKind.Permission,
-                    AcpUserInteractionForwarder.PermissionContextKey(next.ToolName, next.Summary));
+                    next.ContextKey ?? AcpUserInteractionForwarder.PermissionContextKey(next.ToolName, next.Summary));
                 if (next.Elevated) _acpSession.MarkPauseElevated(next.Id);
                 await _writer.WriteEventAsync("permission_request", new
                 {

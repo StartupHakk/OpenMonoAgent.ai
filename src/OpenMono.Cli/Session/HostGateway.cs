@@ -326,74 +326,50 @@ public sealed class HostGateway : IDisposable
         }
 
         var token = _token;
-        try
-        {
-            var resp = await _client.ExecAsync(new ExecRequest(token!, _sessionId, request, sudoPassword), ct);
+        var resp = await _client.ExecAsync(new ExecRequest(token!, _sessionId, request, sudoPassword), ct);
 
-            // Stale pairing self-heal: the refused exec never ran, so retrying
-            // after a silent re-pair is safe. One flight at a time so parallel
-            // execs cannot race token rotations against each other.
-            if (resp.Denied && resp.Error == "unpaired_or_bad_token")
+        // Stale pairing self-heal: the refused exec never ran, so retrying
+        // after a silent re-pair is safe. One flight at a time so parallel
+        // execs cannot race token rotations against each other.
+        if (resp.Denied && resp.Error == "unpaired_or_bad_token")
+        {
+            resp = await RepairAndRetryAsync(token!, request, ct, sudoPassword);
+        }
+
+        if (resp.Denied && resp.Error is not null)
+        {
+            if (resp.Error == "unpaired_or_bad_token")
+                return new HostExecOutcome(false, false, HostExecOutcome.ErrStale,
+                    "HOST EXECUTION refused by the host daemon: the session pairing is stale (token rotated or revoked). Re-pair with /host on.");
+            if (resp.Error == "daemon unreachable")
+                return new HostExecOutcome(false, false, HostExecOutcome.ErrUnreachable,
+                    $"HOST EXECUTION refused: the host daemon at {BaseUrl} is unreachable (is it still running?). No host command ran.");
+            if (resp.Error == "password_failure")
             {
-                resp = await RepairAndRetryAsync(token!, request, ct, sudoPassword);
+                var target = request.AsRoot ? "root" : "the target user";
+                return new HostExecOutcome(false, true, HostExecOutcome.ErrPasswordFailure,
+                    $"sudo authentication failed for {target}: the password was wiped on the host. The user may retry from the consent card: {request.Command}");
             }
-
-            if (resp.Denied && resp.Error is not null)
-            {
-                if (resp.Error == "unpaired_or_bad_token")
-                    return new HostExecOutcome(false, false, HostExecOutcome.ErrStale,
-                        "HOST EXECUTION refused by the host daemon: the session pairing is stale (token rotated or revoked). Re-pair with /host on.");
-                if (resp.Error == "daemon unreachable")
-                    return new HostExecOutcome(false, false, HostExecOutcome.ErrUnreachable,
-                        $"HOST EXECUTION refused: the host daemon at {BaseUrl} is unreachable (is it still running?). No host command ran.");
-                if (resp.Error == "password_failure")
-                {
-                    var target = request.AsRoot ? "root" : "the target user";
-                    return new HostExecOutcome(false, true, HostExecOutcome.ErrPasswordFailure,
-                        $"sudo authentication failed for {target}: the password was wiped on the host. The user may retry from the consent card: {request.Command}");
-                }
-                return new HostExecOutcome(false, true, HostExecOutcome.ErrPolicy,
-                    $"Host execution denied by host-bridge policy: {request.Command}");
-            }
-
-            if (resp.Denied)
-            {
-                // Denied without an error code = the daemon ran the policy gate
-                // (deny-list / sudo refusal) or the executor itself refused
-                // (timeout, sudo password missing, launch failure). The message
-                // text already says which; split by shape so tool results can
-                // carry a precise error code.
-                var policyDenied = resp.Output.StartsWith("Host execution denied by host-bridge policy", StringComparison.Ordinal);
-                return new HostExecOutcome(false, policyDenied,
-                    policyDenied ? HostExecOutcome.ErrPolicy : HostExecOutcome.ErrExecFailed,
-                    resp.Output);
-            }
-
-            var targetUser = request.AsRoot ? "root" : RunAs ?? "host user";
-            var head = $"[host-exec on {WorkDir} as {targetUser}]";
-            return new HostExecOutcome(true, false, null, $"{head}\n$ {request.Command}\n{resp.Output}");
+            return new HostExecOutcome(false, true, HostExecOutcome.ErrPolicy,
+                $"Host execution denied by host-bridge policy: {request.Command}");
         }
-        finally
+
+        if (resp.Denied)
         {
-            ZeroPassword(sudoPassword);
+            // Denied without an error code = the daemon ran the policy gate
+            // (deny-list / sudo refusal) or the executor itself refused
+            // (timeout, sudo password missing, launch failure). The message
+            // text already says which; split by shape so tool results can
+            // carry a precise error code.
+            var policyDenied = resp.Output.StartsWith("Host execution denied by host-bridge policy", StringComparison.Ordinal);
+            return new HostExecOutcome(false, policyDenied,
+                policyDenied ? HostExecOutcome.ErrPolicy : HostExecOutcome.ErrExecFailed,
+                resp.Output);
         }
-    }
 
-    /// <summary>Zero the char copy of a per-exec password. The string itself
-    /// escapes our control once handed to the serializer; the copy is what we
-    /// can guarantee is wiped on every return path.</summary>
-    private static void ZeroPassword(string? password)
-    {
-        if (string.IsNullOrEmpty(password)) return;
-        var bytes = System.Text.Encoding.UTF8.GetBytes(password);
-        try
-        {
-            System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes);
-        }
-        catch
-        {
-            // Zeroing a copy is best-effort hygiene, never a failure path.
-        }
+        var targetUser = request.AsRoot ? "root" : RunAs ?? "host user";
+        var head = $"[host-exec on {WorkDir} as {targetUser}]";
+        return new HostExecOutcome(true, false, null, $"{head}\n$ {request.Command}\n{resp.Output}");
     }
 
     /// <summary>

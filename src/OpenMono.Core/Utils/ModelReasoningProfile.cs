@@ -155,10 +155,15 @@ public sealed record ModelReasoningProfile
             .OrderBy(l => EffortRank.TryGetValue(l, out var r) ? r : 99)
             .ToArray();
         var known = MapByName(modelName);
+        // Every advertised level can be filtered out (e.g. a server advertising only
+        // "high" for an Inkling model). Guard ordered[0] — fall back to known profile,
+        // then "low", then off-only (no effort levels advertised).
         var fallbackDefault = known?.DefaultLevel
             ?? (advertisedDefault is string d && ordered.Contains(d, StringComparer.OrdinalIgnoreCase)
                 ? d
-                : (ordered.Contains("low", StringComparer.OrdinalIgnoreCase) ? "low" : ordered[0]));
+                : (ordered.Contains("low", StringComparer.OrdinalIgnoreCase) ? "low" : ordered.Length > 0 ? ordered[0] : null));
+        if (fallbackDefault is null)
+            return new ModelReasoningProfile { Kind = ReasoningKind.None, DefaultEnabled = false };
         return new ModelReasoningProfile
         {
             Kind = ReasoningKind.EffortLevels,

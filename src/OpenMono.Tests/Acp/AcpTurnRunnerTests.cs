@@ -567,7 +567,10 @@ public sealed class AcpTurnRunnerTests
 
     private static void RegisterElevatedPause(AcpSession session, string id)
     {
-        session.RegisterPause(id, PendingResponseKind.Permission, "HostExec");
+        // Mirrors AcpUserInteractionForwarder: an elevated pause carries the
+        // ":elevated" grant key so its one-shot seed can't collide with the
+        // plain HostExec session grant.
+        session.RegisterPause(id, PendingResponseKind.Permission, "HostExec:elevated");
         session.MarkPauseElevated(id);
     }
 

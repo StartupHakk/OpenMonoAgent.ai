@@ -242,7 +242,7 @@ public sealed class AcpSession
         }
     }
 
-    public (string Id, string ToolName, string Summary, bool Dangerous, bool Elevated, string? Command)? DequeueNextPermission()
+    public (string Id, string ToolName, string Summary, bool Dangerous, bool Elevated, string? Command, string? ContextKey)? DequeueNextPermission()
     {
         lock (_permissionGate)
         {
@@ -250,9 +250,12 @@ public sealed class AcpSession
 
             if (_permissionQueue.Count > 0)
             {
-                var (id, toolName, summary, dangerous, elevated, command, _) = _permissionQueue.Dequeue();
+                var (id, toolName, summary, dangerous, elevated, command, contextKey) = _permissionQueue.Dequeue();
                 _currentPermissionId = id;
-                return (id, toolName, summary, dangerous, elevated, command);
+                // Carry the ORIGINAL contextKey (elevated-aware, built by the
+                // forwarder) — rebuilding it here would drop the ":elevated"
+                // suffix and collide the one-shot grant with the plain session grant.
+                return (id, toolName, summary, dangerous, elevated, command, contextKey);
             }
 
             return null;
@@ -265,14 +268,14 @@ public sealed class AcpSession
     /// minting a second one, or the orphan would later surface as a phantom
     /// card. Returns null when nothing matches.
     /// </summary>
-    public (string Id, string ToolName, string Summary, bool Dangerous, bool Elevated, string? Command)?
+    public (string Id, string ToolName, string Summary, bool Dangerous, bool Elevated, string? Command, string? ContextKey)?
         TryFindQueuedPermission(string contextKey)
     {
         lock (_permissionGate)
         {
             foreach (var e in _permissionQueue)
                 if (e.ContextKey == contextKey)
-                    return (e.Id, e.ToolName, e.Summary, e.Dangerous, e.Elevated, e.Command);
+                    return (e.Id, e.ToolName, e.Summary, e.Dangerous, e.Elevated, e.Command, e.ContextKey);
             return null;
         }
     }

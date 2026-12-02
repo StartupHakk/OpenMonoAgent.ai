@@ -335,25 +335,12 @@ public sealed class BackendRegistry : IDisposable
         var dir = Path.GetDirectoryName(path) ?? ".";
         Directory.CreateDirectory(dir);
 
-        File.WriteAllText(path, json);
-
-        // Set 0600 (owner read/write) via chmod.
-        try
-        {
-            var psi = new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = "chmod",
-                Arguments = $"600 \"{path}\"",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            };
-            var proc = System.Diagnostics.Process.Start(psi);
-            proc?.WaitForExit();
-        }
-        catch
-        {
-            // chmod not available (e.g. Windows) — ignore.
-        }
+        // Atomic write + 0600 via managed mode — never through an external chmod.
+        var tmp = path + ".tmp";
+        File.WriteAllText(tmp, json);
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(tmp, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        File.Move(tmp, path, overwrite: true);
     }
 
     public void Add(BackendDefinition definition)

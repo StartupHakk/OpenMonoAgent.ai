@@ -208,7 +208,7 @@ public static class AcpEndpoints
                     System.Globalization.DateTimeStyles.None, out var created);
                 result.Add(new PlanRecord
                 {
-                    Id = "disk_" + Math.Abs(path.ToLowerInvariant().GetHashCode()),
+                    Id = "disk_" + StableDiskPlanId(path),
                     Content = content,
                     Path = Path.GetRelativePath(workingDirectory, path),
                     CreatedAtUtc = created,
@@ -229,6 +229,16 @@ public static class AcpEndpoints
         if (ordered.Count > 0)
             ordered[0].Status = PlanStatus.Pending;
         return ordered;
+    }
+
+    /// <summary>Stable plan id for a disk file: string.GetHashCode is randomized per
+    /// process (ids would change across restarts, breaking the stale-plan guard),
+    /// and Math.Abs(int.MinValue) throws. First 12 hex chars of SHA-256 instead.</summary>
+    private static string StableDiskPlanId(string path)
+    {
+        var hash = System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(path.ToLowerInvariant()));
+        return Convert.ToHexString(hash.AsSpan(0, 6)).ToLowerInvariant();
     }
 
     private static IResult GetSession(string id, AcpSessionStore store, AppConfig config)

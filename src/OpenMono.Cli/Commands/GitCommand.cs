@@ -25,7 +25,10 @@ public sealed class GitCommand : ICommand
         var git = context.Config.Git;
         var arg = args.Length > 0 ? string.Join(' ', args).Trim() : "";
 
-        if (arg.StartsWith("add", StringComparison.OrdinalIgnoreCase))
+        // "add" as a WHOLE word launches the wizard — a profile named "addon"
+        // must stay selectable, so a bare prefix match is wrong.
+        if (arg.Equals("add", StringComparison.OrdinalIgnoreCase)
+            || arg.StartsWith("add ", StringComparison.OrdinalIgnoreCase))
         {
             var rest = arg[3..].Trim();
             var prefill = rest.Length > 0 ? rest : null;
@@ -200,7 +203,7 @@ public sealed class GitCommand : ICommand
                 ct.ThrowIfCancellationRequested();
                 host = (await renderer.AskUserAsync("Git host [github.com]", ct)).Trim();
                 if (host.Length == 0) { host = "github.com"; break; }
-                if (Uri.TryCreate($"https://{host}/", UriKind.Absolute, out _)) break;
+                if (GitProfileValidator.IsValidHost(host)) break;
                 renderer.WriteWarning("Enter a plain hostname, e.g. github.com or gitlab.example.com.");
             }
             profile.Host = host;

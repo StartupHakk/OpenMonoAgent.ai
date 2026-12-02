@@ -35,9 +35,11 @@ public sealed class AcpUserInteractionForwarder : IAcpUserInteraction
         string toolName, string summary, bool dangerous, CancellationToken ct,
         PermissionRequestContext? context = null)
     {
-        var contextKey = PermissionContextKey(toolName, summary);
         var elevated = context?.Elevated == true;
         var command = context?.Command;
+        var contextKey = elevated
+            ? ElevatedPermissionContextKey(toolName)
+            : PermissionContextKey(toolName, summary);
 
         // Session memory first: a remembered grant resolves without a new pause.
         // ELEVATED requests never ride a remembered grant ("allow-all never
@@ -237,4 +239,10 @@ public sealed class AcpUserInteractionForwarder : IAcpUserInteraction
     // if the user already approved that tool earlier in the session.
     public static string PermissionContextKey(string toolName, string summary)
         => toolName;
+
+    /// <summary>Elevated (sudo) permission pauses carry a distinct context key so
+    /// their one-shot grant cannot overwrite — or be wiped along with — the plain
+    /// session-level grant for the same tool (PermissionStore is keyed by name).</summary>
+    public static string ElevatedPermissionContextKey(string toolName)
+        => Permissions.PermissionEngine.ElevatedGrantKey(toolName);
 }

@@ -249,7 +249,7 @@ public sealed class ModelsCommand : ICommand
             var key = await PromptForKeyAsync(context, name, ct);
             if (string.IsNullOrEmpty(key))
             {
-                context.Renderer.WriteWarning("No API key provided for '{name}' and it is not a local backend.");
+                context.Renderer.WriteWarning($"No API key provided for '{name}' and it is not a local backend.");
                 return;
             }
             registry.SetKey(name, key);
@@ -277,7 +277,10 @@ public sealed class ModelsCommand : ICommand
         if (context.Renderer is AnsiTuiRenderer tui)
         {
             var secret = await tui.AskSecretAsync($"API key for backend '{name}':", ct);
-            return secret is null ? "" : new string(secret);
+            if (secret is null) return "";
+            var value = new string(secret);
+            Array.Clear(secret, 0, secret.Length);
+            return value;
         }
 
         context.Renderer.WriteWarning("Terminal mode: API key will be visible in the terminal. " +

@@ -34,6 +34,10 @@ public sealed class PermissionEngine
     private int _consecutiveDenials;
     private int _totalDenials;
 
+    /// <summary>Grant-store key for the one-shot elevated (sudo) HostExec seed.
+    /// Separate from the plain tool key on purpose — see RequestPermissionAsync.</summary>
+    public static string ElevatedGrantKey(string toolName) => toolName + ":elevated";
+
     // Capability type grants live in the store (TryResolveCapability);
     // pattern rules below stay engine-local.
     private readonly List<(string CapType, string Pattern, bool Allow)> _sessionCapRules = [];
@@ -159,8 +163,11 @@ public sealed class PermissionEngine
             // The only grant that may cover an elevated call is the ONE-SHOT
             // grant the permission-resume path seeds right after the sudo
             // password was verified for this very execution. Session/allow-all
-            // grants never cover sudo.
-            if (_store.TryResolve(toolName) is { Allow: true, Scope: GrantScope.Once })
+            // grants never cover sudo. The one-shot lives under its OWN key so
+            // seeding/forgetting it can never clobber a plain (non-root)
+            // session grant for the same tool, and a plain session grant can
+            // never be mistaken for sudo consent.
+            if (_store.TryResolve(ElevatedGrantKey(toolName)) is { Allow: true, Scope: GrantScope.Once })
                 return new(true);
 
             var promptedElevated = await PromptUserAsync(toolName, input, ct);

@@ -143,8 +143,7 @@ public static class ConfigCommand
             mutate(entry);
 
             Directory.CreateDirectory(dataDir);
-            File.WriteAllText(backendsFile, root.ToJsonString(Indented));
-            Chmod600(backendsFile);
+            WriteBackendsAtomic(backendsFile, root.ToJsonString(Indented));
             return backendsFile;
         }
         catch (Exception)
@@ -282,8 +281,7 @@ public static class ConfigCommand
                 broot["_default_backend"] = name;
 
                 Directory.CreateDirectory(dataDir);
-                File.WriteAllText(backendsFile, broot.ToJsonString(Indented));
-                Chmod600(backendsFile);
+                WriteBackendsAtomic(backendsFile, broot.ToJsonString(Indented));
                 return ($"default backend is now '{name}'  [{backendsFile}]", 0);
             }
 
@@ -323,8 +321,7 @@ public static class ConfigCommand
 
                 if (key.Length == 0) e.Remove("api_key");
                 else e["api_key"] = key;
-                File.WriteAllText(backendsFile, o.ToJsonString(Indented));
-                Chmod600(backendsFile);
+                WriteBackendsAtomic(backendsFile, o.ToJsonString(Indented));
                 return (key.Length == 0
                     ? $"cleared key for '{name}'  [{backendsFile}]"
                     : $"set key for '{name}' (persisted, 0600)  [{backendsFile}]", 0);
@@ -535,25 +532,23 @@ public static class ConfigCommand
         if (key is not null && key.Length > 0) entry["api_key"] = key;
 
         Directory.CreateDirectory(Path.GetDirectoryName(path) ?? ".");
-        File.WriteAllText(path, root.ToJsonString(Indented));
-        Chmod600(path);
+        WriteBackendsAtomic(path, root.ToJsonString(Indented));
     }
 
-    private static void Chmod600(string path)
+    /// <summary>backends.json holds API keys: create the temp file 0600 BEFORE the
+    /// secret is on disk, then rename atomically — a plain WriteAllText leaves the
+    /// key readable (umask) and a crash mid-write truncates the file.</summary>
+    private static void WriteBackendsAtomic(string path, string json)
     {
-        if (OperatingSystem.IsWindows()) return;
-        try
+        var tmp = path + ".tmp";
+        if (!OperatingSystem.IsWindows())
         {
-            var psi = new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = "chmod",
-                Arguments = $"600 \"{path}\"",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            };
-            System.Diagnostics.Process.Start(psi)?.WaitForExit();
+            using (new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None,
+                       4096, FileOptions.None)) { }
+            File.SetUnixFileMode(tmp, UnixFileMode.UserRead | UnixFileMode.UserWrite);
         }
-        catch { /* chmod not available — ignore */ }
+        File.WriteAllText(tmp, json);
+        File.Move(tmp, path, overwrite: true);
     }
 
     // ── usage ─────────────────────────────────────────────────────────────────────

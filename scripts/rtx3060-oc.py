@@ -203,22 +203,37 @@ class Nvml:
             self.nv.nvmlDeviceSetPowerManagementLimit(
                 self.handle, ctypes.c_uint(int(st["default_w"] * 1000))
             )
-        subprocess.run(["nvidia-smi", "-rgc"], capture_output=True)
-        subprocess.run(["nvidia-smi", "-rmc"], capture_output=True)
+        subprocess.run(["nvidia-smi", "-rgc", "-i", str(self.index)], capture_output=True)
+        subprocess.run(["nvidia-smi", "-rmc", "-i", str(self.index)], capture_output=True)
         log("RESTORE stock -> %s" % self.status())
 
 
-def xid_lines():
+def xid_since(cursor=None):
+    """Xid lines NEW since `cursor` (None = since boot) plus the new cursor.
+    Incremental via --after-cursor: reading the whole boot log every 15s grows
+    with uptime and eventually times out, silently stopping Xid detection."""
+    cmd = ["journalctl", "-k", "-b", "-o", "cat", "--no-pager", "-g", "Xid", "--show-cursor"]
+    if cursor:
+        cmd += ["--after-cursor", cursor]
     try:
-        proc = subprocess.run(
-            ["journalctl", "-k", "-b", "-o", "cat", "--no-pager"],
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.TimeoutExpired):
-        return []
-    return [ln for ln in proc.stdout.splitlines() if "Xid" in ln]
+        # Keep the old cursor so the next poll retries from the same point
+        # instead of losing entries or re-reading the whole log.
+        return [], cursor
+    lines, new_cursor = [], cursor
+    # Match lines are on stdout (stderr carries the cursor line and the
+    # '-- lines matching the pattern: Xid --' header — the header must never
+    # count as a match). The cursor marker is unambiguous, scan both streams.
+    for ln in proc.stdout.splitlines():
+        if ln.startswith("journal: --cursor="):
+            new_cursor = ln.split("=", 1)[1]
+        elif ln:
+            lines.append(ln)
+    for ln in proc.stderr.splitlines():
+        if ln.startswith("journal: --cursor="):
+            new_cursor = ln.split("=", 1)[1]
+    return lines, new_cursor
 
 
 def _pause():
@@ -240,7 +255,9 @@ def watch(gpu):
         latch("readback")
         gpu.restore()
         _pause()
-    seen = len(xid_lines())
+    # Baseline: ignore Xids logged before this watch started, remember the
+    # cursor, and each poll thereafter reads only the new tail.
+    _, cursor = xid_since()
     while True:
         time.sleep(POLL_S)
         try:
@@ -253,10 +270,8 @@ def watch(gpu):
             except SystemExit:
                 pass
             _pause()
-        lines = xid_lines()
-        xid = len(lines) > seen
-        if xid:
-            seen = len(lines)
+        lines, cursor = xid_since(cursor)
+        xid = bool(lines)
         ok = gpu.readback_ok(power, gpc, mem)
         why = trip_reason(st.get("temp_c"), xid, ok)
         if why:

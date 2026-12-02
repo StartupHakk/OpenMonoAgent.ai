@@ -132,7 +132,12 @@ public sealed class ModelCommand : ICommand
     {
         var endpoint = context.BackendRegistry?.Get(ResolveBackendName(context.Session.ActiveBackend))?.Endpoint
             ?? context.Config.Llm.Endpoint;
-        var apiKey = context.Config.Llm.ApiKey;
+        // Probe with the ACTIVE backend's key — not the default backend's key on
+        // config.Llm — or keyed non-default backends fail the /props probe.
+        var activeName = ResolveBackendName(context.Session.ActiveBackend);
+        string? apiKey = context.BackendRegistry is not null && context.BackendRegistry.HasKey(activeName)
+            ? context.BackendRegistry.GetKey(activeName)
+            : context.Config.Llm.ApiKey;
         context.Config.Capabilities.Invalidate(endpoint, model);
         var info = await Utils.ReasoningCapabilityCache
             .ProbeAsync(endpoint, apiKey, ct).ConfigureAwait(false);
