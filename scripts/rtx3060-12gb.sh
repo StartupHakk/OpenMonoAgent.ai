@@ -10,6 +10,7 @@
 #   rtx3060-12gb.sh detect            # shell assignments, or exit 1
 #   rtx3060-12gb.sh prepare           # terminal, model, settings (no sudo)
 #   rtx3060-12gb.sh serve|stop|status
+#   rtx3060-12gb.sh logs [--tail N]  # follow the live engine log
 #   rtx3060-12gb.sh install-services  # systemd units; sudo for those units only
 #   rtx3060-12gb.sh oc-restore        # stock clocks
 #   rtx3060-12gb.sh oc-disable        # stock clocks and do not apply at boot
@@ -454,6 +455,31 @@ cmd_status() {
     return 1
 }
 
+# Strata 0.2.22 streams the live engine output to
+# ~/.local/state/strata/launch/<profile>.engine.log. serve() only appends the
+# launch transcript to $STATE_DIR/strata-server.log, so following that file
+# shows a frozen replay of the launch — `openmono logs` must follow the engine
+# log instead.
+cmd_logs() {
+    local tail_n=200
+    [[ "${1:-}" == "--tail" && -n "${2:-}" ]] && tail_n="$2"
+    local launch_dir="${XDG_STATE_HOME:-$HOME/.local/state}/strata/launch"
+    local engine
+    engine="$(ls -t "$launch_dir"/*.engine.log 2>/dev/null | head -1 || true)"
+    if [[ -n "$engine" ]]; then
+        info "Following $engine (Ctrl-C to stop)"
+        tail -n "$tail_n" -f "$engine"
+        return
+    fi
+    warn "No engine log under $launch_dir yet."
+    if [[ -f "$STATE_DIR/strata-server.log" ]]; then
+        warn "Showing launch output instead (not live engine output)."
+        tail -n "$tail_n" -f "$STATE_DIR/strata-server.log"
+        return
+    fi
+    die "No Strata logs found. Start the server: bash scripts/rtx3060-12gb.sh serve"
+}
+
 sudo_run() {
     if [[ "$(id -u)" -eq 0 ]]; then
         "$@"
@@ -626,6 +652,7 @@ case "${1:-help}" in
     serve)             cmd_serve ;;
     stop)              cmd_stop ;;
     status)            cmd_status ;;
+    logs)              cmd_logs ;;
     install-services)  cmd_install_services ;;
     oc-restore)        cmd_oc_restore ;;
     oc-disable)        cmd_oc_disable ;;

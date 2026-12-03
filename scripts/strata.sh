@@ -787,6 +787,10 @@ cmd_status() {
 }
 
 cmd_logs() {
+    load_env
+    if use_rtx3060_cli; then
+        exec bash "$SCRIPT_DIR/rtx3060-12gb.sh" logs "$@"
+    fi
     local tail_n=100
     [[ "${1:-}" == "--tail" && -n "${2:-}" ]] && tail_n="$2"
     if [[ -f "$STRATA_LOG" ]]; then
