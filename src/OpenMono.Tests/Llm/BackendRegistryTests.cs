@@ -205,4 +205,27 @@ public class BackendRegistryTests : IDisposable
         r.SaveToFile(path);
         File.Exists(path).Should().BeTrue();
     }
+
+    [Fact]
+    public void SaveToFile_IsOwnerOnlyAndLeavesNoTempFile()
+    {
+        var r = new BackendRegistry();
+        r.Add(Def("default", model: "qwen"));
+        var path = Path.Combine(_tempDir, "backends.json");
+        r.SaveToFile(path);
+
+        // AUDIT #11: backends.json can hold API keys — it must go through the
+        // same owner-only atomic path as settings.json and never leave a
+        // leftover temp file (the old fixed "backends.json.tmp" could hold a
+        // key world-readable after a crash mid-write).
+        if (!OperatingSystem.IsWindows())
+        {
+            var mode = File.GetUnixFileMode(path);
+            mode.HasFlag(UnixFileMode.GroupRead).Should().BeFalse();
+            mode.HasFlag(UnixFileMode.OtherRead).Should().BeFalse();
+        }
+        // WriteAtomicPrivate temps are ".<name>.tmp-<guid>" — "*.tmp" would
+        // miss a leftover; "*.tmp*" catches both shapes.
+        Directory.GetFiles(_tempDir, "*.tmp*").Should().BeEmpty();
+    }
 }

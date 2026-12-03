@@ -579,7 +579,8 @@ public sealed class HostDaemon : IAsyncDisposable
         // there). Neither → fail closed.
         var elevation = _executor.RequiresElevation(req.Request);
         var perExecPassword = elevation && !_identity.HasPassword
-            && !string.IsNullOrWhiteSpace(req.Password);        if (elevation && _identity.Sudo != SudoPolicy.Allow && !perExecPassword)
+            && !string.IsNullOrWhiteSpace(req.Password);
+        if (elevation && _identity.Sudo != SudoPolicy.Allow && !perExecPassword)
         {
             AuditLog.WriteCommand(_identity.RunAsUser, req.Request.AsRoot, req.Request.Command,
                 -1, 0, false, "sudo refused by daemon (no human at daemon; allow_sudo not allow and no per-exec password)");

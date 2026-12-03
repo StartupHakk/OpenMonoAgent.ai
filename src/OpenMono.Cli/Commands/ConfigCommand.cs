@@ -53,9 +53,7 @@ public static class ConfigCommand
             // Whole-file print must never dump secrets to the terminal (and by
             // extension to logs) — redact secret-keyed leaves recursively on a
             // clone, mirroring what `config get <key>` already masks.
-            var redacted = JsonNode.Parse(root.ToJsonString())!;
-            RedactSecrets(redacted);
-            return (redacted.ToJsonString(Indented), 0);
+            return (RedactedClone(root).ToJsonString(Indented), 0);
         }
 
         if (rest.Length > 1) return ("usage: openmono config get [key]", 2);
@@ -63,8 +61,11 @@ public static class ConfigCommand
         var key = rest[0];
         if (TryResolve(root, key, out var node))
         {
-            var isSecret = IsSecretPath(key);
-            return (isSecret ? $"{key} = (masked)" : NodeToText(node), 0);
+            if (IsSecretPath(key)) return ($"{key} = (masked)", 0);
+            // A parent query (llm, git, web) prints the whole subtree: mask
+            // nested secrets on a clone so the live tree is untouched.
+            if (node is JsonObject or JsonArray) node = RedactedClone(node);
+            return (NodeToText(node), 0);
         }
         return ($"{key} = (not set)", 1);
     }
@@ -108,7 +109,12 @@ public static class ConfigCommand
         };
 
         var isSecret = IsSecretPath(key);
-        var msg = $"set {key} = {(isSecret ? "(masked)" : NodeToText(target))}  [{path}]";
+        // A JSON-object/array value (config set llm '{"api_key":...}') can
+        // carry nested secrets: mask the echo, keep the file value real.
+        var echo = isSecret ? "(masked)"
+            : target is JsonObject or JsonArray ? NodeToText(RedactedClone(target))
+            : NodeToText(target);
+        var msg = $"set {key} = {echo}  [{path}]";
         if (mirrored is not null) msg += $"\nmirrored to the 'default' backend  [{mirrored}]";
         return (msg, 0);
     }
@@ -430,10 +436,12 @@ public static class ConfigCommand
         return node.ToJsonString();
     }
 
+    // RemoveEmptyEntries matches TryResolve/TrySet key parsing: 'llm.api_key.'
+    // resolves llm.api_key, so it must be treated as a secret path too.
     private static bool IsSecretPath(string keyPath)
     {
-        var last = keyPath.Split('.').Last().ToLowerInvariant();
-        return SecretKeyFragments.Contains(last);
+        var parts = keyPath.Split('.', StringSplitOptions.RemoveEmptyEntries);
+        return parts.Length > 0 && IsSecretName(parts[^1]);
     }
 
     /// <summary>
@@ -444,30 +452,38 @@ public static class ConfigCommand
     /// </summary>
     private static bool IsSecretName(string name)
     {
+        var lower = name.ToLowerInvariant();
         // "key" is itself a fragment, so bare "key"/"keys" must not trip the
         // word check — that would mask llm.keys or an object named keys.
-        if (name is "key" or "keys")
+        if (lower is "key" or "keys")
             return false;
-        var lower = name.ToLowerInvariant();
         foreach (var word in lower.Split('_', '-'))
             if (SecretKeyFragments.Contains(word))
                 return true;
         return SecretKeyFragments.Contains(lower);
     }
 
+    /// <summary>Deep clone with secret-keyed leaves masked; the live tree is untouched.</summary>
+    private static JsonNode RedactedClone(JsonNode node)
+    {
+        var clone = JsonNode.Parse(node.ToJsonString())!;
+        RedactSecrets(clone);
+        return clone;
+    }
+
     private static void RedactSecrets(JsonNode node)
     {
         if (node is JsonObject obj)
         {
-            foreach (var (name, child) in obj)
+            // ToList(): obj[name] = "(masked)" invalidates a live JsonObject
+            // enumeration on some runtimes (OrderedDictionary-backed since
+            // .NET 9) — snapshot the pairs before mutating.
+            foreach (var (name, child) in obj.ToList())
             {
                 if (child is null) continue;
                 if (IsSecretName(name) && child is not JsonObject && child is not JsonArray)
                 {
-                    if (child is JsonValue v && v.TryGetValue<string>(out var s) && s.Length > 0)
-                        obj[name] = "(masked)";
-                    else
-                        obj[name] = "(masked)";
+                    obj[name] = "(masked)";
                     continue;
                 }
                 RedactSecrets(child);

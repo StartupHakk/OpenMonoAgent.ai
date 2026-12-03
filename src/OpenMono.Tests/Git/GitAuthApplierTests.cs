@@ -168,8 +168,53 @@ public class GitAuthApplierTests : IDisposable
         var vars = GitAuthApplier.BuildEnvVars(profile, "s3cret");
 
         vars.Should().ContainKey("SSH_ASKPASS");
-        vars["SSH_ASKPASS"].Should().NotContain(Path.GetTempPath());
+        // The intent is "inside the private .openmono data dir, never a bare
+        // shared /tmp path". The fixture's private HOME lives under the OS
+        // temp dir, so NotContain(Path.GetTempPath()) can never pass here —
+        // pin the data-dir shape instead (a shared /tmp file cannot match).
         vars["SSH_ASKPASS"].Should().Contain(Path.Combine(".openmono", "git-askpass"));
+        Path.GetFileName(Path.GetDirectoryName(vars["SSH_ASKPASS"]))
+            .Should().Be("git-askpass", "the helper lives in its own 0700 dir, not a shared one");
+    }
+
+    [Fact]
+    public void SshProfile_KeyPathTraversal_IsRejected()
+    {
+        // AUDIT #1: a profile (planted via a repo or edited by hand) must not
+        // point the ssh key outside the sanctioned dirs with '..' traversal.
+        var act = () => GitAuthApplier.BuildEnvVars(
+            new GitProfile { Type = "ssh", SshKey = "openmono://../../etc/passwd" }, sshPassphrase: null);
+        act.Should().Throw<ArgumentException>().WithMessage("*outside the OpenMono data dir*");
+
+        act = () => GitAuthApplier.BuildEnvVars(
+            new GitProfile { Type = "ssh", SshKey = "~/../../tmp/evil" }, sshPassphrase: null);
+        act.Should().Throw<ArgumentException>().WithMessage("*must live under ~/.ssh*");
+    }
+
+    [Fact]
+    public void VerifyPassphrase_ContainingQuotes_VerifiesExactly()
+    {
+        // AUDIT #2: the passphrase used to round-trip through a shell string,
+        // so a quote broke (or injected into) ssh-keygen's args and verify
+        // failed for every real quote/space passphrase. ArgumentList passes it
+        // verbatim, so the exact passphrase must verify and a wrong one must not.
+        var pass = "p'a ss\"w0rd";
+        var keyPath = Path.Combine(_tempHome, ".ssh", "quoted_key");
+        var psi = new ProcessStartInfo("ssh-keygen")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        foreach (var a in new[] { "-t", "ed25519", "-N", pass, "-C", "test", "-f", keyPath, "-q" })
+            psi.ArgumentList.Add(a);
+        using var gen = Process.Start(psi);
+        if (gen is null) return;                       // ssh-keygen unavailable
+        gen.WaitForExit(15_000);
+        if (gen.ExitCode != 0) return;                 // ssh-keygen unavailable
+
+        GitAuthApplier.VerifyPassphrase(keyPath, pass).Should().BeTrue();
+        GitAuthApplier.VerifyPassphrase(keyPath, pass + "x").Should().BeFalse();
     }
 
     [Fact]
@@ -191,6 +236,27 @@ public class GitAuthApplierTests : IDisposable
         // ...but identity stays: harmless and needed for local commits.
         vars.Values.Should().Contain("user.name").And.Contain("jane");
         vars.Values.Should().Contain("user.email").And.Contain("jane@work.dev");
+    }
+
+    [Fact]
+    public void HttpsProfile_NonGitAuthCommand_UnsetTokenEnv_KeepsIdentity()
+    {
+        // AUDIT #13: a local command (git commit) never consults the HTTPS
+        // credential, so the token must not even be resolved — an unset
+        // token_env threw, ApplyTo degraded to an empty env, and the commit
+        // lost its user.name/user.email identity.
+        var profile = new GitProfile
+        {
+            Type = "https",
+            TokenEnv = "GH_PAT_TEST", // never set in this fixture
+            User = "jane",
+            Email = "jane@work.dev",
+        };
+        var vars = GitAuthApplier.BuildEnvVars(profile, sshPassphrase: null, gitAuthCommand: false);
+
+        vars.Values.Should().Contain("user.name").And.Contain("jane");
+        vars.Values.Should().Contain("user.email").And.Contain("jane@work.dev");
+        vars.Values.Should().NotContain("credential.helper");
     }
 
     [Fact]

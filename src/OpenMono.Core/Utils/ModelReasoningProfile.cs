@@ -156,14 +156,19 @@ public sealed record ModelReasoningProfile
             .ToArray();
         var known = MapByName(modelName);
         // Every advertised level can be filtered out (e.g. a server advertising only
-        // "high" for an Inkling model). Guard ordered[0] — fall back to known profile,
-        // then "low", then off-only (no effort levels advertised).
-        var fallbackDefault = known?.DefaultLevel
-            ?? (advertisedDefault is string d && ordered.Contains(d, StringComparer.OrdinalIgnoreCase)
+        // "high" for an Inkling model): fall back to the known profile, which is
+        // self-consistent, instead of building EffortLevels whose DefaultLevel
+        // would be absent from the off-only Levels list.
+        if (ordered.Length == 0)
+            return known ?? _none;
+        // known?.DefaultLevel only wins when the server actually advertises
+        // it — otherwise DefaultLevel lands outside Levels and the UI offers
+        // a default that can never be selected.
+        var fallbackDefault = known?.DefaultLevel is string kd && ordered.Contains(kd, StringComparer.OrdinalIgnoreCase)
+            ? kd
+            : (advertisedDefault is string d && ordered.Contains(d, StringComparer.OrdinalIgnoreCase)
                 ? d
-                : (ordered.Contains("low", StringComparer.OrdinalIgnoreCase) ? "low" : ordered.Length > 0 ? ordered[0] : null));
-        if (fallbackDefault is null)
-            return new ModelReasoningProfile { Kind = ReasoningKind.None, DefaultEnabled = false };
+                : (ordered.Contains("low", StringComparer.OrdinalIgnoreCase) ? "low" : ordered[0]));
         return new ModelReasoningProfile
         {
             Kind = ReasoningKind.EffortLevels,

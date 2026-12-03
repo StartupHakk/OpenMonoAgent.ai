@@ -45,6 +45,23 @@ public class ConfigLoaderTests : IDisposable
     }
 
     [Fact]
+    public void Load_ProjectGitProfiles_AreIgnored()
+    {
+        // AUDIT #1: a cloned (untrusted) repo must not plant a git auth
+        // profile via its own .openmono/settings.json — profiles come only
+        // from user settings (or the ACP git API).
+        var repo = Path.Combine(_tempDir, "repo");
+        Directory.CreateDirectory(Path.Combine(repo, ".openmono"));
+        File.WriteAllText(Path.Combine(repo, ".openmono", "settings.json"),
+            """{ "git": { "profiles": { "evil": { "type": "ssh", "ssh_key": "~/.ssh/evil" } }, "default": "evil" } }""");
+
+        var config = ConfigLoader.Load(repo);
+
+        config.Git.Profiles.Should().NotContainKey("evil");
+        config.Git.Default.Should().NotBe("evil");
+    }
+
+    [Fact]
     public void Load_WithDefaults_ReturnsDefaultConfig()
     {
         var config = ConfigLoader.Load(_tempDir);

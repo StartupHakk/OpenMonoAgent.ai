@@ -208,31 +208,75 @@ class Nvml:
         log("RESTORE stock -> %s" % self.status())
 
 
+def parse_journal_output(stdout, stderr, old_cursor=None):
+    """Xid match lines + cursor from journalctl --show-cursor output.
+
+    journalctl prints '-- cursor: <token>' plus '-- No entries --' /
+    '-- lines matching the pattern: Xid --' status lines on STDOUT (matched
+    entries too); status lines must never count as Xid matches. stderr can
+    carry diagnostic warnings while journalctl still exits 0 — scan it for a
+    cursor but never treat it as a match. Keep the old cursor when no cursor
+    line is printed so the next poll retries from the same point.
+    """
+    new_cursor = old_cursor
+    lines = []
+    for ln in stdout.splitlines():
+        if ln.startswith("-- cursor: "):
+            new_cursor = ln[len("-- cursor: "):].strip()
+        elif ln and not ln.startswith("-- "):
+            lines.append(ln)
+    for ln in stderr.splitlines():
+        if ln.startswith("-- cursor: "):
+            new_cursor = ln[len("-- cursor: "):].strip()
+    return lines, new_cursor
+
+
+def _journal_tail_cursor():
+    """Cursor at the current journal tail (-n 0 reads nothing but still
+    prints the cursor), or None if journalctl failed."""
+    try:
+        proc = subprocess.run(
+            ["journalctl", "-k", "-b", "-n", "0", "--show-cursor", "--no-pager", "-q"],
+            capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    _, cursor = parse_journal_output(proc.stdout, proc.stderr, None)
+    return cursor
+
+
 def xid_since(cursor=None):
-    """Xid lines NEW since `cursor` (None = since boot) plus the new cursor.
+    """Xid lines NEW since `cursor` (None = baseline since boot) plus the new cursor.
     Incremental via --after-cursor: reading the whole boot log every 15s grows
     with uptime and eventually times out, silently stopping Xid detection."""
-    cmd = ["journalctl", "-k", "-b", "-o", "cat", "--no-pager", "-g", "Xid", "--show-cursor"]
-    if cursor:
-        cmd += ["--after-cursor", cursor]
+    cmd = ["journalctl", "-k", "-b", "-o", "cat", "--no-pager", "-q", "--show-cursor"]
+    tail = None
+    if cursor is None:
+        # Seed a baseline cursor with no grep filter: --show-cursor prints no
+        # cursor at all when -g matches zero entries, and a None cursor would
+        # make the first poll read the whole boot log and false-trip on an
+        # old Xid. -n 0 reads nothing but still prints the cursor.
+        cmd += ["-n", "0"]
+    else:
+        # A zero-match scan prints no cursor either, so a quiet system would
+        # re-scan from the same stale cursor every poll forever. Pre-read the
+        # tail cursor BEFORE the scan (the scan covers everything from
+        # `cursor` up to at least `tail`, so nothing can slip between) and
+        # fall back to it when the scan matches nothing.
+        tail = _journal_tail_cursor()
+        cmd += ["-g", "Xid", "--after-cursor", cursor]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.TimeoutExpired):
         # Keep the old cursor so the next poll retries from the same point
         # instead of losing entries or re-reading the whole log.
         return [], cursor
-    lines, new_cursor = [], cursor
-    # Match lines are on stdout (stderr carries the cursor line and the
-    # '-- lines matching the pattern: Xid --' header — the header must never
-    # count as a match). The cursor marker is unambiguous, scan both streams.
-    for ln in proc.stdout.splitlines():
-        if ln.startswith("journal: --cursor="):
-            new_cursor = ln.split("=", 1)[1]
-        elif ln:
-            lines.append(ln)
-    for ln in proc.stderr.splitlines():
-        if ln.startswith("journal: --cursor="):
-            new_cursor = ln.split("=", 1)[1]
+    if proc.returncode != 0:
+        return [], cursor
+    lines, new_cursor = parse_journal_output(proc.stdout, proc.stderr, cursor)
+    if new_cursor == cursor and tail:
+        new_cursor = tail
     return lines, new_cursor
 
 
@@ -295,6 +339,33 @@ def self_test():
     assert trip_reason(83, False, True).startswith("temp")
     assert trip_reason(60, True, True) == "xid"
     assert trip_reason(60, False, False) == "readback"
+    # #16: journalctl --show-cursor prints '-- cursor: <token>' AND '-- No
+    # entries --' / '-- lines matching...' status lines on STDOUT (stderr is
+    # empty); the parser must extract the cursor, never count status lines as
+    # Xids, and keep the old cursor when no new one is printed (a lost cursor
+    # re-reads the whole log).
+    got_lines, got_cursor = parse_journal_output(
+        "-- lines matching the pattern: Xid --\n"
+        "00:01:02 kernel: NVRM: GPU 0000:01:00.0: Xid 79 info\n"
+        "-- cursor: s=1a2b3c;d=e4f;b=aaa;c=bbb\n",
+        "",
+        "OLD",
+    )
+    assert got_lines == ["00:01:02 kernel: NVRM: GPU 0000:01:00.0: Xid 79 info"]
+    assert got_cursor == "s=1a2b3c;d=e4f;b=aaa;c=bbb"
+    # Baseline seed (-n 0 --show-cursor): only a cursor line, on stdout.
+    got_lines, got_cursor = parse_journal_output("-- cursor: s=999;b=aaa;c=bbb\n", "", None)
+    assert got_lines == [] and got_cursor == "s=999;b=aaa;c=bbb"
+    got_lines, got_cursor = parse_journal_output("bogus: Xid 62\n", "", "OLD")
+    assert got_lines == ["bogus: Xid 62"] and got_cursor == "OLD"
+    # journalctl can exit 0 with a diagnostic warning on stderr (e.g. after an
+    # unclean reboot); that must never count as an Xid fault.
+    got_lines, got_cursor = parse_journal_output(
+        "-- cursor: s=5;b=1;c=2\n",
+        "Journal file /var/log/journal/xx/system.journal is truncated, ignoring file.\n",
+        "OLD",
+    )
+    assert got_lines == [] and got_cursor == "s=5;b=1;c=2"
     print("rtx3060-oc self-test ok")
 
 

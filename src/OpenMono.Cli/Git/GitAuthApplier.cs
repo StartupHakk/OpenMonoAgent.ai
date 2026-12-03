@@ -272,11 +272,13 @@ public static class GitAuthApplier
             case "https":
             {
                 var host = string.IsNullOrWhiteSpace(profile.Host) ? "github.com" : profile.Host!.Trim();
-                var token = ResolveToken(profile, host);
                 // Credentials reach the child ONLY for commands that may consult
-                // git auth — see ApplyTo. A non-git command gets nothing secret.
+                // git auth — see ApplyTo. A non-git command gets nothing secret,
+                // and the token is not even resolved: an unset token_env must not
+                // sink the identity vars a local commit still needs.
                 if (gitAuthCommand)
                 {
+                    var token = ResolveToken(profile, host);
                     entries.Add(("credential.helper", "!true"));
                     entries.Add(($"credential.https://{host}.username", profile.User ?? "git"));
                     entries.Add(($"credential.https://{host}.password", token));

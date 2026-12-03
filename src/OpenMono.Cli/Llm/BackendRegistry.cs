@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using OpenMono.Config;
 using OpenMono.Utils;
 
 namespace OpenMono.Llm;
@@ -204,7 +205,7 @@ public sealed class BackendRegistry : IDisposable
 
         try
         {
-            var doc = JsonDocument.Parse(json);
+            using var doc = JsonDocument.Parse(json);
 
             // The modern file shape flags the default backend per-entry with
             // "default": true. A legacy top-level "_default_backend" string is still
@@ -305,12 +306,9 @@ public sealed class BackendRegistry : IDisposable
         var dir = Path.GetDirectoryName(path) ?? ".";
         Directory.CreateDirectory(dir);
 
-        // Atomic write + 0600 via managed mode — never through an external chmod.
-        var tmp = path + ".tmp";
-        File.WriteAllText(tmp, json);
-        if (!OperatingSystem.IsWindows())
-            File.SetUnixFileMode(tmp, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-        File.Move(tmp, path, overwrite: true);
+        // Same owner-only atomic write as settings.json: unique temp name,
+        // 0600 at creation, no external chmod.
+        ConfigStore.WriteAtomicPrivate(path, json);
     }
 
     public void Add(BackendDefinition definition)

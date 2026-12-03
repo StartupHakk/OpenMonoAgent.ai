@@ -1472,8 +1472,7 @@ internal sealed class AnsiInputReader(
             ProcessStartInfo psi = new("xclip", new[] { "-selection", "clipboard", "-t", "TARGETS", "-o" }) { RedirectStandardOutput = true, UseShellExecute = false };
             using var p = Process.Start(psi);
             if (p is null) return null;
-            var targets = p.StandardOutput.ReadToEnd();
-            p.WaitForExit(2000);
+            var targets = ReadProbeOutput(p);
 
             var mime = FirstImageMime(targets);
             if (mime is null) return null;
@@ -1496,8 +1495,7 @@ internal sealed class AnsiInputReader(
             ProcessStartInfo psi = new("wl-paste", new[] { "--types" }) { RedirectStandardOutput = true, UseShellExecute = false };
             using var p = Process.Start(psi);
             if (p is null) return null;
-            var targets = p.StandardOutput.ReadToEnd();
-            p.WaitForExit(2000);
+            var targets = ReadProbeOutput(p);
 
             var mime = FirstImageMime(targets);
             if (mime is null) return null;
@@ -1527,6 +1525,15 @@ internal sealed class AnsiInputReader(
     // the input thread forever.
     private const int MaxClipboardImageBytes = 20 * 1024 * 1024;
     private const int ClipboardReadTimeoutMs = 2000;
+
+    /// <summary>
+    /// Reads a small text probe (TARGETS / --types) from stdout through the
+    /// same bounded read as the image fetch: a hung clipboard owner gets the
+    /// 2s deadline and is killed, instead of blocking ReadToEnd() (and the TUI
+    /// input thread) until the tool exits on its own.
+    /// </summary>
+    internal static string ReadProbeOutput(Process p) =>
+        Encoding.UTF8.GetString(ReadOutputBytes(p));
 
     /// <summary>
     /// Reads the process standard output as raw bytes (not text), preserving

@@ -46,6 +46,41 @@ public class ModelReasoningProfileTests
     }
 
     [Fact]
+    public void Inkling_OnlyHighAdvertised_FallsBackToKnownProfile()
+    {
+        var info = new ServerReasoningInfo
+        {
+            EffortLevels = ["high"],
+            EffortDefaultLevel = "high",
+        };
+
+        var profile = ModelReasoningProfile.Resolve("inkling-2-mini-sq-10", info);
+
+        // Dropping "high" empties the advertised list: the profile must fall
+        // back to the known Inkling levels, never to EffortLevels whose
+        // DefaultLevel ("low") is absent from Levels (["off"]).
+        profile.DefaultLevel.Should().Be("low");
+        profile.Levels.Should().Contain(new[] { "off", "low", "medium", "xhigh" });
+    }
+
+    [Fact]
+    public void AdvertisedLevels_ExcludingKnownDefault_KeepsDefaultInsideLevels()
+    {
+        var info = new ServerReasoningInfo
+        {
+            EffortLevels = ["medium", "xhigh"],
+        };
+
+        var profile = ModelReasoningProfile.Resolve("inkling-2-mini", info);
+
+        // The known profile's DefaultLevel ("low") is not advertised here;
+        // blindly keeping it would put DefaultLevel outside Levels, so the
+        // UI offers a default that can never be selected.
+        profile.Levels.Should().Contain(profile.DefaultLevel,
+            "the default must be one of the advertised levels");
+    }
+
+    [Fact]
     public void TopLevelEffort_InklingHighBecomesLow_QwenXhighBecomesHigh()
     {
         ModelReasoningProfile.NormalizeTopLevelEffort("inkling-2-mini-sq-10", "high").Should().Be("low");

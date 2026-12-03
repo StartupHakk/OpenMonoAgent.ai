@@ -225,8 +225,11 @@ ensure_api_key() {
     # Persist atomically, 0600 — same shape as openmono's _env_set.
     if mkdir -p "$(dirname "$DOCKER_ENV")" 2>/dev/null && touch "$DOCKER_ENV" 2>/dev/null; then
         local tmp="$DOCKER_ENV.tmp"
-        grep -v '^LLAMA_API_KEY=' "$DOCKER_ENV" > "$tmp" 2>/dev/null || true
+        # umask 077 creates the key-bearing temp file 0600 (the chmod below
+        # still covers a pre-existing temp file with wrong perms).
+        ( umask 077; grep -v '^LLAMA_API_KEY=' "$DOCKER_ENV" > "$tmp" 2>/dev/null || true )
         printf 'LLAMA_API_KEY=%s\n' "$key" >> "$tmp"
+        chmod 0600 "$tmp" 2>/dev/null || true
         if mv "$tmp" "$DOCKER_ENV" 2>/dev/null; then
             chmod 0600 "$DOCKER_ENV" 2>/dev/null || true
         else
@@ -240,8 +243,9 @@ ensure_api_key() {
     # writes the key itself when it does not — same rule as openmono).
     if [[ -f "$SETTINGS" ]] && command -v jq >/dev/null 2>&1; then
         local stmp="$SETTINGS.tmp"
-        if jq '.llm = (.llm // {}) | .llm.api_key = '"$(printf '%s' "$key" | jq -Rs .)" \
-                "$SETTINGS" > "$stmp" 2>/dev/null; then
+        if ( umask 077; jq '.llm = (.llm // {}) | .llm.api_key = '"$(printf '%s' "$key" | jq -Rs .)" \
+                "$SETTINGS" > "$stmp" 2>/dev/null ); then
+            chmod 0600 "$stmp" 2>/dev/null || true
             mv "$stmp" "$SETTINGS" 2>/dev/null || rm -f "$stmp"
         else
             rm -f "$stmp"

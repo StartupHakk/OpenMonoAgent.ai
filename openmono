@@ -2400,12 +2400,16 @@ _om_upgrade_refresh_image_service() {
         return 1
     fi
     info "Updating ${service} image: ${current_img} → $target"
-    (cd "$DOCKER_DIR" && docker pull "$target" >/dev/null 2>&1) \
-        && (cd "$DOCKER_DIR" && docker compose up -d --force-recreate "$service" >/dev/null 2>&1) \
-        || warn "${service} refresh incomplete — run: openmono start"
-    # Record what actually landed; status (pin vs latest) is preserved.
-    vp_box_record_installed "$comp" "$target"
-    return 0
+    if (cd "$DOCKER_DIR" && docker pull "$target" >/dev/null 2>&1) \
+        && (cd "$DOCKER_DIR" && docker compose up -d --force-recreate "$service" >/dev/null 2>&1); then
+        # Record what actually landed; status (pin vs latest) is preserved.
+        vp_box_record_installed "$comp" "$target"
+        return 0
+    fi
+    # Nothing landed: do NOT record it installed, and report failure (1 =
+    # "no update applied") instead of claiming success.
+    warn "${service} refresh incomplete — run: openmono start"
+    return 1
 }
 
 # A component the user has pinned is only reported when it is actually present
@@ -3307,14 +3311,23 @@ cmd_config() {
                 fi
             fi
             [[ -f "$file" ]] || { echo '{}' > "$file"; }
-            if ! jq "$jq_path = $jq_value" "$file" > "$file.tmp"; then
+            if ! ( umask 077; jq "$jq_path = $jq_value" "$file" > "$file.tmp" ); then
                 rm -f "$file.tmp"
                 err "failed to set $path (invalid value?)"
                 return 1
             fi
+            # 0600 before the rename so the secret-bearing temp file is never
+            # world-readable under the default umask.
+            chmod 0600 "$file.tmp"
             mv "$file.tmp" "$file"
             chmod 0600 "$file"
-            ok "$path = $value"
+            # Never echo secret values back (same word-aware rule as the get
+            # redact filter and the agent-side ConfigCommand set echo).
+            local shown="$value"
+            if [[ "$(printf '%s' "${path##*.}" | jq -Rr "$(_openmono_redact_filter) secretname" 2>/dev/null)" == "true" ]]; then
+                shown="(masked)"
+            fi
+            ok "$path = $shown"
             ;;
         unset)
             if [[ -z "${2:-}" ]]; then

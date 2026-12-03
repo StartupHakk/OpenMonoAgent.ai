@@ -108,9 +108,9 @@ public static class ConfigStore
     /// <summary>
     /// Write <paramref name="content"/> to <paramref name="path"/> atomically
     /// (temp file in the same directory + rename) with owner-only mode (0600)
-    /// applied to the temp file BEFORE the rename, so the settings file — which
-    /// routinely holds API keys and Git PATs — is never world-readable and is
-    /// never observed half-written.
+    /// set AT FILE CREATION, so the settings file — which routinely holds API
+    /// keys and Git PATs — is never world-readable (not even for the window
+    /// between write and chmod) and is never observed half-written.
     /// </summary>
     public static void WriteAtomicPrivate(string path, string content)
     {
@@ -118,9 +118,19 @@ public static class ConfigStore
         var tmp = Path.Combine(dir, $".{Path.GetFileName(path)}.tmp-{Guid.NewGuid():N}");
         try
         {
-            File.WriteAllText(tmp, content);
+            var options = new FileStreamOptions
+            {
+                Mode = FileMode.Create,
+                Access = FileAccess.Write,
+                Share = FileShare.None,
+            };
+            // UnixCreateMode sets the mode at open() (umask still masks it,
+            // and every standard umask keeps 0600 intact).
             if (!OperatingSystem.IsWindows())
-                File.SetUnixFileMode(tmp, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            using (var file = File.Open(tmp, options))
+            using (var writer = new StreamWriter(file))
+                writer.Write(content);
             File.Move(tmp, path, overwrite: true);
         }
         catch
