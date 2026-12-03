@@ -54,6 +54,7 @@ public static class ModelCatalog
     public static async Task<IReadOnlyList<string>> FetchAsync(
         string endpoint, string? apiKey, CancellationToken ct = default)
     {
+        endpoint = LoopbackAlias.Apply(endpoint);
         var models = new List<string>();
         try
         {
@@ -155,7 +156,7 @@ public static class ModelCatalog
             if (!string.IsNullOrWhiteSpace(apiKey))
                 http.DefaultRequestHeaders.Authorization =
                     new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey);
-            var baseUrl = endpoint.TrimEnd('/');
+            var baseUrl = LoopbackAlias.Apply(endpoint);
             var json = await http.GetStringAsync($"{baseUrl}/slots", ct);
             using var doc = System.Text.Json.JsonDocument.Parse(json);
             if (doc.RootElement.ValueKind != System.Text.Json.JsonValueKind.Array)
@@ -197,6 +198,8 @@ public static class ModelCatalog
         try
         {
             if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var uri)) return false;
+            var host = LoopbackAlias.Apply(endpoint);
+            if (Uri.TryCreate(host, UriKind.Absolute, out var aliased)) uri = aliased;
             var port = uri.Port > 0 ? uri.Port : uri.Scheme == Uri.UriSchemeHttps ? 443 : 80;
             using var client = new System.Net.Sockets.TcpClient();
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);

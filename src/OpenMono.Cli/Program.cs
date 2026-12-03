@@ -130,6 +130,13 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
 {
 
     IRenderer renderer = new TerminalRenderer();
+    // Container mode (launcher sets OPENMONO_HOST_WORKSPACE): the container's own
+    // loopback isn't the host, so outbound calls to localhost endpoints are redirected
+    // to the Docker host-gateway at the HTTP call sites. Stored config stays canonical
+    // so host-mounted settings/backends files never see the alias.
+    var hostWorkspace = Environment.GetEnvironmentVariable("OPENMONO_HOST_WORKSPACE");
+    if (!string.IsNullOrWhiteSpace(hostWorkspace))
+        LoopbackAlias.Set("host.docker.internal");
     var config = ConfigLoader.Load(workdir, configPath, warn: msg => renderer.WriteWarning(msg));
     if (endpoint is not null) config.Llm.Endpoint = endpoint;
 
@@ -218,11 +225,6 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
     var backendRegistry = new BackendRegistry();
     var backendsFile = Path.Combine(config.DataDirectory, "backends.json");
     backendRegistry.LoadFromFile(backendsFile);
-    // Inside the sandbox container the host's loopback is unreachable; point local
-    // backends at the Docker host-gateway alias so localhost endpoints in backends.json
-    // keep working unchanged.
-    if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("OPENMONO_HOST_WORKSPACE")))
-        backendRegistry.RemapLoopbackEndpoints("host.docker.internal");
     // NOTE: backends.json freshness is handled by BackendRegistry.ReloadIfChanged,
     // called from the ACP read handlers (GET /backends, /models).
     if (!backendRegistry.Has(BackendRegistry.DefaultBackendName))
@@ -932,7 +934,7 @@ static async Task<bool> IsServerWarmAsync(string endpoint, string? apiKey)
         if (!string.IsNullOrWhiteSpace(apiKey))
             http.DefaultRequestHeaders.Authorization =
                 new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey);
-        var metrics = await http.GetStringAsync($"{endpoint.TrimEnd('/')}/metrics");
+        var metrics = await http.GetStringAsync($"{LoopbackAlias.Apply(endpoint)}/metrics");
         var line = metrics.Split('\n')
             .FirstOrDefault(l => l.StartsWith("llamacpp:prompt_tokens_total"));
         if (line is not null && double.TryParse(line.Split(' ').LastOrDefault(), out var tokens) && tokens > 0)
@@ -947,7 +949,7 @@ static async Task<bool> IsServerWarmAsync(string endpoint, string? apiKey)
 
 static async Task SendWarmupAsync(string endpoint, string systemPrompt, System.Text.Json.JsonElement toolDefs, string model)
 {
-    var baseUrl = endpoint.TrimEnd('/');
+    var baseUrl = LoopbackAlias.Apply(endpoint);
     var apiKey = Environment.GetEnvironmentVariable("OPENMONO_API_KEY")
                ?? Environment.GetEnvironmentVariable("LLAMA_API_KEY")
                ?? "";
@@ -1072,7 +1074,7 @@ static async Task PollHealthAsync(IRenderer renderer, string healthUrl, string? 
         bool ready, isHttpResponse;
         try
         {
-            var resp = await http.GetAsync(healthUrl);
+            var resp = await http.GetAsync(LoopbackAlias.Apply(healthUrl));
             var body = (await resp.Content.ReadAsStringAsync()).Trim();
             var snippet = body.Length > 120 ? body[..120] + "…" : body;
             status = $"HTTP {(int)resp.StatusCode} — {snippet}";
@@ -1140,10 +1142,12 @@ static async Task TryDetectActualModelAsync(AppConfig config)
     if (!string.IsNullOrWhiteSpace(config.Llm.ApiKey))
         http.DefaultRequestHeaders.Authorization =
             new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", config.Llm.ApiKey);
+    // Cache key stays canonical (host localhost); only outbound requests are aliased.
     var baseUrl = config.Llm.Endpoint.TrimEnd('/');
+    var probeUrl = LoopbackAlias.Apply(config.Llm.Endpoint);
     try
     {
-        var url = $"{baseUrl}/props";
+        var url = $"{probeUrl}/props";
         var json = await http.GetStringAsync(url);
         using var doc = System.Text.Json.JsonDocument.Parse(json);
         var root = doc.RootElement;
@@ -1244,7 +1248,7 @@ static async Task TryDetectActualModelAsync(AppConfig config)
         var userConfiguredCtx = config.Llm.ContextSize;
         if (serverCtx is null or <= 0)
         {
-            var slotsCtx = await TryDetectCtxFromSlotsAsync(http, baseUrl);
+            var slotsCtx = await TryDetectCtxFromSlotsAsync(http, probeUrl);
             if (slotsCtx is > 0)
                 serverCtx = slotsCtx;
         }
@@ -1269,7 +1273,7 @@ static async Task TryDetectActualModelAsync(AppConfig config)
 
     try
     {
-        var json = await http.GetStringAsync($"{baseUrl}/v1/models");
+        var json = await http.GetStringAsync($"{probeUrl}/v1/models");
         using var doc = System.Text.Json.JsonDocument.Parse(json);
         if (doc.RootElement.TryGetProperty("data", out var data)
             && data.ValueKind == System.Text.Json.JsonValueKind.Array)

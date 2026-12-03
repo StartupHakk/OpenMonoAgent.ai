@@ -73,7 +73,7 @@ public sealed class ReasoningCapabilityCache
             if (!string.IsNullOrWhiteSpace(apiKey))
                 http.DefaultRequestHeaders.Authorization =
                     new AuthenticationHeaderValue("Bearer", apiKey);
-            var json = await http.GetStringAsync(endpoint.TrimEnd('/') + "/props", ct);
+            var json = await http.GetStringAsync(LoopbackAlias.Apply(endpoint) + "/props", ct);
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
 

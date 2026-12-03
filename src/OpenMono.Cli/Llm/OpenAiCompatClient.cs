@@ -41,7 +41,7 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
 
     public OpenAiCompatClient(LlmConfig config)
     {
-        _endpoint = config.Endpoint.TrimEnd('/');
+        _endpoint = LoopbackAlias.Apply(config.Endpoint);
         _model = config.Model;
         _http = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
         EnsureRequestGate(config.MaxConcurrentRequests);

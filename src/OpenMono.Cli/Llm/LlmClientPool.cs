@@ -39,6 +39,8 @@ public sealed class LlmClientPool : IDisposable
 
     private ILlmClient CreateClient(BackendDefinition backend, string? apiKey, string? model)
     {
+        // Endpoint aliasing happens in the client constructors (LoopbackAlias) — the
+        // pool always caches clients built from the canonical stored endpoint.
         var llmConfig = new LlmConfig
         {
             Endpoint = backend.Endpoint.TrimEnd('/'),

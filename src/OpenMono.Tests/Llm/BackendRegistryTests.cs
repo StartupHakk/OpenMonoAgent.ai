@@ -1,5 +1,6 @@
 using FluentAssertions;
 using OpenMono.Llm;
+using OpenMono.Utils;
 
 namespace OpenMono.Tests.Llm;
 
@@ -125,22 +126,32 @@ public class BackendRegistryTests : IDisposable
     }
 
     [Fact]
-    public void RemapLoopbackEndpoints_RewritesLocalLoopbackOnly()
+    public void LoopbackAlias_LeavesStoredDefsCanonical()
     {
         var r = new BackendRegistry();
         r.Add(Def("local", "http://localhost:7474"));
         r.Add(Def("127", "http://127.0.0.1:11434"));
         r.Add(Def("named", "http://llama-server:7474"));
-        r.Add(Def("remote", "http://localhost:10422", local: false));
-        r.Add(Def("remote2", "https://api.example/v1", local: false));
 
-        r.RemapLoopbackEndpoints("host.docker.internal");
+        LoopbackAlias.Set("host.docker.internal");
+        try
+        {
+            // Stored definitions must keep the canonical host — a SaveToFile from the
+            // container must never bake host.docker.internal into a host-mounted file.
+            r.Get("local")!.Endpoint.Should().Be("http://localhost:7474");
+            r.Get("127")!.Endpoint.Should().Be("http://127.0.0.1:11434");
+            r.Get("named")!.Endpoint.Should().Be("http://llama-server:7474");
 
-        r.Get("local")!.Endpoint.Should().Be("http://host.docker.internal:7474");
-        r.Get("127")!.Endpoint.Should().Be("http://host.docker.internal:11434");
-        r.Get("named")!.Endpoint.Should().Be("http://llama-server:7474", "non-loopback hosts stay put");
-        r.Get("remote")!.Endpoint.Should().Be("http://localhost:10422", "non-local backends stay put");
-        r.Get("remote2")!.Endpoint.Should().Be("https://api.example/v1");
+            // The alias applies only when resolving a URL for an HTTP call.
+            LoopbackAlias.Apply("http://localhost:7474/v1").Should().Be("http://host.docker.internal:7474/v1");
+            LoopbackAlias.Apply("http://127.0.0.1:11434").Should().Be("http://host.docker.internal:11434");
+            LoopbackAlias.Apply("http://llama-server:7474").Should().Be("http://llama-server:7474", "non-loopback hosts stay put");
+            LoopbackAlias.Apply("http://host.docker.internal:7474").Should().Be("http://host.docker.internal:7474", "already-aliased is idempotent");
+        }
+        finally
+        {
+            LoopbackAlias.Set(null);
+        }
     }
 
     [Fact]

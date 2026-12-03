@@ -27,9 +27,9 @@ public sealed class BackendRegistry : IDisposable
     private readonly ConcurrentDictionary<string, string> _keys =
         new(StringComparer.OrdinalIgnoreCase);
 
-    // Host-gateway alias captured by RemapLoopbackEndpoints so ReloadIfChanged can
-    // re-apply it to entries that (re)appear from a file reload. Null outside a container.
-    private string? _loopbackAlias;
+    // Serializes ReloadIfChanged against concurrent HTTP callers (GET /backends,
+    // GET /models) that read the same dictionary state.
+    private readonly object _reloadLock = new();
 
     // File tracked by ReloadIfChanged, plus the LastWriteTime seen on the last read
     // and the entry names that came from it (so in-memory seeds from config/env are
@@ -88,37 +88,16 @@ public sealed class BackendRegistry : IDisposable
     }
 
     /// <summary>
-    /// When running inside a container (signalled by the <c>OPENMONO_HOST_WORKSPACE</c> env var
-    /// the launcher sets), loopback endpoints on local backends are unreachable from inside
-    /// (the container's own <c>localhost</c> is not the host). Rewrite their host to
-    /// <paramref name="hostAlias"/> (the Docker host-gateway address, e.g.
-    /// <c>host.docker.internal</c>), keeping port and path. The persisted
-    /// <c>backends.json</c> is left untouched.
-    /// </summary>
-    public void RemapLoopbackEndpoints(string hostAlias)
-    {
-        foreach (var (name, def) in _backends)
-        {
-            if (!def.IsLocal) continue;
-            if (!Uri.TryCreate(def.Endpoint, UriKind.Absolute, out var uri)) continue;
-            if (!uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) && uri.Host != "127.0.0.1")
-                continue;
-            _backends[name] = def with { Endpoint = def.Endpoint.Replace(uri.Host, hostAlias, StringComparison.OrdinalIgnoreCase) };
-        }
-        _loopbackAlias = hostAlias;
-    }
-
-    /// <summary>
     /// Re-reads <paramref name="path"/> when its mtime advanced since the last call,
     /// applying definitions, persisted keys and the default marker WITHOUT clearing the
     /// registry (in-memory-only backends/keys seeded from config or env survive). A file
-    /// entry that disappears was deleted on disk, so it is removed here too. Loopback
-    /// remap (container) is re-applied to new/changed local endpoints. Best-effort: a
-    /// failed reload keeps the current state. First call for a path only records the
+    /// entry that disappears was deleted on disk, so it is removed here too. Best-effort:
+    /// a failed reload keeps the current state. First call for a path only records the
     /// mtime — it assumes the caller already loaded the file (see LoadFromFile).
     /// </summary>
     public void ReloadIfChanged(string path)
     {
+        lock (_reloadLock)
         try
         {
             if (!File.Exists(path)) { _trackedFile = null; return; }
@@ -131,7 +110,7 @@ public sealed class BackendRegistry : IDisposable
             if (mtime == _trackedMtime) return;
             _trackedMtime = mtime;
 
-            var doc = JsonDocument.Parse(File.ReadAllText(path));
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
 
             string? legacyDefault = null;
             if (doc.RootElement.TryGetProperty("_default_backend", out var defEl)
@@ -177,15 +156,6 @@ public sealed class BackendRegistry : IDisposable
                         : null,
                 };
                 if (string.IsNullOrWhiteSpace(def.Endpoint)) continue;
-
-                // Re-apply the container loopback remap so a fresh read doesn't point
-                // local backends back at the (unreachable) container's own loopback.
-                if (_loopbackAlias is not null && def.IsLocal
-                    && Uri.TryCreate(def.Endpoint, UriKind.Absolute, out var uri)
-                    && (uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) || uri.Host == "127.0.0.1"))
-                {
-                    def = def with { Endpoint = def.Endpoint.Replace(uri.Host, _loopbackAlias, StringComparison.OrdinalIgnoreCase) };
-                }
 
                 Add(def);
 

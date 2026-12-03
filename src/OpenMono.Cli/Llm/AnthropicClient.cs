@@ -25,7 +25,7 @@ public sealed class AnthropicClient : ILlmClient, IDisposable
     // Test seam: inject a pre-built HttpClient (e.g. over a stub handler) to exercise SSE parsing.
     internal AnthropicClient(ProviderConfig config, HttpClient http)
     {
-        _endpoint = (config.Endpoint ?? "https://api.anthropic.com").TrimEnd('/');
+        _endpoint = LoopbackAlias.Apply(config.Endpoint ?? "https://api.anthropic.com");
         _apiKey = config.ApiKey ?? Environment.GetEnvironmentVariable("ANTHROPIC_API_KEY") ?? "";
         _http = http;
     }
