@@ -46,8 +46,14 @@ UNIT_STRATA="/etc/systemd/system/openmono-rtx3060-strata.service"
 UNIT_OC="/etc/systemd/system/openmono-rtx3060-oc.service"
 OC_DISABLED="/etc/openmono/rtx3060-oc.disabled"
 
-info() { printf '[rtx3060] %s\n' "$*" >&2; }
-warn() { printf '[rtx3060] %s\n' "$*" >&2; }
+# stdout is the display channel: openmono setup runs installers as
+# `bash install.sh 2>> $OPENMONO_LOG_FILE`, so anything written to stderr is
+# off-screen (same convention as scripts/lib/log.sh). die() stays on stderr —
+# install.sh handles the failure and prints the log tail itself.
+# EXCEPTION: cmd_detect's stdout is eval'd by callers — keep warnings inside it
+# on stderr (see the explicit >&2 there).
+info() { printf '[rtx3060] %s\n' "$*"; }
+warn() { printf '[rtx3060] %s\n' "$*"; }
 die()  { printf '[rtx3060] %s\n' "$*" >&2; exit 1; }
 
 # 24 GiB of MemTotal. A 32 GB box reports about 30 GiB; a 16 GB box reports about 15.
@@ -100,7 +106,7 @@ cmd_detect() {
         ctx=32768
         ctxmax=32768
         kv="k8v4"
-        warn "16 GB RAM profile is an estimate (not measured). Context is capped at 32K with KV k8v4. A larger context will swap."
+        warn "16 GB RAM profile is an estimate (not measured). Context is capped at 32K with KV k8v4. A larger context will swap." >&2
     fi
     printf 'RTX3060_MATCH=1\n'
     printf 'RTX3060_RAM_PROFILE=%s\n' "$profile"
@@ -169,6 +175,7 @@ install_model() {
     dir="$(dirname "$dest")"
     mkdir -p "$dir"
     if [[ -f "$dest" ]]; then
+        info "Verifying existing Inkling SQ-10 checksum (~10 GB, may take a minute)..."
         local got
         got="$(sha256sum "$dest" | awk '{print $1}')"
         if [[ "$got" == "$MODEL_SHA" ]]; then
@@ -180,10 +187,17 @@ install_model() {
         rm -f "$dest"
     fi
     info "Downloading Inkling 2 Mini SQ-10 (10.47 GB)"
-    if ! curl -fL --retry 3 --retry-delay 2 -o "$dest.partial" "$MODEL_URL"; then
+    info "This will take a while depending on network speed."
+    # Stream curl's progress bar to the screen AND the openmono setup log,
+    # mirroring how strata.sh tees Strata's own ./setup.sh (the other cards).
+    # -C - resumes an interrupted .partial instead of restarting 10 GB.
+    curl -fL --retry 3 --retry-delay 2 --progress-bar -C - -o "$dest.partial" "$MODEL_URL" 2>&1 \
+        | tee -a "${OPENMONO_LOG_FILE:-/dev/null}"
+    if [[ "${PIPESTATUS[0]}" -ne 0 ]]; then
         rm -f "$dest.partial"
         die "Inkling SQ-10 download failed"
     fi
+    info "Verifying checksum (may take a minute)..."
     local got
     got="$(sha256sum "$dest.partial" | awk '{print $1}')"
     if [[ "$got" != "$MODEL_SHA" ]]; then
