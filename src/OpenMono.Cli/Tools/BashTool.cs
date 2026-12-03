@@ -108,14 +108,17 @@ public sealed class BashTool : ToolBase
 
         // Per-session git auth (hot-swappable): layer this session's selected
         // profile onto this child only. No-op (host pass-through) when none set.
-        // The passphrase PAUSE is gated on the command actually consulting git
-        // auth — `dotnet build` and local-only git must never nag for the key.
-        var gitPass = GitCommandDetector.CommandMayRequireGitAuth(command)
+        // The passphrase PAUSE and the HTTPS credential injection are both gated
+        // on the command actually consulting git auth — `dotnet build` and
+        // local-only git must never nag for the key, and a plain `env` must never
+        // see the PAT.
+        var mayNeedGitAuth = GitCommandDetector.CommandMayRequireGitAuth(command);
+        var gitPass = mayNeedGitAuth
             ? await ResolveGitPassphraseAsync(context, ct)
             : ((string? Passphrase, string? Refusal)) (null, null);
         if (gitPass.Refusal is not null)
             return ToolResult.PermissionDenied(gitPass.Refusal);
-        GitAuthApplier.ApplyTo(psi, context.Session.Meta.GitProfileName, context.Config.Git, gitPass.Passphrase);
+        GitAuthApplier.ApplyTo(psi, context.Session.Meta.GitProfileName, context.Config.Git, gitPass.Passphrase, mayNeedGitAuth);
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(timeoutMs);
@@ -307,12 +310,13 @@ public sealed class BashTool : ToolBase
         psi.Environment["HOME"] = Environment.GetEnvironmentVariable("HOME") ?? "/root";
         psi.Environment["PATH"] = Environment.GetEnvironmentVariable("PATH") ?? "/usr/local/bin:/usr/bin:/bin";
 
-        var bgPass = GitCommandDetector.CommandMayRequireGitAuth(command)
+        var bgMayNeedGitAuth = GitCommandDetector.CommandMayRequireGitAuth(command);
+        var bgPass = bgMayNeedGitAuth
             ? await ResolveGitPassphraseAsync(context, ct)
             : ((string? Passphrase, string? Refusal)) (null, null);
         if (bgPass.Refusal is not null)
             return ToolResult.PermissionDenied(bgPass.Refusal);
-        GitAuthApplier.ApplyTo(psi, context.Session.Meta.GitProfileName, context.Config.Git, bgPass.Passphrase);
+        GitAuthApplier.ApplyTo(psi, context.Session.Meta.GitProfileName, context.Config.Git, bgPass.Passphrase, bgMayNeedGitAuth);
 
         Process? process;
         try

@@ -162,6 +162,48 @@ public class GitAuthApplierTests : IDisposable
     }
 
     [Fact]
+    public void SshProfile_AskpassHelper_LivesUnderDataDir_NotTemp()
+    {
+        var profile = new GitProfile { Type = "ssh", SshKey = "~/.ssh/id_ed25519_work" };
+        var vars = GitAuthApplier.BuildEnvVars(profile, "s3cret");
+
+        vars.Should().ContainKey("SSH_ASKPASS");
+        vars["SSH_ASKPASS"].Should().NotContain(Path.GetTempPath());
+        vars["SSH_ASKPASS"].Should().Contain(Path.Combine(".openmono", "git-askpass"));
+    }
+
+    [Fact]
+    public void HttpsProfile_NonGitAuthCommand_OmitsCredentialSecrets()
+    {
+        var profile = new GitProfile
+        {
+            Type = "https",
+            User = "jane",
+            Token = "ghp_secret",
+            Email = "jane@work.dev",
+        };
+        var vars = GitAuthApplier.BuildEnvVars(profile, sshPassphrase: null, gitAuthCommand: false);
+
+        // A plain command (env, npm install, build) must never see the PAT...
+        vars.Values.Should().NotContain("credential.https://github.com.password");
+        vars.Values.Should().NotContain("ghp_secret");
+        vars.Values.Should().NotContain("credential.helper");
+        // ...but identity stays: harmless and needed for local commits.
+        vars.Values.Should().Contain("user.name").And.Contain("jane");
+        vars.Values.Should().Contain("user.email").And.Contain("jane@work.dev");
+    }
+
+    [Fact]
+    public void HttpsProfile_GitAuthCommand_StillInjectsCredentials()
+    {
+        var profile = new GitProfile { Type = "https", User = "jane", Token = "ghp_secret" };
+        var vars = GitAuthApplier.BuildEnvVars(profile, sshPassphrase: null, gitAuthCommand: true);
+
+        vars.Values.Should().Contain("credential.https://github.com.password");
+        vars.Values.Should().Contain("ghp_secret");
+    }
+
+    [Fact]
     public void SshProfile_WithoutPassphrase_KeepsBatchMode()
     {
         var profile = new GitProfile { Type = "ssh", SshKey = "~/.ssh/id_ed25519_work" };

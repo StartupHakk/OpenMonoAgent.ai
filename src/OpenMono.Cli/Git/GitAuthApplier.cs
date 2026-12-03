@@ -184,7 +184,7 @@ public static class GitAuthApplier
     /// passphrase BEFORE passing it here (see SshPassphraseFlow / the ACP resume).
     /// </summary>
     public static IReadOnlyDictionary<string, string> ResolveEnvVarsFor(
-        string? name, GitConfig git, string? sshPassphrase)
+        string? name, GitConfig git, string? sshPassphrase, bool gitAuthCommand = true)
     {
         if (string.IsNullOrWhiteSpace(name))
             return Empty;
@@ -193,7 +193,7 @@ public static class GitAuthApplier
         if (string.IsNullOrWhiteSpace(profile.Type) ||
             (profile.Type != "ssh" && profile.Type != "https"))
             return Empty;
-        return BuildEnvVars(profile, sshPassphrase);
+        return BuildEnvVars(profile, sshPassphrase, gitAuthCommand);
     }
 
     /// <summary>
@@ -205,19 +205,24 @@ public static class GitAuthApplier
     /// back to the host's own credentials instead of failing to launch.
     /// </summary>
     public static void ApplyTo(ProcessStartInfo psi, string? name, GitConfig git)
-        => ApplyTo(psi, name, git, sshPassphrase: null);
+        => ApplyTo(psi, name, git, sshPassphrase: null, gitAuthCommand: true);
 
     /// <summary>
     /// Layer the named profile's env onto <paramref name="psi"/>, optionally with an
     /// ephemeral SSH passphrase collected at use-time. See the other overload for the
-    /// no-op / pass-through rules.
+    /// no-op / pass-through rules. When <paramref name="gitAuthCommand"/> is false the
+    /// command was determined (GitCommandDetector) not to consult git auth, so HTTPS
+    /// credentials are NOT injected — a plain <c>env</c>, build script or
+    /// <c>npm install</c> must never see the PAT (it would land in tool output, chat
+    /// history and session logs). Identity (user.name/user.email) stays: harmless and
+    /// needed for local commits.
     /// </summary>
-    public static void ApplyTo(ProcessStartInfo psi, string? name, GitConfig git, string? sshPassphrase)
+    public static void ApplyTo(ProcessStartInfo psi, string? name, GitConfig git, string? sshPassphrase, bool gitAuthCommand = true)
     {
         IReadOnlyDictionary<string, string> vars;
         try
         {
-            vars = ResolveEnvVarsFor(name, git, sshPassphrase);
+            vars = ResolveEnvVarsFor(name, git, sshPassphrase, gitAuthCommand);
         }
         catch (ArgumentException)
         {
@@ -233,9 +238,9 @@ public static class GitAuthApplier
     /// credential helper, then add this profile's credential + identity entries.
     /// </summary>
     public static IReadOnlyDictionary<string, string> BuildEnvVars(GitProfile profile)
-        => BuildEnvVars(profile, sshPassphrase: null);
+        => BuildEnvVars(profile, sshPassphrase: null, gitAuthCommand: true);
 
-    public static IReadOnlyDictionary<string, string> BuildEnvVars(GitProfile profile, string? sshPassphrase)
+    public static IReadOnlyDictionary<string, string> BuildEnvVars(GitProfile profile, string? sshPassphrase, bool gitAuthCommand = true)
     {
         var entries = new List<(string Key, string Value)>();
 
@@ -268,9 +273,14 @@ public static class GitAuthApplier
             {
                 var host = string.IsNullOrWhiteSpace(profile.Host) ? "github.com" : profile.Host!.Trim();
                 var token = ResolveToken(profile, host);
-                entries.Add(("credential.helper", "!true"));
-                entries.Add(($"credential.https://{host}.username", profile.User ?? "git"));
-                entries.Add(($"credential.https://{host}.password", token));
+                // Credentials reach the child ONLY for commands that may consult
+                // git auth — see ApplyTo. A non-git command gets nothing secret.
+                if (gitAuthCommand)
+                {
+                    entries.Add(("credential.helper", "!true"));
+                    entries.Add(($"credential.https://{host}.username", profile.User ?? "git"));
+                    entries.Add(($"credential.https://{host}.password", token));
+                }
                 break;
             }
             case "ssh":
@@ -320,17 +330,30 @@ public static class GitAuthApplier
 
     // A tiny askpass helper (created once per process, 0700) that echoes the
     // passphrase the applier exports as OPENMONO_SSH_PASS. The secret itself only
-    // lives in the child's environment, never in the script.
+    // lives in the child's environment, never in the script. Lives inside the
+    // user's private data dir (never shared /tmp — on a multi-user box a fixed
+    // /tmp path can be pre-created/symlinked before we chmod it).
     private static string? _askpassPath;
     private static readonly object AskpassLock = new();
+
+    private static string ResolveDataDir()
+    {
+        var dataDir = Environment.GetEnvironmentVariable("OPENMONO_DATA_DIR");
+        if (string.IsNullOrWhiteSpace(dataDir))
+            dataDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".openmono");
+        return Path.TrimEndingDirectorySeparator(Path.GetFullPath(dataDir));
+    }
 
     private static string EnsureAskpassHelper()
     {
         lock (AskpassLock)
         {
             if (_askpassPath is not null && File.Exists(_askpassPath)) return _askpassPath;
-            var dir = Path.Combine(Path.GetTempPath(), "openmono-git");
+            var dir = Path.Combine(ResolveDataDir(), "git-askpass");
             Directory.CreateDirectory(dir);
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             var path = Path.Combine(dir, "askpass.sh");
             File.WriteAllText(path, "#!/bin/sh\nprintf '%s\\n' \"$OPENMONO_SSH_PASS\"\n");
             if (!OperatingSystem.IsWindows())
@@ -374,11 +397,7 @@ public static class GitAuthApplier
         if (expanded.StartsWith("openmono://", StringComparison.Ordinal))
         {
             var rel = expanded["openmono://".Length..].Replace('/', Path.DirectorySeparatorChar);
-            var dataDir = Environment.GetEnvironmentVariable("OPENMONO_DATA_DIR");
-            if (string.IsNullOrWhiteSpace(dataDir))
-                dataDir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".openmono");
-            dataDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dataDir));
+            var dataDir = ResolveDataDir();
             var keyPath = Path.GetFullPath(Path.Combine(dataDir, rel));
             if (!keyPath.StartsWith(dataDir + Path.DirectorySeparatorChar, StringComparison.Ordinal))
                 throw new ArgumentException(
