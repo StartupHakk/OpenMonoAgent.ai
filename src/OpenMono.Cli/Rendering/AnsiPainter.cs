@@ -592,11 +592,28 @@ internal sealed partial class AnsiPainter(AppConfig config, SessionState session
 
         var optCount = Math.Min(options.Count, 4);
         var summaryLines = Wrap(summary, Math.Max(1, w - 2));
-        var firstSummaryOffset = Math.Max(5, optCount + summaryLines.Count + 1);
-
-        Row(firstSummaryOffset + summaryLines.Count - 1, title);
+        // A long command can wrap past the top of the screen, pushing rows off
+        // the clamped edge and overlapping the option rows. Cap the lane
+        // block; the full text is always in the transcript message printed
+        // above it. Keep the START of the command — that's what the allow/deny
+        // decision hinges on.
+        const int maxSummaryLines = 6;
+        string? summaryMore = null;
+        if (summaryLines.Count > maxSummaryLines)
+        {
+            summaryMore = $"  {Fk}... ({summaryLines.Count - maxSummaryLines + 1} more lines — full text above in the transcript){R}";
+            summaryLines = summaryLines.Take(maxSummaryLines - 1).ToList();
+        }
+        // Offsets count up from the bottom: options sit at 1..optCount, the
+        // summary block directly above them, then the (optional) more-row and
+        // the title on top.
+        var summaryBottom = optCount + 1;
+        var titleOffset   = summaryBottom + summaryLines.Count + (summaryMore is null ? 0 : 1);
+        Row(titleOffset, title);
+        if (summaryMore is not null)
+            Row(titleOffset - 1, summaryMore);
         for (var i = 0; i < summaryLines.Count; i++)
-            Row(firstSummaryOffset - 1 - i, summaryLines[i]);
+            Row(summaryBottom + summaryLines.Count - 1 - i, summaryLines[i]);
         for (var i = 0; i < optCount; i++)
         {
             var marker = i == selected ? $"{B}{Fbb}❯ {R}{BgInput}" : "  ";

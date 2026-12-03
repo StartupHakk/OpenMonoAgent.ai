@@ -192,7 +192,7 @@ public sealed class LocalToolExecutor : IToolExecutor
         {
             // Write tools with required capabilities - ask for permission
             Log.Debug($"[EXEC_PERM] {tool.Name}: checking {capabilities.Count} capabilities");
-            var capDecision = await _permissions.CheckCapabilitiesAsync(tool.Name, capabilities, ct);
+            var capDecision = await _permissions.CheckCapabilitiesAsync(tool.Name, capabilities, ct, input);
             allowed = capDecision.Allowed;
             reason = capDecision.Reason;
             Log.Debug($"[EXEC_PERM] {tool.Name}: capability check result: allowed={allowed}");
@@ -229,7 +229,7 @@ public sealed class LocalToolExecutor : IToolExecutor
         {
             _journal.RecordToolStarted(call.Id);
             _journal.RecordToolCompleted(call.Id, cachedResult.Class, cachedResult.Artifacts.Select(a => a.Id).ToList());
-            _output.WriteToolStart(call.Name, call.Arguments);
+            _output.WriteToolStart(call.Name, SummarizeToolCallForUi(call.Name, call.Arguments));
             _output.WriteToolSuccess(call.Name);
             Log.Debug($"Tool cache hit: {call.Name}");
             if (_sink is not null)
@@ -240,7 +240,7 @@ public sealed class LocalToolExecutor : IToolExecutor
             return cachedResult with { ModelPreview = $"[cached] {cachedResult.ModelPreview}" };
         }
 
-        _output.WriteToolStart(call.Name, call.Arguments);
+        _output.WriteToolStart(call.Name, SummarizeToolCallForUi(call.Name, call.Arguments));
         _session.Meta.TokenTracker?.RecordToolUse(call.Name);
         _journal.RecordToolStarted(call.Id);
 
@@ -518,6 +518,36 @@ public sealed class LocalToolExecutor : IToolExecutor
             }
             catch (JsonException) { /* fall through to the generic summary */ }
         }
+
+        // Exec tools: show the command the agent is about to run — a raw JSON
+        // blob is unreadable and forces the user to parse escapes just to
+        // decide whether to allow. File tools: show the path.
+        if (!string.IsNullOrWhiteSpace(arguments))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(arguments);
+                var root = doc.RootElement;
+                if (root.ValueKind == JsonValueKind.Object)
+                {
+                    if ((string.Equals(name, "Bash", StringComparison.OrdinalIgnoreCase)
+                         || string.Equals(name, "HostExec", StringComparison.OrdinalIgnoreCase))
+                        && root.TryGetProperty("command", out var cmdEl)
+                        && cmdEl.ValueKind == JsonValueKind.String)
+                    {
+                        var tag = string.Equals(name, "HostExec", StringComparison.OrdinalIgnoreCase) ? "[host] " : "";
+                        var cmd = (cmdEl.GetString() ?? "").Trim();
+                        cmd = cmd.Length <= 300 ? cmd : cmd[..300] + "…";
+                        return $"{tag}{cmd}";
+                    }
+                    if (root.TryGetProperty("file_path", out var pathEl)
+                        && pathEl.ValueKind == JsonValueKind.String)
+                        return pathEl.GetString() ?? "";
+                }
+            }
+            catch (JsonException) { /* fall through to the generic summary */ }
+        }
+
         return SummarizeToolArgs(arguments ?? "");
     }
 }

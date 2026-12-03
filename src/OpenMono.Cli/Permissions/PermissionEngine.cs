@@ -80,7 +80,8 @@ public sealed class PermissionEngine
         _playbookScopes.Any(scope => scope.Tools.Contains(toolName) || scope.Tools.Contains("*"));
 
     public async Task<CapabilityDecision> CheckCapabilitiesAsync(
-        string toolName, IReadOnlyList<Capability> capabilities, CancellationToken ct)
+        string toolName, IReadOnlyList<Capability> capabilities, CancellationToken ct,
+        JsonElement? toolInput = null)
     {
 
         if (capabilities.Count == 0)
@@ -132,7 +133,7 @@ public sealed class PermissionEngine
         if (uncoveredCaps.Count == 0)
             return new(true, null, capabilities);
 
-        return await PromptUserForCapabilitiesAsync(toolName, uncoveredCaps, capabilities, ct);
+        return await PromptUserForCapabilitiesAsync(toolName, uncoveredCaps, capabilities, toolInput, ct);
     }
 
     public async Task<PermissionDecision> CheckAsync(
@@ -339,7 +340,8 @@ public sealed class PermissionEngine
     }
 
     private async Task<CapabilityDecision> PromptUserForCapabilitiesAsync(
-        string toolName, List<Capability> uncoveredCaps, IReadOnlyList<Capability> allCaps, CancellationToken ct)
+        string toolName, List<Capability> uncoveredCaps, IReadOnlyList<Capability> allCaps,
+        JsonElement? toolInput, CancellationToken ct)
     {
         if (_nonInteractive)
             return new(false,
@@ -354,10 +356,25 @@ public sealed class PermissionEngine
             return approved ? new(true, null, allCaps) : new(false, PermissionDeniedOnce, allCaps);
         }
 
-        var summary = uncoveredCaps.Count == 1
+        // For exec-style tools the capability list alone is not enough to
+        // decide — the user needs to see the exact command. Show it above the
+        // capability bullets.
+        var commandLine = toolInput is { } ti ? BuildToolSummary(toolName, ti) : null;
+        var showCommand = commandLine is not null &&
+                          (toolName.Equals("Bash", StringComparison.OrdinalIgnoreCase) ||
+                           toolName.Equals("HostExec", StringComparison.OrdinalIgnoreCase));
+
+        var capLines = uncoveredCaps.Count == 1
             ? uncoveredCaps[0].Summary
-            : $"{toolName} requires:\n" +
-              string.Join("\n", uncoveredCaps.Select(c => $"  - {c.Summary}"));
+            : "requires:\n" + string.Join("\n", uncoveredCaps.Select(c => $"  - {c.Summary}"));
+
+        var summary = showCommand
+            ? (uncoveredCaps.Count == 1
+                ? $"$ {commandLine}\n{capLines}"
+                : $"$ {commandLine}\n{toolName} {capLines}")
+            : (uncoveredCaps.Count == 1
+                ? capLines
+                : $"{toolName} {capLines}");
 
         var response = await _input.AskPermissionAsync(toolName, summary, ct);
 

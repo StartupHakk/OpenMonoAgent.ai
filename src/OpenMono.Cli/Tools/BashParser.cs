@@ -55,6 +55,13 @@ public static class BashParser
 
         foreach (var redir in result.Redirections)
         {
+            // Redirecting into a null sink discards a stream; it grants no
+            // file access, so it must not become a capability (a bare
+            // `cmd 2>/dev/null` was otherwise prompted as "Create file:
+            // /dev/null"). CheckDestructive already treats these as benign.
+            if (IsNullSink(redir.Target))
+                continue;
+
             if (redir.IsInput)
                 caps.Add(new FileReadCap(redir.Target));
             else
@@ -62,6 +69,13 @@ public static class BashParser
         }
 
         return caps;
+    }
+
+    private static bool IsNullSink(string target)
+    {
+        var t = target.ToLowerInvariant();
+        return t is "/dev/null" or "/dev/stdout" or "/dev/stderr" or "/dev/zero" or "/dev/tty"
+            || t.StartsWith("/dev/fd/");
     }
 
     public static string? CheckDestructive(BashParseResult result)

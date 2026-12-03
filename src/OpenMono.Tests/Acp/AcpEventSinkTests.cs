@@ -215,7 +215,9 @@ public sealed class AcpEventSinkTests
         sink.ToolStarts.Should().ContainSingle();
         sink.ToolStarts[0].callId.Should().Be("call_99");
         sink.ToolStarts[0].name.Should().Be("PreviewTool");
-        sink.ToolStarts[0].summary.Should().Contain("file_path");
+        sink.ToolStarts[0].summary.Should().Be("src/foo.ts",
+            "a file-path tool's tool_start summary is the clean path, not the raw JSON " +
+            "(the full arguments are still passed separately for the diff card)");
 
         sink.ToolEnds.Should().ContainSingle();
         sink.ToolEnds[0].callId.Should().Be("call_99");
