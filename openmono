@@ -2598,7 +2598,9 @@ cmd_upgrade() {
     fi
 
     if [[ "$code_changed" == "true" ]]; then
-        if [[ -n "$(git -C "$REPO_DIR" status --porcelain 2>/dev/null)" ]]; then
+        # Only content edits to tracked files block a fast-forward; ignore
+        # chmod churn (core.fileMode=false) and untracked files (-uno).
+        if [[ -n "$(git -C "$REPO_DIR" -c core.fileMode=false status --porcelain -uno 2>/dev/null)" ]]; then
             err "Local changes in $REPO_DIR would block a clean update."
             err "Stash or discard them, then retry:"
             err "  git -C \"$REPO_DIR\" stash    # or: git -C \"$REPO_DIR\" checkout -- ."
@@ -2606,7 +2608,7 @@ cmd_upgrade() {
         fi
 
         info "Pulling latest changes..."
-        if ! git -C "$REPO_DIR" pull --ff-only --quiet; then
+        if ! git -C "$REPO_DIR" -c core.fileMode=false pull --ff-only --quiet; then
             err "git pull failed. Resolve the issue above and retry."
             return 1
         fi
