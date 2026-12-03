@@ -689,6 +689,7 @@ Both fall back gracefully (DuckDuckGo / direct fetch) when the gateway is unavai
 | `/retry` | Resend the last message |
 | `/btw <question>` | Ask a quick aside without touching tools or main context |
 | `/host [status\|on\|off]` | Show or switch host scope (sandboxed vs whole-machine) |
+| `/git [name\|off\|add]` | List git auth profiles / switch this session's profile / wizard to create one (`docs/GIT-AUTH.md`) |
 | `/prompt [system\|plan] [global\|project]` | Create or override the system or Plan-mode prompt |
 | `/playbook <name> [args]` | Run a playbook directly |
 | `/quit` | Exit OpenMono |
