@@ -357,11 +357,27 @@ _compose() {
 # server profile) isn't touched here. On the Strata backend the gateway is
 # layered with docker-compose.strata.yml so it fronts the host's Strata.
 _start_web_services() {
-    [[ "$(_env_get GATEWAY_ENABLED)" == "true" ]] || return 0
+    local gateway=false search=false scrape=false
+    [[ "$(_env_get GATEWAY_ENABLED)" == "true" ]] && gateway=true
+    [[ "$(_env_get WEB_SEARCH_ENABLED)" == "true" ]] && search=true
+    [[ "$(_env_get WEB_SCRAPE_ENABLED)" == "true" ]] && scrape=true
+
+    # Any web service implies the Caddy gateway (it is the single front door).
+    # Self-heal the flag so already-broken boxes converge to a consistent state,
+    # and repair the agent mirror too (its web.* keys drift with the flag).
+    # Only on the repair path — a deliberate 'config set web.scrape false'
+    # override on an already-consistent box is never clobbered at start.
+    if [[ "$search" == true || "$scrape" == true ]] && [[ "$gateway" != true ]]; then
+        _env_set GATEWAY_ENABLED true; gateway=true
+        local gw_port; gw_port="$(_env_get GATEWAY_PORT)"; gw_port="${gw_port:-7480}"
+        _sync_agent_web_config "$gw_port"
+    fi
+    [[ "$gateway" == true ]] || return 0
+
     _ensure_docker
     local profiles=(--profile server) names=(caddy)
-    [[ "$(_env_get WEB_SEARCH_ENABLED)" == "true" ]] && { profiles+=(--profile search); names+=(searxng); }
-    [[ "$(_env_get WEB_SCRAPE_ENABLED)" == "true" ]] && { profiles+=(--profile scraper); names+=(scrapling); }
+    [[ "$search" == true ]] && { profiles+=(--profile search); names+=(searxng); }
+    [[ "$scrape" == true ]] && { profiles+=(--profile scraper); names+=(scrapling); }
     info "Starting gateway (${names[*]})..."
     (cd "$DOCKER_DIR" && _compose "${profiles[@]}" up -d "${names[@]}") || \
         warn "Failed to start gateway services. Check: docker compose ps"
@@ -438,6 +454,7 @@ cmd_setup_search() {
     [[ -z "$(_env_get SEARXNG_SECRET)" ]] && _env_set SEARXNG_SECRET "$(openssl rand -hex 32)"
     _apply_inference_settings
     _env_set WEB_SEARCH_ENABLED true
+    _env_set GATEWAY_ENABLED true
 
     info "Starting SearXNG + gateway..."
     (cd "$DOCKER_DIR" && _compose --profile search up -d searxng caddy) || {
@@ -459,6 +476,7 @@ cmd_setup_scraper() {
     local key; key="$(_ensure_llama_key)"
     _apply_inference_settings
     _env_set WEB_SCRAPE_ENABLED true
+    _env_set GATEWAY_ENABLED true
 
     (cd "$DOCKER_DIR" && docker compose --profile scraper build scrapling) || {
         err "Failed to build the Scrapling image."; return 1
@@ -487,9 +505,11 @@ prompt_optional_services() {
         *) return 0 ;;
     esac
 
-    # Inference (server) box: Caddy is the single front door the frpc tunnel
-    # routes through, so install it regardless of which web services are added.
-    if [[ "${OPENMONO_ROLE:-}" == "inference" ]]; then
+    # Server box (inference-only or full): Caddy is the single front door the
+    # frpc tunnel routes through, so install it regardless of which web
+    # services get added — otherwise the web-service flags desync from the
+    # gateway and 'openmono start' silently skips the services.
+    if [[ "${OPENMONO_ROLE:-}" == "inference" || "${OPENMONO_ROLE:-}" == "full" ]]; then
         _setup_gateway || warn "Gateway setup hit an issue; retry: openmono setup gateway"
     fi
 
