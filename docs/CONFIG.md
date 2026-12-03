@@ -199,6 +199,11 @@ openmono config unset llm.api_key
 
 These always write to `~/.openmono/settings.json`. Project-level `.openmono/settings.json` is read when present, but `openmono config` does not write it, and there is no `--global` flag.
 
+`config get`/`list` **redact secrets** — any key path ending in `api_key`, `apikey`,
+`token`, or `secret` prints as `(masked)`, in the agent CLI and in the launcher
+alike. Writes that touch a secret path flip `settings.json` to `0600` (atomic
+temp-file + rename), so a pasted PAT or API key is never left world-readable.
+
 ---
 
 ## Full example

@@ -198,6 +198,24 @@ The selected profile's env is layered onto **each `git` child at spawn time**
 - **Identity** — `user.name` / `user.email` from the profile, applied for the
   session's commits.
 
+Profile env is applied **only to commands that actually consult git auth**
+(commit/push/pull/fetch/ls-remote, credential/ssh-form config edits, …).
+Routine `git status`/`log`/`diff` calls run without any profile credential in
+their environment, so a token can never leak into the output or side-effects
+of an unrelated command.
+
+### SSH keys with a passphrase
+
+If the profile's key is passphrase-protected, the agent pauses **inside the
+git command** and prompts you for the passphrase (in the TUI at the bottom
+bar; as a secret card under ACP/the editor). Each submit is verified with
+`ssh-keygen -y -P … -f …`; up to 3 attempts; cancelling ends the git command
+without running it. On success the passphrase is held **in memory for the
+rest of the session** — it is never written to disk and is wiped from memory
+when the session ends. This is unlike the host sudo password, which is
+one-shot per elevated command. Prefer unlocking the key ahead of time
+(`ssh-add ~/.ssh/<key>`) if you want the flow to stay silent.
+
 The launcher's own `safe.directory` env config is preserved (appended to, not
 clobbered); any inherited `credential.helper` is dropped so it cannot shadow
 the profile.
@@ -220,4 +238,5 @@ repo-scoped tokens.
 | `ssh_key '…' must live under ~/.ssh` warning | Move the key into `~/.ssh` (e.g. a `deploy_<repo>` key) and update `ssh_key` |
 | `Authentication failed` on push with an https profile | Check the token's scopes (repo / read+write), its expiry, and that `host` matches the remote's host |
 | `Permission denied (publickey)` with an ssh profile | The key is mounted read-only from the host — verify it's the right key and belongs to the right account: `ssh -i ~/.ssh/<key> -T git@github.com` on the host |
+| Passphrase prompt appears on every git command | The key isn't in the SSH agent — run `ssh-add ~/.ssh/<key>` on the host before launching, or answer the in-agent prompt once per session |
 | Commits use the wrong author | Set `user` / `email` on the profile; the profile identity overrides the host `~/.gitconfig` |
