@@ -779,49 +779,80 @@ public static class AcpEndpoints
                 return;
             }
 
+            // Acquire the turn lock exactly once. A plan/build toggle must not
+            // be refused mid-turn: applying it now would change the mode
+            // banner under the streaming model and append the SwitchedTo*
+            // notice to a Messages list the active turn is still writing to,
+            // so a failed acquisition parks it (mirror of the PendingHostAction
+            // pattern applied in this method's finally). The parked answer
+            // carries the CURRENT (unchanged) mode plus queued:true so the UI
+            // shows a pending pill instead of lying about the flip already
+            // having happened. A failed acquisition for any other body keeps
+            // the original 409 session_busy contract.
             if (!await session.TurnLock.WaitAsync(0, ctx.RequestAborted))
             {
+                if (root.TryGetProperty("mode", out var queuedModeEl))
+                {
+                    session.PendingModeAction = queuedModeEl.GetString() ?? "";
+                    Log.Info($"[OMA_MODE] TOGGLE session={id}: requested '{session.PendingModeAction}' mid-turn — queued for end of turn");
+                    ctx.Response.StatusCode = StatusCodes.Status200OK;
+                    await ctx.Response.WriteAsJsonAsync(new
+                    {
+                        mode = session.PlanMode ? "plan" : "build",
+                        queued = true,
+                    }, ctx.RequestAborted);
+                    return;
+                }
+
                 ctx.Response.StatusCode = StatusCodes.Status409Conflict;
                 await ctx.Response.WriteAsJsonAsync(new { error = "session_busy" }, ctx.RequestAborted);
                 return;
             }
 
-            // Turn-wide CTS: linked to the SSE disconnect so a dropped connection
-            // aborts the turn, and registered on the session so abort:true /
-            // session delete can cancel it from outside the lock.
-            using var turnCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
-            session.RegisterTurn(turnCts);
-            var ct = turnCts.Token;
-
-            // Host-state heal across restarts: Meta.HostEnabled persists in the
-            // session file but the live pairing lives only in this process's
-            // registry. A session resumed in a fresh agent process claims host ON
-            // while nothing is paired, so HostExec would be offered yet fail every
-            // exec. Re-pair it now (only with a credential — never enter the
-            // interactive approval request mode unattended); if that's impossible,
-            // flip the flag OFF and strip the standing orders so the UI never
-            // advertises a host mode the agent cannot actually execute.
-            if (session.State.Meta.HostEnabled && HostGatewayRegistry.Get(session.Id) is not { IsPaired: true })
-            {
-                var healGateway = HostGatewayBootstrap.HasCredential()
-                    ? (await HostGatewayBootstrap.TryPairAsync(session.State, ct)).Gateway
-                    : null;
-                if (healGateway is not null)
-                {
-                    Log.Info($"[HOSTGATEWAY] resumed session {session.Id}: re-paired host gateway at {healGateway.BaseUrl} run_as={healGateway.RunAs}");
-                    InjectHostStandingOrders(session, healGateway);
-                }
-                else
-                {
-                    Log.Warn($"[HOSTGATEWAY] resumed session {session.Id}: cannot re-pair host daemon (no credential or daemon down) — host mode turned OFF");
-                    session.State.Meta.HostEnabled = false;
-                    StripHostStandingOrders(session);
-                }
-                store.Save(session);
-            }
-
+            // Everything after the lock is acquired runs inside the try so the
+            // finally releases TurnLock even when the setup or the host heal
+            // below throws (a client disconnect here used to wedge the session
+            // in 409 session_busy until restart).
+            // Tracks that THIS request's response became an SSE stream; the
+            // finally's mode_changed push must never touch a JSON response.
+            var sseStarted = false;
+            void StartTurnSse() { StartSseResponse(ctx); sseStarted = true; }
             try
             {
+                // Turn-wide CTS: linked to the SSE disconnect so a dropped connection
+                // aborts the turn, and registered on the session so abort:true /
+                // session delete can cancel it from outside the lock.
+                using var turnCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
+                session.RegisterTurn(turnCts);
+                var ct = turnCts.Token;
+
+                // Host-state heal across restarts: Meta.HostEnabled persists in the
+                // session file but the live pairing lives only in this process's
+                // registry. A session resumed in a fresh agent process claims host ON
+                // while nothing is paired, so HostExec would be offered yet fail every
+                // exec. Re-pair it now (only with a credential — never enter the
+                // interactive approval request mode unattended); if that's impossible,
+                // flip the flag OFF and strip the standing orders so the UI never
+                // advertises a host mode the agent cannot actually execute.
+                if (session.State.Meta.HostEnabled && HostGatewayRegistry.Get(session.Id) is not { IsPaired: true })
+                {
+                    var healGateway = HostGatewayBootstrap.HasCredential()
+                        ? (await HostGatewayBootstrap.TryPairAsync(session.State, ct)).Gateway
+                        : null;
+                    if (healGateway is not null)
+                    {
+                        Log.Info($"[HOSTGATEWAY] resumed session {session.Id}: re-paired host gateway at {healGateway.BaseUrl} run_as={healGateway.RunAs}");
+                        InjectHostStandingOrders(session, healGateway);
+                    }
+                    else
+                    {
+                        Log.Warn($"[HOSTGATEWAY] resumed session {session.Id}: cannot re-pair host daemon (no credential or daemon down) — host mode turned OFF");
+                        session.State.Meta.HostEnabled = false;
+                        StripHostStandingOrders(session);
+                    }
+                    store.Save(session);
+                }
+
                 if (root.TryGetProperty("message", out var msgEl))
                 {
                     var messageText = msgEl.GetString() ?? "";
@@ -849,7 +880,7 @@ public static class AcpEndpoints
                             imageParts = parts;
                     }
 
-                    StartSseResponse(ctx);
+                    StartTurnSse();
                     var runner = runners.Create(session, new SseWriter(ctx.Response.Body, ctx.RequestAborted));
                     if (imageParts is not null)
                         await runner.RunUserMessageAsync(messageText, imageParts, ct);
@@ -858,25 +889,25 @@ public static class AcpEndpoints
                 }
                 else if (root.TryGetProperty("permission", out var permEl))
                 {
-                    StartSseResponse(ctx);
+                    StartTurnSse();
                     var runner = runners.Create(session, new SseWriter(ctx.Response.Body, ctx.RequestAborted));
                     await runner.ResumeWithPermissionAsync(permEl, ct);
                 }
                 else if (root.TryGetProperty("user_input", out var uinEl))
                 {
-                    StartSseResponse(ctx);
+                    StartTurnSse();
                     var runner = runners.Create(session, new SseWriter(ctx.Response.Body, ctx.RequestAborted));
                     await runner.ResumeWithUserInputAsync(uinEl, ct);
                 }
                 else if (root.TryGetProperty("secret", out var secEl))
                 {
-                    StartSseResponse(ctx);
+                    StartTurnSse();
                     var runner = runners.Create(session, new SseWriter(ctx.Response.Body, ctx.RequestAborted));
                     await runner.ResumeWithSecretAsync(secEl, ct);
                 }
                 else if (root.TryGetProperty("playbookPermission", out var pbkEl))
                 {
-                    StartSseResponse(ctx);
+                    StartTurnSse();
                     var runner = runners.Create(session, new SseWriter(ctx.Response.Body, ctx.RequestAborted));
                     await runner.ResumeWithPlaybookApprovalAsync(pbkEl, ct);
                 }
@@ -888,18 +919,21 @@ public static class AcpEndpoints
                         ? (pdEl.TryGetProperty("decision", out var dEl) ? dEl.GetString() ?? "keep" : "keep",
                            pdEl.TryGetProperty("id", out var iEl) ? iEl.GetString() : null)
                         : (pdEl.GetString() ?? "keep", (string?)null);
-                    StartSseResponse(ctx);
+                    StartTurnSse();
                     var runner = runners.Create(session, new SseWriter(ctx.Response.Body, ctx.RequestAborted));
                     await runner.ResumeWithPlanDecisionAsync(pdDecision, pdPlanId, ct);
                 }
                 else if (root.TryGetProperty("toggle_mode", out var tmEl))
                 {
-                    StartSseResponse(ctx);
+                    StartTurnSse();
                     var runner = runners.Create(session, new SseWriter(ctx.Response.Body, ctx.RequestAborted));
                     await runner.ResumeWithToggleModeAsync(tmEl, ct);
                 }
                 else if (root.TryGetProperty("mode", out var modeEl))
                 {
+                    // Idle path: the lock is ours, so apply immediately. The
+                    // mid-turn case never reaches here — it parked above and
+                    // was applied in a previous turn's finally.
                     var mode = modeEl.GetString() ?? "";
                     var isPlanMode = mode.Equals("plan", StringComparison.OrdinalIgnoreCase);
                     var wasPlanMode = session.PlanMode;
@@ -937,6 +971,11 @@ public static class AcpEndpoints
                 }
                 else
                 {
+                    // Headers may have been set for SSE but no bytes ever went
+                    // on the wire (HasStarted false) — the 400 JSON below becomes
+                    // the whole response. Clear sseStarted so the finally's
+                    // mode_changed push can't append an SSE frame to a JSON body.
+                    sseStarted = false;
                     ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
                     await ctx.Response.WriteAsJsonAsync(new { error = "resume_error", detail = ex.Message }, ctx.RequestAborted);
                 }
@@ -962,6 +1001,53 @@ public static class AcpEndpoints
                         // No SSE push: this turn's stream is ending anyway — the
                         // extension re-reads GET /sessions/{id} after done, which
                         // now reports the live host state.
+                    }
+                    // A mode toggle parked mid-turn that was NEVER applied at a
+                    // tool-call seam (e.g. the turn made no tool calls, so there
+                    // was no seam) lands here as the fallback. The conversation
+                    // loop pops the same toggle at the seam when one exists, so
+                    // Pop makes whichever site runs first the only one to apply
+                    // it — no double-flip, no duplicate SwitchedTo* notice.
+                    var pendingMode = session.PopPendingModeAction();
+                    if (!string.IsNullOrEmpty(pendingMode))
+                    {
+                        var isPlan = pendingMode.Equals("plan", StringComparison.OrdinalIgnoreCase);
+                        if (session.PlanMode != isPlan)
+                        {
+                            session.PlanMode = isPlan;
+                            session.Messages.Add(new OpenMono.Session.Message
+                            {
+                                Role = OpenMono.Session.MessageRole.User,
+                                Content = isPlan ? ModeInstructions.SwitchedToPlan : ModeInstructions.SwitchedToBuild,
+                            });
+                            Log.Info($"[OMA_MODE] session {session.Id}: applied queued mode '{pendingMode}' at end of turn");
+                            // Push the flip on the turn's own response: the runner
+                            // already wrote `done` but the handler hasn't returned,
+                            // so the body stream is still open. The extension keeps
+                            // reading past `done` until close, so it clears its
+                            // pending pill the instant the mode is actually
+                            // registered instead of waiting on a post-done poll.
+                            // sseStarted (not HasStarted alone): the response must
+                            // be the SSE stream THIS request opened, and bytes must
+                            // have actually gone on the wire (a parked toggle can be
+                            // popped while an error path is writing a plain JSON
+                            // body — HasStarted would then append this SSE frame
+                            // onto that JSON body).
+                            if (sseStarted && ctx.Response.HasStarted)
+                            {
+                                try
+                                {
+                                    var w = new SseWriter(ctx.Response.Body, ctx.RequestAborted);
+                                    await w.WriteEventAsync("mode_changed", new { mode = isPlan ? "plan" : "build" });
+                                }
+                                catch (Exception ex)
+                                {
+                                    Log.Warn($"[OMA_MODE] session {session.Id}: mode_changed push failed — {ex.Message}");
+                                }
+                            }
+                        }
+                        // Belt-and-braces for push-averse clients: they re-read
+                        // GET /sessions/{id} after done, which reports plan_mode.
                     }
                     session.LastActivityAt = DateTime.UtcNow;
                     store.Save(session);
@@ -1512,6 +1598,8 @@ public static class AcpEndpoints
             ? await settings.CycleThinkingAsync(ct: ct)
             : await settings.SetThinkingAsync(level!, ct);
 
+        var profile = store.ResolveReasoning(session.State.Model, session.State.ActiveBackend);
+
         if (!result.Applied && result.Error is not null)
             return Results.Ok(new
             {
@@ -1519,11 +1607,11 @@ public static class AcpEndpoints
                 level = session.State.Meta.ThinkingLevel,
                 enabled = session.State.Meta.ThinkingEnabled,
                 levels = result.Levels,
+                description = profile.Kind == ReasoningKind.EffortLevels
+                    ? ThinkingLevels.Describe(session.State.Meta.ThinkingLevel ?? "off")
+                    : "",
                 error = result.Error,
             });
-
-        // Back-compat: also emit the legacy thinking_changed shape on any live stream.
-        var profile = store.ResolveReasoning(session.State.Model, session.State.ActiveBackend);
         session.CurrentEventSink?.Invoke("thinking_changed", new
         {
             kind = "thinking",
@@ -1542,6 +1630,9 @@ public static class AcpEndpoints
             level = session.State.Meta.ThinkingLevel,
             enabled = session.State.Meta.ThinkingEnabled,
             levels = result.Levels,
+            description = profile.Kind == ReasoningKind.EffortLevels
+                ? ThinkingLevels.Describe(session.State.Meta.ThinkingLevel ?? "off")
+                : "",
         });
     }
 

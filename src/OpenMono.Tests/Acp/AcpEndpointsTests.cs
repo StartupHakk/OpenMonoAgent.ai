@@ -61,8 +61,19 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
         services.AddSingleton<IOutputSink>(renderer);
         services.AddSingleton<IInputReader>(renderer);
         services.AddSingleton<ILiveFeedback>(renderer);
-        services.AddSingleton(new OpenMono.Llm.BackendRegistry());
-        services.AddSingleton(new OpenMono.Llm.LlmClientPool());
+        services.AddSingleton(new OpenMono.Llm.BackendRegistry(new BackendDefinition
+        {
+            Name = OpenMono.Llm.BackendRegistry.DefaultBackendName,
+            Endpoint = "http://127.0.0.1:1",
+            ProviderType = "openai-compat",
+            DefaultModel = "test-model",
+        }));
+        var pool = new OpenMono.Llm.LlmClientPool();
+        // Inject the fake LLM into the pool under "default" — the pool trusts
+        // entries with no signature, so a message turn streams through the
+        // HangingLlm gate instead of trying real HTTP to the seeded endpoint.
+        pool.Set(OpenMono.Llm.BackendRegistry.DefaultBackendName, _llm);
+        services.AddSingleton(pool);
 
         services.AddSingleton(sp => new AcpSessionStore(sp.GetRequiredService<AppConfig>(), sp.GetRequiredService<AcpServerSettings>(), startReaper: false));
         services.AddSingleton(sp => new AcpLockFileWriter(sp.GetRequiredService<AcpServerSettings>(), "/workspace"));
@@ -456,6 +467,173 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task PostTurn_mode_midturn_is_queued_and_applied_at_turn_end()
+    {
+        var sid = await CreateSessionAsync();
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var session = store.TryGet(sid)!;
+        session.PlanMode.Should().BeTrue("new sessions default to plan mode");
+
+        // A real streaming turn: the LLM is the HangingLlm gate, so the turn
+        // holds TurnLock until Release(). This is the exact race the mode
+        // toggle used to hit — it must now park instead of 409'ing.
+        var turnTask = Task.Run(async () =>
+        {
+            var res = await _client.PostAsJsonAsync($"/api/v1/sessions/{sid}/turn", new { message = "go" }, _cts.Token);
+            return res;
+        });
+
+        await WaitUntilTurnStreamingAsync(sid);
+
+        var res = await _client.PostAsJsonAsync($"/api/v1/sessions/{sid}/turn", new { mode = "build" });
+        res.StatusCode.Should().Be(HttpStatusCode.OK, "a mid-turn mode toggle is parked, not refused with 409");
+        using (var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync()))
+        {
+            doc.RootElement.GetProperty("mode").GetString().Should().Be("plan",
+                "the parked answer reports the CURRENT unchanged mode, not the requested one");
+            doc.RootElement.GetProperty("queued").GetBoolean().Should().BeTrue();
+        }
+        session.PendingModeAction.Should().Be("build", "the request parked on the session");
+        session.PlanMode.Should().BeTrue("parking must not flip the mode mid-turn");
+
+        _llm.Release();
+        var turnRes = await turnTask;
+        turnRes.StatusCode.Should().Be(HttpStatusCode.OK);
+        // The turn handler pushes mode_changed on the STILL-OPEN stream the
+        // instant it applies the parked toggle in its finally, so the client
+        // clears its pending pill live instead of waiting on a post-done poll.
+        var sseBody = await turnRes.Content.ReadAsStringAsync();
+        sseBody.Should().Contain("event: mode_changed", "the applied mode is pushed live on the turn stream");
+        sseBody.Should().Contain("\"mode\":\"build\"");
+
+        // The turn's finally applied the parked toggle before saving.
+        var got = await session.TurnLock.WaitAsync(TimeSpan.FromSeconds(5));
+        got.Should().BeTrue("the completed turn must release TurnLock");
+        if (got) session.TurnLock.Release();
+        session.PlanMode.Should().BeFalse("the queued toggle applied at end of turn");
+        session.Messages.Should().Contain(m =>
+            m.Role == MessageRole.User && m.Content == ModeInstructions.SwitchedToBuild);
+
+        // GET reports the truth the extension re-pulls after done.
+        var got2 = await _client.GetAsync($"/api/v1/sessions/{sid}");
+        using (var doc = JsonDocument.Parse(await got2.Content.ReadAsStringAsync()))
+            doc.RootElement.GetProperty("plan_mode").GetBoolean().Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task PostTurn_mode_when_idle_applies_immediately()
+    {
+        var sid = await CreateSessionAsync();
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var session = store.TryGet(sid)!;
+
+        var res = await _client.PostAsJsonAsync($"/api/v1/sessions/{sid}/turn", new { mode = "build" });
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        using (var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync()))
+        {
+            doc.RootElement.GetProperty("mode").GetString().Should().Be("build");
+            doc.RootElement.TryGetProperty("queued", out _).Should().BeFalse(
+                "an idle toggle answers immediately — queued only exists for parked requests");
+        }
+        session.PlanMode.Should().BeFalse();
+        session.PendingModeAction.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task PostTurn_mode_midturn_with_tool_call_applies_at_tool_seam_before_done()
+    {
+        // A multi-tool turn (round 1 emits a tool call → a tool-call seam exists,
+        // round 2 closes with text). The parked toggle must apply at the seam —
+        // mid-turn — so mode_changed lands BEFORE done on the live stream, not
+        // only in the end-of-turn finally fallback. This is the wiring test for
+        // AcpTurnRunner passing session.PopPendingModeAction into the loop.
+        var sid = await CreateSessionAsync();
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var session = store.TryGet(sid)!;
+        session.PlanMode.Should().BeTrue("new sessions default to plan mode");
+
+        // Swap the pool's "default" client (per-test fixture instance) so this
+        // turn streams the two-round fake instead of the HangingLlm gate.
+        var pool = _app.Services.GetRequiredService<OpenMono.Llm.LlmClientPool>();
+        pool.Set(OpenMono.Llm.BackendRegistry.DefaultBackendName, new TwoRoundToolLlm());
+
+        // Park the toggle the way a mid-turn request would (the seam — and only
+        // the seam — gets a chance to consume it before this turn's finally).
+        session.PendingModeAction = "build";
+
+        var res = await _client.PostAsJsonAsync($"/api/v1/sessions/{sid}/turn", new { message = "go" }, _cts.Token);
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        var sseBody = await res.Content.ReadAsStringAsync();
+
+        // The seam applied the toggle while the turn was still streaming:
+        // mode_changed was pushed before the runner wrote `done`. (With the seam
+        // unwired, the end-of-turn fallback pushes it only AFTER done — the
+        // ordering below is what pins mid-turn application.)
+        sseBody.Should().Contain("event: mode_changed", "the seam applies the parked toggle mid-turn");
+        sseBody.IndexOf("event: mode_changed", StringComparison.Ordinal)
+            .Should().BeLessThan(sseBody.IndexOf("event: done", StringComparison.Ordinal),
+                "the mode flip is pushed at the tool-call seam, not in the end-of-turn fallback after done");
+        sseBody.Should().Contain("\"mode\":\"build\"");
+        session.PlanMode.Should().BeFalse("the parked toggle applied at the tool-call seam mid-turn");
+        session.Messages.Should().Contain(m =>
+            m.Role == MessageRole.User && m.Content == ModeInstructions.SwitchedToBuild);
+        session.Messages.Should().Contain(m => m.Role == MessageRole.Tool, "the turn actually made a tool call (a seam existed)");
+        session.PendingModeAction.Should().BeNull("the seam consumed the parked toggle");
+    }
+
+    private async Task WaitUntilTurnStreamingAsync(string sid)
+    {
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var session = store.TryGet(sid)!;
+        // Poll until the turnTask has taken TurnLock (the streaming turn is live).
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        while (DateTime.UtcNow < deadline)
+        {
+            var acquired = await session.TurnLock.WaitAsync(0);
+            if (!acquired) return; // lock held by the streaming turn
+            session.TurnLock.Release();
+            await Task.Delay(50);
+        }
+        throw new TimeoutException("streaming turn never took TurnLock");
+    }
+
+    [Fact]
+    public async Task PostTurn_releases_lock_when_host_heal_save_throws()
+    {
+        var sid = await CreateSessionAsync();
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var session = store.TryGet(sid)!;
+
+        // A session resumed with HostEnabled but no live pairing runs the
+        // re-pair heal right after TurnLock is taken. If anything there throws
+        // (here: store.Save on a read-only sessions dir), the lock must still
+        // be released — otherwise the session is 409 session_busy forever.
+        // Point the daemon URL at a closed port so any pairing attempt fails
+        // instantly instead of touching a real local daemon.
+        var origUrl = Environment.GetEnvironmentVariable(HostGatewayBootstrap.UrlEnv);
+        Environment.SetEnvironmentVariable(HostGatewayBootstrap.UrlEnv, "http://127.0.0.1:1");
+        session.State.Meta.HostEnabled = true;
+        var dir = new DirectoryInfo(store.Directory);
+        dir.Attributes |= FileAttributes.ReadOnly;
+        try
+        {
+            var res = await _client.PostAsJsonAsync($"/api/v1/sessions/{sid}/turn", new { mode = "build" });
+            // 500 proves the heal path actually threw (a silent 200 would
+            // mean Save never failed and the test verified nothing).
+            res.StatusCode.Should().Be(HttpStatusCode.InternalServerError);
+        }
+        finally
+        {
+            dir.Attributes &= ~FileAttributes.ReadOnly;
+            Environment.SetEnvironmentVariable(HostGatewayBootstrap.UrlEnv, origUrl);
+        }
+
+        var got = await session.TurnLock.WaitAsync(TimeSpan.FromSeconds(2));
+        got.Should().BeTrue("the failed turn must release TurnLock");
+        if (got) session.TurnLock.Release();
+    }
+
+    [Fact]
     public async Task PostTurn_returns_400_for_unknown_body_shape()
     {
         var sid = await CreateSessionAsync();
@@ -756,6 +934,60 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
     {
         var res = await _client.PostAsJsonAsync("/api/v1/sessions/sess_missing/thinking", new { level = "low" });
         res.StatusCode.Should().Be(HttpStatusCode.NotFound);
+    }
+
+    [Fact]
+    public async Task PostThinking_returns_level_description_for_tooltips()
+    {
+        var cfg = _app.Services.GetRequiredService<AppConfig>();
+        cfg.Llm.ServerReasoning = new OpenMono.Utils.ServerReasoningInfo
+        {
+            EffortLevels = ["low", "medium", "xhigh"],
+            EffortDefaultLevel = "low",
+        };
+        var sid = await CreateSessionAsync();
+
+        var res = await _client.PostAsJsonAsync($"/api/v1/sessions/{sid}/thinking", new { level = "medium" });
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        // The extension renders the tooltip straight from this — without it the
+        // badge loses its description after a user-initiated cycle.
+        doc.RootElement.GetProperty("description").GetString().Should().NotBeNullOrEmpty();
+    }
+
+    [Fact]
+    public async Task StateChanged_fires_snake_case_wire_shape_with_string_kind()
+    {
+        // Settings mutations during a live stream broadcast state_changed so the
+        // extension can re-pull truth (e.g. thinking silently clamped by a model
+        // switch). The wire shape must be stable JSON — kind as a snake_case
+        // string, payload passthrough — not the raw C# record (PascalCase +
+        // int enum) the sink used to receive.
+        var sid = await CreateSessionAsync();
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var session = store.TryGet(sid)!;
+
+        var events = new List<(string Name, string Json)>();
+        session.CurrentEventSink = (evt, payload) =>
+        {
+            events.Add((evt, JsonSerializer.Serialize(payload)));
+            return Task.CompletedTask;
+        };
+        try
+        {
+            await session.Settings!.SetPlanModeAsync(false);
+        }
+        finally
+        {
+            session.CurrentEventSink = null;
+        }
+
+        events.Should().ContainSingle(e => e.Name == "state_changed");
+        using var doc = JsonDocument.Parse(events.Single(e => e.Name == "state_changed").Json);
+        doc.RootElement.GetProperty("kind").GetString().Should().Be("mode");
+        doc.RootElement.GetProperty("payload").GetProperty("mode").GetString().Should().Be("build");
+        // Guard against the old raw-record shape reappearing.
+        doc.RootElement.TryGetProperty("Kind", out _).Should().BeFalse();
     }
 
     // --- POST /api/v1/git/profiles (create a profile from the extension) ---
@@ -1185,5 +1417,30 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
         }
 
         public void Dispose() => _gate.TrySetResult();
+    }
+
+    /// <summary>
+    /// Round 1: a tool call (creates a tool-call seam). Round 2: closing text.
+    /// The tool name is not registered, so the loop feeds "Unknown tool" back and
+    /// re-enters — the seam check runs at the top of that next iteration.
+    /// </summary>
+    private sealed class TwoRoundToolLlm : ILlmClient
+    {
+        public async IAsyncEnumerable<StreamChunk> StreamChatAsync(
+            IReadOnlyList<Message> messages, JsonElement? toolDefs, LlmOptions options,
+            [EnumeratorCancellation] CancellationToken ct)
+        {
+            var round = messages.Any(m => m.Role == MessageRole.Tool);
+            var chunks = round
+                ? new[] { new StreamChunk { TextDelta = "Done!", IsComplete = false }, new StreamChunk { IsComplete = true } }
+                : [new StreamChunk { ToolCallDelta = new ToolCall { Id = "t1", Name = "TestTool", Arguments = "{}" }, IsComplete = false }, new StreamChunk { IsComplete = true }];
+            foreach (var chunk in chunks)
+            {
+                yield return chunk;
+                await Task.Yield();
+            }
+        }
+
+        public void Dispose() { }
     }
 }

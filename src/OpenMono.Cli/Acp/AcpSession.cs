@@ -66,6 +66,34 @@ public sealed class AcpSession
     public string? PendingHostAction { get; set; }
 
     /// <summary>
+    /// Plan/build mode switch requested while a turn was streaming. Applying
+    /// it mid-turn would change the mode banner under the model and append the
+    /// SwitchedTo* notice to a Messages list the active turn is still writing
+    /// to, so the request waits and is applied when the turn ends. A second
+    /// toggle overwrites the first (latest wins). In-memory only — a queued
+    /// toggle never survives a process exit.
+    /// </summary>
+    private string? _pendingModeAction;
+    public string? PendingModeAction
+    {
+        // Volatile: written by the HTTP thread that parks the toggle, popped by
+        // the turn thread (and the parking request's own handler) — plain reads
+        // have no cross-thread visibility guarantee on weak memory models.
+        get => Volatile.Read(ref _pendingModeAction);
+        set => Volatile.Write(ref _pendingModeAction, value);
+    }
+
+    /// <summary>
+    /// Atomically reads and clears a parked mode toggle. The conversation loop
+    /// calls this at the tool-call seam (so the toggle applies mid-turn), and the
+    /// turn handler's end-of-turn fallback calls it too — whoever pops it first
+    /// applies it, the other sees null. Without an atomic pop the two could
+    /// double-apply (flip, flip back) or both append a SwitchedTo* notice.
+    /// </summary>
+    public string? PopPendingModeAction()
+        => System.Threading.Interlocked.Exchange(ref _pendingModeAction, null);
+
+    /// <summary>
     /// When a tool call pauses for a SECRET (use-time SSH passphrase) mid-execution,
     /// the permission grant already given for that call is held here instead of being
     /// forgotten, so the secret-resume can re-drive the same tool call without

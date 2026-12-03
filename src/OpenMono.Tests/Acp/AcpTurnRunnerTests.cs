@@ -696,6 +696,32 @@ public sealed class AcpTurnRunnerTests
     }
 
     [Fact]
+    public async Task Resume_elevated_sessionScope_is_forced_to_once()
+    {
+        // AUDIT #17: only a one-shot (GrantScope.Once) grant may cover an
+        // elevated call (PermissionEngine). A client sending scope:"session"
+        // on a sudo card stored a Session grant that never matches — the
+        // resumed exec re-prompted forever and the command never ran. An
+        // elevated decision must always collapse to "once".
+        using var daemon = new FakeHostDaemon("correct-horse");
+        var (runner, session, _) = BuildHarnessWithGateway("sess_sudo_scope", daemon, HostExecTools());
+        SeedElevatedHostExecCall(session);
+        RegisterElevatedPause(session, "perm_sudo");
+
+        using var payload = PermissionPayload("perm_sudo", "allow", "correct-horse", scope: "session");
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        try { await runner.ResumeWithPermissionAsync(payload.RootElement, cts.Token); }
+        catch (OperationCanceledException)
+        {
+            throw new Exception("RE-PROMPT-LOOP: the session-scope elevated grant never satisfied the Once check");
+        }
+
+        daemon.ExecCount.Should().Be(1, "the verified password still runs the command once");
+        session.Store.TryResolve("HostExec:elevated").Should().BeNull(
+            "an elevated grant must never be cached for the session");
+    }
+
+    [Fact]
     public async Task Resume_elevated_denial_resolves_immediately_without_password()
     {
         using var daemon = new FakeHostDaemon("correct-horse");

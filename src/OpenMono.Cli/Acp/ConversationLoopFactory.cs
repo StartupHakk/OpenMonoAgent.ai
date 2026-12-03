@@ -44,7 +44,8 @@ public sealed class ConversationLoopFactory
         SessionState session,
         IAcpEventSink sink,
         IAcpUserInteraction interaction,
-        PermissionStore store)
+        PermissionStore store,
+        Func<string?>? popPendingModeAction = null)
     {
         var placeholderPermissions = new PermissionEngine(_config, _output, _input, store: store);
         return new ConversationLoop(
@@ -58,6 +59,7 @@ public sealed class ConversationLoopFactory
             session,
             sink: sink,
             interaction: interaction,
+            popPendingModeAction: popPendingModeAction,
             store: store);
     }
 }

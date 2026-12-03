@@ -219,7 +219,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
             case "/compact":
             {
                 var llm = ResolveLlmClient();
-                var loop = _loopFactory.Create(llm, _acpSession.State, this, _interaction, _acpSession.Store);
+                var loop = _loopFactory.Create(llm, _acpSession.State, this, _interaction, _acpSession.Store,
+                    popPendingModeAction: _acpSession.PopPendingModeAction);
                 var before = _acpSession.State.Messages.Count;
                 await loop.RunManualCompactionAsync(string.IsNullOrWhiteSpace(args) ? null : args, ct);
                 var after = _acpSession.State.Messages.Count;
@@ -407,7 +408,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
 
         var sessionState = _acpSession.State;
         sessionState.Meta.TokenTracker ??= new TokenTracker();
-        using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store);
+        using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store,
+            popPendingModeAction: _acpSession.PopPendingModeAction);
         try
         {
             var result = await loop.ExecutePlaybookDirectAsync(name, playbookArgs, resume, ct);
@@ -466,6 +468,11 @@ public sealed class AcpTurnRunner : IAcpEventSink
         var elevated = _acpSession.IsPauseElevated(id);
         if (elevated)
         {
+            // An elevated (sudo) decision is one-shot by design: PermissionEngine
+            // lets ONLY a GrantScope.Once grant cover an as_root call, so a client
+            // sending scope:"session" would store a grant that never matches and
+            // the resumed exec would re-prompt forever. Collapse it to "once".
+            scope = "once";
             if (!allow)
             {
                 HostElevationRegistry.Clear(_acpSession.Id);
@@ -558,7 +565,6 @@ public sealed class AcpTurnRunner : IAcpEventSink
                     // Never run the command, but let the tool itself refuse so
                     // the model receives this exact reason (not "user denied").
                     allow = true;
-                    scope = "once";
                     HostElevationRegistry.Attach(_acpSession.Id, ElevationGrant.Failed(elevationFailure));
                 }
             }
@@ -596,7 +602,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
         // Uses shared session state; modifications are persisted automatically.
         var sessionState = _acpSession.State;
         sessionState.Meta.TokenTracker ??= new TokenTracker();
-        using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store);
+        using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store,
+            popPendingModeAction: _acpSession.PopPendingModeAction);
         try
         {
             try
@@ -794,7 +801,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
         var preserved = _acpSession.PreservedGrant;
         _acpSession.PreservedGrant = null;
 
-        using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store);
+        using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store,
+            popPendingModeAction: _acpSession.PopPendingModeAction);
         try
         {
             // Re-drive the suspended Bash call. Its permission grant was deliberately
@@ -930,7 +938,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
 
         var sessionState = _acpSession.State;
         sessionState.Meta.TokenTracker ??= new TokenTracker();
-        using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store);
+        using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store,
+            popPendingModeAction: _acpSession.PopPendingModeAction);
         try
         {
             await loop.ResolvePendingToolCallsAsync(true, ct);
@@ -989,7 +998,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
         // pause icon → cog → check.
         var sessionState = _acpSession.State;
         sessionState.Meta.TokenTracker ??= new TokenTracker();
-        using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store);
+        using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store,
+            popPendingModeAction: _acpSession.PopPendingModeAction);
         try
         {
             try
@@ -1031,7 +1041,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
         var sessionState = _acpSession.State;
         sessionState.Meta.TokenTracker ??= new TokenTracker();
 
-        using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store);
+        using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store,
+            popPendingModeAction: _acpSession.PopPendingModeAction);
 
         try
         {

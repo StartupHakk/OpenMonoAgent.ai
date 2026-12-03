@@ -38,6 +38,11 @@ public sealed class ConversationLoop : IDisposable
     private readonly IReadOnlyList<ITool>? _toolSubset;
     private readonly Func<string?>? _dequeuePendingUserInput;
     private readonly Action<string>? _onPendingUserInputInjected;
+    // Pops a mode toggle the user parked mid-turn (Plan↔Build). Applied at the
+    // tool-call seam (top of each iteration) instead of at end-of-turn, so the
+    // model runs the REST of this turn under the new mode instead of finishing
+    // the old one. Null on the TUI path (its /mode command flips directly).
+    private readonly Func<string?>? _popPendingModeAction;
 
     private readonly DoomLoopDetector _doomLoop = new();
 
@@ -90,6 +95,7 @@ public sealed class ConversationLoop : IDisposable
         int agentDepth = 0,
         Func<string?>? dequeuePendingUserInput = null,
         Action<string>? onPendingUserInputInjected = null,
+        Func<string?>? popPendingModeAction = null,
         PermissionStore? store = null)
     {
         _llm = llm;
@@ -145,6 +151,7 @@ public sealed class ConversationLoop : IDisposable
         _agentDepth = agentDepth;
         _dequeuePendingUserInput = dequeuePendingUserInput;
         _onPendingUserInputInjected = onPendingUserInputInjected;
+        _popPendingModeAction = popPendingModeAction;
     }
 
     public void Dispose()
@@ -453,6 +460,38 @@ public sealed class ConversationLoop : IDisposable
                     {
                         _session.AddMessage(new Message { Role = MessageRole.User, Content = pendingInput });
                         _onPendingUserInputInjected?.Invoke(pendingInput);
+                    }
+                }
+
+                // Tool-call seam: a Plan↔Build toggle the user parked mid-turn is
+                // applied HERE — after the previous iteration's tools landed, before
+                // the next LLM call. The tool set (below) and the ephemeral mode
+                // banner are recomputed from _session.Meta.PlanMode every iteration,
+                // so the model sees the new mode for the rest of this turn. The
+                // frontend learns about it via OnModeChangedAsync (same live push an
+                // agent-initiated flip uses) instead of waiting for end-of-turn.
+                if (_popPendingModeAction is not null)
+                {
+                    var pendingMode = _popPendingModeAction();
+                    if (!string.IsNullOrEmpty(pendingMode))
+                    {
+                        var wantPlan = pendingMode.Equals("plan", StringComparison.OrdinalIgnoreCase);
+                        if (_session.Meta.PlanMode != wantPlan)
+                        {
+                            if (_sink is not null)
+                                await _sink.OnModeChangedAsync(wantPlan ? "plan" : "build");
+                            else
+                                _session.Meta.PlanMode = wantPlan;
+                            _session.AddMessage(new Message
+                            {
+                                Role = MessageRole.User,
+                                Content = wantPlan ? ModeInstructions.SwitchedToPlan : ModeInstructions.SwitchedToBuild,
+                            });
+                            _output.WriteInfo(wantPlan
+                                ? "✓ Switched to Plan mode — only read-only tools are available"
+                                : "✓ Switched to Build mode — all tools are available");
+                            Log.Info($"[OMA_MODE] Iteration {i}: applied parked mode toggle '{pendingMode}' at tool seam → {(_session.Meta.PlanMode ? "plan" : "build")}");
+                        }
                     }
                 }
 

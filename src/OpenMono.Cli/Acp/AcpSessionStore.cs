@@ -84,7 +84,7 @@ public sealed class AcpSessionStore : IDisposable
             state.Meta.GitProfileTouched = cfg.Git.SessionProfile is not null;
         }
 
-        var reasoningProfile = ResolveReasoning(state.Model);
+        var reasoningProfile = ResolveReasoning(state.Model, state.ActiveBackend);
         var seeded = ModelReasoningProfile.SessionThinking(reasoningProfile, _config.Llm.ReasoningEffort);
         state.Meta.ThinkingLevel = seeded.Level;
         state.Meta.ThinkingEnabled = seeded.Enabled;
@@ -116,7 +116,7 @@ public sealed class AcpSessionStore : IDisposable
 
         if (state.Meta.ThinkingLevel is null)
         {
-            var legacyProfile = ResolveReasoning(state.Model);
+            var legacyProfile = ResolveReasoning(state.Model, state.ActiveBackend);
             var seeded = ModelReasoningProfile.SessionThinking(legacyProfile, _config.Llm.ReasoningEffort);
             state.Meta.ThinkingLevel = seeded.Level;
             state.Meta.ThinkingEnabled = seeded.Enabled;
@@ -328,8 +328,35 @@ public sealed class AcpSessionStore : IDisposable
             session.State,
             "acp",
             persist: state => Task.Run(() => Save(session)),
-            reasoningProfile: () => ResolveReasoning(session.State.Model),
-            onChanged: args => session.CurrentEventSink?.Invoke("state_changed", args));
+            reasoningProfile: () => ResolveReasoning(session.State.Model, session.State.ActiveBackend),
+            onChanged: args => RaiseStateChanged(session, args));
+    }
+
+    /// <summary>
+    /// Translate a settings mutation into the SSE wire shape. The sink only
+    /// exists while a turn streams, so this fires exactly when implicit changes
+    /// happen (e.g. thinking clamped by a model switch mid-turn) — a client
+    /// that missed it re-pulls truth via GET /sessions/{id} when the turn ends.
+    /// Serializing the raw C# record would put PascalCase keys and an int enum
+    /// on the wire, so the kind becomes a snake_case string here.
+    /// </summary>
+    private static void RaiseStateChanged(AcpSession session, StateChangedEventArgs args)
+    {
+        var sink = session.CurrentEventSink;
+        if (sink is null) return;
+        var kind = args.Kind switch
+        {
+            StateChangeKind.Thinking => "thinking",
+            StateChangeKind.Mode => "mode",
+            StateChangeKind.Host => "host",
+            StateChangeKind.AutoApprove => "auto_approve",
+            StateChangeKind.Git => "git",
+            StateChangeKind.Backend => "backend",
+            StateChangeKind.Model => "model",
+            StateChangeKind.Todos => "todos",
+            _ => args.Kind.ToString().ToLowerInvariant(),
+        };
+        _ = sink("state_changed", new { kind, payload = args.Payload });
     }
 
     private void MigrateLegacyBlobs(AppConfig cfg, AcpServerSettings settings)

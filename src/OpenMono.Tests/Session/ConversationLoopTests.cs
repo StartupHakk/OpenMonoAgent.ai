@@ -290,6 +290,51 @@ public class ConversationLoopTests
         userMsgs.Should().Contain(m => m != null && m.Contains("Doom loop (max)"));
     }
 
+    [Fact]
+    public async Task RunTurn_AppliesParkedModeToggleAtToolSeam_NotJustTurnEnd()
+    {
+        // Round 1 emits a tool call (creating a tool-call seam); round 2 is the
+        // closing text. The parked toggle must apply at the seam — after the
+        // tool, before round 2 — not only at end of turn.
+        var toolCallChunks = new List<StreamChunk>
+        {
+            new() { ToolCallDelta = new ToolCall { Id = "t1", Name = "TestTool", Arguments = "{}" }, IsComplete = false },
+            new() { IsComplete = true },
+        };
+        var textChunks = new List<StreamChunk>
+        {
+            new() { TextDelta = "Done!", IsComplete = false },
+            new() { IsComplete = true },
+        };
+
+        var llm = new FakeLlmClient(toolCallChunks, textChunks);
+        var tools = new ToolRegistry();
+        tools.Register(new TestTool());
+
+        var session = new SessionState();
+        session.Meta.PlanMode = true; // parked toggle will target build
+        session.AddMessage(new Message { Role = MessageRole.System, Content = "System" });
+
+        var renderer = new TerminalRenderer();
+        var config = new AppConfig();
+        var permissions = new PermissionEngine(config, renderer, renderer);
+
+        var pops = 0;
+        var loop = new ConversationLoop(llm, tools, permissions, renderer, renderer, renderer, config, session,
+            popPendingModeAction: () => ++pops == 1 ? "build" : null);
+
+        await loop.RunTurnAsync("do work", null, CancellationToken.None);
+
+        // The seam applied the flip: mode is build, and the SwitchedToBuild
+        // notice is in history (so the model itself sees the new mode).
+        session.Meta.PlanMode.Should().BeFalse("the parked toggle applied at the tool-call seam mid-turn");
+        session.Messages.Should().Contain(m =>
+            m.Role == MessageRole.User && m.Content == ModeInstructions.SwitchedToBuild,
+            "the seam appends the mode-change notice like the turn-end fallback does");
+        // Popped exactly once — the seam consumed it (no double-apply).
+        pops.Should().Be(1);
+    }
+
     private sealed class FakeLlmClient : ILlmClient
     {
         private readonly List<List<StreamChunk>> _rounds;
