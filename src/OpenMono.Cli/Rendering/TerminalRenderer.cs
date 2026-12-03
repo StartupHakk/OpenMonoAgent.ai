@@ -107,7 +107,7 @@ public sealed class TerminalRenderer : IRenderer
         grid.AddRow($"[dim]Model:[/] [cyan]{Markup.Escape(model)}[/] [dim]|[/] [dim]Endpoint:[/] [cyan]{Markup.Escape(endpoint)}[/]");
         grid.AddRow("[dim]Type your request, or /help for commands. Ctrl+C to clear · Ctrl+C twice to exit.[/]");
 
-        var panel = new Panel(grid)
+        var panel = new Spectre.Console.Panel(grid)
         {
             Border = BoxBorder.Rounded,
             BorderStyle = new Style(Color.Blue),
@@ -382,7 +382,7 @@ public sealed class TerminalRenderer : IRenderer
         }
 
         _console.WriteLine();
-        var panel = new Panel(Markup.Escape(summary))
+        var panel = new Spectre.Console.Panel(Markup.Escape(summary))
         {
             Header = new PanelHeader($" {toolName} "),
             Border = BoxBorder.Rounded,
@@ -424,7 +424,7 @@ public sealed class TerminalRenderer : IRenderer
                      $"Steps: {Markup.Escape(stepsStr)}\n" +
                      $"Tools: {Markup.Escape(toolsStr)}";
 
-        var panel = new Panel(summary)
+        var panel = new Spectre.Console.Panel(summary)
         {
             Header = new PanelHeader(" Playbook Approval "),
             Border = BoxBorder.Rounded,

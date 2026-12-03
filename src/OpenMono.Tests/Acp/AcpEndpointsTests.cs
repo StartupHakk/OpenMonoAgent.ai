@@ -17,6 +17,7 @@ using Xunit;
 
 namespace OpenMono.Tests.Acp;
 
+[Collection("AcpHttp")]
 public sealed class AcpEndpointsTests : IAsyncLifetime
 {
     private readonly string _tempDir = Path.Combine(Path.GetTempPath(), "openmono-endpoint-tests-" + Guid.NewGuid().ToString("N")[..8]);

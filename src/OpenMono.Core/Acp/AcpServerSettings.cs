@@ -19,6 +19,12 @@ public sealed class AcpServerSettings
     public int SessionTtlHours { get; set; } = 0;
     public int PendingUserResponseTimeoutMinutes { get; set; } = 10;
 
+    /// <summary>Set by <c>--panel</c>. Serves the control panel beside ACP.</summary>
+    public bool ServePanel { get; set; }
+
+    /// <summary>Override for tests. Production uses the wwwroot copied next to the binary.</summary>
+    public string? PanelWebRoot { get; set; }
+
 
 
 

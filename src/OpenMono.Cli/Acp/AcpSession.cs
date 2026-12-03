@@ -35,15 +35,38 @@ public sealed class AcpSession
 
     public SemaphoreSlim TurnLock { get; } = new(1, 1);
 
+    public TurnEventLog Events { get; } = new();
+    private readonly FanoutSink _fanout;
+
+    public AcpSession()
+    {
+        _fanout = new FanoutSink(Events);
+    }
+
+    /// <summary>
+    /// SSE writer that records events and keeps the turn alive if this response closes.
+    /// </summary>
+    public SseWriter OpenEventWriter(Stream body, CancellationToken writeCt)
+    {
+        var writer = new SseWriter(body, writeCt);
+        _fanout.Add(writer);
+        return writer;
+    }
+
+    public void ReleaseEventWriter(SseWriter writer) => _fanout.Remove(writer);
+
+    public IReadOnlyList<(string Id, PendingResponseKind Kind)> SnapshotPending()
+        => _pending.Select(static kv => (kv.Key, kv.Value.Kind)).ToArray();
+
     private CancellationTokenSource? _turnCts;
     private readonly object _turnCtsGate = new();
 
     /// <summary>
     /// Registers the <see cref="CancellationTokenSource"/> driving the active turn so
-    /// any caller (ACP <c>abort:true</c>, session delete, SSE disconnect) can cancel
-    /// it via <see cref="CancelTurn"/>. Reusable turn-wide stop: cancelling flows
-    /// through the linked LLM-stream + tool-execution tokens. Call
-    /// <see cref="ClearTurn"/> in the turn's finally block.
+    /// <c>abort:true</c>, session delete, and (when the client did not send
+    /// <c>X-OpenMono-Detach: 1</c>) an SSE disconnect can cancel it via
+    /// <see cref="CancelTurn"/>. A detached turn's token is not linked to the request.
+    /// Call <see cref="ClearTurn"/> in the turn's finally block.
     /// </summary>
     public void RegisterTurn(CancellationTokenSource cts)
     {
