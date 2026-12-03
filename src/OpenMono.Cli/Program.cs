@@ -489,12 +489,12 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
         acpServices.AddSingleton<IInputReader>(renderer);
         acpServices.AddSingleton<ILiveFeedback>(renderer);
 
-        acpServices.AddSingleton(new AcpSessionStore(config, acp));
+        acpServices.AddSingleton(backendRegistry);
+        acpServices.AddSingleton(new AcpSessionStore(config, acp, backends: backendRegistry));
         var lockFileWriter = new AcpLockFileWriter(acp, lockWorkspaceMount);
         acpServices.AddSingleton(lockFileWriter);
         acpServices.AddSingleton(playbookRegistry);
         acpServices.AddSingleton(memoryStore);
-        acpServices.AddSingleton(backendRegistry);
         acpServices.AddSingleton(clientPool);
         acpServices.AddSingleton(sp => new ConversationLoopFactory(
             sp.GetRequiredService<ToolRegistry>(),

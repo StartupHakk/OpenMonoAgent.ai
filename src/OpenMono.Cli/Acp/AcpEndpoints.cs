@@ -246,7 +246,7 @@ public static class AcpEndpoints
         var session = store.TryGet(id);
         if (session is null) return Results.NotFound();
         Log.Info($"[OMA_MODE] GET session={id}: plan_mode={session.PlanMode} (frontend is pulling current mode)");
-        var thinkingProfile = store.ResolveReasoning(session.Model);
+        var thinkingProfile = store.ResolveReasoning(session.Model, session.State.ActiveBackend);
         var thinkingLevel = session.State.Meta.ThinkingLevel ?? thinkingProfile.DefaultLevel;
         var thinkingEnabled = session.State.Meta.ThinkingLevel is null
             ? thinkingProfile.DefaultEnabled && thinkingProfile.DefaultLevel != "off"
@@ -484,7 +484,7 @@ public static class AcpEndpoints
     internal static OpenMono.Session.SessionSettings AcpSettings(AcpSession session, AcpSessionStore store)
         => session.Settings ??= OpenMono.Session.SessionSettings.Attach(
             session.State, "acp", persist: _ => Task.Run(() => store.Save(session)),
-            reasoningProfile: () => store.ResolveReasoning(session.State.Model));
+            reasoningProfile: () => store.ResolveReasoning(session.State.Model, session.State.ActiveBackend));
 
     /// <summary>
     /// Lists the configured git auth profiles for the extension's git config page.
@@ -1407,7 +1407,10 @@ public static class AcpEndpoints
             return Results.Ok(new { ok = false, backend = name, has_key = false, error = "no_api_key" });
         }
 
-        clientPool.Invalidate(name);
+        // No unconditional clientPool.Invalidate here: the pool rebuilds a cached
+        // client itself when the endpoint/key signature actually changes, and
+        // disposing a shared client while another session streams on it aborts
+        // that session mid-turn.
 
         // Route backend + model through the settings pipeline: bumps the header
         // revision, write-throughs, and broadcasts state_changed to the live stream.
@@ -1437,11 +1440,13 @@ public static class AcpEndpoints
         // Clamp the session's thinking to what the (possibly new) server advertises.
         await settings.ClampThinkingToCapabilitiesAsync(ct);
 
-        // The new endpoint/model has its own n_ctx. Adopt it so the context-usage
-        // gauge denominator follows the active model (it was otherwise pinned to
-        // whatever the startup probe saw). An explicit llm.context_size always wins.
+        // The new endpoint/model has its own n_ctx. Adopt it PER SESSION so the
+        // context-usage gauge denominator follows the active model — writing the
+        // process-wide config would warp every other session's gauge/threshold.
+        // An explicit llm.context_size always wins.
         if (info?.ContextWindow is > 0 && !config.Llm.ContextSizeExplicit)
-            config.Llm.ContextSize = OpenMono.Utils.ContextSizeResolver.ResolveContextSize(info.ContextWindow, config.Llm.ContextSize);
+            session.State.Meta.ContextWindow = OpenMono.Utils.ContextSizeResolver.ResolveContextSize(info.ContextWindow, config.Llm.ContextSize);
+        var effectiveCtx = session.State.Meta.ContextWindow ?? config.Llm.ContextSize;
         // Refresh the live gauge now — otherwise the new window only appears on the
         // next turn's usage event.
         var tracker = session.State.Meta.TokenTracker;
@@ -1451,7 +1456,7 @@ public static class AcpEndpoints
             output_tokens = tracker?.TotalCompletionTokens ?? 0,
             total_tokens = tracker?.TotalTokens ?? 0,
             context_tokens = tracker?.LastPromptTokens ?? 0,
-            context_window = config.Llm.ContextSize,
+            context_window = effectiveCtx,
             gen_tps = tracker?.LastGenTokensPerSecond ?? 0,
             avg_tps = tracker?.AvgGenTokensPerSecond ?? 0,
         });
@@ -1468,7 +1473,7 @@ public static class AcpEndpoints
             backend = name,
             model = session.State.Model,
             has_key = registry.HasKey(name),
-            context_window = config.Llm.ContextSize,
+            context_window = effectiveCtx,
         });
     }
 
@@ -1518,7 +1523,7 @@ public static class AcpEndpoints
             });
 
         // Back-compat: also emit the legacy thinking_changed shape on any live stream.
-        var profile = store.ResolveReasoning(session.State.Model);
+        var profile = store.ResolveReasoning(session.State.Model, session.State.ActiveBackend);
         session.CurrentEventSink?.Invoke("thinking_changed", new
         {
             kind = "thinking",

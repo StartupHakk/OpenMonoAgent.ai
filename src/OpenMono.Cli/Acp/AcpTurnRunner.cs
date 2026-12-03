@@ -56,7 +56,10 @@ public sealed class AcpTurnRunner : IAcpEventSink
         ??= OpenMono.Session.SessionSettings.Attach(
             _acpSession.State, "acp",
             reasoningProfile: () => ModelReasoningProfile.Resolve(
-                _acpSession.State.Model, _loopFactory.Config.Llm.ServerReasoning));
+                _acpSession.State.Model,
+                _backendRegistry.ResolveEndpoint(_acpSession.State.ActiveBackend) is { } ep
+                    ? _loopFactory.Config.Capabilities.Get(ep, _acpSession.State.Model) ?? _loopFactory.Config.Llm.ServerReasoning
+                    : _loopFactory.Config.Llm.ServerReasoning));
 
     public AcpTurnRunner(
         AcpSession session,

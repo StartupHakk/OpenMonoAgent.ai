@@ -66,7 +66,7 @@ public class LlmClientPoolTests
     }
 
     [Fact]
-    public void Invalidate_RemovesAndDisposesCachedClient()
+    public void Invalidate_DropsWithoutDisposing_InFlightSafe()
     {
         using var pool = new LlmClientPool();
         var injected = new FakeLlmClient("injected");
@@ -74,9 +74,38 @@ public class LlmClientPoolTests
 
         pool.Invalidate("test");
 
-        Assert.True(injected.Disposed);
-        // Re-creating returns a fresh client, not the disposed one.
+        // The shared client must NOT be disposed while another session may still be
+        // streaming on it — the old behavior (dispose on remove) aborted other
+        // sessions mid-turn. It is dropped from the cache only.
+        Assert.False(injected.Disposed);
+        // Re-creating returns a fresh client, not the dropped one.
         Assert.IsType<OpenAiCompatClient>(pool.GetOrCreate(MakeBackend("test"), "key", "m"));
+    }
+
+    [Fact]
+    public void GetOrCreate_EndpointChanged_SwapsFreshClient_WithoutDisposingOld()
+    {
+        using var pool = new LlmClientPool();
+
+        var first = pool.GetOrCreate(MakeBackend("test"), "key", "m");
+        var second = pool.GetOrCreate(
+            MakeBackend("test") with { Endpoint = "http://other:2/v1" }, "key", "m");
+
+        Assert.NotSame(first, second);
+        // A subsequent lookup with the new endpoint reuses the new client.
+        Assert.Same(second, pool.GetOrCreate(
+            MakeBackend("test") with { Endpoint = "http://other:2/v1" }, "key", "m"));
+    }
+
+    [Fact]
+    public void GetOrCreate_KeyChanged_SwapsFreshClient()
+    {
+        using var pool = new LlmClientPool();
+
+        var first = pool.GetOrCreate(MakeBackend("test"), "keyA", "m");
+        var second = pool.GetOrCreate(MakeBackend("test"), "keyB", "m");
+
+        Assert.NotSame(first, second);
     }
 
     [Fact]

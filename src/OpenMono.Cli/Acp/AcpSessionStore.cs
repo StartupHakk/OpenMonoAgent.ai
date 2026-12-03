@@ -16,11 +16,14 @@ public sealed class AcpSessionStore : IDisposable
     private readonly TimeSpan _ttl;
     private readonly Timer? _reaper;
     private readonly object _ioLock = new();
+    private readonly OpenMono.Llm.BackendRegistry? _backends;
     private bool _disposed;
 
-    public AcpSessionStore(AppConfig cfg, AcpServerSettings settings, bool startReaper = true)
+    public AcpSessionStore(AppConfig cfg, AcpServerSettings settings, bool startReaper = true,
+        OpenMono.Llm.BackendRegistry? backends = null)
     {
         _config = cfg;
+        _backends = backends;
         _sessions = new SessionManager(cfg);
         _dir = Path.Combine(cfg.DataDirectory, "sessions");
         System.IO.Directory.CreateDirectory(_dir);
@@ -39,14 +42,20 @@ public sealed class AcpSessionStore : IDisposable
 
     public string Directory => _dir;
 
-    internal ModelReasoningProfile ResolveReasoning(string? modelName)
-        => ModelReasoningProfile.Resolve(modelName, ResolvedServerReasoning(modelName));
+    internal ModelReasoningProfile ResolveReasoning(string? modelName, string? activeBackend = null)
+        => ModelReasoningProfile.Resolve(modelName, ResolvedServerReasoning(modelName, activeBackend));
 
     /// <summary>Server-advertised reasoning for a model: capability cache first
     /// (shared across processes + refreshed on /model switches), falling back to
-    /// the startup probe result on config.Llm.</summary>
-    internal ServerReasoningInfo? ResolvedServerReasoning(string? modelName)
-        => _config.Capabilities.Get(_config.Llm.Endpoint, modelName) ?? _config.Llm.ServerReasoning;
+    /// the startup probe result on config.Llm. The capability lookup keys off the
+    /// SESSION's active backend endpoint — a non-default backend's capabilities
+    /// would otherwise never be found.</summary>
+    internal ServerReasoningInfo? ResolvedServerReasoning(string? modelName, string? activeBackend = null)
+    {
+        var endpoint = _backends?.ResolveEndpoint(activeBackend);
+        if (string.IsNullOrWhiteSpace(endpoint)) endpoint = _config.Llm.Endpoint;
+        return _config.Capabilities.Get(endpoint, modelName) ?? _config.Llm.ServerReasoning;
+    }
 
     public AcpSession Create(string? model, AppConfig cfg, string? backendName = null)
     {

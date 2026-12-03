@@ -10,6 +10,40 @@ public class BackendRegistryTests : IDisposable
 
     public BackendRegistryTests() => Directory.CreateDirectory(_tempDir);
 
+    [Fact]
+    public void ResolveEndpoint_ResolvesNamedBackend()
+    {
+        var r = new BackendRegistry();
+        r.Add(Def("default", "http://localhost:7474"));
+        r.Add(Def("relay", "https://api.example"));
+
+        r.ResolveEndpoint("relay").Should().Be("https://api.example");
+        // Unknown name falls back to the registry default, not null.
+        r.ResolveEndpoint("ghost").Should().Be("http://localhost:7474");
+        r.ResolveEndpoint(null).Should().Be("http://localhost:7474");
+    }
+
+    [Fact]
+    public void ResolveEndpoint_FallsBackToSetDefault_NotConst()
+    {
+        var r = new BackendRegistry();
+        r.Add(Def("default", "http://localhost:7474"));
+        r.Add(Def("relay", "https://api.example"));
+        r.SetDefault("relay");
+
+        // A session with no active backend must see the registry's CURRENT default,
+        // not the hardcoded const — otherwise capability lookups key off the wrong
+        // endpoint after a default switch.
+        r.ResolveEndpoint(null).Should().Be("https://api.example");
+    }
+
+    [Fact]
+    public void ResolveEndpoint_EmptyRegistry_ReturnsNull()
+    {
+        var r = new BackendRegistry();
+        r.ResolveEndpoint("anything").Should().BeNull();
+    }
+
     public void Dispose()
     {
         try { Directory.Delete(_tempDir, true); } catch { }

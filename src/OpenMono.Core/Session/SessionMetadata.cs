@@ -65,6 +65,14 @@ public sealed class SessionMetadata
     public bool AwaitingEscalationAck { get; set; }
 
     /// <summary>
+    /// Per-session context window (tokens) adopted when the session switches to a
+    /// backend whose server advertises a different n_ctx. Null = follow the global
+    /// settings value. Per-session so one ACP session's backend switch cannot warp
+    /// another session's context gauge or compaction threshold.
+    /// </summary>
+    public int? ContextWindow { get; set; }
+
+    /// <summary>
     /// Monotonic revision of the mutable session settings (thinking, host mode,
     /// auto-approve, plan mode, git profile, backend). Bumped by
     /// <see cref="SessionSettings"/> on every mutation and persisted in the session

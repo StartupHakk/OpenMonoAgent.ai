@@ -58,6 +58,14 @@ public sealed class ConversationLoop : IDisposable
     private string ActiveModel =>
         string.IsNullOrWhiteSpace(_session.Model) ? _config.Llm.Model : _session.Model;
 
+    /// <summary>
+    /// Per-session context window: the value adopted when this session switched to a
+    /// backend whose server advertises a different n_ctx (session metadata), else the
+    /// process-wide config value. Per-session so one ACP session's backend switch
+    /// cannot warp another session's compaction threshold or context gauge.
+    /// </summary>
+    private int ContextSize => _session.Meta.ContextWindow ?? _config.Llm.ContextSize;
+
     public ConversationLoop(
         ILlmClient llm,
         ToolRegistry tools,
@@ -109,8 +117,8 @@ public sealed class ConversationLoop : IDisposable
         _liveFeedback = liveFeedback;
         _config = config;
         _session = session;
-        _compactor = compactor ?? new Compactor(llm, config.Llm.ContextSize);
-        _checkpointer = checkpointer ?? new Checkpointer(llm, config.Llm.ContextSize);
+        _compactor = compactor ?? new Compactor(llm, ContextSize);
+        _checkpointer = checkpointer ?? new Checkpointer(llm, ContextSize);
         _memoryStore = memoryStore;
         _hookRunner = hookRunner ?? new HookRunner(config, msg => _output.WriteWarning(msg));
         _journal = journal ?? TurnJournal.ForSession(session, config);
@@ -360,7 +368,7 @@ public sealed class ConversationLoop : IDisposable
         _output.WriteDebug($"[Turn] #{_session.TurnCount} — {_session.Messages.Count} messages, ~{_session.TotalTokensUsed} tokens used");
 
         var preForwardEstimate = TokenEstimate.EstimatePayload(_checkpointer.BuildContextWindow(_session), _tools.BuildToolDefinitionsFor(_tools.All.Select(t => t.Name)), ActiveModel);
-        _output.WriteDebug($"[OMA_TRIGGER] pre-turn forward={preForwardEstimate} contextSize={_config.Llm.ContextSize}");
+        _output.WriteDebug($"[OMA_TRIGGER] pre-turn forward={preForwardEstimate} contextSize={ContextSize}");
 
         if (_checkpointer.NeedsCheckpoint(_session, preForwardEstimate))
         {
@@ -449,7 +457,7 @@ public sealed class ConversationLoop : IDisposable
                 }
 
                 var iterForwardEstimate = TokenEstimate.EstimatePayload(_checkpointer.BuildContextWindow(_session), _tools.BuildToolDefinitionsFor(_tools.All.Select(t => t.Name)), ActiveModel);
-                _output.WriteDebug($"[OMA_TRIGGER] mid-turn forward={iterForwardEstimate} contextSize={_config.Llm.ContextSize}");
+                _output.WriteDebug($"[OMA_TRIGGER] mid-turn forward={iterForwardEstimate} contextSize={ContextSize}");
                 if (_checkpointer.NeedsCheckpoint(_session, iterForwardEstimate))
                 {
                     _output.WriteDebug($"[Checkpoint] Triggered mid-turn — messages={_session.Messages.Count} forward={iterForwardEstimate}");
@@ -558,7 +566,7 @@ public sealed class ConversationLoop : IDisposable
             {
                 var estTools = _tools.BuildToolDefinitionsFor(allowedToolNames);
                 var estTokens = TokenEstimate.EstimatePayload(contextWindow, estTools, ActiveModel);
-                var ctxSize = _config.Llm.ContextSize;
+                var ctxSize = ContextSize;
                 var pct = ctxSize > 0 ? (double)estTokens / ctxSize : 0;
                 Log.Info($"[OMA_TOKENEST] forward={estTokens} contextSize={ctxSize} pct={pct:P0} " +
                          $"threshold80={(int)(ctxSize * 0.80)} threshold65={(int)(ctxSize * 0.65)}");
@@ -1123,7 +1131,7 @@ public sealed class ConversationLoop : IDisposable
             _tools.BuildToolDefinitionsFor(_tools.All.Select(t => t.Name)),
             ActiveModel);
 
-        if (estimate <= _config.Llm.ContextSize)
+        if (estimate <= ContextSize)
             return false;
 
         var systemMessages = _session.Messages
@@ -1137,14 +1145,14 @@ public sealed class ConversationLoop : IDisposable
 
         _output.WriteError(
             $"Context still exceeds the window after compaction: ~{estimate} of " +
-            $"{_config.Llm.ContextSize} tokens. " +
-            (baseEstimate > _config.Llm.ContextSize
+            $"{ContextSize} tokens. " +
+            (baseEstimate > ContextSize
                 ? $"The base prompt (system + {_tools.All.Count} tool definitions) alone is ~{baseEstimate} tokens — " +
                   "larger than the configured context_size, so no conversation can fit. " +
                   "Raise context_size, or remove tool definitions to shrink the base prompt."
                 : "The most recent turns are too large to summarise away. " +
                   "Trim the latest messages or raise context_size."));
-        _output.WriteDebug($"[OMA_OVERFLOW] post-compaction still overflows — estimate={estimate} base={baseEstimate} contextSize={_config.Llm.ContextSize}");
+        _output.WriteDebug($"[OMA_OVERFLOW] post-compaction still overflows — estimate={estimate} base={baseEstimate} contextSize={ContextSize}");
         return true;
     }
 
@@ -1246,7 +1254,7 @@ public sealed class ConversationLoop : IDisposable
             tracker.TotalCompletionTokens,
             tracker.TotalTokens,
             tracker.LastPromptTokens,
-            _config.Llm.ContextSize,
+            ContextSize,
             tracker.LastGenTokensPerSecond,
             tracker.AvgGenTokensPerSecond);
     }

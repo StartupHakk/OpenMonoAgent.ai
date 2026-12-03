@@ -357,6 +357,21 @@ public sealed class BackendRegistry : IDisposable
             string.Equals(b.Nickname, nameOrNickname, StringComparison.OrdinalIgnoreCase));
     }
 
+    /// <summary>
+    /// Endpoint of the named backend (falling back to the registry default), or null
+    /// when neither resolves — used to key per-session capability lookups off the
+    /// session's ACTIVE backend rather than the process-wide default endpoint.
+    /// </summary>
+    public string? ResolveEndpoint(string? backendName)
+    {
+        var fallback = DefaultName;
+        var name = string.IsNullOrWhiteSpace(backendName) ? fallback : backendName;
+        var def = _backends.TryGetValue(name, out var d)
+            ? d
+            : _backends.GetValueOrDefault(fallback);
+        return string.IsNullOrWhiteSpace(def?.Endpoint) ? null : def!.Endpoint;
+    }
+
     public void Dispose()
     {
         _backends.Clear();
