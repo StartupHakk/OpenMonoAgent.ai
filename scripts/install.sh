@@ -313,7 +313,7 @@ case "$INFERENCE_BACKEND" in
     *) err "Invalid OPENMONO_INFERENCE_BACKEND='$INFERENCE_BACKEND' (expected: strata, llama)"; exit 1 ;;
 esac
 if [ "${OPENMONO_INFERENCE_BACKEND:-}" = "strata" ]; then
-    info "Inference backend: Strata (Qwen3.8-Flash-Next) — explicitly selected via OPENMONO_INFERENCE_BACKEND"
+    info "Inference backend: Strata — explicitly selected via OPENMONO_INFERENCE_BACKEND"
     info "Docs: docs/STRATA.md — Strata is MIT-licensed upstream (github.com/Niko1221/Strata)"
 fi
 
@@ -535,7 +535,7 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
         _MEM_GB=$(awk '/^MemTotal:/{printf "%d", $2/1048576}' /proc/meminfo 2>/dev/null || echo 0)
         if [ "${_MEM_GB:-0}" -lt 44 ]; then
             CAN_STRATA=0
-            info "RAM: ${_MEM_GB}GB — Strata (Qwen3.8-Flash-Next, ~70GB weights) not offered; it needs a 48GB-class box."
+            info "RAM: ${_MEM_GB}GB — Strata (~70GB weights) not offered; it needs a 48GB-class box."
         fi
     fi
     # RTX 3060 12GB only. A different 12 GB card keeps the stock Bonsai pick.
