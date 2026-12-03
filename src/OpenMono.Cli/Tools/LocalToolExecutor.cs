@@ -229,7 +229,7 @@ public sealed class LocalToolExecutor : IToolExecutor
         {
             _journal.RecordToolStarted(call.Id);
             _journal.RecordToolCompleted(call.Id, cachedResult.Class, cachedResult.Artifacts.Select(a => a.Id).ToList());
-            _output.WriteToolStart(call.Name, SummarizeToolCallForUi(call.Name, call.Arguments));
+            _output.WriteToolStart(call.Name, DisplayCommandFor(call.Name, call.Arguments));
             _output.WriteToolSuccess(call.Name);
             Log.Debug($"Tool cache hit: {call.Name}");
             if (_sink is not null)
@@ -240,7 +240,7 @@ public sealed class LocalToolExecutor : IToolExecutor
             return cachedResult with { ModelPreview = $"[cached] {cachedResult.ModelPreview}" };
         }
 
-        _output.WriteToolStart(call.Name, SummarizeToolCallForUi(call.Name, call.Arguments));
+        _output.WriteToolStart(call.Name, DisplayCommandFor(call.Name, call.Arguments));
         _session.Meta.TokenTracker?.RecordToolUse(call.Name);
         _journal.RecordToolStarted(call.Id);
 
@@ -491,6 +491,35 @@ public sealed class LocalToolExecutor : IToolExecutor
         return string.Join(" ", snippet.Split(new[] { '\n', '\r', '\t' }, StringSplitOptions.RemoveEmptyEntries));
     }
 
+    // What the terminal transcript shows when a tool starts: the full command
+    // for exec tools, otherwise the human-readable summary (file path, etc.).
+    static string DisplayCommandFor(string name, string? arguments)
+        => ExtractExecCommand(name, arguments) ?? SummarizeToolCallForUi(name, arguments);
+
+    /// <summary>
+    /// Full command text for exec-style tools (Bash/HostExec), exactly as the
+    /// agent is about to run it — no truncation, no host tag. The UI decides how
+    /// much to show; the summary path truncates for the one-line transcript.
+    /// Returns null when the tool is not command-style.
+    /// </summary>
+    public static string? ExtractExecCommand(string name, string? arguments)
+    {
+        if (string.IsNullOrWhiteSpace(arguments)) return null;
+        if (!(string.Equals(name, "Bash", StringComparison.OrdinalIgnoreCase)
+              || string.Equals(name, "HostExec", StringComparison.OrdinalIgnoreCase)))
+            return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(arguments);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("command", out var cmdEl)
+                && cmdEl.ValueKind == JsonValueKind.String)
+                return cmdEl.GetString();
+        }
+        catch (JsonException) { /* not command-style */ }
+        return null;
+    }
+
     /// <summary>
     /// Tool-call summary for the transcript: normally the raw args snippet, but
     /// CreatePlan carries a whole markdown document as JSON — show its first
@@ -530,13 +559,11 @@ public sealed class LocalToolExecutor : IToolExecutor
                 var root = doc.RootElement;
                 if (root.ValueKind == JsonValueKind.Object)
                 {
-                    if ((string.Equals(name, "Bash", StringComparison.OrdinalIgnoreCase)
-                         || string.Equals(name, "HostExec", StringComparison.OrdinalIgnoreCase))
-                        && root.TryGetProperty("command", out var cmdEl)
-                        && cmdEl.ValueKind == JsonValueKind.String)
+                    var execCmd = ExtractExecCommand(name, arguments);
+                    if (execCmd is not null)
                     {
                         var tag = string.Equals(name, "HostExec", StringComparison.OrdinalIgnoreCase) ? "[host] " : "";
-                        var cmd = (cmdEl.GetString() ?? "").Trim();
+                        var cmd = execCmd.Trim();
                         cmd = cmd.Length <= 300 ? cmd : cmd[..300] + "…";
                         return $"{tag}{cmd}";
                     }

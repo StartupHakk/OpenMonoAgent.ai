@@ -109,6 +109,25 @@ public class BashToolTests : IDisposable
     }
 
     [Fact]
+    public void ExtractExecCommand_ReturnsFullCommand_NotTruncated()
+    {
+        var longCmd = "echo " + string.Join(" ", Enumerable.Range(0, 80).Select(i => $"arg{i}"));
+        var cmd = LocalToolExecutor.ExtractExecCommand(
+            "Bash", $$"""{"command": "{{longCmd}}", "timeout_ms": 5000}""");
+
+        cmd.Should().Be(longCmd);
+    }
+
+    [Fact]
+    public void ExtractExecCommand_NonExecTool_ReturnsNull()
+    {
+        var cmd = LocalToolExecutor.ExtractExecCommand(
+            "FileRead", """{"file_path": "src/x.cs"}""");
+
+        cmd.Should().BeNull();
+    }
+
+    [Fact]
     public void IsNotReadOnly()
     {
         _tool.IsReadOnly.Should().BeFalse();

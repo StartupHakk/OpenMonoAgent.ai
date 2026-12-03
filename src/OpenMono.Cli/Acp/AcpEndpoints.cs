@@ -1699,6 +1699,7 @@ public static class AcpEndpoints
                         Id = call.Id,
                         Name = call.Name,
                         Summary = OpenMono.Tools.LocalToolExecutor.SummarizeToolCallForUi(call.Name, call.Arguments),
+                        Command = OpenMono.Tools.LocalToolExecutor.ExtractExecCommand(call.Name, call.Arguments),
                         Ok = ToolResultLooksOk(toolMsg),
                         Preview = toolMsg?.Content,
                     });
@@ -1767,6 +1768,10 @@ public static class AcpEndpoints
         [JsonPropertyName("summary")] public required string Summary { get; init; }
         [JsonPropertyName("ok")] public required bool Ok { get; init; }
         [JsonPropertyName("preview")] public string? Preview { get; init; }
+        // Full command text for exec tools (Bash/HostExec), untruncated, so the
+        // extension can show the exact command in the expanded card (code block)
+        // rather than the truncated summary.
+        [JsonPropertyName("command")] public string? Command { get; init; }
     }
 
     private sealed class MessagesEnvelope

@@ -114,7 +114,10 @@ public sealed class Bridge
                     _suppression.TrackAskUserStart(id);
                     return null;
                 }
-                _ui.ToolStart(name, Str(evt.Data, "summary"));
+                // Prefer the full command from the tool's arguments (untruncated)
+                // over the one-line summary, so the TUI shows what actually ran.
+                var command = OpenMono.Tools.LocalToolExecutor.ExtractExecCommand(name, Str(evt.Data, "arguments"));
+                _ui.ToolStart(name, command ?? Str(evt.Data, "summary"));
                 return null;
             }
             case "tool_end":
