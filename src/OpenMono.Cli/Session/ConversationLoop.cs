@@ -404,6 +404,8 @@ public sealed class ConversationLoop : IDisposable
 
         _output.WriteDebug($"[Turn] #{_session.TurnCount} — {_session.Messages.Count} messages, ~{_session.TotalTokensUsed} tokens used");
 
+        await SpillOversizedUserMessagesAsync(ct);
+
         var preForwardEstimate = TokenEstimate.EstimatePayload(_checkpointer.BuildContextWindow(_session), _tools.BuildToolDefinitionsFor(_tools.All.Select(t => t.Name)), ActiveModel);
         _output.WriteDebug($"[OMA_TRIGGER] pre-turn forward={preForwardEstimate} contextSize={ContextSize}");
 
@@ -472,6 +474,7 @@ public sealed class ConversationLoop : IDisposable
 
         var maxIterations = _maxIterations;
         var overflowRecoveredThisTurn = false;
+        var overflowAttempts = 0;
         // Truncation retries are bounded per turn: a model stuck on a payload
         // larger than max_tokens must not burn the whole iteration budget
         // re-emitting the same discarded call forever.
@@ -492,6 +495,8 @@ public sealed class ConversationLoop : IDisposable
                         _onPendingUserInputInjected?.Invoke(pendingInput);
                     }
                 }
+
+                await SpillOversizedUserMessagesAsync(ct);
 
                 // Tool-call seam: a Plan↔Build toggle the user parked mid-turn is
                 // applied HERE — after the previous iteration's tools landed, before
@@ -641,8 +646,15 @@ public sealed class ConversationLoop : IDisposable
                 if (!t.IsCanceled) { _output.ShowWaitingIndicator(); indicatorShown = true; }
             }, TaskScheduler.Default);
 
+            var preSendEstimate = TokenEstimate.EstimatePayload(contextWindow, toolDefs, ActiveModel);
+
             try
             {
+            // A request that cannot fit is handled like a server overflow without being sent.
+            if (ContextSize > 0 && preSendEstimate > ContextSize)
+                throw new ContextOverflowException(
+                    $"estimated request (~{preSendEstimate} tokens) exceeds the context window ({ContextSize} tokens)");
+
             await foreach (var chunk in _llm.StreamChatAsync(contextWindow, toolDefs, options, ct))
             {
                 if (!indicatorCts.IsCancellationRequested)
@@ -739,16 +751,36 @@ public sealed class ConversationLoop : IDisposable
                     break;
             }
             }
-            catch (ContextOverflowException overflow) when (!overflowRecoveredThisTurn)
+            catch (ContextOverflowException overflow)
             {
+                overflowAttempts++;
                 overflowRecoveredThisTurn = true;
-                Log.Warn($"[OMA_OVERFLOW] context overflow detected — compacting and retrying once: {overflow.Message}");
-                _output.WriteWarning("Context overflow — compacting and retrying…");
-                var preRetryEstimate = TokenEstimate.EstimatePayload(contextWindow, toolDefs, ActiveModel);
-                await RunCompactionAsync(preRetryEstimate, customInstructions: null, ct, reason: "auto");
-                _doomLoop.Reset();
-                i = -1;
-                continue;
+                Log.Warn($"[OMA_OVERFLOW] context overflow (attempt {overflowAttempts}): {overflow.Message}");
+                if (overflowAttempts == 1)
+                {
+                    // The server counts tokens differently from the local estimate, so use a tighter
+                    // single-message cap, then compact the conversation and retry.
+                    _output.WriteWarning("Context overflow — making room and retrying…");
+                    await SpillOversizedUserMessagesAsync(ct, maxTokensOverride: Math.Max(256, ContextSize / 4));
+                    await TryCompactForOverflowAsync(TokenEstimate.EstimatePayload(contextWindow, toolDefs, ActiveModel), ct);
+                    _doomLoop.Reset();
+                    i = -1;
+                    continue;
+                }
+                if (overflowAttempts == 2 && await RollBackToLatestUserMessageAsync(spill: true, ct))
+                {
+                    _output.WriteWarning("Context overflow — moved your message to a file and retrying…");
+                    _doomLoop.Reset();
+                    i = -1;
+                    continue;
+                }
+                await RollBackToLatestUserMessageAsync(spill: false, ct);
+                var msg = $"This message could not fit in the model's context window ({ContextSize:N0} tokens) even after compacting the conversation, so it was removed from the conversation. The session is still usable: send a shorter message, or put the content in a file and ask me to read it.";
+                _output.WriteError(msg);
+                if (_sink is not null) await _sink.OnTextDeltaAsync("⚠ " + msg);
+                _journal.FinishTurn("context_overflow");
+                await EmitTurnUsageAsync();
+                return;
             }
             finally
             {
@@ -1164,11 +1196,130 @@ public sealed class ConversationLoop : IDisposable
         return path;
     }
 
+    /// <summary>
+    /// Replaces user messages that are too large for one request with a pointer
+    /// to the saved file, in place: the turn keeps its position in history, so
+    /// earlier messages and the prompt prefix stay the same. An older stuck
+    /// message is healed the same way on the next turn.
+    /// </summary>
+    private async Task<bool> SpillOversizedUserMessagesAsync(CancellationToken ct, int? maxTokensOverride = null, bool forceLatest = false)
+    {
+        var systemMessages = _session.Messages
+            .Where(m => m.Role == MessageRole.System)
+            .DefaultIfEmpty(new Message { Role = MessageRole.System, Content = "" })
+            .ToList();
+        var baseTokens = TokenEstimate.EstimatePayload(
+            systemMessages,
+            _tools.BuildToolDefinitionsFor(_tools.All.Select(t => t.Name)),
+            ActiveModel);
+
+        var maxTokens = maxTokensOverride ?? InputBudget.MaxSingleMessageTokens(ContextSize, baseTokens, _config.Llm.MaxOutputTokens);
+
+        var latestUser = -1;
+        for (var idx = _session.Messages.Count - 1; idx >= 0; idx--)
+        {
+            var m = _session.Messages[idx];
+            if (m.Role == MessageRole.User && !ModeInstructions.IsStateNotice(m.Content))
+            {
+                latestUser = idx;
+                break;
+            }
+        }
+
+        var spilled = false;
+        for (var i = 0; i < _session.Messages.Count; i++)
+        {
+            var m = _session.Messages[i];
+            if (m.Role != MessageRole.User || ModeInstructions.IsStateNotice(m.Content) || InputBudget.IsSpilled(m.Content))
+                continue;
+
+            var textPart = m.ContentParts?.OfType<TextPart>().FirstOrDefault();
+            var text = textPart is not null ? textPart.Text : m.Content ?? "";
+            var tokens = TokenEstimator.EstimateForChars(text.Length);
+
+            var shouldSpill = tokens > maxTokens
+                || (forceLatest && i == latestUser && text.Length > 2000);
+            if (!shouldSpill)
+                continue;
+
+            var path = await StoreContentReplacementAsync("user-input", text, ct);
+            var pointer = InputBudget.BuildPointer(text, path, tokens, maxTokens);
+
+            var imageCount = m.ContentParts?.OfType<ImagePart>().Count() ?? 0;
+            var newContent = imageCount > 0 ? $"[{imageCount} image(s)] " + pointer : pointer;
+
+            var newParts = m.ContentParts is null
+                ? null
+                : (IReadOnlyList<ContentPart>)m.ContentParts.Select(p => p is TextPart ? new TextPart(pointer) : p).ToList();
+
+            _session.Messages[i] = m with { Content = newContent, ContentParts = newParts };
+
+            Log.Warn($"[OMA_OVERSIZE] user message {i} spilled: chars={text.Length} est={tokens} max={maxTokens} -> {path}");
+            var notice = InputBudget.NoticeForUser(text.Length, tokens, path);
+            _output.WriteWarning(notice);
+            if (_sink is not null)
+                await _sink.OnTextDeltaAsync(notice + "\n\n");
+
+            spilled = true;
+        }
+
+        return spilled;
+    }
+
     public async Task RunManualCompactionAsync(string? customInstructions, CancellationToken ct)
     {
         var lastPromptTokens = _session.Meta.TokenTracker?.LastPromptTokens ?? 0;
         await RunCompactionAsync(lastPromptTokens, customInstructions, ct, reason: "manual");
         TryAbortIfStillOverflows();
+    }
+
+    private async Task TryCompactForOverflowAsync(int estimate, CancellationToken ct)
+    {
+        try
+        {
+            await RunCompactionAsync(estimate, customInstructions: null, ct, reason: "auto");
+        }
+        catch (ContextOverflowException ex)
+        {
+            // The summary prompt itself can be too big; the turn recovery continues without it.
+            Log.Warn($"[OMA_OVERFLOW] compaction could not run: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Rolls the turn back to its user message so the history stays valid and the next turn can run.
+    /// </summary>
+    private async Task<bool> RollBackToLatestUserMessageAsync(bool spill, CancellationToken ct)
+    {
+        var u = -1;
+        for (var idx = _session.Messages.Count - 1; idx >= 0; idx--)
+        {
+            var m = _session.Messages[idx];
+            if (m.Role == MessageRole.User
+                && !ModeInstructions.IsStateNotice(m.Content)
+                && !(m.Content?.StartsWith("[Conversation summary", StringComparison.Ordinal) ?? false))
+            {
+                u = idx;
+                break;
+            }
+        }
+        if (u < 0)
+            return false;
+
+        // Drop everything after the user message so no assistant tool call is left without its results.
+        while (_session.Messages.Count > u + 1)
+            _session.Messages.RemoveAt(_session.Messages.Count - 1);
+
+        if (spill)
+        {
+            if (InputBudget.IsSpilled(_session.Messages[u].Content))
+                return false;
+            return await SpillOversizedUserMessagesAsync(ct, forceLatest: true);
+        }
+
+        _session.Messages.RemoveAt(u);
+        Log.Warn($"[OMA_OVERFLOW] removed user message {u} that could not fit");
+        return true;
     }
 
     private bool TryAbortIfStillOverflows()
