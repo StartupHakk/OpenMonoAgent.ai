@@ -74,6 +74,7 @@ public static class InputBudget
             $"The full text is at: {path} ({lineCount} lines, longest line {longestLine} characters). " +
             "Read it in parts with FileRead using offset/limit (for example 300 lines at a time), " +
             "never read the whole file at once (the file is outside the workspace, so use FileRead rather than Grep). " +
+            "Line numbers in the file count from the first line of the user's message, including the request text before the pasted content, so they are offset from any numbering inside the paste. " +
             "Its beginning and end are below.]";
 
         text += "\n--- beginning ---\n" + head;

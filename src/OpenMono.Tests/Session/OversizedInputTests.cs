@@ -153,7 +153,8 @@ public class OversizedInputTests : IDisposable
         var match = Regex.Match(userMessage.Content!, @"The full text is at: (.+?) \(");
         match.Success.Should().BeTrue();
         var path = match.Groups[1].Value;
-        path.Should().StartWith(Path.Combine(_dataDir, "content-cache"));
+        path.Should().StartWith(Path.Combine(_dataDir, "content-cache", session.Id));
+        userMessage.Content.Should().Contain("Line numbers in the file count from the first line");
         File.ReadAllText(path).Should().Be("please review:\n" + paste);
 
         session.Messages[^1].Role.Should().Be(MessageRole.Assistant);

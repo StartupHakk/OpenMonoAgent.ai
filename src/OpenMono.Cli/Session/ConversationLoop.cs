@@ -1187,7 +1187,7 @@ public sealed class ConversationLoop : IDisposable
     private async Task<string> StoreContentReplacementAsync(
         string toolName, string content, CancellationToken ct)
     {
-        var dir = Path.Combine(_config.DataDirectory, "content-cache");
+        var dir = ContentCache.SessionDir(_config.DataDirectory, _session.Id);
         Directory.CreateDirectory(dir);
 
         var guid = Guid.NewGuid().ToString("N")[..8];

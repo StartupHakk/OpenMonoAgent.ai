@@ -33,6 +33,9 @@ public sealed class AcpSessionStore : IDisposable
 
         MigrateLegacyBlobs(cfg, settings);
 
+        if (startReaper)
+            ContentCache.PruneInBackground(cfg.DataDirectory);
+
         if (startReaper && _ttl != Timeout.InfiniteTimeSpan)
         {
             var period = TimeSpan.FromMinutes(5);
@@ -239,6 +242,8 @@ public sealed class AcpSessionStore : IDisposable
         foreach (var s in summaries)
             if (s.LastActivityAt < cutoff)
                 Delete(s.Id);
+
+        ContentCache.PruneInBackground(_config.DataDirectory);
     }
 
     public void Dispose()

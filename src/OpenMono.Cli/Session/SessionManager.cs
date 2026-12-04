@@ -177,6 +177,8 @@ public sealed class SessionManager
         foreach (var f in Directory.GetFiles(_sessionDir, $"*_{sessionId}.checkpoints.json"))
             File.Delete(f);
 
+        ContentCache.DeleteForSession(Path.GetDirectoryName(_sessionDir)!, sessionId);
+
         var indexPath = Path.Combine(_sessionDir, "index.json");
         if (!File.Exists(indexPath)) return;
 

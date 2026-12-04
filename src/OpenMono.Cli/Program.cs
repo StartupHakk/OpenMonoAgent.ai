@@ -583,6 +583,7 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
     commands.Register(new BtwCommand());
 
     var compactor = new Compactor(routingLlm, () => session.Meta.ContextWindow ?? config.Llm.ContextSize);
+    OpenMono.Session.ContentCache.PruneInBackground(config.DataDirectory);
     var loop = new ConversationLoop(routingLlm, tools, permissions, renderer, renderer, renderer, config, session, compactor, memoryStore,
         checkpointer: checkpointer,
         dequeuePendingUserInput: () => ansiTui?.DequeueMessage(),
