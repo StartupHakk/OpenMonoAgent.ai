@@ -156,6 +156,26 @@ public sealed class AcpSessionStore : IDisposable
         return names;
     }
 
+    /// <summary>
+    /// One-shot per-session alignment of context window + model with the backend
+    /// the session runs on (create/resume). Persists the session and broadcasts a
+    /// model state_changed event when the adopted model differs.
+    /// </summary>
+    public async Task EnsureBackendSyncedAsync(AcpSession session, CancellationToken ct)
+    {
+        if (session.BackendSynced) return;
+        session.BackendSynced = true;
+
+        var oldModel = session.State.Model;
+        if (await SessionBackendSync.SyncAsync(session.State, _config, _backends, ct))
+        {
+            Save(session);
+            if (!string.Equals(oldModel, session.State.Model, StringComparison.Ordinal))
+                RaiseStateChanged(session, new StateChangedEventArgs(
+                    StateChangeKind.Model, new { model = session.State.Model }));
+        }
+    }
+
     public void Save(AcpSession session)
     {
         _live[session.Id] = session;

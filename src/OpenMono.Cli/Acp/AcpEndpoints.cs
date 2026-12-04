@@ -114,6 +114,7 @@ public static class AcpEndpoints
         }
 
         var session = store.Create(body?.Model, config, backendName: body?.Backend);
+        await store.EnsureBackendSyncedAsync(session, ctx.RequestAborted);
 
         // A new session with no explicit backend follows the registry default, so
         // "set default" in the extension actually changes what new sessions use.
@@ -241,10 +242,11 @@ public static class AcpEndpoints
         return Convert.ToHexString(hash.AsSpan(0, 6)).ToLowerInvariant();
     }
 
-    private static IResult GetSession(string id, AcpSessionStore store, AppConfig config)
+    private static async Task<IResult> GetSession(string id, AcpSessionStore store, AppConfig config, CancellationToken ct)
     {
         var session = store.TryGet(id);
         if (session is null) return Results.NotFound();
+        await store.EnsureBackendSyncedAsync(session, ct);
         Log.Info($"[OMA_MODE] GET session={id}: plan_mode={session.PlanMode} (frontend is pulling current mode)");
         var thinkingProfile = store.ResolveReasoning(session.Model, session.State.ActiveBackend);
         var thinkingLevel = session.State.Meta.ThinkingLevel ?? thinkingProfile.DefaultLevel;
@@ -262,6 +264,7 @@ public static class AcpEndpoints
             session_id = session.Id,
             model = session.Model,
             active_backend = session.State.ActiveBackend,
+            context_window = session.State.Meta.ContextWindow ?? config.Llm.ContextSize,
             git_profile = GitProfileSelection.Resolve(config.Git, session.State).ProfileName,
             started_at = session.StartedAt.ToString("o"),
             turn_count = session.TurnCount,
@@ -759,6 +762,10 @@ public static class AcpEndpoints
             ctx.Response.StatusCode = StatusCodes.Status404NotFound;
             return;
         }
+
+        // Align context window + model with the backend the session runs on
+        // before the conversation loop is built.
+        await store.EnsureBackendSyncedAsync(session, ctx.RequestAborted);
 
         // Parse the body before taking the turn lock: an abort must cancel the
         // in-flight turn without needing the lock (the lock is held by the turn
@@ -1546,6 +1553,9 @@ public static class AcpEndpoints
         // An explicit llm.context_size always wins.
         if (info?.ContextWindow is > 0 && !config.Llm.ContextSizeExplicit)
             session.State.Meta.ContextWindow = OpenMono.Utils.ContextSizeResolver.ResolveContextSize(info.ContextWindow, config.Llm.ContextSize);
+        // The backend switch already aligned the session with its backend; the
+        // create/resume sync must not re-run against it.
+        session.BackendSynced = true;
         var effectiveCtx = session.State.Meta.ContextWindow ?? config.Llm.ContextSize;
         // Refresh the live gauge now — otherwise the new window only appears on the
         // next turn's usage event.

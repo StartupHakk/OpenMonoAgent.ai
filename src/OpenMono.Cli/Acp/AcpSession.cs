@@ -29,6 +29,13 @@ public sealed class AcpSession
     /// </summary>
     public Func<string, object, Task>? CurrentEventSink { get; set; }
 
+    /// <summary>
+    /// Set once the session's context window and model have been aligned with
+    /// the backend it runs on (see <see cref="SessionBackendSync"/>). In-memory
+    /// only — never persisted — so a resumed session re-syncs after a restart.
+    /// </summary>
+    public bool BackendSynced { get; set; }
+
     public string Id => State.Id;
     public DateTime StartedAt => State.StartedAt;
     public string Model => State.Model ?? "";
