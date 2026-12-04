@@ -10,13 +10,14 @@ Commands are grouped by which box they run on.
 |---------|-------------|
 | `openmono setup [--full\|--inference\|--agent] [--gpu\|--cpu] [--model=NAME] [--vision=on\|off] [--options]` | Install and configure a box role |
 | `openmono config <list\|get\|set\|unset> [key] [value]` | Read/write `~/.openmono/settings.json` |
+| `openmono config backends <list\|add\|remove\|set-default\|set-key>` | Read/write `~/.openmono/backends.json` (inference backends) |
 | `openmono help` | Show help |
 
 ### Agent box
 
 | Command | Description |
 |---------|-------------|
-| `openmono agent` | Run the coding agent in the current directory |
+| `openmono agent [--host\|--sandbox] [--git-profile <name>]` | Run the coding agent in the current directory; `--git-profile` selects a git auth profile for the session |
 | `openmono graph [path]` | Build the code-review-graph index for a project |
 | `openmono graphify [path]` | Build the Graphify knowledge graph for a project |
 
@@ -40,6 +41,94 @@ Commands are grouped by which box they run on.
 | `openmono tunnel restart` | Restart the frpc tunnel |
 | `openmono tunnel status` | Show tunnel state and configured target |
 | `openmono tunnel logs` | Tail frpc logs (`journalctl -u frpc`) |
+
+The frp client version used by `openmono tunnel setup` is configurable in
+settings.json at `frp.version` (e.g. `openmono config set frp.version 0.71.1`).
+It defaults to `0.71.1` when unset, and the `FRP_VERSION` environment variable
+overrides it for a single run.
+
+### Upgrade & component versioning
+
+| Command | Description |
+|---------|-------------|
+| `openmono upgrade` | Reconcile all installable components to their pinned versions |
+
+`openmono upgrade` is a **component-aware reconciler**. It checks the repo
+code for updates, then ensures every installable component on the box matches
+its pinned version. It only updates components that are actually installed;
+it never touches user state (settings.json, relay.json, frpc.toml, API keys,
+model GGUF files).
+
+**Pinned components:**
+
+| Component | Pinned in | What it controls |
+|-----------|-----------|------------------|
+| frp | `versions.json` → `frp` | frpc tunnel client version |
+| llama | `versions.json` → `llama_*` / `prism_*` | llama.cpp server image (cuda/vulkan/cpu) or Prism fork (Bonsai) |
+| strata | `versions.json` → `strata` | Strata inference backend image |
+| agent | `versions.json` → `agent` | Agent Docker image (rebuilt only when code changes) |
+| caddy | `versions.json` → `caddy` | Caddy gateway image |
+| searxng | `versions.json` → `searxng` | SearXNG private search image |
+| scrapling | `versions.json` → `scrapling` | Scrapling anti-bot scraper image |
+
+**Per-box version lock (`~/.openmono/versions.json`):**
+
+Each box maintains a lock file at `~/.openmono/versions.json`. Every component
+has an entry of the form `{ "version": <string>, "status": <string> }`:
+
+- `"version"` — the concrete ref actually installed on this box (e.g.
+  `"searxng/searxng:2026.10.30-ffa88e3ba"` or `"latest"`).
+- `"status"` — either `"latest"` or `"pinned"`:
+  - `"latest"`: the component tracks the repo catalog pin. On each `openmono
+    upgrade`, the reconciler refreshes it to whatever `versions.json` says.
+    This is the default for all components after a fresh install.
+  - `"pinned"`: the user has explicitly locked this component to a specific
+    value. `openmono upgrade` **skips** it (reports it as "locked (skipped)").
+    To unlock, set the status back to `"latest"` or change the version to
+    `"latest"`.
+
+To pin a component, edit `~/.openmono/versions.json` directly:
+
+```bash
+# Pin searxng to a specific version (upgrade will skip it):
+jq '.searxng = { version: "searxng/searxng:2025.11.6-7af922c9d", status: "pinned" }' \
+   ~/.openmono/versions.json > /tmp/vj && mv /tmp/vj ~/.openmono/versions.json
+
+# Un-pin (resume tracking the catalog):
+jq '.searxng = { version: "latest", status: "latest" }' \
+   ~/.openmono/versions.json > /tmp/vj && mv /tmp/vj ~/.openmono/versions.json
+```
+
+The box file is **auto-created** on both `openmono setup` and `openmono
+upgrade` (self-healing: if the file is missing or malformed, it is re-seeded
+without clobbering any user-pinned values).
+
+**Prism (Bonsai) detection:**
+
+A box running the Bonsai (Prism) backend is detected by the `MODEL_NAME` in
+`docker/.env` matching `*Ternary-Bonsai*`. The reconciler pins these boxes to
+the `prism_cuda` / `prism_vulkan` catalog keys (not the stock `llama_*` keys)
+and **never** replaces a live Prism image with a stock llama.cpp image — the
+stock image rejects the ternary packings and the `--no-mmap` flag that the
+override passes, which would crash-loop the box.
+
+**What `openmono upgrade` does (in order):**
+
+1. Pulls the latest code from the current branch (skipped if already current,
+   but the reconciler still runs).
+2. Seeds the box lock file if missing.
+3. Reports which components are user-locked (skipped).
+4. Refreshes frpc to the pinned version (Homebrew on macOS, binary download on
+   Linux).
+5. Refreshes the llama-server image to the pinned ref (pulls + force-recreates
+   the container).
+6. Refreshes caddy and searxng images (if installed).
+7. Re-applies inference config from settings.json to `docker/.env` (if drifted).
+8. Prints a component report: `updated`, `up to date`, `locked (skipped)`,
+   or `skipped (run manually)`.
+
+The agent Docker image is **rebuilt only when code has actually changed**; if
+the code is already at the upstream pin, no rebuild occurs.
 
 ### Global flags
 
@@ -93,6 +182,7 @@ Flags passed to `openmono agent` override settings.json and env vars for that se
 | `--no-acp` | — | Disable the ACP server |
 | `--acp-only` | — | Start in ACP server mode (no TUI) — for VS Code / Cursor extension |
 | `--acp-port <port>` | — | ACP server port (default: `7475`) |
+| `--git-profile <name>` | `git.default` | Select a git auth profile for this session's commits/pushes (see `git` below) |
 
 ---
 
@@ -108,6 +198,11 @@ openmono config unset llm.api_key
 ```
 
 These always write to `~/.openmono/settings.json`. Project-level `.openmono/settings.json` is read when present, but `openmono config` does not write it, and there is no `--global` flag.
+
+`config get`/`list` **redact secrets** — any key path ending in `api_key`, `apikey`,
+`token`, or `secret` prints as `(masked)`, in the agent CLI and in the launcher
+alike. Writes that touch a secret path flip `settings.json` to `0600` (atomic
+temp-file + rename), so a pasted PAT or API key is never left world-readable.
 
 ---
 
@@ -183,6 +278,16 @@ These always write to `~/.openmono/settings.json`. Project-level `.openmono/sett
     "search": true,
     "scrape": true
   },
+  "git": {
+    "default": "work",
+    "profiles": {
+      "work": { "type": "ssh", "ssh_key": "~/.ssh/id_ed25519_work", "user": "Jane Dev", "email": "jane@work.dev" },
+      "personal": { "type": "https", "host": "github.com", "token_env": "GITHUB_PAT_PERSONAL", "user": "jane-dev", "email": "jane@example.com" }
+    }
+  },
+  "frp": {
+    "version": "0.71.1"
+  },
   "auto_detect_code_graph": true
 }
 ```
@@ -192,6 +297,10 @@ These always write to `~/.openmono/settings.json`. Project-level `.openmono/sett
 ## `llm`
 
 Controls the active LLM connection and sampling parameters. At startup, `model` and `context_size` are overridden automatically from the llama.cpp `/props` endpoint.
+
+For multiple inference endpoints with runtime switching, see **Backends** in
+[`MODELS.md`](MODELS.md#backends-multiple-inference-endpoints) — configured in
+`~/.openmono/backends.json`, switched per session with `/models`.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
@@ -206,6 +315,7 @@ Controls the active LLM connection and sampling parameters. At startup, `model` 
 | `presence_penalty` | float | `1.5` | Penalise repeated tokens |
 | `min_p` | float | `0.0` | Min-P sampling cutoff |
 | `repetition_penalty` | float | `1.0` | Repetition penalty multiplier |
+| `reasoning_effort` | string | *(unset)* | When set, this effort is sent on every request and overrides the session or playbook level. The RTX 3060 profile sets `low`. Remove the key to use the model profile |
 
 ---
 
@@ -372,6 +482,22 @@ Override via env vars: `OPENMONO_WEB_SEARCH=1` / `OPENMONO_WEB_SCRAPE=1` (truthy
 
 ---
 
+## `git`
+
+Named git auth profiles for the agent's commits and pushes. A session uses its own saved selection if it made one (via `/git <name>` or `/git off`, which is persisted with the session and restored on resume), otherwise `--git-profile`/`OPENMONO_GIT_PROFILE` if given, otherwise `git.default`, otherwise the host's own credentials are passed through (legacy behaviour). The profile applies per session to every git command the session runs. Create a new profile interactively with `/git add` (a wizard that walks you through SSH-key or PAT setup and writes the section for you) instead of hand-editing JSON. See **[GIT-AUTH.md](GIT-AUTH.md)** for the full reference, PAT scoping, hot-swap, resume behaviour, and troubleshooting.
+
+```jsonc
+{
+  "default": "work",
+  "profiles": {
+    "work": { "type": "ssh", "ssh_key": "~/.ssh/id_ed25519_work", "user": "Jane Dev", "email": "jane@work.dev" },
+    "personal": { "type": "https", "host": "github.com", "token_env": "GITHUB_PAT_PERSONAL", "user": "jane-dev", "email": "jane@example.com" }
+  }
+}
+```
+
+---
+
 ## Host bridge (`openmono agent --host`)
 
 The bare-metal host sub-agent has its **own** config file: `~/.openmono/host-bridge.json`
@@ -401,7 +527,7 @@ secret is read from the bind-mounted `~/.openmono/host-bridge.json`.
 ```bash
 openmono config set host.sudo_policy allow      # escalation policy
 openmono config set host.exec_default ask       # default policy for host commands
-openmono config set host.run_as dimnd           # account host commands run as
+openmono config set host.run_as myuser           # account host commands run as
 openmono config set host.allow_list "git *,docker *,systemctl status *"
 openmono config set host.deny_list "rm *,dd *,mkfs *"
 openmono config set host.timeout_ms 600000      # foreground command timeout
@@ -465,6 +591,7 @@ server-reported `n_ctx` (at least 1024) takes precedence at startup.
 | `OPENMONO_PRESENCE_PENALTY` | `llm.presence_penalty` |
 | `OPENMONO_MIN_P` | `llm.min_p` |
 | `OPENMONO_REPETITION_PENALTY` | `llm.repetition_penalty` |
+| `OPENMONO_REASONING_EFFORT` | `llm.reasoning_effort` |
 | `OPENMONO_WORKSPACE` | `working_directory` |
 | `OPENMONO_HOST_WORKSPACE` | `host_working_directory` |
 | `OPENMONO_DATA_DIR` | `data_directory` |
@@ -473,3 +600,4 @@ server-reported `n_ctx` (at least 1024) takes precedence at startup.
 | `OPENMONO_VISION_ENABLED` | `inference.vision_enabled` — set to `1` to enable image input (the settings file wins when explicitly set) |
 | `OPENMONO_WEB_SEARCH` | `web.search` — set to `1` to force-enable SearXNG routing |
 | `OPENMONO_WEB_SCRAPE` | `web.scrape` — set to `1` to force-enable Scrapling routing |
+| `OPENMONO_GIT_PROFILE` | `git.default` — the per-session git auth profile selection (never written to settings.json) |

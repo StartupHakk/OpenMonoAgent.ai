@@ -39,7 +39,7 @@ public class HostExecToolTests
     }
 
     [Theory]
-    [InlineData("ls -la /Users/dimnd/.openmono", false, false, true)]
+    [InlineData("ls -la /Users/example/.openmono", false, false, true)]
     [InlineData("cat ~/.openmono/settings.json", false, false, true)]
     [InlineData("tail -50 /var/log/system.log", false, false, true)]
     [InlineData("docker logs --tail 80 501212ad4b43 2>&1 | head -20", false, false, true)]

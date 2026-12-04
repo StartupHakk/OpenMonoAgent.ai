@@ -1,10 +1,14 @@
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using OpenMono.Config;
+using OpenMono.Cli.Git;
 using OpenMono.HostBridge;
+using OpenMono.Llm;
 using OpenMono.Session;
 using OpenMono.Utils;
 
@@ -26,12 +30,34 @@ public static class AcpEndpoints
         app.MapGet("/api/v1/sessions/{id}/messages", GetMessages);
         app.MapPost("/api/v1/sessions/{id}/turn", PostTurn);
         app.MapPost("/api/v1/sessions/{id}/host", ToggleHost);
+        app.MapPost("/api/v1/sessions/{id}/git", SetGit);
+        app.MapPost("/api/v1/sessions/{id}/thinking", SetThinking);
+        app.MapGet("/api/v1/git", GetGitProfiles);
+        app.MapGet("/api/v1/git/ssh-keys", ListGitSshKeys);
+        app.MapPost("/api/v1/git/profiles", CreateGitProfile);
+        app.MapPut("/api/v1/git/profiles/{name}/default", SetDefaultGitProfile);
+        app.MapDelete("/api/v1/git/profiles/{name}", DeleteGitProfile);
         app.MapDelete("/api/v1/sessions/{id}", DeleteSession);
 
         app.MapGet("/api/v1/sessions/{id}/diffs", GetDiffs);
         app.MapGet("/api/v1/sessions/{id}/diffs/{toolCallId}", GetDiff);
         app.MapPost("/api/v1/sessions/{id}/diffs/undo", UndoDiff);
         app.MapPost("/api/v1/sessions/{id}/diffs/redo", RedoDiff);
+
+        // Backend (inference endpoint) management — session-scoped hot-swap.
+        app.MapGet("/api/v1/backends", GetBackends);
+        app.MapPost("/api/v1/backends", PostBackend);
+        app.MapDelete("/api/v1/backends/{name}", DeleteBackend);
+        app.MapPut("/api/v1/backends/{name}/default", SetDefaultBackend);
+        app.MapPost("/api/v1/sessions/{id}/backend", SetSessionBackend);
+
+        // Flat per-session model menu (backends × advertised models) for the
+        // extension's model picker.
+        app.MapGet("/api/v1/models", ListModels);
+
+        // Plan history for the session (newest first) — extension side drawer /
+        // TUI /plans hydrate from here after reload.
+        app.MapGet("/api/v1/sessions/{id}/plans", GetPlansAsync);
     }
 
 
@@ -72,7 +98,7 @@ public static class AcpEndpoints
 
 
 
-    private static async Task<IResult> PostSession(HttpContext ctx, AcpSessionStore store, AppConfig config)
+    private static async Task<IResult> PostSession(HttpContext ctx, AcpSessionStore store, AppConfig config, BackendRegistry registry)
     {
         CreateSessionBody? body = null;
         try
@@ -87,30 +113,160 @@ public static class AcpEndpoints
             return Results.BadRequest(new { error = "invalid_json", detail = ex.Message });
         }
 
-        var session = store.Create(body?.Model, config);
-        return Results.Ok(new { session_id = session.Id, model = session.Model });
-    }
+        var session = store.Create(body?.Model, config, backendName: body?.Backend);
 
+        // A new session with no explicit backend follows the registry default, so
+        // "set default" in the extension actually changes what new sessions use.
+        if (string.IsNullOrWhiteSpace(session.State.ActiveBackend)
+            && !registry.DefaultName.Equals(BackendRegistry.DefaultBackendName, StringComparison.OrdinalIgnoreCase))
+        {
+            session.State.ActiveBackend = registry.DefaultName;
+            if (string.IsNullOrWhiteSpace(session.State.Model))
+                session.State.Model = registry.Get(registry.DefaultName)?.DefaultModel ?? config.Llm.Model;
+            store.Save(session);
+        }
 
-
-    private static IResult GetSession(string id, AcpSessionStore store)
-    {
-        var session = store.TryGet(id);
-        if (session is null) return Results.NotFound();
-        Log.Info($"[OMA_MODE] GET session={id}: plan_mode={session.PlanMode} (frontend is pulling current mode)");
-        var thinkingProfile = store.ResolveReasoning(session.Model);
-        var thinkingLevel = session.State.Meta.ThinkingLevel ?? thinkingProfile.DefaultLevel;
-        var thinkingEnabled = session.State.Meta.ThinkingLevel is null
-            ? thinkingProfile.DefaultEnabled && thinkingProfile.DefaultLevel != "off"
-            : session.State.Meta.ThinkingEnabled;
         return Results.Ok(new
         {
             session_id = session.Id,
             model = session.Model,
+            active_backend = session.State.ActiveBackend,
+        });
+    }
+
+
+
+    private static async Task<IResult> GetPlansAsync(
+        string id, AcpSessionStore store, AppConfig config, CancellationToken ct)
+    {
+        var session = store.TryGet(id);
+        if (session is null) return Results.NotFound();
+        var plans = await BuildPlanHistoryAsync(session, config, ct);
+        return Results.Ok(plans
+            .Select(p => new
+            {
+                id = p.Id,
+                path = p.Path,
+                created_at = p.CreatedAtUtc,
+                decided_at = p.DecidedAtUtc,
+                status = p.Status.ToString(),
+                content = p.Content,
+                implementation_summary = p.ImplementationSummary,
+            }));
+    }
+
+    /// <summary>
+    /// Session plan history: the in-memory/persisted records, or — for sessions that
+    /// predate plan persistence (resumed after upgrade, so Meta.Plans is empty) —
+    /// reconstructed from the plan files under {workspace}/.openmono/plans that name
+    /// this session. The newest backfilled plan becomes Pending (so its decision card
+    /// is re-offered and the plan can be resumed); older ones are Superseded. The
+    /// backfilled records are folded into session state so a later decision on the
+    /// re-offered card passes the runner's stale-plan guard.
+    /// </summary>
+    internal static async Task<List<PlanRecord>> BuildPlanHistoryAsync(
+        AcpSession session, AppConfig config, CancellationToken ct)
+    {
+        if (session.State.Meta.Plans.Count > 0)
+            return session.State.Meta.Plans
+                .OrderByDescending(p => p.CreatedAtUtc)
+                .ToList();
+        var backfilled = await BackfillPlansFromDiskAsync(session, config.WorkingDirectory, ct);
+        if (backfilled.Count > 0 && session.State.Meta.Plans.Count == 0)
+        {
+            session.State.Meta.Plans.AddRange(backfilled);
+            var pending = backfilled.FirstOrDefault(p => p.Status == PlanStatus.Pending);
+            if (pending is not null)
+            {
+                session.State.Meta.LastPlanId = pending.Id;
+                session.State.Meta.LastPlanContent = pending.Content;
+                session.State.Meta.LastPlanPath = pending.Path;
+            }
+        }
+        return backfilled;
+    }
+
+    private static async Task<List<PlanRecord>> BackfillPlansFromDiskAsync(
+        AcpSession session, string workingDirectory, CancellationToken ct)
+    {
+        var result = new List<PlanRecord>();
+        try
+        {
+            var dir = Path.Combine(workingDirectory, ".openmono", "plans");
+            if (!Directory.Exists(dir)) return result;
+            foreach (var path in Directory.GetFiles(dir, "*-plan.md"))
+            {
+                string content;
+                try { content = await File.ReadAllTextAsync(path, ct); }
+                catch { continue; }
+                if (content.IndexOf($"Session: {session.Id}", StringComparison.Ordinal) < 0)
+                    continue;
+                var stamp = Path.GetFileName(path); // 20261117-223959-plan.md
+                DateTime.TryParseExact(
+                    stamp.Length >= 15 ? stamp[..15] : stamp,
+                    "yyyyMMdd-HHmmss", null,
+                    System.Globalization.DateTimeStyles.None, out var created);
+                result.Add(new PlanRecord
+                {
+                    Id = "disk_" + StableDiskPlanId(path),
+                    Content = content,
+                    Path = Path.GetRelativePath(workingDirectory, path),
+                    CreatedAtUtc = created,
+                    Status = PlanStatus.Superseded,
+                });
+            }
+        }
+        catch
+        {
+            // Backfill is best-effort: an unreadable plans dir never fails the endpoint.
+        }
+        var ordered = result
+            .OrderByDescending(p => p.CreatedAtUtc)
+            .ToList();
+        // A resumed session that never answered the last plan left it undecided;
+        // there is no decision marker on disk, so treat the newest plan as still
+        // awaiting its choice. Older plans are history.
+        if (ordered.Count > 0)
+            ordered[0].Status = PlanStatus.Pending;
+        return ordered;
+    }
+
+    /// <summary>Stable plan id for a disk file: string.GetHashCode is randomized per
+    /// process (ids would change across restarts, breaking the stale-plan guard),
+    /// and Math.Abs(int.MinValue) throws. First 12 hex chars of SHA-256 instead.</summary>
+    private static string StableDiskPlanId(string path)
+    {
+        var hash = System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(path.ToLowerInvariant()));
+        return Convert.ToHexString(hash.AsSpan(0, 6)).ToLowerInvariant();
+    }
+
+    private static IResult GetSession(string id, AcpSessionStore store, AppConfig config)
+    {
+        var session = store.TryGet(id);
+        if (session is null) return Results.NotFound();
+        Log.Info($"[OMA_MODE] GET session={id}: plan_mode={session.PlanMode} (frontend is pulling current mode)");
+        var thinkingProfile = store.ResolveReasoning(session.Model, session.State.ActiveBackend);
+        var thinkingLevel = session.State.Meta.ThinkingLevel ?? thinkingProfile.DefaultLevel;
+        var thinkingEnabled = session.State.Meta.ThinkingLevel is null
+            ? thinkingProfile.DefaultEnabled && thinkingProfile.DefaultLevel != "off"
+            : session.State.Meta.ThinkingEnabled;
+        // Report the LIVE truth: after an agent restart the persisted flag can
+        // say ON while nothing is paired in this process. The heal (re-pair or
+        // flip off) happens at turn start; a read must never advertise a host
+        // mode the agent cannot execute right now.
+        var hostLive = session.State.Meta.HostEnabled
+            && HostGatewayRegistry.Get(session.Id) is { IsPaired: true };
+        return Results.Ok(new
+        {
+            session_id = session.Id,
+            model = session.Model,
+            active_backend = session.State.ActiveBackend,
+            git_profile = GitProfileSelection.Resolve(config.Git, session.State).ProfileName,
             started_at = session.StartedAt.ToString("o"),
             turn_count = session.TurnCount,
             plan_mode = session.PlanMode,
-            host_enabled = session.State.Meta.HostEnabled,
+            host_enabled = hostLive,
             thinking_level = thinkingLevel,
             thinking_enabled = thinkingEnabled,
             thinking_levels = thinkingProfile.Kind == ReasoningKind.EffortLevels ? thinkingProfile.Levels : ["off", "on"],
@@ -120,11 +276,25 @@ public static class AcpEndpoints
 
 
 
-    private static IResult GetMessages(string id, AcpSessionStore store)
+    private static IResult GetMessages(string id, AcpSessionStore store, int? limit = null, int? before = null)
     {
         var session = store.TryGet(id);
         if (session is null) return Results.NotFound();
-        return Results.Ok(new MessagesEnvelope { Messages = ProjectMessages(session.Messages) });
+        var projected = ProjectMessages(session.Messages);
+        // Windowed history (paged "load earlier"): `before` is an exclusive upper
+        // bound on PROJECTED indexes, `limit` the page size. No params = full
+        // history, exactly the legacy contract older clients expect.
+        var hasPaging = limit is > 0 || before is not null;
+        if (!hasPaging)
+            return Results.Ok(new MessagesEnvelope { Messages = projected });
+        var end = before is >= 0 && before <= projected.Count ? before.Value : projected.Count;
+        var start = limit is > 0 ? Math.Max(0, end - limit.Value) : 0;
+        return Results.Ok(new MessagesEnvelope
+        {
+            Messages = projected.GetRange(start, end - start),
+            HasMore = start > 0,
+            Start = start,
+        });
     }
 
 
@@ -163,6 +333,47 @@ public static class AcpEndpoints
         if (action is not ("on" or "off"))
             return Results.BadRequest(new { error = "invalid_action", detail = "action must be \"on\" or \"off\"" });
 
+        // Toggling while a turn streams must not yank the standing orders out
+        // from under the model or unpair a gateway mid-exec — park the request;
+        // PostTurn's finally applies it when the turn ends.
+        if (!session.TurnLock.Wait(0))
+        {
+            session.PendingHostAction = action;
+            var stillLive = session.State.Meta.HostEnabled
+                && HostGatewayRegistry.Get(session.Id) is { IsPaired: true };
+            Log.Info($"[HOSTGATEWAY] session {session.Id}: host '{action}' requested mid-turn — queued for end of turn");
+            return Results.Ok(new { ok = true, queued = true, host_enabled = stillLive, pending_action = action });
+        }
+        try
+        {
+            var (ok2, hostEnabled2, runAs2, sudo2, error2) =
+                await ApplyHostActionAsync(session, store, action, ct);
+            if (ok2 is null)
+                return Results.Ok(new { ok = false, host_enabled = hostEnabled2, error = error2 ?? "pairing failed" });
+            return Results.Ok(new
+            {
+                ok = true,
+                host_enabled = hostEnabled2,
+                queued = false,
+                run_as = runAs2,
+                sudo = sudo2?.ToLowerInvariant(),
+            });
+        }
+        finally
+        {
+            session.TurnLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Performs the actual host on/off for a session. The caller must hold the
+    /// session's TurnLock (or have verified no turn is active) so pairing state
+    /// cannot change while a turn executes. Returns (ok, host_enabled, run_as,
+    /// sudo, error); ok=null means pairing failed with a readable error.
+    /// </summary>
+    private static async Task<(bool? Ok, bool HostEnabled, string? RunAs, string? Sudo, string? Error)>
+        ApplyHostActionAsync(AcpSession session, AcpSessionStore store, string action, CancellationToken ct)
+    {
         if (action == "on")
         {
             var gateway = HostGatewayRegistry.Get(session.Id);
@@ -179,20 +390,14 @@ public static class AcpEndpoints
             {
                 var (paired, error) = await HostGatewayBootstrap.TryPairAsync(session.State, ct);
                 if (paired is null)
-                    return Results.Ok(new { ok = false, host_enabled = false, error = error ?? "pairing failed" });
+                    return (null, false, null, null, error ?? "pairing failed");
                 gateway = paired;
             }
 
             session.State.Meta.HostEnabled = true;
             InjectHostStandingOrders(session, gateway);
             store.Save(session);
-            return Results.Ok(new
-            {
-                ok = true,
-                host_enabled = true,
-                run_as = gateway.RunAs,
-                sudo = gateway.Sudo.ToString().ToLowerInvariant(),
-            });
+            return (true, true, gateway.RunAs, gateway.Sudo.ToString(), null);
         }
 
         // off: idempotent — an unpaired session is already sandboxed.
@@ -206,7 +411,7 @@ public static class AcpEndpoints
         session.State.Meta.HostEnabled = false;
         StripHostStandingOrders(session);
         store.Save(session);
-        return Results.Ok(new { ok = true, host_enabled = false });
+        return (true, false, null, null, null);
     }
 
     private static void InjectHostStandingOrders(AcpSession session, HostGateway gateway)
@@ -235,6 +440,310 @@ public static class AcpEndpoints
             session.Messages[i] = m with { Content = m.Content[..cut].TrimEnd() };
         }
     }
+
+
+
+    /// <summary>
+    /// Hot-swaps the git auth profile for a sandbox session (<c>{"profile":"&lt;name&gt;" | null}</c>).
+    /// The editor/extension equivalent of the TUI's <c>/git &lt;name&gt;</c>: the named profile's
+    /// credentials are layered onto every Bash child that session spawns afterwards
+    /// (per-session, so concurrent ACP sessions never share a git identity), and
+    /// <c>null</c> restores legacy host pass-through. Wire contract: 200 with
+    /// <c>{ ok, git_profile, error? }</c>; 404 unknown session; 400 malformed body.
+    /// An unknown profile name is NOT 4xx — it comes back as <c>ok:false</c> with a
+    /// readable <c>error</c>, matching the /host endpoint's guidance style.
+    /// </summary>
+    private static async Task<IResult> SetGit(
+        HttpContext ctx,
+        string id,
+        AcpSessionStore store,
+        AppConfig config,
+        CancellationToken ct)
+    {
+        var session = store.TryGet(id);
+        if (session is null) return Results.NotFound();
+
+        string? profileName = null;
+        try
+        {
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body, cancellationToken: ct);
+            profileName = doc.RootElement.TryGetProperty("profile", out var pEl) ? pEl.GetString() : null;
+        }
+        catch (JsonException ex)
+        {
+            return Results.BadRequest(new { error = "invalid_json", detail = ex.Message });
+        }
+
+        if (string.IsNullOrWhiteSpace(profileName)) profileName = null;
+
+        string? error = null;
+        if (profileName is not null)
+        {
+            if (!config.Git.Profiles.TryGetValue(profileName, out var prof))
+                error = $"git profile '{profileName}' not found (known: {string.Join(", ", config.Git.Profiles.Keys)})";
+            else if (string.IsNullOrWhiteSpace(prof.Type) || (prof.Type != "ssh" && prof.Type != "https"))
+                error = $"git profile '{profileName}' has invalid type '{prof.Type ?? ""}' (expected 'ssh' or 'https')";
+        }
+
+        if (error is not null)
+            return Results.Ok(new { ok = false, git_profile = (string?)null, error });
+
+        await (session.Settings ?? AcpSettings(session, store))
+            .SetGitProfileAsync(profileName, touched: true, ct);
+        Log.Info($"[OMA_MODE] git auth: session={id} profile={profileName ?? "(host pass-through)"}");
+        return Results.Ok(new { ok = true, git_profile = (string?)profileName });
+    }
+
+    /// <summary>The session's settings pipeline (normally pre-attached by the store).</summary>
+    internal static OpenMono.Session.SessionSettings AcpSettings(AcpSession session, AcpSessionStore store)
+        => session.Settings ??= OpenMono.Session.SessionSettings.Attach(
+            session.State, "acp", persist: _ => Task.Run(() => store.Save(session)),
+            reasoningProfile: () => store.ResolveReasoning(session.State.Model, session.State.ActiveBackend));
+
+    /// <summary>
+    /// Lists the configured git auth profiles for the extension's git config page.
+    /// Never exposes secret material: token values, token env-var <em>names</em>, and
+    /// ssh key paths are all omitted — only the display fields the picker needs.
+    /// Wire contract: 200 with <c>{ profiles: [{ name, type, host?, user?, email?,
+    /// has_credential }], default }</c>.
+    /// </summary>
+    private static IResult GetGitProfiles(AppConfig config)
+    {
+        var list = config.Git.Profiles
+            .Select(kv =>
+            {
+                var p = kv.Value;
+                var hasCred = p.Type == "ssh"
+                    ? !string.IsNullOrWhiteSpace(p.SshKey)
+                    : !string.IsNullOrWhiteSpace(p.Token) || !string.IsNullOrWhiteSpace(p.TokenEnv);
+                return new
+                {
+                    name = kv.Key,
+                    // Friendly label; falls back to the derived id for pre-existing
+                    // profiles that predate the label field, so nothing renders blank.
+                    label = string.IsNullOrWhiteSpace(p.Label) ? kv.Key : p.Label,
+                    type = p.Type,
+                    host = p.Type == "https" ? p.Host : null,
+                    user = p.User,
+                    email = p.Email,
+                    has_credential = hasCred,
+                };
+            })
+            .OrderBy(p => p.label, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        return Results.Ok(new { profiles = list, @default = config.Git.Default });
+    }
+
+    /// <summary>
+    /// Lists private-key candidates under <c>~/.ssh</c> so the extension's add-profile
+    /// form can offer a dropdown instead of a free-text path. Same filter as the TUI
+    /// wizard (<see cref="GitProfileValidator.ListSshKeys"/>). Key <em>paths</em> are not
+    /// secret (the directory is mounted read-only into the container); key contents never
+    /// leave the filesystem. Wire contract: 200 with <c>{ keys: ["~/.ssh/&lt;name&gt;"] }</c>.
+    /// </summary>
+    private static IResult ListGitSshKeys()
+        => Results.Ok(new { keys = GitProfileValidator.ListSshKeys() });
+
+    /// <summary>
+    /// Creates or edits a git auth profile from the extension's git panel —
+    /// the ACP equivalent of the TUI <c>/git add</c> wizard. Persists through the
+    /// same <see cref="ConfigStore.UpsertGitProfile"/> path, so the extension and the
+    /// TUI share one source of truth (<c>settings.json</c>). Secret-free by design:
+    /// SSH profiles store only a key path under <c>~/.ssh</c> (already mounted
+    /// read-only into the container); HTTPS profiles store only the host + identity
+    /// — never a token (the PAT is entered masked at run time, see the roadmap).
+    ///
+    /// Edit mode is signalled by a non-empty <c>id</c>: the storage id is fixed to it
+    /// (a rename changes only the label, never the id — ids key the container mount and
+    /// the <c>git-profiles/&lt;id&gt;/</c> key dir, so churning them would orphan both),
+    /// and an omitted <c>ssh_key</c> / https <c>host</c> keeps what is already stored so
+    /// an edit never has to re-pick the key file. Create mode keeps rejecting an
+    /// existing id as a duplicate.
+    /// Wire contract: 200 with <c>{ ok, name, label, error? }</c>; validation failures come
+    /// back as <c>ok:false</c> with a readable <c>error</c> (matching the /git and
+    /// /host guidance style rather than 4xx). Never echoes secret material.
+    /// </summary>
+    private static async Task<IResult> CreateGitProfile(
+        HttpContext ctx,
+        AppConfig config,
+        CancellationToken ct)
+    {
+        CreateGitProfileBody? body;
+        try
+        {
+            body = await ctx.Request.ReadFromJsonAsync<CreateGitProfileBody>(
+                cancellationToken: ct);
+        }
+        catch (JsonException ex)
+        {
+            return Results.BadRequest(new { error = "invalid_json", detail = ex.Message });
+        }
+
+        if (body is null)
+            return Results.BadRequest(new { error = "empty_body" });
+
+        // The body "name" is now the user's friendly label (spaces allowed). The
+        // storage id is derived from it by slug so the user never sees or types an id;
+        // labels that slug-collide are treated as duplicates (see below). On an edit the
+        // caller sends the id it is editing, so the id is fixed and only the label moves.
+        var label = (body.Name ?? "").Trim();
+        var editingId = (body.Id ?? "").Trim();
+        var editing = editingId.Length > 0;
+        var derivedId = GitProfileValidator.DeriveId(label);
+        var name = editing ? editingId : derivedId;
+        var type = (body.Type ?? "").Trim().ToLowerInvariant();
+        var host = (body.Host ?? "").Trim();
+
+        GitProfile? existing = null;
+        string? error = null;
+        // type is validated for creates AND edits: the previous chain put this
+        // check behind `else if (editing)`, so an edit carrying a bogus type
+        // wrote a corrupt profile into settings.json.
+        if (type != "ssh" && type != "https")
+            error = "type must be 'ssh' or 'https'";
+        else if (!GitProfileValidator.IsValidLabel(label))
+            error = "profile name needs at least one letter or number (max 64 chars)";
+        else if (name.Length == 0)
+            error = "profile name needs letters or numbers to identify it";
+        else if (!GitProfileValidator.IsValidName(name))
+            error = "profile name is too complex to identify — keep it under 33 letters/numbers";
+        else if (editing)
+        {
+            if (!config.Git.Profiles.TryGetValue(editingId, out existing))
+                error = $"no profile named \"{label}\" to edit";
+            // Renaming onto another profile's id is a duplicate; renaming in place is not.
+            else if (derivedId != editingId && config.Git.Profiles.ContainsKey(derivedId))
+                error = $"a profile named \"{label}\" already exists";
+        }
+        else if (config.Git.Profiles.ContainsKey(name))
+            error = $"a profile named \"{label}\" already exists";
+
+        GitProfile? profile = null;
+        if (error is null)
+        {
+            profile = new GitProfile { Label = label, Type = type, User = Trim(body.User), Email = Trim(body.Email) };
+
+            if (type == "ssh")
+            {
+                var keyInput = (body.SshKey ?? "").Trim();
+                if (keyInput.Length == 0 && existing is not null &&
+                    string.Equals(existing.Type, "ssh", StringComparison.OrdinalIgnoreCase))
+                {
+                    // No new key picked on an ssh→ssh edit: keep the stored path. The UI
+                    // never receives key paths, so it cannot resupply one on every edit.
+                    profile.SshKey = existing.SshKey;
+                }
+                else
+                {
+                    var (normalized, keyError) = GitProfileValidator.NormalizeSshKey(keyInput);
+                    if (normalized is null)
+                        error = keyError;
+                    else
+                    {
+                        profile.SshKey = normalized;
+                        // A key passphrase is never stored. When the key is protected it is
+                        // collected at use-time via the protected secret channel (mirrors
+                        // sudo 'ask'), so this endpoint never sees or persists one.
+                    }
+                }
+            }
+            else // https — never stores a token; host defaults to github.com
+            {
+                if (host.Length == 0 && existing is not null &&
+                    string.Equals(existing.Type, "https", StringComparison.OrdinalIgnoreCase))
+                    host = existing.Host ?? GitProfileValidator.DefaultHost;
+                else if (host.Length == 0)
+                    host = GitProfileValidator.DefaultHost;
+                if (!GitProfileValidator.IsValidHost(host))
+                    error = "enter a plain hostname, e.g. github.com or gitlab.example.com";
+                else
+                    profile.Host = host;
+            }
+        }
+
+        if (error is not null)
+            return Results.Ok(new { ok = false, name = (string?)null, label = (string?)null, error });
+
+        try
+        {
+            ConfigStore.UpsertGitProfile(config, name, profile!);
+            if (body.SetDefault)
+                ConfigStore.SetDefaultGitProfile(config, name);
+        }
+        catch (Exception ex)
+        {
+            return Results.Ok(new { ok = false, name = (string?)null, label = (string?)null, error = $"could not save settings.json: {ex.Message}" });
+        }
+
+        // Reflect in the live config so the picker + /git list update without a restart.
+        config.Git.Profiles[name] = profile!;
+        if (body.SetDefault)
+            config.Git.Default = name;
+
+        Log.Info($"git auth: profile '{name}' (\"{label}\", {type}) {(editing ? "updated" : "created")} via ACP");
+        return Results.Ok(new { ok = true, name, label, error = (string?)null });
+    }
+
+    /// <summary>
+    /// Points <c>git.default</c> (the profile new sessions/containers start with) at
+    /// <paramref name="name"/> — the extension git panel's "Set default" button, so the
+    /// default is changeable after create instead of only via the add-form checkbox.
+    /// Guidance-style contract like the other /git routes: 200 with <c>{ ok, default, error? }</c>.
+    /// </summary>
+    private static IResult SetDefaultGitProfile(string name, AppConfig config)
+    {
+        if (!GitProfileValidator.IsValidName(name) || !config.Git.Profiles.ContainsKey(name))
+            return Results.Ok(new { ok = false, @default = config.Git.Default, error = $"git profile '{name}' not found" });
+
+        try
+        {
+            ConfigStore.SetDefaultGitProfile(config, name);
+        }
+        catch (Exception ex)
+        {
+            return Results.Ok(new { ok = false, @default = config.Git.Default, error = $"could not save settings.json: {ex.Message}" });
+        }
+
+        config.Git.Default = name;
+        Log.Info($"git auth: default profile → '{name}' via ACP");
+        return Results.Ok(new { ok = true, @default = name, error = (string?)null });
+    }
+
+    /// <summary>
+    /// Removes a git auth profile (the extension git panel's ✕). Refuses while a live
+    /// session references it — a running session must never be left pointing at a ghost
+    /// profile. <see cref="ConfigStore.RemoveGitProfile"/> also drops <c>git.default</c>
+    /// when it named this profile. Guidance-style contract: 200 with <c>{ ok, error? }</c>.
+    /// </summary>
+    private static IResult DeleteGitProfile(string name, AppConfig config, AcpSessionStore store)
+    {
+        if (!GitProfileValidator.IsValidName(name) || !config.Git.Profiles.ContainsKey(name))
+            return Results.Ok(new { ok = false, error = $"git profile '{name}' not found" });
+
+        var inUse = store.LiveGitProfileNames()
+            .Any(p => string.Equals(p, name, StringComparison.Ordinal));
+        if (inUse)
+            return Results.Ok(new { ok = false, error = "an active session is using this profile — switch that session to another profile first" });
+
+        try
+        {
+            ConfigStore.RemoveGitProfile(config, name);
+        }
+        catch (Exception ex)
+        {
+            return Results.Ok(new { ok = false, error = $"could not save settings.json: {ex.Message}" });
+        }
+
+        config.Git.Profiles.TryRemove(name, out _);
+        if (string.Equals(config.Git.Default, name, StringComparison.Ordinal))
+            config.Git.Default = null;
+
+        Log.Info($"git auth: profile '{name}' removed via ACP");
+        return Results.Ok(new { ok = true, error = (string?)null });
+    }
+
+    private static string? Trim(string? s) => string.IsNullOrWhiteSpace(s) ? null : s.Trim();
 
 
 
@@ -278,64 +787,167 @@ public static class AcpEndpoints
                 session.CancelTurn();
                 ctx.Response.StatusCode = StatusCodes.Status204NoContent;
                 session.LastActivityAt = DateTime.UtcNow;
-                store.Save(session);
+                // No store.Save here: the active turn still holds TurnLock and is
+                // appending to session.Messages — saving now races it
+                // ("Collection was modified"). The turn's own finally saves.
                 return;
             }
 
+            // Acquire the turn lock exactly once. A plan/build toggle must not
+            // be refused mid-turn: applying it now would change the mode
+            // banner under the streaming model and append the SwitchedTo*
+            // notice to a Messages list the active turn is still writing to,
+            // so a failed acquisition parks it (mirror of the PendingHostAction
+            // pattern applied in this method's finally). The parked answer
+            // carries the CURRENT (unchanged) mode plus queued:true so the UI
+            // shows a pending pill instead of lying about the flip already
+            // having happened. A failed acquisition for any other body keeps
+            // the original 409 session_busy contract.
             if (!await session.TurnLock.WaitAsync(0, ctx.RequestAborted))
             {
+                if (root.TryGetProperty("mode", out var queuedModeEl))
+                {
+                    session.PendingModeAction = queuedModeEl.GetString() ?? "";
+                    Log.Info($"[OMA_MODE] TOGGLE session={id}: requested '{session.PendingModeAction}' mid-turn — queued for end of turn");
+                    ctx.Response.StatusCode = StatusCodes.Status200OK;
+                    await ctx.Response.WriteAsJsonAsync(new
+                    {
+                        mode = session.PlanMode ? "plan" : "build",
+                        queued = true,
+                    }, ctx.RequestAborted);
+                    return;
+                }
+
                 ctx.Response.StatusCode = StatusCodes.Status409Conflict;
                 await ctx.Response.WriteAsJsonAsync(new { error = "session_busy" }, ctx.RequestAborted);
                 return;
             }
 
-            // Turn-wide CTS: linked to the SSE disconnect so a dropped connection
-            // aborts the turn, and registered on the session so abort:true /
-            // session delete can cancel it from outside the lock.
-            using var turnCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
-            session.RegisterTurn(turnCts);
-            var ct = turnCts.Token;
-
+            // Everything after the lock is acquired runs inside the try so the
+            // finally releases TurnLock even when the setup or the host heal
+            // below throws (a client disconnect here used to wedge the session
+            // in 409 session_busy until restart).
+            // Tracks that THIS request's response became an SSE stream; the
+            // finally's mode_changed push must never touch a JSON response.
+            var sseStarted = false;
+            void StartTurnSse() { StartSseResponse(ctx); sseStarted = true; }
             try
             {
+                // Turn-wide CTS: linked to the SSE disconnect so a dropped connection
+                // aborts the turn, and registered on the session so abort:true /
+                // session delete can cancel it from outside the lock.
+                using var turnCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
+                session.RegisterTurn(turnCts);
+                var ct = turnCts.Token;
+
+                // Host-state heal across restarts: Meta.HostEnabled persists in the
+                // session file but the live pairing lives only in this process's
+                // registry. A session resumed in a fresh agent process claims host ON
+                // while nothing is paired, so HostExec would be offered yet fail every
+                // exec. Re-pair it now (only with a credential — never enter the
+                // interactive approval request mode unattended); if that's impossible,
+                // flip the flag OFF and strip the standing orders so the UI never
+                // advertises a host mode the agent cannot actually execute.
+                if (session.State.Meta.HostEnabled && HostGatewayRegistry.Get(session.Id) is not { IsPaired: true })
+                {
+                    var healGateway = HostGatewayBootstrap.HasCredential()
+                        ? (await HostGatewayBootstrap.TryPairAsync(session.State, ct)).Gateway
+                        : null;
+                    if (healGateway is not null)
+                    {
+                        Log.Info($"[HOSTGATEWAY] resumed session {session.Id}: re-paired host gateway at {healGateway.BaseUrl} run_as={healGateway.RunAs}");
+                        InjectHostStandingOrders(session, healGateway);
+                    }
+                    else
+                    {
+                        Log.Warn($"[HOSTGATEWAY] resumed session {session.Id}: cannot re-pair host daemon (no credential or daemon down) — host mode turned OFF");
+                        session.State.Meta.HostEnabled = false;
+                        StripHostStandingOrders(session);
+                    }
+                    store.Save(session);
+                }
+
                 if (root.TryGetProperty("message", out var msgEl))
                 {
-                    StartSseResponse(ctx);
+                    var messageText = msgEl.GetString() ?? "";
+
+                    // Parse the optional attachments array (sent by the VS Code extension
+                    // when the user pastes/drops an image). Each attachment is
+                    // { kind: "image", mime, data: <base64, no data: prefix>, name? }.
+                    IReadOnlyList<ContentPart>? imageParts = null;
+                    if (root.TryGetProperty("attachments", out var attEl) && attEl.ValueKind == JsonValueKind.Array)
+                    {
+                        var parts = new List<ContentPart>();
+                        using var attArr = attEl.EnumerateArray();
+                        foreach (var att in attArr)
+                        {
+                            if (att.TryGetProperty("kind", out var kindEl) && kindEl.GetString() == "image" &&
+                                att.TryGetProperty("mime", out var mimeEl) &&
+                                att.TryGetProperty("data", out var dataEl))
+                            {
+                                var mime = mimeEl.GetString() ?? "";
+                                if (mime is "image/png" or "image/jpeg")
+                                    parts.Add(new ImagePart($"data:{mime};base64,{dataEl.GetString()}"));
+                            }
+                        }
+                        if (parts.Count > 0)
+                            imageParts = parts;
+                    }
+
+                    StartTurnSse();
                     var runner = runners.Create(session, new SseWriter(ctx.Response.Body, ctx.RequestAborted));
-                    await runner.RunUserMessageAsync(msgEl.GetString() ?? "", ct);
+                    if (imageParts is not null)
+                        await runner.RunUserMessageAsync(messageText, imageParts, ct);
+                    else
+                        await runner.RunUserMessageAsync(messageText, ct);
                 }
                 else if (root.TryGetProperty("permission", out var permEl))
                 {
-                    StartSseResponse(ctx);
+                    StartTurnSse();
                     var runner = runners.Create(session, new SseWriter(ctx.Response.Body, ctx.RequestAborted));
                     await runner.ResumeWithPermissionAsync(permEl, ct);
                 }
                 else if (root.TryGetProperty("user_input", out var uinEl))
                 {
-                    StartSseResponse(ctx);
+                    StartTurnSse();
                     var runner = runners.Create(session, new SseWriter(ctx.Response.Body, ctx.RequestAborted));
                     await runner.ResumeWithUserInputAsync(uinEl, ct);
                 }
+                else if (root.TryGetProperty("secret", out var secEl))
+                {
+                    StartTurnSse();
+                    var runner = runners.Create(session, new SseWriter(ctx.Response.Body, ctx.RequestAborted));
+                    await runner.ResumeWithSecretAsync(secEl, ct);
+                }
                 else if (root.TryGetProperty("playbookPermission", out var pbkEl))
                 {
-                    StartSseResponse(ctx);
+                    StartTurnSse();
                     var runner = runners.Create(session, new SseWriter(ctx.Response.Body, ctx.RequestAborted));
                     await runner.ResumeWithPlaybookApprovalAsync(pbkEl, ct);
                 }
                 else if (root.TryGetProperty("plan_decision", out var pdEl))
                 {
-                    StartSseResponse(ctx);
+                    // Two shapes: legacy bare string (applies to the newest pending plan)
+                    // or { id, decision } keyed to a specific plan card.
+                    var (pdDecision, pdPlanId) = pdEl.ValueKind == JsonValueKind.Object
+                        ? (pdEl.TryGetProperty("decision", out var dEl) ? dEl.GetString() ?? "keep" : "keep",
+                           pdEl.TryGetProperty("id", out var iEl) ? iEl.GetString() : null)
+                        : (pdEl.GetString() ?? "keep", (string?)null);
+                    StartTurnSse();
                     var runner = runners.Create(session, new SseWriter(ctx.Response.Body, ctx.RequestAborted));
-                    await runner.ResumeWithPlanDecisionAsync(pdEl.GetString() ?? "keep", ct);
+                    await runner.ResumeWithPlanDecisionAsync(pdDecision, pdPlanId, ct);
                 }
                 else if (root.TryGetProperty("toggle_mode", out var tmEl))
                 {
-                    StartSseResponse(ctx);
+                    StartTurnSse();
                     var runner = runners.Create(session, new SseWriter(ctx.Response.Body, ctx.RequestAborted));
                     await runner.ResumeWithToggleModeAsync(tmEl, ct);
                 }
                 else if (root.TryGetProperty("mode", out var modeEl))
                 {
+                    // Idle path: the lock is ours, so apply immediately. The
+                    // mid-turn case never reaches here — it parked above and
+                    // was applied in a previous turn's finally.
                     var mode = modeEl.GetString() ?? "";
                     var isPlanMode = mode.Equals("plan", StringComparison.OrdinalIgnoreCase);
                     var wasPlanMode = session.PlanMode;
@@ -359,7 +971,7 @@ public static class AcpEndpoints
                         new
                         {
                             error = "invalid_body",
-                            detail = "body must contain `message`, `permission`, `playbookPermission`, `user_input`, `mode`, or `abort:true`",
+                            detail = "body must contain `message` (optionally with `attachments`), `permission`, `playbookPermission`, `user_input`, `mode`, or `abort:true`",
                         },
                         ctx.RequestAborted);
                 }
@@ -373,16 +985,91 @@ public static class AcpEndpoints
                 }
                 else
                 {
+                    // Headers may have been set for SSE but no bytes ever went
+                    // on the wire (HasStarted false) — the 400 JSON below becomes
+                    // the whole response. Clear sseStarted so the finally's
+                    // mode_changed push can't append an SSE frame to a JSON body.
+                    sseStarted = false;
                     ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
                     await ctx.Response.WriteAsJsonAsync(new { error = "resume_error", detail = ex.Message }, ctx.RequestAborted);
                 }
             }
             finally
             {
-                session.ClearTurn();
-                session.LastActivityAt = DateTime.UtcNow;
-                store.Save(session);
-                session.TurnLock.Release();
+                // Release MUST happen even if the queued host action or the save
+                // throws — otherwise the session is stuck in 409 session_busy
+                // until a server restart.
+                try
+                {
+                    session.ClearTurn();
+                    // A host toggle parked mid-turn is applied now — the model is no
+                    // longer streaming and the old pairing has no in-flight exec.
+                    var pending = session.PendingHostAction;
+                    session.PendingHostAction = null;
+                    if (pending is not null)
+                    {
+                        Log.Info($"[HOSTGATEWAY] session {session.Id}: applying queued host '{pending}' at end of turn");
+                        var (pOk, pEnabled, _, _, pErr) = await ApplyHostActionAsync(session, store, pending, CancellationToken.None);
+                        if (pOk is null)
+                            Log.Warn($"[HOSTGATEWAY] session {session.Id}: queued host '{pending}' failed — {pErr}");
+                        // No SSE push: this turn's stream is ending anyway — the
+                        // extension re-reads GET /sessions/{id} after done, which
+                        // now reports the live host state.
+                    }
+                    // A mode toggle parked mid-turn that was NEVER applied at a
+                    // tool-call seam (e.g. the turn made no tool calls, so there
+                    // was no seam) lands here as the fallback. The conversation
+                    // loop pops the same toggle at the seam when one exists, so
+                    // Pop makes whichever site runs first the only one to apply
+                    // it — no double-flip, no duplicate SwitchedTo* notice.
+                    var pendingMode = session.PopPendingModeAction();
+                    if (!string.IsNullOrEmpty(pendingMode))
+                    {
+                        var isPlan = pendingMode.Equals("plan", StringComparison.OrdinalIgnoreCase);
+                        if (session.PlanMode != isPlan)
+                        {
+                            session.PlanMode = isPlan;
+                            session.Messages.Add(new OpenMono.Session.Message
+                            {
+                                Role = OpenMono.Session.MessageRole.User,
+                                Content = isPlan ? ModeInstructions.SwitchedToPlan : ModeInstructions.SwitchedToBuild,
+                            });
+                            Log.Info($"[OMA_MODE] session {session.Id}: applied queued mode '{pendingMode}' at end of turn");
+                            // Push the flip on the turn's own response: the runner
+                            // already wrote `done` but the handler hasn't returned,
+                            // so the body stream is still open. The extension keeps
+                            // reading past `done` until close, so it clears its
+                            // pending pill the instant the mode is actually
+                            // registered instead of waiting on a post-done poll.
+                            // sseStarted (not HasStarted alone): the response must
+                            // be the SSE stream THIS request opened, and bytes must
+                            // have actually gone on the wire (a parked toggle can be
+                            // popped while an error path is writing a plain JSON
+                            // body — HasStarted would then append this SSE frame
+                            // onto that JSON body).
+                            if (sseStarted && ctx.Response.HasStarted)
+                            {
+                                try
+                                {
+                                    var w = new SseWriter(ctx.Response.Body, ctx.RequestAborted);
+                                    await w.WriteEventAsync("mode_changed", new { mode = isPlan ? "plan" : "build" });
+                                }
+                                catch (Exception ex)
+                                {
+                                    Log.Warn($"[OMA_MODE] session {session.Id}: mode_changed push failed — {ex.Message}");
+                                }
+                            }
+                        }
+                        // Belt-and-braces for push-averse clients: they re-read
+                        // GET /sessions/{id} after done, which reports plan_mode.
+                    }
+                    session.LastActivityAt = DateTime.UtcNow;
+                    store.Save(session);
+                }
+                finally
+                {
+                    session.TurnLock.Release();
+                }
             }
         }
     }
@@ -394,6 +1081,9 @@ public static class AcpEndpoints
         var session = store.TryGet(id);
         if (session is null) return Results.NoContent();
         session.CancelTurn();
+        // Wipe any use-time SSH passphrase held in memory for this session — session
+        // end is a hard wipe boundary; nothing secret outlives the session.
+        OpenMono.Cli.Git.SessionSecretRegistry.ClearSession(id);
         store.Delete(id);
         return Results.NoContent();
     }
@@ -441,6 +1131,525 @@ public static class AcpEndpoints
         return Results.Ok(new { ok = path is not null, file_path = path ?? "" });
     }
 
+    // ── Backend (inference endpoint) management ──────────────────────────────
+
+    /// <summary>
+    /// Refreshes the registry from <c>backends.json</c> when the file changed on disk
+    /// (e.g. <c>openmono config set llm.endpoint</c> ran in another process), so the
+    /// extension's Models page reflects the edit the next time it's opened.
+    /// </summary>
+    private static void TryReloadBackends(BackendRegistry registry, AppConfig config)
+        => registry.ReloadIfChanged(Path.Combine(config.DataDirectory, "backends.json"));
+
+    /// <summary>
+    /// Lists all configured inference backends. Returns names, endpoints, default
+    /// models, and whether a key is currently stored in memory. Never exposes key values.
+    /// </summary>
+    private static IResult GetBackends(BackendRegistry registry, AppConfig config)
+    {
+        TryReloadBackends(registry, config);
+        var list = registry.All
+            .Select(b => new
+            {
+                name = b.Name,
+                endpoint = b.Endpoint,
+                nickname = b.Nickname,
+                default_model = b.DefaultModel,
+                provider_type = b.ProviderType,
+                is_local = b.IsLocal,
+                has_key = registry.HasKey(b.Name),
+            })
+            .ToList();
+
+        return Results.Ok(new
+        {
+            backends = list,
+            default_backend = registry.DefaultName,
+            default_model = registry.Get(registry.DefaultName)?.DefaultModel ?? config.Llm.Model,
+        });
+    }
+
+    /// <summary>
+    /// Flat model menu for a session: every configured backend probed for
+    /// reachability and advertised models, with active/default markers. Wire
+    /// contract mirrors the extension's model picker: 200 with
+    /// <c>{ session_id, active_backend, active_model, default_backend, default_model,
+    /// models: [{ backend, label, endpoint, model, is_offline, is_active, has_key,
+    /// is_default, rendered }] }</c>; 404 unknown session.
+    /// </summary>
+    private static async Task<IResult> ListModels(
+        HttpContext ctx,
+        AcpSessionStore store,
+        BackendRegistry registry,
+        AppConfig config,
+        CancellationToken ct)
+    {
+        // The session is OPTIONAL. With a session, rows carry that session's active
+        // backend/model and clicking switches it. Without one (no session started, or
+        // the extension shows the Models tab standalone) the registry default is the
+        // "active" marker so the tab is identical in both states — only the click-to-
+        // switch action differs, and the client gates that on having a session.
+        var sessionId = ctx.Request.Query["session"].ToString();
+        var session = string.IsNullOrWhiteSpace(sessionId) ? null : store.TryGet(sessionId);
+
+        TryReloadBackends(registry, config);
+
+        var backends = registry.All.ToList();
+        var probes = await ModelCatalog.ProbeAsync(
+            backends.Select(b => (b.Name, b.Endpoint, registry.GetKey(b.Name))), ct);
+
+        // Live per-slot context windows (llama.cpp-style /slots). Fetched fresh here — never
+        // cached — so the Models tab always shows the REAL context size one slot allows, and a
+        // llama-server restart with a different --ctx-size shows up on the next tab load.
+        var ctxByBackend = (await Task.WhenAll(backends.Select(async b => (b.Name,
+            Slots: await ModelCatalog.ProbeContextWindowsAsync(
+                b.Endpoint, registry.GetKey(b.Name), ct)))))
+            .ToDictionary(x => x.Name, x => x.Slots, StringComparer.OrdinalIgnoreCase);
+
+        var defaultBackend = registry.DefaultName ?? BackendRegistry.DefaultBackendName;
+        var activeBackend = string.IsNullOrWhiteSpace(session?.State.ActiveBackend)
+            ? defaultBackend
+            : session!.State.ActiveBackend;
+        // With no session the "active" model is the registry default's; with a session
+        // it is the session's current model (blank means the backend default).
+        var activeModel = string.IsNullOrWhiteSpace(session?.State.Model)
+            ? (registry.Get(defaultBackend)?.DefaultModel ?? config.Llm.Model)
+            : session!.State.Model;
+
+        var rows = new List<object>();
+        foreach (var b in backends)
+        {
+            var probe = probes.GetValueOrDefault(b.Name);
+            var isOffline = probe is { Ok: false };
+            var models = probe is { Models.Count: > 0 } ? probe.Models : (IReadOnlyList<string>)[];
+            // One row per advertised model, or a single backend-default row.
+            IReadOnlyList<string?> modelNames = models.Count > 0
+                ? models.Select(m => (string?)m).ToList()
+                : new[] { b.DefaultModel };
+
+            foreach (var model in modelNames)
+            {
+                var isActive = string.Equals(b.Name, activeBackend, StringComparison.OrdinalIgnoreCase)
+                    && (string.IsNullOrWhiteSpace(activeModel)
+                        || model is null
+                        || string.Equals(model, activeModel, StringComparison.OrdinalIgnoreCase));
+                var isDefault = string.Equals(b.Name, registry.DefaultName, StringComparison.OrdinalIgnoreCase)
+                    && (string.IsNullOrWhiteSpace(b.DefaultModel)
+                        || model is null
+                        || string.Equals(model, b.DefaultModel, StringComparison.OrdinalIgnoreCase));
+                var label = string.IsNullOrWhiteSpace(b.Nickname) ? b.Name : b.Nickname!;
+                var rendered = isOffline
+                    ? $"[{label}] OFFLINE  {model ?? b.DefaultModel ?? "(no default model)"}  {b.Endpoint}"
+                    : $"[{label}] {model ?? b.DefaultModel ?? "(no default model)"}  {b.Endpoint}{(registry.HasKey(b.Name) ? " [key]" : "")}";
+
+                rows.Add(new
+                {
+                    backend = b.Name,
+                    label,
+                    endpoint = b.Endpoint,
+                    model,
+                    is_offline = isOffline,
+                    is_active = isActive,
+                    has_key = registry.HasKey(b.Name),
+                    is_default = isDefault,
+                    rendered,
+                    context_window = ResolveContextWindow(
+                        ctxByBackend.GetValueOrDefault(b.Name), model),
+                });
+            }
+        }
+
+        var defaultModel = registry.Get(defaultBackend)?.DefaultModel ?? config.Llm.Model;
+
+        return Results.Ok(new
+        {
+            session_id = session?.Id ?? "",
+            // Report the EFFECTIVE backend/model, not the raw (possibly unset) session fields —
+            // a fresh session has neither, and the extension hides the model chip when both
+            // arrive null, so the "Model:" card vanished until the first explicit pick.
+            active_backend = activeBackend,
+            active_model = activeModel,
+            default_backend = registry.DefaultName,
+            default_model = defaultModel,
+            models = rows,
+        });
+    }
+
+    /// <summary>
+    /// Picks the context size to show for one Models-tab row. The number comes straight from
+    /// the backend's live <c>/slots</c> response (<c>n_ctx</c> per slot) — never a config value
+    /// or a model-name guess. Null means the backend doesn't report it (no <c>/slots</c>), so
+    /// the UI shows "unknown" instead of a fabricated size.
+    /// </summary>
+    private static int? ResolveContextWindow(
+        IReadOnlyList<(string? Model, int NCtx)>? slots, string? model)
+    {
+        if (slots is null || slots.Count == 0) return null;
+        // Slot model fields usually carry the .gguf file path; match case-insensitively by
+        // containment in either direction ("qwen3" ⊂ "/models/qwen3-30b.gguf" and back).
+        if (!string.IsNullOrWhiteSpace(model))
+        {
+            foreach (var (slotModel, nCtx) in slots)
+            {
+                if (nCtx > 0 && slotModel is not null
+                    && (slotModel.Contains(model, StringComparison.OrdinalIgnoreCase)
+                        || model.Contains(slotModel, StringComparison.OrdinalIgnoreCase)))
+                    return nCtx;
+            }
+        }
+        // Typical single-model server: slots carry no model field. If every slot agrees, that
+        // is the size one slot allows; if they disagree there is no honest single number.
+        var distinct = slots.Select(s => s.NCtx).Distinct().ToList();
+        return distinct.Count == 1 ? distinct[0] : null;
+    }
+
+    /// <summary>
+    /// Creates or updates a backend. The body may include <c>api_key</c>; if present it is
+    /// stored in-memory only (never persisted to disk). Wire contract: 200 with
+    /// <c>{ ok, name, has_key }</c>; 400 malformed body.
+    /// </summary>
+    private static async Task<IResult> PostBackend(
+        HttpContext ctx,
+        BackendRegistry registry,
+        LlmClientPool clientPool,
+        AppConfig config,
+        CancellationToken ct)
+    {
+        try
+        {
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body, cancellationToken: ct);
+            var root = doc.RootElement;
+
+            var name = root.TryGetProperty("name", out var nEl) ? nEl.GetString() ?? "" : "";
+            var endpoint = root.TryGetProperty("endpoint", out var eEl) ? eEl.GetString() ?? "" : "";
+            var apiKey = root.TryGetProperty("api_key", out var kEl) ? kEl.GetString() : null;
+            var defaultModel = root.TryGetProperty("default_model", out var dmEl) ? dmEl.GetString() : null;
+            var providerType = root.TryGetProperty("provider_type", out var ptEl) ? ptEl.GetString() ?? "openai-compat" : "openai-compat";
+            var isLocal = root.TryGetProperty("is_local", out var ilEl) ? ilEl.GetBoolean() : false;
+            var nickname = root.TryGetProperty("nickname", out var nkEl) ? nkEl.GetString() : null;
+
+            if (string.IsNullOrWhiteSpace(name))
+                return Results.BadRequest(new { error = "invalid_name", detail = "name is required" });
+            if (string.IsNullOrWhiteSpace(endpoint))
+                return Results.BadRequest(new { error = "invalid_endpoint", detail = "endpoint is required" });
+
+            registry.Add(new BackendDefinition
+            {
+                Name = name,
+                Endpoint = endpoint,
+                DefaultModel = defaultModel,
+                ProviderType = providerType,
+                IsLocal = isLocal,
+                Nickname = string.IsNullOrEmpty(nickname) ? null : nickname,
+            });
+
+            if (!string.IsNullOrEmpty(apiKey))
+            {
+                registry.SetKey(name, apiKey);
+            }
+
+            // Invalidate any cached client so the new config takes effect on the next turn.
+            clientPool.Invalidate(name);
+
+            // Persist so the backend (and any supplied key) survives a restart.
+            TrySaveBackends(registry, config);
+
+            return Results.Ok(new
+            {
+                ok = true,
+                name = name,
+                endpoint = endpoint,
+                has_key = registry.HasKey(name),
+            });
+        }
+        catch (JsonException ex)
+        {
+            return Results.BadRequest(new { error = "invalid_json", detail = ex.Message });
+        }
+    }
+
+    /// <summary>
+    /// Removes a backend and its in-memory key. 204 on success; 404 if unknown.
+    /// </summary>
+    private static IResult DeleteBackend(string name, BackendRegistry registry, LlmClientPool clientPool, AppConfig config)
+    {
+        if (!registry.Has(name)) return Results.NotFound();
+        registry.Remove(name);
+        clientPool.Invalidate(name);
+        TrySaveBackends(registry, config);
+        return Results.NoContent();
+    }
+
+    /// <summary>
+    /// Points the registry default (what a new session uses) at <paramref name="name"/>.
+    /// Optional JSON body <c>{ "model": "..." }</c> also re-points that backend's default
+    /// model. Wire contract mirrors the extension's setDefaultBackend: 200 with
+    /// <c>{ ok, default_backend, default_model }</c>; 404 unknown backend.
+    /// </summary>
+    private static async Task<IResult> SetDefaultBackend(
+        HttpContext ctx,
+        string name,
+        BackendRegistry registry,
+        LlmClientPool clientPool,
+        AppConfig config,
+        CancellationToken ct)
+    {
+        if (!registry.Has(name))
+            return Results.NotFound(new { error = "unknown_backend", detail = $"backend '{name}' not found" });
+
+        string? model = null;
+        try
+        {
+            if (ctx.Request.ContentLength is > 0)
+            {
+                using var doc = await JsonDocument.ParseAsync(ctx.Request.Body, cancellationToken: ct);
+                if (doc.RootElement.TryGetProperty("model", out var mEl)
+                    && mEl.ValueKind == JsonValueKind.String
+                    && !string.IsNullOrWhiteSpace(mEl.GetString()))
+                    model = mEl.GetString();
+            }
+        }
+        catch (JsonException ex)
+        {
+            return Results.BadRequest(new { error = "invalid_json", detail = ex.Message });
+        }
+
+        BackendDefinition def;
+        try { def = registry.SetDefault(name, model); }
+        catch (KeyNotFoundException) { return Results.NotFound(new { error = "unknown_backend" }); }
+
+        // The default backend's client may have been built with the old default model.
+        clientPool.Invalidate(def.Name);
+        TrySaveBackends(registry, config);
+
+        return Results.Ok(new
+        {
+            ok = true,
+            default_backend = def.Name,
+            default_model = def.DefaultModel,
+        });
+    }
+
+    /// <summary>
+    /// Persists the registry to <c>backends.json</c> best-effort — a write failure must not
+    /// fail a live API request, so errors are logged, not thrown.
+    /// </summary>
+    private static void TrySaveBackends(BackendRegistry registry, AppConfig config)
+    {
+        try
+        {
+            registry.SaveToFile(Path.Combine(config.DataDirectory, "backends.json"));
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"BackendRegistry: could not persist backends.json: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Switches a session's active backend. The body may include <c>api_key</c>; if present
+    /// it is stored in-memory only. The backend name must exist (or be "default").
+    /// Wire contract: 200 with <c>{ ok, backend, has_key }</c>; 404 unknown session;
+    /// 400 unknown backend.
+    /// </summary>
+    private static async Task<IResult> SetSessionBackend(
+        HttpContext ctx,
+        string id,
+        AcpSessionStore store,
+        AppConfig config,
+        BackendRegistry registry,
+        LlmClientPool clientPool,
+        CancellationToken ct)
+    {
+        var session = store.TryGet(id);
+        if (session is null) return Results.NotFound();
+
+        string backendName;
+        string? apiKey;
+        string? requestedModel;
+        try
+        {
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body, cancellationToken: ct);
+            var root = doc.RootElement;
+
+            backendName = root.TryGetProperty("backend", out var bEl) ? bEl.GetString() ?? "" : "";
+            apiKey = root.TryGetProperty("api_key", out var kEl) ? kEl.GetString() : null;
+            requestedModel = root.TryGetProperty("model", out var mEl) ? mEl.GetString() : null;
+        }
+        catch (JsonException ex)
+        {
+            return Results.BadRequest(new { error = "invalid_json", detail = ex.Message });
+        }
+
+        if (string.IsNullOrWhiteSpace(backendName))
+            return Results.BadRequest(new { error = "invalid_backend", detail = "backend is required" });
+
+        var name = backendName.Trim();
+
+        // The backend must already exist (created via POST /api/v1/backends or seeded at
+        // startup). Accepts a backend name or its nickname.
+        var resolved = registry.Resolve(name);
+        if (resolved is null)
+            return Results.BadRequest(new { error = "unknown_backend", detail = $"backend '{name}' not found. Use GET /api/v1/backends to list." });
+        name = resolved.Name;
+
+        var def = registry.Get(name)!;
+
+        // If a key was provided, store it in memory.
+        if (!string.IsNullOrEmpty(apiKey))
+        {
+            registry.SetKey(name, apiKey);
+        }
+
+        // If no key is stored and the backend is not local, reject.
+        if (!registry.HasKey(name) && !def.IsLocal)
+        {
+            return Results.Ok(new { ok = false, backend = name, has_key = false, error = "no_api_key" });
+        }
+
+        // No unconditional clientPool.Invalidate here: the pool rebuilds a cached
+        // client itself when the endpoint/key signature actually changes, and
+        // disposing a shared client while another session streams on it aborts
+        // that session mid-turn.
+
+        // Route backend + model through the settings pipeline: bumps the header
+        // revision, write-throughs, and broadcasts state_changed to the live stream.
+        var settings = session.Settings ?? AcpSettings(session, store);
+        await settings.SetBackendAsync(name, ct);
+
+        // An explicit model from the request wins (extension model picker); otherwise
+        // adopt the backend's default model only if the session has no explicit model.
+        var newModel = !string.IsNullOrWhiteSpace(requestedModel)
+            ? requestedModel
+            : (string.IsNullOrWhiteSpace(session.State.Model) ? def.DefaultModel : session.State.Model);
+        if (!string.IsNullOrWhiteSpace(newModel) &&
+            !string.Equals(newModel, session.State.Model, StringComparison.OrdinalIgnoreCase))
+            await settings.SetModelAsync(newModel, ct);
+        else
+            session.State.Model = newModel;
+
+        // Re-probe reasoning capabilities for the new (endpoint, model) and clamp
+        // thinking to what the new server advertises. Best-effort: a dead endpoint
+        // just leaves the heuristic profile in place.
+        var apiKey2 = registry.GetKey(name);
+        var info = await ReasoningCapabilityCache.ProbeAsync(def.Endpoint, apiKey2, ct);
+        if (info is not null)
+            config.Capabilities.Set(def.Endpoint, session.State.Model, info);
+        else
+            config.Capabilities.Invalidate(def.Endpoint, session.State.Model);
+        // Clamp the session's thinking to what the (possibly new) server advertises.
+        await settings.ClampThinkingToCapabilitiesAsync(ct);
+
+        // The new endpoint/model has its own n_ctx. Adopt it PER SESSION so the
+        // context-usage gauge denominator follows the active model — writing the
+        // process-wide config would warp every other session's gauge/threshold.
+        // An explicit llm.context_size always wins.
+        if (info?.ContextWindow is > 0 && !config.Llm.ContextSizeExplicit)
+            session.State.Meta.ContextWindow = OpenMono.Utils.ContextSizeResolver.ResolveContextSize(info.ContextWindow, config.Llm.ContextSize);
+        var effectiveCtx = session.State.Meta.ContextWindow ?? config.Llm.ContextSize;
+        // Refresh the live gauge now — otherwise the new window only appears on the
+        // next turn's usage event.
+        var tracker = session.State.Meta.TokenTracker;
+        session.CurrentEventSink?.Invoke("usage", new
+        {
+            input_tokens = tracker?.TotalPromptTokens ?? 0,
+            output_tokens = tracker?.TotalCompletionTokens ?? 0,
+            total_tokens = tracker?.TotalTokens ?? 0,
+            context_tokens = tracker?.LastPromptTokens ?? 0,
+            context_window = effectiveCtx,
+            gen_tps = tracker?.LastGenTokensPerSecond ?? 0,
+            avg_tps = tracker?.AvgGenTokensPerSecond ?? 0,
+        });
+
+        // The model list is per-backend: re-seed the catalog so /model and the
+        // suggestion overlay show the new backend's models.
+        ModelCatalog.Set([session.State.Model ?? ""]);
+        _ = ModelCatalog.RefreshAsync(def.Endpoint, registry.GetKey(name),
+            fallback: [session.State.Model ?? ""], ct: CancellationToken.None);
+
+        return Results.Ok(new
+        {
+            ok = true,
+            backend = name,
+            model = session.State.Model,
+            has_key = registry.HasKey(name),
+            context_window = effectiveCtx,
+        });
+    }
+
+    /// <summary>
+    /// Set or cycle the session's thinking level (<c>{"level":"low"}</c> to set,
+    /// <c>{}</c> or <c>{"cycle":true}</c> to advance). The REST equivalent of the
+    /// TUI's <c>/think</c> — the extension calls this instead of injecting a fake
+    /// <c>/think</c> turn. Validation/clamping to server-advertised levels happens
+    /// in <see cref="OpenMono.Session.SessionSettings"/>; the change also flows to
+    /// any live SSE stream as a <c>state_changed</c> event. Wire contract: 200 with
+    /// <c>{ ok, level, enabled, levels, error? }</c>; 404 unknown session; 400 bad body.
+    /// </summary>
+    private static async Task<IResult> SetThinking(
+        HttpContext ctx,
+        string id,
+        AcpSessionStore store,
+        CancellationToken ct)
+    {
+        var session = store.TryGet(id);
+        if (session is null) return Results.NotFound();
+
+        string? level = null;
+        try
+        {
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body, cancellationToken: ct);
+            if (doc.RootElement.TryGetProperty("level", out var lEl) && lEl.ValueKind == JsonValueKind.String)
+                level = lEl.GetString();
+        }
+        catch (JsonException ex)
+        {
+            return Results.BadRequest(new { error = "invalid_json", detail = ex.Message });
+        }
+
+        var settings = session.Settings ?? AcpSettings(session, store);
+        var result = string.IsNullOrEmpty(level)
+            ? await settings.CycleThinkingAsync(ct: ct)
+            : await settings.SetThinkingAsync(level!, ct);
+
+        var profile = store.ResolveReasoning(session.State.Model, session.State.ActiveBackend);
+
+        if (!result.Applied && result.Error is not null)
+            return Results.Ok(new
+            {
+                ok = false,
+                level = session.State.Meta.ThinkingLevel,
+                enabled = session.State.Meta.ThinkingEnabled,
+                levels = result.Levels,
+                description = profile.Kind == ReasoningKind.EffortLevels
+                    ? ThinkingLevels.Describe(session.State.Meta.ThinkingLevel ?? "off")
+                    : "",
+                error = result.Error,
+            });
+        session.CurrentEventSink?.Invoke("thinking_changed", new
+        {
+            kind = "thinking",
+            status = "changed",
+            level = session.State.Meta.ThinkingLevel,
+            enabled = session.State.Meta.ThinkingEnabled,
+            levels = profile.Kind == ReasoningKind.EffortLevels ? profile.Levels : new[] { "off", "on" },
+            description = profile.Kind == ReasoningKind.EffortLevels
+                ? ThinkingLevels.Describe(session.State.Meta.ThinkingLevel ?? "off")
+                : "",
+        });
+
+        return Results.Ok(new
+        {
+            ok = true,
+            level = session.State.Meta.ThinkingLevel,
+            enabled = session.State.Meta.ThinkingEnabled,
+            levels = result.Levels,
+            description = profile.Kind == ReasoningKind.EffortLevels
+                ? ThinkingLevels.Describe(session.State.Meta.ThinkingLevel ?? "off")
+                : "",
+        });
+    }
+
     private static DiffDto ToDiffDto(OpenMono.Session.DiffRecord r) => new()
     {
         ToolCallId = r.ToolCallId,
@@ -476,6 +1685,13 @@ public static class AcpEndpoints
         foreach (var m in messages)
         {
             if (m.Role == MessageRole.Tool || m.Role == MessageRole.System) continue;
+            // The plan-presented barrier is harness-internal (a User-role nudge to the
+            // model). The extension shows the plan as a card, so replaying the raw
+            // instructions as a chat message is pure noise.
+            if (m.Role == MessageRole.User
+                && m.Content is { Length: > 0 }
+                && m.Content.StartsWith(ModeInstructions.PlanPresented, StringComparison.Ordinal))
+                continue;
 
             var role = m.Role switch
             {
@@ -496,11 +1712,20 @@ public static class AcpEndpoints
                     {
                         Id = call.Id,
                         Name = call.Name,
-                        Summary = TruncateForUi(call.Arguments, 120),
+                        Summary = OpenMono.Tools.LocalToolExecutor.SummarizeToolCallForUi(call.Name, call.Arguments),
+                        Command = OpenMono.Tools.LocalToolExecutor.ExtractExecCommand(call.Name, call.Arguments),
                         Ok = ToolResultLooksOk(toolMsg),
                         Preview = toolMsg?.Content,
                     });
                 }
+            }
+
+            List<string>? images = null;
+            if (m.ContentParts is { Count: > 0 })
+            {
+                foreach (var part in m.ContentParts)
+                    if (part is ImagePart img && !string.IsNullOrEmpty(img.Url))
+                        (images ??= new List<string>()).Add(img.Url);
             }
 
             result.Add(new HistoryMessageDto
@@ -510,6 +1735,8 @@ public static class AcpEndpoints
                 Timestamp = m.Timestamp.ToString("o"),
                 ToolCalls = toolCalls,
                 Thinking = m.ThinkingContent,
+                Images = images,
+                Model = m.Model,
             });
         }
         return result;
@@ -544,6 +1771,8 @@ public static class AcpEndpoints
         [JsonPropertyName("timestamp")] public required string Timestamp { get; init; }
         [JsonPropertyName("toolCalls")] public List<HistoryToolCallDto>? ToolCalls { get; init; }
         [JsonPropertyName("thinking")] public string? Thinking { get; init; }
+        [JsonPropertyName("images")] public List<string>? Images { get; init; }
+        [JsonPropertyName("model")] public string? Model { get; init; }
     }
 
     internal sealed record HistoryToolCallDto
@@ -553,12 +1782,20 @@ public static class AcpEndpoints
         [JsonPropertyName("summary")] public required string Summary { get; init; }
         [JsonPropertyName("ok")] public required bool Ok { get; init; }
         [JsonPropertyName("preview")] public string? Preview { get; init; }
+        // Full command text for exec tools (Bash/HostExec), untruncated, so the
+        // extension can show the exact command in the expanded card (code block)
+        // rather than the truncated summary.
+        [JsonPropertyName("command")] public string? Command { get; init; }
     }
 
     private sealed class MessagesEnvelope
     {
         [JsonPropertyName("messages")]
         public List<HistoryMessageDto> Messages { get; set; } = new();
+        [JsonPropertyName("hasMore")]
+        public bool HasMore { get; set; }
+        [JsonPropertyName("start")]
+        public int Start { get; set; }
     }
 
     private sealed class SessionsEnvelope
@@ -597,5 +1834,20 @@ public static class AcpEndpoints
     private sealed class CreateSessionBody
     {
         [JsonPropertyName("model")] public string? Model { get; set; }
+        [JsonPropertyName("backend")] public string? Backend { get; set; }
+    }
+
+    private sealed class CreateGitProfileBody
+    {
+        [JsonPropertyName("name")] public string? Name { get; set; }
+        /// <summary>Non-empty = edit this existing profile id (label-only rename; see
+        /// <see cref="CreateGitProfile"/>). Absent/empty = create, id derived from name.</summary>
+        [JsonPropertyName("id")] public string? Id { get; set; }
+        [JsonPropertyName("type")] public string? Type { get; set; }
+        [JsonPropertyName("host")] public string? Host { get; set; }
+        [JsonPropertyName("ssh_key")] public string? SshKey { get; set; }
+        [JsonPropertyName("user")] public string? User { get; set; }
+        [JsonPropertyName("email")] public string? Email { get; set; }
+        [JsonPropertyName("set_default")] public bool SetDefault { get; set; }
     }
 }

@@ -354,6 +354,8 @@ public sealed class TerminalRenderer : IRenderer
 
     private static bool IsNonInteractive => Console.IsInputRedirected || Console.IsOutputRedirected;
 
+    public bool Interactive => !IsNonInteractive;
+
     public Task<string> AskUserAsync(string question, CancellationToken ct)
     {
         if (IsNonInteractive)
@@ -369,6 +371,41 @@ public sealed class TerminalRenderer : IRenderer
             new TextPrompt<string>("  [yellow]>[/] ")
                 .AllowEmpty());
         return Task.FromResult(answer);
+    }
+
+    public Task<char[]?> AskSecretAsync(string question, CancellationToken ct)
+    {
+        if (IsNonInteractive)
+        {
+            _console.MarkupLine($"  [yellow]⚠ Cannot prompt (non-interactive session): {Markup.Escape(question)}[/]");
+            return Task.FromResult<char[]?>(null);
+        }
+
+        _console.WriteLine();
+        _console.MarkupLine($"  [bold yellow]? {Markup.Escape(question)}[/]");
+        var prompt = new TextPrompt<string>("  [yellow]>[/] ")
+        {
+            IsSecret = true,
+        };
+        var secret = _console.Prompt(prompt);
+        return Task.FromResult<char[]?>(secret.ToCharArray());
+    }
+
+    /// <summary>
+    /// Terminal-mode standardized selection menu: numbered list in the transcript, then a
+    /// prompt for the number (a free-text answer that isn't a valid index is returned as-is,
+    /// empty cancels).
+    /// </summary>
+    public async Task<string?> SelectOptionAsync(string title, IReadOnlyList<string> options, int initial, CancellationToken ct)
+    {
+        if (options.Count == 0) return null;
+
+        var numbered = string.Join("\n", options.Select((o, i) => $"  [dim][{i + 1}] {Markup.Escape(o)}[/]"));
+        var question = $"{title}\n{numbered}\n\nSelect number (Enter to cancel):";
+        var answer = await AskUserAsync(question, ct);
+        var a = answer?.Trim() ?? "";
+        if (a.Length == 0) return null;
+        return int.TryParse(a, out var idx) && idx >= 1 && idx <= options.Count ? options[idx - 1] : a;
     }
 
     public Task<PermissionResponse> AskPermissionAsync(
@@ -405,6 +442,43 @@ public sealed class TerminalRenderer : IRenderer
             "!" => PermissionResponse.DenyAll,
             _ => PermissionResponse.Deny,
         });
+    }
+
+    /// <summary>
+    /// Elevated (sudo) host-execution consent: deliberately louder than the
+    /// normal card (red border, explicit root warning) so it can never be
+    /// mistaken for an ordinary tool approval. The password prompt follows
+    /// only after an allow.
+    /// </summary>
+    public Task<PermissionResponse> AskElevatedPermissionAsync(
+        string toolName, string summary, string command, CancellationToken ct)
+    {
+        if (IsNonInteractive)
+        {
+            _console.MarkupLine(
+                $"  [yellow]⚠ {Markup.Escape(toolName)} needs a sudo password but this session is non-interactive. Denying.[/]");
+            return Task.FromResult(PermissionResponse.Deny);
+        }
+
+        _console.WriteLine();
+        var panel = new Panel(
+            $"[bold red]⚠ ELEVATED PERMISSION — runs as root (sudo)[/]\n\n{Markup.Escape(command)}")
+        {
+            Header = new PanelHeader($" SUDO · {toolName} "),
+            Border = BoxBorder.Double,
+            BorderStyle = new Style(Color.Red),
+            Padding = new Padding(2, 1),
+        };
+        _console.Write(panel);
+        _console.MarkupLine($"  [dim]{Markup.Escape(summary)}[/]");
+        _console.MarkupLine("  [dim]Approving asks for your sudo password; the command does not run without it.[/]");
+        _console.MarkupLine("  [dim][[y]] Allow (enter password)  [[n]] Deny[/]");
+        var key = _console.Prompt(
+            new TextPrompt<string>("  [red]ELEVATED permission?[/] ")
+                .DefaultValue("n")
+                .AddChoice("y").AddChoice("n"));
+
+        return Task.FromResult(key == "y" ? PermissionResponse.Allow : PermissionResponse.Deny);
     }
 
     public Task<bool> RequestPlaybookApprovalAsync(PlaybookToolPlan plan, CancellationToken ct)

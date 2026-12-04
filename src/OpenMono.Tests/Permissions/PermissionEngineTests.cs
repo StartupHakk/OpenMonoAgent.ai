@@ -182,6 +182,21 @@ public class PermissionEngineTests
             "the permission prompt must show the raw shell command, not the JSON wrapper");
     }
 
+    [Fact]
+    public async Task CheckCapabilities_Bash_SummaryShowsActualCommand()
+    {
+        var input = new ScriptedInputReader(PermissionResponse.Deny);
+        var engine = new PermissionEngine(new AppConfig(), new TerminalRenderer(), input);
+        var json = JsonDocument.Parse("""{"command": "echo hi > /tmp/openmono-test/out.txt"}""").RootElement;
+
+        await engine.CheckCapabilitiesAsync(
+            "Bash", [new FileWriteCap("/tmp/openmono-test/out.txt", "create")], CancellationToken.None, json);
+
+        input.LastSummary.Should().NotBeNull();
+        input.LastSummary!.Should().Contain("echo hi > /tmp/openmono-test/out.txt",
+            "the capability prompt must show the exact command, not just the parsed capability");
+    }
+
     private static PermissionEngine CreateEngine() =>
         new(new AppConfig(), new TerminalRenderer(), new TerminalRenderer());
 
@@ -205,5 +220,7 @@ public class PermissionEngineTests
         public string? ShowCommandPicker(CommandRegistry registry) => null;
         public Task<string> AskUserAsync(string question, CancellationToken ct) => Task.FromResult(string.Empty);
         public Task<bool> RequestPlaybookApprovalAsync(PlaybookToolPlan plan, CancellationToken ct) => Task.FromResult(false);
+        public Task<string?> SelectOptionAsync(string title, IReadOnlyList<string> options, int initial, CancellationToken ct) =>
+            Task.FromResult<string?>(null);
     }
 }

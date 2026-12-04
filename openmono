@@ -34,12 +34,24 @@ OPENMONO_VERSION="$(cat "$REPO_DIR/VERSION" 2>/dev/null | tr -d '[:space:]' || e
 source "$REPO_DIR/scripts/lib/dotnet.sh"
 dotnet_activate_best || true
 
+# Version-pin resolution (repo versions.json + ~/.openmono/versions.json locks).
+# shellcheck source=scripts/lib/versions.sh
+source "$REPO_DIR/scripts/lib/versions.sh"
+
 # On macOS Apple Silicon, llama-server runs natively via Homebrew (Metal GPU).
 # It is never started/stopped via Docker on this platform.
 _OPENMONO_OS=$(uname -s)
 _OPENMONO_ARCH=$(uname -m)
-NATIVE_INFERENCE=false
-[[ "$_OPENMONO_OS" == "Darwin" && "$_OPENMONO_ARCH" == "arm64" ]] && NATIVE_INFERENCE=true
+# Derived default: true only on Apple Silicon Macs.
+_OPENMONO_NATIVE_DEFAULT=false
+[[ "$_OPENMONO_OS" == "Darwin" && "$_OPENMONO_ARCH" == "arm64" ]] && _OPENMONO_NATIVE_DEFAULT=true
+# NATIVE_INFERENCE: whether llama runs natively (no docker/.env rewrite, frpc
+# managed via Homebrew). OPENMONO_NATIVE overrides for tests.
+NATIVE_INFERENCE="${OPENMONO_NATIVE:-$_OPENMONO_NATIVE_DEFAULT}"
+# _OM_NATIVE_FRP: whether frpc is installed/managed via Homebrew (true on
+# Apple Silicon by default; can be forced true on other platforms so the
+# native frpc path is testable without disabling docker component reconcile).
+_OM_NATIVE_FRP="${OPENMONO_NATIVE_FRP:-$_OPENMONO_NATIVE_DEFAULT}"
 
 # Source macOS native helpers for macOS Apple Silicon
 if [[ "$NATIVE_INFERENCE" == "true" ]]; then
@@ -239,11 +251,24 @@ _stop_inference_backend_applied() {
     fi
 }
 
+# The RTX 3060 12GB profile writes this marker. While it exists, inference is
+# the host Strata 0.2.22 server. Never treat that box as the llama.cpp container:
+# a loopback endpoint with no server is exactly when `openmono agent` would
+# otherwise `docker compose up` the old llama-server.
+_rtx3060_profile_active() {
+    local f="${HOME}/.openmono/rtx3060-12gb.env"
+    [[ -f "$f" ]] && grep -q '^RTX3060_PROFILE=1$' "$f"
+}
+
 # ── Inference backend selection (Linux) ─────────────────────────────────────
 # Strata (Qwen3.8-Flash-Next, host-native :7474/v1) is the default for fresh
 # installs on this branch; pre-existing installs without the marker keep the
 # legacy llama.cpp Docker path. macOS Apple Silicon always uses NATIVE_INFERENCE.
 _inference_backend() {
+    if _rtx3060_profile_active; then
+        printf 'strata'
+        return
+    fi
     local b
     b="$(_env_get INFERENCE_BACKEND)"
     if [[ "$b" == "strata" || "$b" == "llama" ]]; then
@@ -332,11 +357,27 @@ _compose() {
 # server profile) isn't touched here. On the Strata backend the gateway is
 # layered with docker-compose.strata.yml so it fronts the host's Strata.
 _start_web_services() {
-    [[ "$(_env_get GATEWAY_ENABLED)" == "true" ]] || return 0
+    local gateway=false search=false scrape=false
+    [[ "$(_env_get GATEWAY_ENABLED)" == "true" ]] && gateway=true
+    [[ "$(_env_get WEB_SEARCH_ENABLED)" == "true" ]] && search=true
+    [[ "$(_env_get WEB_SCRAPE_ENABLED)" == "true" ]] && scrape=true
+
+    # Any web service implies the Caddy gateway (it is the single front door).
+    # Self-heal the flag so already-broken boxes converge to a consistent state,
+    # and repair the agent mirror too (its web.* keys drift with the flag).
+    # Only on the repair path — a deliberate 'config set web.scrape false'
+    # override on an already-consistent box is never clobbered at start.
+    if [[ "$search" == true || "$scrape" == true ]] && [[ "$gateway" != true ]]; then
+        _env_set GATEWAY_ENABLED true; gateway=true
+        local gw_port; gw_port="$(_env_get GATEWAY_PORT)"; gw_port="${gw_port:-7480}"
+        _sync_agent_web_config "$gw_port"
+    fi
+    [[ "$gateway" == true ]] || return 0
+
     _ensure_docker
     local profiles=(--profile server) names=(caddy)
-    [[ "$(_env_get WEB_SEARCH_ENABLED)" == "true" ]] && { profiles+=(--profile search); names+=(searxng); }
-    [[ "$(_env_get WEB_SCRAPE_ENABLED)" == "true" ]] && { profiles+=(--profile scraper); names+=(scrapling); }
+    [[ "$search" == true ]] && { profiles+=(--profile search); names+=(searxng); }
+    [[ "$scrape" == true ]] && { profiles+=(--profile scraper); names+=(scrapling); }
     info "Starting gateway (${names[*]})..."
     (cd "$DOCKER_DIR" && _compose "${profiles[@]}" up -d "${names[@]}") || \
         warn "Failed to start gateway services. Check: docker compose ps"
@@ -413,6 +454,7 @@ cmd_setup_search() {
     [[ -z "$(_env_get SEARXNG_SECRET)" ]] && _env_set SEARXNG_SECRET "$(openssl rand -hex 32)"
     _apply_inference_settings
     _env_set WEB_SEARCH_ENABLED true
+    _env_set GATEWAY_ENABLED true
 
     info "Starting SearXNG + gateway..."
     (cd "$DOCKER_DIR" && _compose --profile search up -d searxng caddy) || {
@@ -434,6 +476,7 @@ cmd_setup_scraper() {
     local key; key="$(_ensure_llama_key)"
     _apply_inference_settings
     _env_set WEB_SCRAPE_ENABLED true
+    _env_set GATEWAY_ENABLED true
 
     (cd "$DOCKER_DIR" && docker compose --profile scraper build scrapling) || {
         err "Failed to build the Scrapling image."; return 1
@@ -462,9 +505,11 @@ prompt_optional_services() {
         *) return 0 ;;
     esac
 
-    # Inference (server) box: Caddy is the single front door the frpc tunnel
-    # routes through, so install it regardless of which web services are added.
-    if [[ "${OPENMONO_ROLE:-}" == "inference" ]]; then
+    # Server box (inference-only or full): Caddy is the single front door the
+    # frpc tunnel routes through, so install it regardless of which web
+    # services get added — otherwise the web-service flags desync from the
+    # gateway and 'openmono start' silently skips the services.
+    if [[ "${OPENMONO_ROLE:-}" == "inference" || "${OPENMONO_ROLE:-}" == "full" ]]; then
         _setup_gateway || warn "Gateway setup hit an issue; retry: openmono setup gateway"
     fi
 
@@ -508,13 +553,13 @@ cmd_help() {
     printf "  %-14s %s\n" "setup"   "Install (--full|--inference|--agent) [--gpu|--cpu] [--model=bonsai-pq2|bonsai-ptq1|qwen]"
     printf "  %-14s %s\n" "upgrade" "Update to the latest version + rebuild the agent (--check to preview)"
     printf "  %-14s %s\n" "uninstall" "Remove OpenMono (--dry-run to preview; --deep also removes system packages)"
-    printf "  %-14s %s\n" "config"  "Read/write ~/.openmono/settings.json (e.g. llm.endpoint, llm.api_key)"
+    printf "  %-14s %s\n" "config"  "Read/write ~/.openmono settings + backends (config backends --help)"
     printf "  %-14s %s\n" "host"    "Host-bridge daemon for whole-machine mode [daemon|stop|status]"
     printf "  %-14s %s\n" "version" "Print the CLI version"
     printf "  %-14s %s\n" "help"    "Show this help"
     echo ""
     echo "Agent box (run the coding agent):"
-    printf "  %-14s %s\n" "agent"    "Run the coding agent in the current directory [--host|--sandbox]"
+    printf "  %-14s %s\n" "agent"    "Run the coding agent in the current directory [--host|--sandbox] [--git-profile <name>]"
     printf "  %-14s %s\n" "graph"    "Build the code-review-graph for a project"
     printf "  %-14s %s\n" "graphify" "Build the graphify knowledge graph for a project"
     echo ""
@@ -779,7 +824,7 @@ EOF
                 if [[ "$NATIVE_INFERENCE" == "true" ]]; then
                     echo "  mode              : Metal GPU (native llama.cpp)"
                 else
-                    echo "  mode              : $([ "${GPU_MODE:-0}" = "1" ] && echo GPU || echo CPU)"
+                    echo "  mode              : $([ "${GPU_MODE:-0}" = "1" ] && echo GPU || { [ "${AMD_IGPU_MODE:-0}" = "1" ] && echo "AMD iGPU (Vulkan)" || echo CPU; })"
                 fi
             fi
             echo ""
@@ -1633,10 +1678,18 @@ cmd_agent() {
     local mode="${OPENMONO_AGENT_MODE:-sandbox}"
     local fwd=()
     local a
-    for a in ${1+"$@"}; do
+    while [[ $# -gt 0 ]]; do
+        a="$1"; shift
         case "$a" in
             --host) mode=host ;;
             --sandbox) mode=sandbox ;;
+            --git-profile)
+                # Selects a git.auth profile (git.profiles in ~/.openmono/
+                # settings.json) for this session's commits/pushes. The NAME is
+                # forwarded as an env var; the credentials themselves never
+                # travel on the command line.
+                [[ $# -gt 0 ]] || { err "--git-profile requires a profile name"; exit 1; }
+                export OPENMONO_GIT_PROFILE="$1"; shift ;;
             *) fwd+=("$a") ;;
         esac
     done
@@ -1833,6 +1886,14 @@ cmd_agent_sandbox() {
     local extra_env=()
     local _upd; _upd="$(_update_notice 2>/dev/null || true)"
     [[ -n "$_upd" ]] && extra_env+=(-e "OPENMONO_UPDATE_NOTICE=$_upd")
+
+    # Git auth profile (git.profiles in ~/.openmono/settings.json): pass the
+    # NAME only — the value stays in the host environment, never on the docker
+    # command line. Inside, GitAuthApplier sets the matching env-level git
+    # credentials. Unset = git.default profile (or host pass-through).
+    if [[ -n "${OPENMONO_GIT_PROFILE:-}" ]]; then
+        extra_env+=(-e "OPENMONO_GIT_PROFILE=${OPENMONO_GIT_PROFILE}")
+    fi
 
     # Host mode: forward the daemon pairing details injected by cmd_agent_host
     # into the sandbox so the agent pairs on boot (HOST:ON + standing orders).
@@ -2081,6 +2142,393 @@ cmd_graphify() {
     bash "$REPO_DIR/scripts/setup-graphify.sh" "${@}"
 }
 
+# ── Upgrade: component reconciliation ──────────────────────────────────────────
+#
+# `openmono upgrade` is a reconciler: for each component that is present on this
+# box, it compares the version actually installed against the *effective* pin
+# (repo versions.json, unless the user locked it in ~/.openmono/versions.json)
+# and updates only what changed. Config and credentials (settings.json,
+# relay.json, frpc.toml, API keys, model files) are never touched.
+
+# Print the frpc version string ("0.71.1"), empty when frpc is absent.
+_om_upgrade_frpc_installed() {
+    local bin="" v
+    if [[ "$_OM_NATIVE_FRP" == "true" ]]; then
+        command -v frpc &>/dev/null && bin="$(command -v frpc)"
+    elif [[ -x /usr/local/bin/frpc ]]; then
+        bin="/usr/local/bin/frpc"
+    elif command -v frpc &>/dev/null; then
+        bin="$(command -v frpc)"
+    fi
+    [[ -n "$bin" ]] || return 0
+    v="$("$bin" --version 2>/dev/null | head -1 || true)"
+    # frpc prints e.g. "0.71.1"; normalize to the bare semver token.
+    printf '%s' "$(echo "$v" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[a-zA-Z0-9.]*' | head -1 || true)"
+}
+
+# 0 when an frpc install exists on this box (macOS brew or Linux binary).
+_om_upgrade_has_frpc() {
+    [[ -n "$(_om_upgrade_frpc_installed)" ]]
+}
+
+# The ACTUAL ref currently installed for a component, probed from the real
+# system (OS-aware). This is the ground truth the box file is written with
+# (write-after-install) and re-probed against on upgrade (self-heal). Returns
+# empty when the component is not present.
+_om_upgrade_installed_ref() {
+    local comp="$1"
+    case "$comp" in
+        frp)
+            _om_upgrade_frpc_installed
+            ;;
+        llama)
+            # Docker path: the image the llama-server container is actually
+            # running (or has). Native macOS: the Prism checkout's git ref.
+            if [[ "$NATIVE_INFERENCE" == "true" ]]; then
+                local src="${HOME}/.openmono/prism-llama.cpp"
+                if [[ -d "$src/.git" ]]; then
+                    git -C "$src" describe --tags 2>/dev/null || \
+                        git -C "$src" rev-parse HEAD 2>/dev/null || true
+                else
+                    prism_git_ref 2>/dev/null || true
+                fi
+            else
+                docker ps -a --filter "name=llama-server" --format '{{.Image}}' 2>/dev/null | head -1 || true
+            fi
+            ;;
+        caddy)
+            docker ps -a --filter "name=openmono-gateway" --format '{{.Image}}' 2>/dev/null | head -1 \
+                || _om_upgrade_env_image CADDY_IMAGE
+            ;;
+        searxng)
+            docker ps -a --filter "name=openmono-searxng" --format '{{.Image}}' 2>/dev/null | head -1 \
+                || _om_upgrade_env_image SEARXNG_IMAGE
+            ;;
+        scrapling)
+            docker ps -a --filter "name=openmono-scrapling" --format '{{.Image}}' 2>/dev/null | head -1 \
+                || _om_upgrade_env_image SCRAPLING_IMAGE
+            ;;
+        strata)
+            command -v strata &>/dev/null && strata --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[a-zA-Z0-9.]*' | head -1 || true
+            ;;
+        agent)
+            docker image inspect openmono-agent:latest --format '{{.Id}}' 2>/dev/null | head -1 | cut -c1-19 || true
+            ;;
+        *)
+            ;;
+    esac
+}
+
+# Fallback for the image-based probes: read the *_IMAGE pin from docker/.env
+# (the value install.sh wrote when the container is not running).
+_om_upgrade_env_image() {
+    local var="$1"
+    grep -E "^${var}=" "$REPO_DIR/docker/.env" 2>/dev/null | head -1 | cut -d= -f2- || true
+}
+
+# Refresh frpc to the effective pinned version, reinstalling + restarting.
+# No-op (returns 1) when there is nothing to install or the version already
+# matches. Returns 0 when it performed an update.
+_om_upgrade_refresh_frpc() {
+    local target current
+    target="$(vp_effective_frp)"
+    [[ -n "$target" ]] || return 1
+    current="$(_om_upgrade_frpc_installed)"
+    if [[ -n "$current" && "$current" == "$target" ]]; then
+        return 1
+    fi
+    info "Updating frpc: ${current:-not installed} → v$target"
+    if [[ "$_OM_NATIVE_FRP" == "true" ]]; then
+        if ! command -v brew &>/dev/null; then
+            warn "Homebrew not found — skipping frpc refresh. Install manually: brew install frpc"
+            return 1
+        fi
+        if ! brew install frpc >/dev/null 2>&1; then
+            warn "frpc refresh via Homebrew failed — run: brew install frpc"
+            return 1
+        fi
+    else
+        local os arch tmp
+        os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+        case "$(uname -m)" in
+            aarch64|arm64) arch="arm64" ;;
+            x86_64)        arch="amd64" ;;
+            *) warn "Unsupported arch for frpc refresh: $(uname -m)"; return 1 ;;
+        esac
+        tmp="$(mktemp -d)"
+        if ! curl -fL "https://github.com/fatedier/frp/releases/download/v${target}/frp_${target}_${os}_${arch}.tar.gz" \
+                -o "$tmp/frp.tar.gz" 2>/dev/null; then
+            warn "frpc v$target download failed — keeping existing. Re-run: openmono tunnel setup"
+            rm -rf "$tmp"; return 1
+        fi
+        if ! tar xz -C "$tmp" -f "$tmp/frp.tar.gz" 2>/dev/null; then
+            warn "frpc archive extract failed — keeping existing."
+            rm -rf "$tmp"; return 1
+        fi
+        if [[ ! -f "$tmp/frp_${target}_${os}_${arch}/frpc" ]]; then
+            warn "frpc binary not found in v$target archive — keeping existing."
+            rm -rf "$tmp"; return 1
+        fi
+        if ! sudo cp "$tmp/frp_${target}_${os}_${arch}/frpc" /usr/local/bin/frpc 2>/dev/null \
+            && ! cp "$tmp/frp_${target}_${os}_${arch}/frpc" /usr/local/bin/frpc 2>/dev/null; then
+            warn "Could not install frpc to /usr/local/bin/frpc (needs root). Re-run: openmono tunnel setup"
+            rm -rf "$tmp"; return 1
+        fi
+        sudo chmod 0755 /usr/local/bin/frpc 2>/dev/null || chmod 0755 /usr/local/bin/frpc 2>/dev/null || true
+        rm -rf "$tmp"
+    fi
+    # Restart the service so the new binary takes effect (config untouched).
+    if [[ "$_OM_NATIVE_FRP" == "true" ]]; then
+        if brew services list 2>/dev/null | grep -q "^frpc"; then
+            brew services restart frpc >/dev/null 2>&1 || warn "Restart frpc manually: openmono tunnel restart"
+        fi
+    elif command -v systemctl &>/dev/null && systemctl list-unit-files 2>/dev/null | grep -q '^frpc\.service'; then
+        sudo systemctl restart frpc >/dev/null 2>&1 || warn "Restart frpc manually: openmono tunnel restart"
+    fi
+    # Record what actually landed. vp_box_record_installed preserves the user's
+    # status (a pin stays a pin; a latest stays tracking the catalog).
+    vp_box_record_installed frp "$target"
+    return 0
+}
+
+# The llama image flavor for this box: cuda|vulkan|cpu|prism (empty when the
+# box does not run a llama-server container — i.e. Strata or native macOS).
+# "prism" is the Bonsai backend, detected from the MODEL_NAME in docker/.env
+# (the stock llama.cpp images reject the Bonsai ternary packings, so a Bonsai
+# box MUST keep its Prism image — the reconciler must never downgrade it).
+_om_upgrade_llama_flavor() {
+    local backend model_name
+    backend="$(_inference_backend)"
+    if [[ "$NATIVE_INFERENCE" == "true" || "$backend" == "strata" ]]; then
+        printf ''
+        return 0
+    fi
+    model_name="$(_env_get MODEL_NAME)"
+    if [[ "$model_name" == *Ternary-Bonsai* ]]; then
+        # Bonsai (Prism) box: the image is the Prism fork, never stock. Pick the
+        # backend from the .env GPU flag, falling back to the image baked into
+        # the override (install.sh sets it per-backend).
+        if grep -qE '^(AMD_IGPU_MODE|VULKAN_MODE)=1' "$REPO_DIR/docker/.env" 2>/dev/null \
+            || grep -q 'prism-llama.cpp_vulkan' "$REPO_DIR/docker/docker-compose.override.yml" 2>/dev/null; then
+            printf 'prism_vulkan'
+        else
+            printf 'prism_cuda'
+        fi
+        return 0
+    fi
+    if [[ -n "$(grep '^GPU_MODE=1' "$REPO_DIR/docker/.env" 2>/dev/null)" ]]; then
+        printf 'cuda'
+    elif grep -qE '^(AMD_IGPU_MODE|VULKAN_MODE)=1' "$REPO_DIR/docker/.env" 2>/dev/null; then
+        printf 'vulkan'
+    elif ! grep -qE '^(GPU_MODE|AMD_IGPU_MODE|VULKAN_MODE)=' "$REPO_DIR/docker/.env" 2>/dev/null; then
+        # Boxes installed before install.sh recorded GPU_MODE/AMD_IGPU_MODE in
+        # docker/.env: infer the flavor from the image actually running (or the
+        # image baked into the override) instead of assuming CPU — otherwise a
+        # Vulkan iGPU or CUDA box is silently downgraded to the CPU image.
+        local cur_img
+        cur_img="$(docker ps -a --filter "name=llama-server" --format '{{.Image}}' 2>/dev/null | head -1 || true)"
+        if [[ -z "$cur_img" ]]; then
+            cur_img="$(grep -oE 'image: [^ ]*llama[^ ]*' "$REPO_DIR/docker/docker-compose.override.yml" 2>/dev/null | head -1 | sed 's/^image: //' || true)"
+        fi
+        case "$cur_img" in
+            *cuda*)    printf 'cuda' ;;
+            *vulkan*)  printf 'vulkan' ;;
+            *)         printf 'cpu' ;;
+        esac
+    else
+        printf 'cpu'
+    fi
+}
+
+# The catalog key for a llama flavor. Stock flavors share the "llama_" prefix;
+# Prism (Bonsai) flavors are catalogued under their own "prism_" keys so the
+# reconciler can pin the Prism fork distinctly from the stock llama.cpp image.
+_om_upgrade_llama_catalog_key() {
+    local flavor="$1"
+    case "$flavor" in
+        prism_cuda|prism_vulkan) printf '%s' "$flavor" ;;
+        *)                       printf 'llama_%s' "$flavor" ;;
+    esac
+}
+
+# Refresh the llama-server image to the effective pin (pull + recreate).
+# Returns 0 when it did something, 1 when nothing was needed.
+_om_upgrade_refresh_llama() {
+    local flavor target key current_img
+    flavor="$(_om_upgrade_llama_flavor)"
+    [[ -n "$flavor" ]] || return 1
+    key="$(_om_upgrade_llama_catalog_key "$flavor")"
+    target="$(vp_effective_image "$key" llama)"
+    [[ -n "$target" ]] || return 1
+    # The image the container is currently running (empty when stopped/absent).
+    current_img="$(docker ps -a --filter "name=llama-server" --format '{{.Image}}' 2>/dev/null | head -1 || true)"
+    if [[ -n "$current_img" && "$current_img" == "$target" ]]; then
+        # Already at the target — but record the concrete pin so a fresh box is
+        # not left un-recorded and exposed to a future flavor mis-detection.
+        # vp_box_record_installed preserves the user's status.
+        vp_box_record_installed llama "$target"
+        return 1
+    fi
+    # Guard: never downgrade a live Prism (Bonsai) server to a stock llama.cpp
+    # image — the stock image rejects the ternary packings and the box would
+    # break. This only fires if the flavor/lock state ever disagrees with what
+    # is actually running.
+    if [[ -n "$current_img" && "$current_img" == *prism-llama.cpp* && "$target" != *prism-llama.cpp* ]]; then
+        warn "llama-server runs the Prism image ($current_img); not replacing it with $target."
+        return 1
+    fi
+    info "Updating llama-server image: ${current_img:-not installed} → $target"
+    if ! (cd "$DOCKER_DIR" && docker pull "$target" >/dev/null 2>&1); then
+        warn "Pull of $target failed — llama-server image left as-is."
+        return 1
+    fi
+    # Point the override at the new image, then recreate so it applies.
+    _om_upgrade_set_llama_image_env "$target"
+    if (cd "$DOCKER_DIR" && docker compose ps --services 2>/dev/null | grep -q '^llama-server$'); then
+        (cd "$DOCKER_DIR" && docker compose up -d --force-recreate llama-server >/dev/null 2>&1) \
+            || warn "llama-server recreate failed — run: openmono start"
+    fi
+    # Record what actually landed; status (pin vs latest) is preserved.
+    vp_box_record_installed llama "$target"
+    return 0
+}
+
+# Write LLAMA_IMAGE into docker/.env so the override's ${LLAMA_IMAGE:-...}
+# resolves to the pinned ref (the override is generated at install with a
+# baked-in default; this overrides it without regenerating the file).
+_om_upgrade_set_llama_image_env() {
+    local img="$1"
+    local envf="$REPO_DIR/docker/.env"
+    mkdir -p "$(dirname "$envf")"; touch "$envf"
+    local tmp="$envf.tmp"
+    grep -v '^LLAMA_IMAGE=' "$envf" > "$tmp" 2>/dev/null || true
+    printf 'LLAMA_IMAGE=%s\n' "$img" >> "$tmp"
+    mv "$tmp" "$envf"; chmod 0600 "$envf" 2>/dev/null || true
+}
+
+# Refresh a pinned docker image for a service if it is installed and the pin
+# changed. $1 = container name (probe), $2 = compose SERVICE name (recreate),
+# $3 = catalog key, $4 = box component id. `docker compose up` takes service
+# names (caddy, searxng), NOT container names (openmono-gateway, ...).
+_om_upgrade_refresh_image_service() {
+    local container="$1" service="$2" key="$3" comp="$4" target current_img
+    target="$(vp_effective_image "$key" "$comp")"
+    [[ -n "$target" ]] || return 1
+    current_img="$(docker ps -a --filter "name=${container}" --format '{{.Image}}' 2>/dev/null | head -1 || true)"
+    # Never pull/recreate a component that was never installed on this box.
+    [[ -n "$current_img" ]] || return 1
+    if [[ "$current_img" == "$target" ]]; then
+        return 1
+    fi
+    info "Updating ${service} image: ${current_img} → $target"
+    if (cd "$DOCKER_DIR" && docker pull "$target" >/dev/null 2>&1) \
+        && (cd "$DOCKER_DIR" && docker compose up -d --force-recreate "$service" >/dev/null 2>&1); then
+        # Record what actually landed; status (pin vs latest) is preserved.
+        vp_box_record_installed "$comp" "$target"
+        return 0
+    fi
+    # Nothing landed: do NOT record it installed, and report failure (1 =
+    # "no update applied") instead of claiming success.
+    warn "${service} refresh incomplete — run: openmono start"
+    return 1
+}
+
+# A component the user has pinned is only reported when it is actually present
+# on the box — pinning a component that isn't installed should not produce a
+# line in the report. (Defined here so both the reconciler and the read-only
+# --check report can use it.)
+_om_upgrade_present() {
+    local role
+    role="$(vp_box_role)"
+    case "$1" in
+        frp)      [[ "$role" != "agent" ]] && _om_upgrade_has_frpc ;;
+        llama)    [[ "$role" == "agent" ]] && return 1
+                if [[ "$NATIVE_INFERENCE" == "true" ]]; then
+                    # Native macOS: present when the Prism checkout exists.
+                    [[ -d "${HOME}/.openmono/prism-llama.cpp" ]]
+                else
+                    docker ps -a --filter "name=llama-server" --format '{{.Image}}' 2>/dev/null | grep -q .
+                fi
+                return $? ;;
+        strata)   [[ "$role" != "agent" && "$(_inference_backend 2>/dev/null)" == "strata" ]] ;;
+        agent)    command -v docker &>/dev/null \
+                      && docker ps -a --filter "name=openmono-agent" --format '{{.Image}}' 2>/dev/null | grep -q . ;;
+        caddy)    [[ "$role" != "agent" && "$NATIVE_INFERENCE" != "true" ]] \
+                      && docker ps -a --filter "name=openmono-gateway" --format '{{.Image}}' 2>/dev/null | grep -q . ;;
+        searxng)  [[ "$role" != "agent" && "$NATIVE_INFERENCE" != "true" ]] \
+                      && docker ps -a --filter "name=openmono-searxng" --format '{{.Image}}' 2>/dev/null | grep -q . ;;
+        scrapling) [[ "$role" != "agent" && "$NATIVE_INFERENCE" != "true" ]] \
+                      && docker ps -a --filter "name=openmono-scrapling" --format '{{.Image}}' 2>/dev/null | grep -q . ;;
+        *) return 1 ;;
+    esac
+}
+
+# Read-only component report for `openmono upgrade --check`: classify every
+# component present on this box as up to date, behind, or user-locked. Writes
+# NOTHING — no pull, no recreate, no versions.json edit. $1 = "true" when the
+# code itself is behind upstream (agent image would need a rebuild).
+_om_upgrade_check_report() {
+    local code_changed="$1" comp current target flavor key
+    echo ""
+    echo "  Component report (read-only):"
+    for comp in frp llama strata agent caddy searxng scrapling; do
+        _om_upgrade_present "$comp" || continue
+        if vp_box_locked "$comp"; then
+            printf "    %-14s locked (skipped — see ~/.openmono/versions.json)\n" "$comp"
+            continue
+        fi
+        case "$comp" in
+            agent)
+                if [[ "$code_changed" == "true" ]]; then
+                    printf "    %-14s rebuild required\n" "$comp"
+                else
+                    printf "    %-14s up to date\n" "$comp"
+                fi
+                continue ;;
+            strata)
+                printf "    %-14s up to date (refreshed by strata.sh update)\n" "$comp"
+                continue ;;
+            llama)
+                if [[ "$NATIVE_INFERENCE" == "true" ]]; then
+                    printf "    %-14s up to date (native — managed manually)\n" "$comp"
+                    continue
+                fi
+                flavor="$(_om_upgrade_llama_flavor)"
+                key="$(_om_upgrade_llama_catalog_key "$flavor")"
+                target="$(vp_effective_image "$key" llama)" ;;
+            frp)
+                target="$(vp_effective_frp)" ;;
+            caddy|searxng|scrapling)
+                target="$(vp_effective_image "$comp" "$comp")" ;;
+        esac
+        current="$(_om_upgrade_installed_ref "$comp")"
+        if [[ -n "$target" && -n "$current" && "$current" != "$target" ]]; then
+            printf "    %-14s update available (%s → %s)\n" "$comp" "$current" "$target"
+        else
+            printf "    %-14s up to date\n" "$comp"
+        fi
+    done
+}
+
+# Refresh the Caddy gateway image if it is installed and the pin changed.
+_om_upgrade_refresh_caddy() {
+    _om_upgrade_refresh_image_service "openmono-gateway" caddy caddy caddy
+}
+
+# Refresh SearXNG if the search service is installed and the pin changed.
+_om_upgrade_refresh_searxng() {
+    _om_upgrade_refresh_image_service "openmono-searxng" searxng searxng searxng
+}
+
+# Restart the agent container after its image is rebuilt.
+_om_upgrade_restart_agent() {
+    (cd "$DOCKER_DIR" && docker compose ps --services 2>/dev/null | grep -q '^agent$') || return 0
+    info "Restarting the agent container with the rebuilt image..."
+    (cd "$DOCKER_DIR" && docker compose up -d --force-recreate agent >/dev/null 2>&1) \
+        || warn "Agent container restart failed — start it with: openmono agent"
+    return 0
+}
+
 cmd_upgrade() {
     local check_only=false
     case "${1:-}" in
@@ -2089,9 +2537,22 @@ cmd_upgrade() {
         --help|-h)
             echo "Usage: openmono upgrade [--check]"
             echo ""
-            echo "Updates OpenMono.ai to the latest version:"
+            echo "Updates OpenMono.ai and every component installed on this box:"
             echo "  1. Fast-forwards the checkout in $REPO_DIR to the latest commit"
-            echo "  2. Rebuilds the .NET agent Docker image (llama-server is left untouched)"
+            echo "  2. Rebuilds + restarts the .NET agent Docker image"
+            echo "  3. Refreshes the pinned components present on this box (frpc,"
+            echo "     llama-server / Bonsai image, Caddy gateway, Strata) to the"
+            echo "     versions in versions.json — only what actually changed"
+            echo "  4. Re-applies the unified inference config (model, ctx, slots,"
+            echo "     vision, backend) from settings.json so a model swap or ctx"
+            echo "     change survives the pull + image rebuild"
+            echo ""
+            echo "Per-component locks: set a component's version to an explicit value in"
+            echo "$HOME/.openmono/versions.json and upgrade will leave it alone."
+            echo "'latest' (default) tracks the repo's versions.json."
+            echo ""
+            echo "Never touched: settings.json model choices, relay.json, frpc.toml,"
+            echo "API keys, model files."
             echo ""
             echo "  --check   Report whether an update is available without applying it"
             echo ""
@@ -2133,61 +2594,202 @@ cmd_upgrade() {
     local_rev="$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null || true)"
     upstream_rev="$(git -C "$REPO_DIR" rev-parse '@{u}' 2>/dev/null || true)"
 
+    # Whether there are commits to pull. When the code is already at upstream we
+    # do NOT exit: the component reconciler (below) must still run so the per-box
+    # lock file seeds and any drifted component is updated. We only skip the pull.
+    local code_changed=false
     if [[ -n "$local_rev" && "$local_rev" == "$upstream_rev" ]]; then
-        ok "Already up to date (v${current_version}, branch ${branch})."
-        return 0
+        ok "Code already up to date (v${current_version}, branch ${branch})."
+    else
+        code_changed=true
+        local behind
+        behind="$(git -C "$REPO_DIR" rev-list --count HEAD..@{u} 2>/dev/null || echo '?')"
+        info "Update available: ${behind} new commit(s) on ${upstream_ref}"
+        git -C "$REPO_DIR" log --oneline --no-decorate HEAD..@{u} 2>/dev/null | head -10 | sed 's/^/    /' || true
     fi
 
-    local behind
-    behind="$(git -C "$REPO_DIR" rev-list --count HEAD..@{u} 2>/dev/null || echo '?')"
-    info "Update available: ${behind} new commit(s) on ${upstream_ref}"
-    git -C "$REPO_DIR" log --oneline --no-decorate HEAD..@{u} 2>/dev/null | head -10 | sed 's/^/    /' || true
-
+    # --check must never mutate the box — even when HEAD == @{u} and the pull
+    # branch above was skipped. Print the read-only component report and stop
+    # before the reconciler (no pull, no recreate, no versions.json writes).
     if [[ "$check_only" == "true" ]]; then
+        _om_upgrade_check_report "$code_changed"
         echo ""
-        info "Run 'openmono upgrade' to apply."
+        info "Dry run — nothing changed. Run 'openmono upgrade' to apply."
         return 0
     fi
-    if [[ -n "$(git -C "$REPO_DIR" status --porcelain 2>/dev/null)" ]]; then
-        err "Local changes in $REPO_DIR would block a clean update."
-        err "Stash or discard them, then retry:"
-        err "  git -C \"$REPO_DIR\" stash    # or: git -C \"$REPO_DIR\" checkout -- ."
-        return 1
-    fi
 
-    info "Pulling latest changes..."
-    if ! git -C "$REPO_DIR" pull --ff-only --quiet; then
-        err "git pull failed. Resolve the issue above and retry."
-        return 1
-    fi
+    if [[ "$code_changed" == "true" ]]; then
+        # Only content edits to tracked files block a fast-forward; ignore
+        # chmod churn (core.fileMode=false) and untracked files (-uno).
+        if [[ -n "$(git -C "$REPO_DIR" -c core.fileMode=false status --porcelain -uno 2>/dev/null)" ]]; then
+            err "Local changes in $REPO_DIR would block a clean update."
+            err "Stash or discard them, then retry:"
+            err "  git -C \"$REPO_DIR\" stash    # or: git -C \"$REPO_DIR\" checkout -- ."
+            return 1
+        fi
 
-    chmod +x "$REPO_DIR/openmono" 2>/dev/null || true
-    chmod +x "$REPO_DIR/scripts/"*.sh 2>/dev/null || true
+        info "Pulling latest changes..."
+        if ! git -C "$REPO_DIR" -c core.fileMode=false pull --ff-only --quiet; then
+            err "git pull failed. Resolve the issue above and retry."
+            return 1
+        fi
+
+        chmod +x "$REPO_DIR/openmono" 2>/dev/null || true
+        chmod +x "$REPO_DIR/scripts/"*.sh 2>/dev/null || true
+    fi
 
     local new_version
     new_version="$(cat "$REPO_DIR/VERSION" 2>/dev/null | tr -d '[:space:]' || echo "$current_version")"
-    ok "Code updated: v${current_version} → v${new_version}"
+    if [[ "$code_changed" == "true" ]]; then
+        ok "Code updated: v${current_version} → v${new_version}"
+    fi
 
-    if ! command -v docker &>/dev/null; then
+    # ── Reconcile components ─────────────────────────────────────────────────
+    # Seed/refresh the per-box lock file (self-heals pre-lock-file installs) and
+    # then update only the components that are present and have changed.
+    vp_box_ensure
+    local role
+    role="$(vp_box_role)"
+
+    local _r_updated=() _r_current=() _r_locked=() _r_skipped=()
+    local comp
+
+    # Report components the user explicitly locked (status: "pinned").
+    # Auto-refreshed components (frp/caddy/searxng) keep status "latest" after
+    # the reconciler records the catalog pin, so they are NOT listed here —
+    # only a user-pinned value has status "pinned".
+    for comp in frp llama strata agent caddy searxng scrapling; do
+        if vp_box_locked "$comp" && _om_upgrade_present "$comp"; then
+            _r_locked+=("$comp")
+        fi
+    done
+
+    # frpc — present on any box with a tunnel (macOS brew or Linux binary).
+    if [[ "$role" != "agent" ]] && _om_upgrade_has_frpc; then
+        if _om_upgrade_refresh_frpc; then
+            _r_updated+=("frpc")
+        else
+            _r_current+=("frpc")
+        fi
+    fi
+
+    # llama-server image — inference boxes running a llama.cpp container.
+    if [[ "$role" != "agent" && "$NATIVE_INFERENCE" != "true" ]]; then
+        if _om_upgrade_refresh_llama; then
+            _r_updated+=("llama-server")
+        else
+            _r_current+=("llama-server")
+        fi
+    fi
+
+    # Caddy gateway + SearXNG — only when actually installed on this box.
+    if [[ "$role" != "agent" && "$NATIVE_INFERENCE" != "true" ]]; then
+        if _om_upgrade_present caddy; then
+            if _om_upgrade_refresh_caddy; then
+                _r_updated+=("caddy")
+            else
+                _r_current+=("caddy")
+            fi
+        fi
+        if _om_upgrade_present searxng; then
+            if _om_upgrade_refresh_searxng; then
+                _r_updated+=("searxng")
+            else
+                _r_current+=("searxng")
+            fi
+        fi
+    fi
+
+    # Agent image — rebuilt only when code actually changed, then restarted.
+    # (Rebuilding on every upgrade would be needlessly disruptive.)
+    if [[ "$code_changed" == "true" ]] && command -v docker &>/dev/null; then
+        _ensure_docker
+        info "Rebuilding the agent image from the new code..."
+        (cd "$DOCKER_DIR" && docker compose stop agent >/dev/null 2>&1 || true)
+        if (cd "$DOCKER_DIR" && docker compose build agent); then
+            _om_upgrade_restart_agent
+            _r_updated+=("agent")
+        else
+            err "Agent image build failed — code is updated but the image is stale."
+            err "Retry manually: cd \"$DOCKER_DIR\" && docker compose build agent"
+            return 1
+        fi
+    elif [[ "$code_changed" == "true" ]]; then
         warn "docker not found — code is updated but the agent image was not rebuilt."
         warn "Install Docker, then run: cd \"$DOCKER_DIR\" && docker compose build agent"
-        return 0
     fi
-    _ensure_docker
 
-    info "Rebuilding the agent image (llama-server is left untouched)..."
-    (cd "$DOCKER_DIR" && docker compose stop agent >/dev/null 2>&1 || true)
-    if (cd "$DOCKER_DIR" && docker compose build agent); then
-        ok "Agent image rebuilt."
+    # Strata — host-native backend, refreshed via strata.sh update, but only
+    # when the user has NOT locked it (a lock already reported it above).
+    if [[ "$role" != "agent" ]] && [[ "$(_inference_backend 2>/dev/null)" == "strata" ]] && ! vp_box_locked strata; then
+        if bash "$REPO_DIR/scripts/strata.sh" update >/dev/null 2>&1; then
+            _r_updated+=("strata")
+        else
+            _r_skipped+=("strata")
+        fi
+    fi
+
+    # ── Reconcile the box file to reality (write-after-install) ───────────────
+    # The box file must always show what is ACTUALLY installed on this box, on
+    # any OS. After the refresh pass, re-probe every present component and write
+    # its real concrete ref (preserving status). A component that is no longer
+    # present and was never user-declared is dropped, so the file is a faithful
+    # "what's installed / what's wanted" manifest — never a stale "latest" seed.
+    for comp in $VP_COMPONENTS; do
+        if _om_upgrade_present "$comp"; then
+            local _ref
+            _ref="$(_om_upgrade_installed_ref "$comp")"
+            if [[ -n "$_ref" ]]; then
+                vp_box_record_installed "$comp" "$_ref"
+            fi
+        elif ! vp_box_locked "$comp"; then
+            # Absent and not user-pinned → drop the key (self-heal both ways).
+            vp_box_remove "$comp"
+        fi
+    done
+
+    # ── Re-apply the unified inference config (branch-aware) ─────────────────
+    # Native macOS reads settings.json directly — no docker/.env rewrite.
+    if [[ "$role" != "agent" ]] && _has_local_inference; then
+        if [[ "$NATIVE_INFERENCE" == "true" ]]; then
+            ok "Native macOS inference — settings.json is read directly; nothing to re-apply."
+        else
+            info "Re-applying inference config from settings.json..."
+            if _inference_settings_drift; then
+                info "Config drifted since last apply — syncing to docker/.env and the override."
+                _apply_inference_settings
+                ok "Inference config re-applied."
+            else
+                ok "Inference config already in sync."
+            fi
+        fi
     else
-        err "Agent image build failed — code is updated but the image is stale."
-        err "Retry manually: cd \"$DOCKER_DIR\" && docker compose build agent"
-        return 1
+        warn "No local inference backend detected — skipping config re-application."
     fi
 
+    # ── Report ───────────────────────────────────────────────────────────────
+    echo ""
+    echo "  Component report:"
+    local item
+    for item in "${_r_updated[@]}"; do
+        printf "    %-14s updated\n" "$item"
+    done
+    for item in "${_r_current[@]}"; do
+        printf "    %-14s up to date\n" "$item"
+    done
+    for item in "${_r_locked[@]}"; do
+        printf "    %-14s locked (skipped — see ~/.openmono/versions.json)\n" "$item"
+    done
+    for item in "${_r_skipped[@]}"; do
+        printf "    %-14s skipped (run manually)\n" "$item"
+    done
     echo ""
     ok "Upgrade complete — now on v${new_version}."
     echo "  Run the agent: openmono agent"
+
+    # Reset the update-check cache so a running TUI's "update available" banner
+    # clears immediately (the C# side re-reads the file on a 30 s timer).
+    _refresh_update_cache
 }
 
 # Build a jq path like .llm.api_key from dotted input "llm.api_key".
@@ -2196,6 +2798,28 @@ _openmono_jq_path() {
     p="${p//\"/\\\"}"
     # shellcheck disable=SC2001
     echo ".$(echo "$p" | sed 's/\./.\"/g; s/$/\"/; s/^\.\"/./')"
+}
+
+# jq prelude: recursively mask leaf values under secret-ish property names,
+# mirroring the agent-side ConfigCommand RedactSecrets (word-aware split on
+# _ and -: api_key / access-token / token_env hit; bare "key"/"keys" do not).
+_openmono_redact_filter() {
+    cat <<'JQ'
+def secretname:
+    if . == "key" or . == "keys" then false
+    else (ascii_downcase | gsub("[_-]"; " ") | split(" ")
+          | any(. as $w | ["api_key","apikey","key","token","secret"] | index($w) != null))
+    end;
+def redact:
+    if type == "object" then
+        with_entries(
+            (.value|type) as $t
+            | if (.key|secretname) and $t != "object" and $t != "array"
+              then .value = "(masked)"
+              else .value |= redact end)
+    elif type == "array" then map(redact)
+    else . end;
+JQ
 }
 
 # host.* config lives in the bridge's own file (~/.openmono/host-bridge.json),
@@ -2218,6 +2842,313 @@ _openmono_host_key_to_jq() {
     esac
 }
 
+# ── openmono config backends — manage ~/.openmono/backends.json ────────────────
+# Same file the agent's BackendRegistry reads/writes and the extension reads off
+# disk. Running agents pick up changes live (ReloadIfChanged). Keys mirror the
+# C# writer: one object per backend (name, endpoint, default_model, nickname,
+# provider_type, is_local, api_key, default flag) plus a legacy
+# "_default_backend" pointer; exactly one entry carries "default": true; file
+# mode 0600. jq rewrites preserve unknown fields, same as the C# side.
+_cmd_config_backends() {
+    local backends="$HOME/.openmono/backends.json"
+    local settings="$HOME/.openmono/settings.json"
+
+    _backends_usage() {
+        cat <<'USAGE'
+openmono config backends <list|add|remove|set-default|set-key>
+
+  list                                  list backends; '*' marks the default
+  add <name> --endpoint <url>           add or update a backend
+      [--model <m>]                     default model for the backend — omit it
+                                        to auto-fill from the server's /v1/models
+                                        (single-model servers only; multi-model
+                                        servers and offline ones stay blank)
+      [--nickname <n>]                  display label shown in menus
+      [--key <k>]                       persist the API key (0600)
+      [--provider-type <t>]             openai-compat (default) | anthropic
+      [--local true|false]              override the loopback-based local flag
+  remove <name>                         remove a backend (not 'default' while it is the default)
+  set-default <name>                    make <name> the default for new sessions
+  set-key <name> <key>                  persist (or clear, with an empty key) a backend's API key
+
+Examples:
+  openmono config backends add local --endpoint http://localhost:7474
+  openmono config backends add relay --endpoint http://relay.openmonoagent.ai:10422 --key <key>
+
+File: ~/.openmono/backends.json — shared with the agent and the extension.
+USAGE
+    }
+
+    # Name the registry treats as default: the entry flagged "default": true,
+    # else the legacy "_default_backend" string, else the seeded name 'default'.
+    _backends_active_default() {
+        [[ -f "$backends" ]] || { echo "default"; return 0; }
+        local name
+        name="$(jq -r '([to_entries[] | select((.value|type)=="object" and .value.default==true) | .key][0]
+                        // (._default_backend // empty) // "default")' "$backends" 2>/dev/null || echo "default")"
+        echo "$name"
+    }
+
+    # True if the file contains a 'default' backend object.
+    _backends_has_default_entry() {
+        [[ -f "$backends" ]] && jq -e '((.default // empty) | type) == "object"' "$backends" >/dev/null 2>&1
+    }
+
+    # Portable lowercasing (macOS bash 3.2 has no ${var,,}).
+    _backends_lower() { echo "$1" | tr '[:upper:]' '[:lower:]'; }
+
+    # Refuse to operate on a corrupt file; treat missing as not-present.
+    _backends_ensure_valid() {
+        [[ -f "$backends" ]] || return 0
+        if ! jq -e 'type == "object"' "$backends" >/dev/null 2>&1; then
+            err "$backends is not a valid JSON object — refusing to modify it"
+            return 1
+        fi
+        return 0
+    }
+
+    # Ensure the file exists (seeded with an empty object) before a jq rewrite.
+    _backends_seed() {
+        mkdir -p "$(dirname "$backends")"
+        [[ -f "$backends" ]] || echo '{}' > "$backends"
+    }
+
+    # Probe <endpoint>/v1/models and print one model id per line, like the
+    # agent's ModelCatalog.FetchAsync. Nonzero when unreachable or it advertises
+    # nothing (gateways/anthropic-style endpoints have no /v1/models — the
+    # Models UI then falls back to a TCP check, we just leave the field blank).
+    _backends_probe_models() {
+        local ep="${1%/}" key="${2:-}" json="" ids=""
+        if [[ -n "$key" ]]; then
+            json="$(curl -sf --max-time 4 -H "Authorization: Bearer $key" "$ep/v1/models" 2>/dev/null || true)"
+        else
+            json="$(curl -sf --max-time 4 "$ep/v1/models" 2>/dev/null || true)"
+        fi
+        [[ -n "$json" ]] || return 1
+        ids="$(printf '%s' "$json" | jq -r '[.data[]? | .id // empty] | .[]' 2>/dev/null || true)"
+        [[ -n "$ids" ]] || return 1
+        printf '%s\n' "$ids"
+    }
+
+    local sub="${1:-help}"
+    shift || true
+
+    case "$sub" in
+        help|--help|-h)
+            _backends_usage
+            return 0
+            ;;
+        list)
+            if [[ ! -f "$backends" && ! -f "$settings" ]]; then
+                echo "no backends configured — add one:"
+                echo "  openmono config backends add <name> --endpoint <url>"
+                echo "  (or set llm.endpoint in settings.json to seed the 'default' backend)"
+                return 0
+            fi
+            if [[ -f "$backends" ]] && ! jq -e 'type == "object"' "$backends" >/dev/null 2>&1; then
+                err "$backends is not a valid JSON object"
+                return 1
+            fi
+            # Mirror the agent-side list: entries from backends.json plus the
+            # implicit 'default' backend synthesized from settings.json.
+            local def_ep="" def_model="" def_key=""
+            if [[ -f "$settings" ]]; then
+                def_ep="$(jq -r '.llm.endpoint // empty' "$settings" 2>/dev/null || true)"
+                def_model="$(jq -r '.llm.default_model // .llm.model // empty' "$settings" 2>/dev/null || true)"
+                if jq -e '((.llm.api_key // "") | length) > 0' "$settings" >/dev/null 2>&1; then
+                    def_key="set"
+                fi
+            fi
+            local active
+            active="$(_backends_active_default)"
+            echo "Backend (inference endpoint):"
+            if [[ -f "$backends" ]]; then
+                jq -r --arg def "$active" '
+                    def pad($n): . as $s | $s + (" " * ([$n - ($s|length), 0] | max));
+                    to_entries
+                    | map(select((.value|type)=="object"))
+                    | sort_by(.key | ascii_downcase)
+                    | .[]
+                    | . as $e | ($e.value) as $v
+                    | ((if ($v.nickname // "") != "" then "\($e.key) \"\($v.nickname)\"" else $e.key end) | pad(27)) as $label
+                    | "  \(if ($e.key|ascii_downcase) == ($def|ascii_downcase) then "*" else " " end) \($label)  endpoint=\(($v.endpoint // "-") | pad(40)) model=\(($v.default_model // "-") | pad(32))" +
+                      (if (($v.api_key // "") | length) > 0 then "key=set" elif $v.is_local == true then "(local)" else "key=NONE" end)
+                ' "$backends"
+            fi
+            if ! _backends_has_default_entry; then
+                # No 'default' entry in backends.json — show the one implied by
+                # settings.json (llm.endpoint), exactly like the agent does.
+                local keycol
+                if [[ -n "$def_key" ]]; then keycol="key=set"
+                elif [[ -z "$def_ep" ]]; then keycol="key=NONE"
+                else keycol="(local)"; fi
+                printf '    %s  endpoint=%s model=%s %s\n' \
+                    "default                    " \
+                    "$(printf '%-40s' "${def_ep:--}")" "$(printf '%-32s' "${def_model:--}")" "$keycol"
+            fi
+            echo ""
+            echo "file: $backends"
+            ;;
+        add)
+            local name="${1:-}"; shift || true
+            local endpoint="" model="" nickname="" key="" provider_type="openai-compat" is_local="false"
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    --endpoint)      endpoint="${2:-}"; shift 2 || true ;;
+                    --model)         model="${2:-}"; shift 2 || true ;;
+                    --nickname)      nickname="${2:-}"; shift 2 || true ;;
+                    --key)           key="${2:-}"; shift 2 || true ;;
+                    --provider-type) provider_type="${2:-}"; shift 2 || true ;;
+                    --local)         case "${2:-}" in 1|true|yes|TRUE|True) is_local="true" ;; *) is_local="false" ;; esac; shift 2 || true ;;
+                    *) err "unknown flag '$1' — see: openmono config backends"; return 2 ;;
+                esac
+            done
+            if [[ -z "$name" || -z "$endpoint" ]]; then
+                err "usage: openmono config backends add <name> --endpoint <url> [--model <m>] [--nickname <n>] [--key <k>] [--provider-type <t>] [--local true|false]"
+                return 2
+            fi
+            # Derive is_local from the endpoint host (same rule ModelsCommand
+            # uses) unless --local overrode it.
+            if [[ "$is_local" == "false" ]]; then
+                case "$(echo "$endpoint" | tr '[:upper:]' '[:lower:]')" in
+                    http://localhost:*|http://127.0.0.1:*|http://[::1]:*|http://host.docker.internal:*)
+                        is_local="true" ;;
+                esac
+            fi
+            # --model omitted? fill it from a live probe (exactly one advertised
+            # model → store it; multi-model or unreachable → stay blank).
+            if [[ -z "$model" ]]; then
+                local probe_ids probe_n
+                if probe_ids="$(_backends_probe_models "$endpoint" "$key")"; then
+                    probe_n="$(printf '%s\n' "$probe_ids" | wc -l | tr -d '[:space:]')"
+                    if [[ "$probe_n" == "1" ]]; then
+                        model="$(printf '%s\n' "$probe_ids" | head -1)"
+                        info "probed $endpoint/v1/models: single model — default_model set to '$model'"
+                    else
+                        info "note: $endpoint advertises $probe_n models — default_model left blank (pass --model to pick one)"
+                    fi
+                else
+                    info "note: $endpoint/v1/models unreachable — default_model left blank (it shows offline in the Models tab until reachable)"
+                fi
+            fi
+            if [[ -f "$backends" ]] && jq -e --arg n "$name" '((.[$n] // empty) | type) == "object"' "$backends" >/dev/null 2>&1; then
+                err "backend '$name' already exists — remove it first, or set fields with set-key/set-default"
+                return 1
+            fi
+            if ! _backends_ensure_valid; then
+                return 1
+            fi
+            _backends_seed
+            if ! jq --arg name "$name" --arg endpoint "$endpoint" --arg ptype "$provider_type" \
+                    --argjson local "$is_local" --arg model "$model" --arg nickname "$nickname" --arg key "$key" '
+                (. + {})
+                | .[$name] = (
+                    ((.[$name] // {}) | if type == "object" then . else {} end)
+                    + { name: $name, endpoint: $endpoint, provider_type: $ptype, is_local: $local }
+                    + (if $model    != "" then { default_model: $model }    else {} end)
+                    + (if $nickname != "" then { nickname: $nickname }      else {} end)
+                    + (if $key      != "" then { api_key: $key }            else {} end)
+                )
+            ' "$backends" > "$backends.tmp"; then
+                rm -f "$backends.tmp"
+                err "could not write $backends"
+                return 1
+            fi
+            mv "$backends.tmp" "$backends"
+            chmod 0600 "$backends"
+            ok "added backend '$name' -> $endpoint$([[ -n "$key" ]] && echo ' (key persisted)')  [$backends]"
+            ;;
+        remove)
+            local name="${1:-}"
+            if [[ -z "$name" ]]; then
+                err "usage: openmono config backends remove <name>"
+                return 2
+            fi
+            [[ -f "$backends" ]] || { err "backend '$name' not found."; return 1; }
+            if ! _backends_ensure_valid; then
+                return 1
+            fi
+            local active active_l name_l
+            active="$(_backends_active_default)"
+            active_l="$(_backends_lower "$active")"; name_l="$(_backends_lower "$name")"
+            if [[ "$name_l" == "default" && "$active_l" == "default" ]]; then
+                err "the 'default' backend (from llm.endpoint) cannot be removed while it is the default; move the default first: openmono config backends set-default <name>"
+                return 1
+            fi
+            if ! jq -e --arg n "$name" '((.[$n] // empty) | type) == "object"' "$backends" >/dev/null 2>&1; then
+                err "backend '$name' not found."
+                return 1
+            fi
+            if ! jq --arg n "$name" 'del(.[$n])' "$backends" > "$backends.tmp"; then
+                rm -f "$backends.tmp"
+                err "could not write $backends"
+                return 1
+            fi
+            mv "$backends.tmp" "$backends"
+            chmod 0600 "$backends"
+            ok "removed backend '$name'  [$backends]"
+            ;;
+        set-default)
+            local name="${1:-}"
+            if [[ -z "$name" ]]; then
+                err "usage: openmono config backends set-default <name>"
+                return 2
+            fi
+            if [[ ! -f "$backends" ]] || ! jq -e --arg n "$name" '((.[$n] // empty) | type) == "object"' "$backends" >/dev/null 2>&1; then
+                err "backend '$name' not found in $backends — add it first: openmono config backends add $name --endpoint <url>"
+                return 1
+            fi
+            if ! _backends_ensure_valid; then
+                return 1
+            fi
+            if ! jq --arg n "$name" '
+                ((.[] | select(type == "object") | .default) = false)
+                | .[$n].default = true
+                | ._default_backend = $n
+            ' "$backends" > "$backends.tmp"; then
+                rm -f "$backends.tmp"
+                err "could not write $backends"
+                return 1
+            fi
+            mv "$backends.tmp" "$backends"
+            chmod 0600 "$backends"
+            ok "default backend is now '$name'  [$backends]"
+            ;;
+        set-key)
+            local name="${1:-}"; shift || true
+            local key="${*:-}"
+            if [[ -z "$name" || $# -eq 0 && -z "$key" ]]; then
+                err "usage: openmono config backends set-key <name> <key>"
+                return 2
+            fi
+            if [[ ! -f "$backends" ]] || ! jq -e --arg n "$name" '((.[$n] // empty) | type) == "object"' "$backends" >/dev/null 2>&1; then
+                err "backend '$name' not found — add it first: openmono config backends add $name --endpoint <url>"
+                return 1
+            fi
+            if ! _backends_ensure_valid; then
+                return 1
+            fi
+            if [[ -z "$key" ]]; then
+                if ! jq --arg n "$name" 'del(.[$n].api_key)' "$backends" > "$backends.tmp"; then
+                    rm -f "$backends.tmp"; err "could not write $backends"; return 1
+                fi
+                mv "$backends.tmp" "$backends"; chmod 0600 "$backends"
+                ok "cleared key for '$name'  [$backends]"
+            else
+                if ! jq --arg n "$name" --arg key "$key" '.[$n].api_key = $key' "$backends" > "$backends.tmp"; then
+                    rm -f "$backends.tmp"; err "could not write $backends"; return 1
+                fi
+                mv "$backends.tmp" "$backends"; chmod 0600 "$backends"
+                ok "set key for '$name' (persisted, 0600)  [$backends]"
+            fi
+            ;;
+        *)
+            err "unknown backend subcommand '$sub' — see: openmono config backends"
+            return 2
+            ;;
+    esac
+}
+
 cmd_config() {
     local settings="$HOME/.openmono/settings.json"
     local bridgecfg="$HOME/.openmono/host-bridge.json"
@@ -2230,8 +3161,11 @@ cmd_config() {
         echo "  set <key> <value>   Write a setting (type-aware: number/bool/array)"
         echo "  unset <key>         Remove a setting"
         echo "  list                Print the whole settings file (default)"
+        echo "  backends <sub>      Manage inference backends (list|add|remove|set-default|set-key)"
         echo ""
-        echo "Settings file: ~/.openmono/settings.json"
+        echo "Settings file:  ~/.openmono/settings.json  (get/set/unset/list)"
+        echo "Backend file:   ~/.openmono/backends.json  (backends; shared with the"
+        echo "                agent and the extension — running agents pick up changes live)"
         echo ""
         echo "Host-bridge settings (openmono agent --host) live in"
         echo "~/.openmono/host-bridge.json and use host.* keys:"
@@ -2247,6 +3181,7 @@ cmd_config() {
         echo "  openmono config set inference.vision_enabled true   # allow image input"
         echo "  openmono config set inference.port 7474             # local inference port"
         echo "  openmono config set inference.parallel_slots 2      # concurrent slots"
+        echo "  openmono config set frp.version 0.71.1              # frp client version (tunnel setup)"
         echo "  openmono config get llm.endpoint"
         echo "  openmono config set host.sudo_policy allow"
         echo "  openmono config set host.exec_default ask"
@@ -2303,6 +3238,16 @@ cmd_config() {
                 err "host.timeout_ms must be a whole number of milliseconds (got: $value)"
                 return 1
                 ;;
+            frp.version)
+                # frp release tags look like 0.71.1 (or 0.71.1-rc.1) — keep as
+                # a string so tunnel setup can use it in the GitHub download URL.
+                if [[ "$value" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]]; then
+                    printf '"%s"' "$value"
+                    return 0
+                fi
+                err "frp.version must look like a version number, e.g. 0.71.1 (got: $value)"
+                return 1
+                ;;
             host.exec_default|host.sudo_policy)
                 # Portable lowercasing (no ${var,,} — macOS ships bash 3.2).
                 local lowered
@@ -2331,6 +3276,10 @@ cmd_config() {
     }
 
     case "${1:-}" in
+        backends)
+            shift || true
+            _cmd_config_backends "$@"
+            ;;
         get)
             if [[ -z "${2:-}" ]]; then
                 err "Usage: openmono config get <key>"
@@ -2341,9 +3290,10 @@ cmd_config() {
                 file="$bridgecfg"
             else
                 file="$settings"
+                target="$(_openmono_jq_path "$key")"
             fi
             [[ -f "$file" ]] || { echo "(missing: $file — run 'openmono agent --host' or 'openmono config set $key <value>')"; return 1; }
-            jq -r "$target // empty" "$file"
+            jq -r "$(_openmono_redact_filter) redact | $target // empty" "$file"
             ;;
         set)
             if [[ -z "${2:-}" || -z "${3:-}" ]]; then
@@ -2384,14 +3334,23 @@ cmd_config() {
                 fi
             fi
             [[ -f "$file" ]] || { echo '{}' > "$file"; }
-            if ! jq "$jq_path = $jq_value" "$file" > "$file.tmp"; then
+            if ! ( umask 077; jq "$jq_path = $jq_value" "$file" > "$file.tmp" ); then
                 rm -f "$file.tmp"
                 err "failed to set $path (invalid value?)"
                 return 1
             fi
+            # 0600 before the rename so the secret-bearing temp file is never
+            # world-readable under the default umask.
+            chmod 0600 "$file.tmp"
             mv "$file.tmp" "$file"
             chmod 0600 "$file"
-            ok "$path = $value"
+            # Never echo secret values back (same word-aware rule as the get
+            # redact filter and the agent-side ConfigCommand set echo).
+            local shown="$value"
+            if [[ "$(printf '%s' "${path##*.}" | jq -Rr "$(_openmono_redact_filter) secretname" 2>/dev/null)" == "true" ]]; then
+                shown="(masked)"
+            fi
+            ok "$path = $shown"
             ;;
         unset)
             if [[ -z "${2:-}" ]]; then
@@ -2419,7 +3378,7 @@ cmd_config() {
             ;;
         list|"")
             [[ -f "$settings" ]] || echo '{}' > "$settings"
-            jq . "$settings"
+            jq "$(_openmono_redact_filter) redact" "$settings"
             ;;
         *)
             err "Unknown config subcommand: $1"

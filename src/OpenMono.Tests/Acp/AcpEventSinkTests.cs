@@ -215,7 +215,9 @@ public sealed class AcpEventSinkTests
         sink.ToolStarts.Should().ContainSingle();
         sink.ToolStarts[0].callId.Should().Be("call_99");
         sink.ToolStarts[0].name.Should().Be("PreviewTool");
-        sink.ToolStarts[0].summary.Should().Contain("file_path");
+        sink.ToolStarts[0].summary.Should().Be("src/foo.ts",
+            "a file-path tool's tool_start summary is the clean path, not the raw JSON " +
+            "(the full arguments are still passed separately for the diff card)");
 
         sink.ToolEnds.Should().ContainSingle();
         sink.ToolEnds[0].callId.Should().Be("call_99");
@@ -360,7 +362,7 @@ public sealed class AcpEventSinkTests
 
         public Task OnTextDeltaAsync(string content) { TextDeltas.Add(content); return Task.CompletedTask; }
         public Task OnModeChangedAsync(string mode) { ModeChanges.Add(mode); return Task.CompletedTask; }
-        public Task OnPlanReadyAsync(string planContent, string? planPath) { PlanReady.Add(planPath); return Task.CompletedTask; }
+        public Task OnPlanReadyAsync(string planContent, string? planPath, string planId) { PlanReady.Add(planPath); return Task.CompletedTask; }
         public Task OnThinkingDeltaAsync(string content) { ThinkingDeltas.Add(content); return Task.CompletedTask; }
         public List<(string callId, string status)> ToolStatuses { get; } = new();
         public Task OnToolStartAsync(string callId, string name, string summary, string? arguments = null)
@@ -375,7 +377,7 @@ public sealed class AcpEventSinkTests
         { Compactions.Add((messagesCompressed, durationSeconds, checkpointIndex, reason, messagesBefore, messagesAfter, tokensBefore, tokensAfter)); return Task.CompletedTask; }
         public Task OnCheckpointStartedAsync(string trigger, int promptTokens)
         { CheckpointStarted.Add((trigger, promptTokens)); return Task.CompletedTask; }
-        public Task OnCheckpointAsync(int messagesCompressed, double durationSeconds, int checkpointIndex, string? summaryText = null, string? trigger = null, int messagesKept = 0)
+        public Task OnCheckpointAsync(int messagesCompressed, double durationSeconds, int checkpointIndex, string? summaryText = null, string? trigger = null, int messagesKept = 0, int tokensAfter = 0)
         { Checkpoints.Add((messagesCompressed, checkpointIndex, trigger, messagesKept)); return Task.CompletedTask; }
         public Task OnUsageAsync(int i, int o, int t, int ctx, int win, double genTps, double avgTps) { UsageEvents.Add((i, o, t, ctx, win)); return Task.CompletedTask; }
         public Task OnToolResultPreviewAsync(string callId, string preview, string? artifactId)

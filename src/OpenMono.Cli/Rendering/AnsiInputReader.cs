@@ -4,6 +4,7 @@ using OpenMono.Commands;
 using OpenMono.Config;
 using OpenMono.Permissions;
 using OpenMono.Playbooks;
+using OpenMono.Session;
 using OpenMono.Utils;
 
 namespace OpenMono.Rendering;
@@ -15,6 +16,10 @@ internal sealed class AnsiInputReader(
 {
 
     private readonly StringBuilder _bgInputBuf = new();
+    // Guards _bgInputBuf: the BgInput thread mutates it while the PaintLoop thread
+    // samples it via BgInputText. Unlocked concurrent Append/ToString is what made
+    // the input box visibly "blip" with torn partial text.
+    private readonly object _bgInputLock = new();
     private volatile bool _bgInputActive;
     private Thread? _bgInputThread;
 
@@ -22,6 +27,12 @@ internal sealed class AnsiInputReader(
     private int _historyIndex = -1;
 
     private DateTime _lastCtrlCTime = DateTime.MinValue;
+
+    // Images stashed by a binary-clipboard paste (Ctrl+V with an image in the
+    // clipboard). Drained by the caller after ReadInput() via GetPendingImageParts().
+    // The input thread adds; the main thread drains — both sides take the lock.
+    private readonly List<ImagePart> _pendingImageParts = [];
+    private readonly object _pendingImagePartsLock = new();
 
     private (int scroll, string? paste, int wordMove, int lineMove) TryReadEscapeSequence()
     {
@@ -171,19 +182,35 @@ internal sealed class AnsiInputReader(
     internal Func<string, bool>? TryDispatchDuringTurn { private get; set; }
 
     private Func<string>? _liveMainInput;
-    internal string BgInputText => _liveMainInput?.Invoke() ?? _bgInputBuf.ToString();
+    internal string BgInputText
+    {
+        get
+        {
+            var live = _liveMainInput;
+            if (live is not null) return live();
+            lock (_bgInputLock) return _bgInputBuf.ToString();
+        }
+    }
     internal bool IsBackgroundInputActive => _bgInputActive;
+
+    private string SnapshotBgInput()
+    {
+        lock (_bgInputLock) return _bgInputBuf.ToString();
+    }
 
     internal void StartBackgroundInput(string? preserveText = null)
     {
         StopBackgroundInput();
         if (preserveText is not null)
         {
-            _bgInputBuf.Clear();
-            _bgInputBuf.Append(preserveText);
+            lock (_bgInputLock)
+            {
+                _bgInputBuf.Clear();
+                _bgInputBuf.Append(preserveText);
+            }
         }
         _bgInputActive = true;
-        var displayText = _bgInputBuf.ToString();
+        var displayText = BgInputText;
         painter.DrawInputText(displayText, displayText.Length);
         painter.Write($"{AnsiPainter.E}[?25h");
         painter.Write($"{AnsiPainter.E}[?2004h");
@@ -210,166 +237,214 @@ internal sealed class AnsiInputReader(
 
         while (_bgInputActive)
         {
-            var result = terminal.TryReadKey();
-            if (result is null) { Thread.Sleep(50); continue; }
-            var k = result.Value;
-            if (!_bgInputActive) break;
-
-            if (k.Key == ConsoleKey.Escape)
+            // Drain every key already sitting in the console buffer before sleeping.
+            // Sleeping after a single key let fast-typed bursts lag behind Enter —
+            // the leftover keys then surfaced at the *next* prompt (split message).
+            while (_bgInputActive)
             {
-                if (!Console.KeyAvailable) { var ms = 0; while (!Console.KeyAvailable && ms < 50) { Thread.Sleep(1); ms++; } }
-                if (Console.KeyAvailable)
+                var result = terminal.TryReadKey();
+                if (result is null) break;
+                var k = result.Value;
+                if (!_bgInputActive) return;
+
+                if (k.Key == ConsoleKey.Escape)
                 {
-                    var (scroll, paste, _, _) = TryReadEscapeSequence();
-                    if (paste is not null)
+                    if (!Console.KeyAvailable) { var ms = 0; while (!Console.KeyAvailable && ms < 50) { Thread.Sleep(1); ms++; } }
+                    if (Console.KeyAvailable)
                     {
-                        if (sugVis) { suggestions.HideSuggestions(_bgInputBuf.ToString()); sugVis = false; }
-                        _bgInputBuf.Append(paste.Replace("\r\n", "\n").Replace('\r', '\n'));
-                        if (!painter.PaintInProgress) painter.DrawInputText(_bgInputBuf.ToString(), _bgInputBuf.Length);
+                        var (scroll, paste, _, _) = TryReadEscapeSequence();
+                        if (paste is not null)
+                        {
+                            if (sugVis) { suggestions.HideSuggestions(SnapshotBgInput()); sugVis = false; }
+                            string ps;
+                            lock (_bgInputLock)
+                            {
+                                _bgInputBuf.Append(paste.Replace("\r\n", "\n").Replace('\r', '\n'));
+                                ps = _bgInputBuf.ToString();
+                            }
+                            painter.DrawInputText(ps, ps.Length);
+                        }
+                        else if (scroll != 0) { ApplyScroll(scroll); }
+                        continue;
                     }
-                    else if (scroll != 0) { ApplyScroll(scroll); }
+                    if (sugVis) { suggestions.HideSuggestions(SnapshotBgInput()); sugVis = false; continue; }
+                    CurrentTurnCts?.Cancel();
                     continue;
                 }
-                if (sugVis) { suggestions.HideSuggestions(_bgInputBuf.ToString()); sugVis = false; continue; }
-                CurrentTurnCts?.Cancel();
-                continue;
-            }
 
-            if (k.Key == ConsoleKey.PageUp)   { painter.ScrollPageUp(); painter.Paint(); continue; }
-            if (k.Key == ConsoleKey.PageDown) { painter.ScrollPageDown(); painter.Paint(); continue; }
+                if (k.Key == ConsoleKey.PageUp)   { painter.ScrollPageUp(); painter.Paint(); continue; }
+                if (k.Key == ConsoleKey.PageDown) { painter.ScrollPageDown(); painter.Paint(); continue; }
 
-            if (k.Key == ConsoleKey.C && k.Modifiers.HasFlag(ConsoleModifiers.Control))
-            {
-                var now = DateTime.UtcNow;
-                var isDouble = (now - _lastCtrlCTime).TotalSeconds <= 1.5;
-                _lastCtrlCTime = now;
-
-                if (isDouble)
+                if (k.Key == ConsoleKey.C && k.Modifiers.HasFlag(ConsoleModifiers.Control))
                 {
-                    _bgInputActive = false;
-                    ProcessWatchdog.ScheduleHardKill();
-                    OnSafeExit();
-                    Environment.Exit(0);
-                }
-                else
-                {
-                    if (sugVis) { suggestions.HideSuggestions(_bgInputBuf.ToString()); sugVis = false; }
-                    CurrentTurnCts?.Cancel();
-                    painter.ShowCtrlCBanner();
-                }
-                continue;
-            }
+                    var now = DateTime.UtcNow;
+                    var isDouble = (now - _lastCtrlCTime).TotalSeconds <= 1.5;
+                    _lastCtrlCTime = now;
 
-            if (k.Key == ConsoleKey.U && k.Modifiers.HasFlag(ConsoleModifiers.Control))
-            {
-                if (sugVis) { suggestions.HideSuggestions(_bgInputBuf.ToString()); sugVis = false; }
-                _bgInputBuf.Clear();
-                if (!painter.PaintInProgress) painter.DrawInputText("", 0);
-                continue;
-            }
-
-            if (k.Key == ConsoleKey.W && k.Modifiers.HasFlag(ConsoleModifiers.Control))
-            {
-                if (_bgInputBuf.Length > 0)
-                {
-                    var s   = _bgInputBuf.ToString();
-                    var end = s.Length;
-                    while (end > 0 && s[end - 1] == ' ') end--;
-                    while (end > 0 && s[end - 1] != ' ') end--;
-                    _bgInputBuf.Clear();
-                    _bgInputBuf.Append(s[..end]);
-                    var ws = _bgInputBuf.ToString();
-                    suggestions.UpdateSuggestions(ws, ref sugVis);
-                    if (!painter.PaintInProgress) painter.DrawInputText(ws, _bgInputBuf.Length);
-                }
-                continue;
-            }
-
-            if (k.Key == ConsoleKey.Home && k.Modifiers.HasFlag(ConsoleModifiers.Control))
-            { painter.ScrollToTop(); painter.Paint(); continue; }
-
-            if (k.Key == ConsoleKey.End && k.Modifiers.HasFlag(ConsoleModifiers.Control))
-            { painter.ScrollToBottom(); painter.Paint(); continue; }
-
-            if (k.Key == ConsoleKey.UpArrow && sugVis && suggestions.FilteredCommands.Count > 0)
-            { suggestions.MoveSuggestionSelection(-1); suggestions.DrawSuggestions(_bgInputBuf.ToString()); continue; }
-            if (k.Key == ConsoleKey.DownArrow && sugVis && suggestions.FilteredCommands.Count > 0)
-            { suggestions.MoveSuggestionSelection(+1); suggestions.DrawSuggestions(_bgInputBuf.ToString()); continue; }
-
-            if (k.Key == ConsoleKey.Tab && sugVis && suggestions.FilteredCommands.Count > 0)
-            {
-                var idx  = suggestions.SuggestionIndex >= 0 ? suggestions.SuggestionIndex : 0;
-                var comp = suggestions.FilteredCommands[idx].Name;
-                _bgInputBuf.Clear();
-                _bgInputBuf.Append(comp);
-                suggestions.HideSuggestions(comp);
-                sugVis = false;
-                painter.DrawInputText(_bgInputBuf.ToString(), _bgInputBuf.Length);
-                continue;
-            }
-
-            if (k.Key == ConsoleKey.Enter)
-            {
-                var text = _bgInputBuf.ToString().Trim();
-
-                if (sugVis && suggestions.SuggestionIndex >= 0 &&
-                    suggestions.SuggestionIndex < suggestions.FilteredCommands.Count)
-                {
-                    text = suggestions.FilteredCommands[suggestions.SuggestionIndex].Name;
-                    _bgInputBuf.Clear();
-                    _bgInputBuf.Append(text);
-                }
-                suggestions.HideSuggestions(_bgInputBuf.ToString());
-                sugVis = false;
-
-                if (text is "exit" or "quit" or "q" or "/quit" or "/exit" or "/q")
-                {
-                    CurrentTurnCts?.Cancel();
-                    _bgInputBuf.Clear();
-                    if (!painter.PaintInProgress) painter.DrawInputText("", 0);
+                    if (isDouble)
+                    {
+                        _bgInputActive = false;
+                        ProcessWatchdog.ScheduleHardKill();
+                        OnSafeExit();
+                        Environment.Exit(0);
+                    }
+                    else
+                    {
+                        if (sugVis) { suggestions.HideSuggestions(SnapshotBgInput()); sugVis = false; }
+                        CurrentTurnCts?.Cancel();
+                        painter.ShowCtrlCBanner();
+                    }
                     continue;
                 }
-                if (text.Length > 0 && !(TryDispatchDuringTurn?.Invoke(text) ?? false))
-                    painter.EnqueueUserMessage(text);
-                _bgInputBuf.Clear();
-                if (!painter.PaintInProgress) painter.DrawInputText("", 0);
-                continue;
-            }
 
-            if (k.Key == ConsoleKey.Backspace)
-            {
-                if (_bgInputBuf.Length > 0)
+                if (k.Key == ConsoleKey.U && k.Modifiers.HasFlag(ConsoleModifiers.Control))
                 {
-                    _bgInputBuf.Remove(_bgInputBuf.Length - 1, 1);
-                    var bs = _bgInputBuf.ToString();
-                    suggestions.UpdateSuggestions(bs, ref sugVis);
-                    if (!painter.PaintInProgress) painter.DrawInputText(bs, _bgInputBuf.Length);
+                    if (sugVis) { suggestions.HideSuggestions(SnapshotBgInput()); sugVis = false; }
+                    lock (_bgInputLock) _bgInputBuf.Clear();
+                    painter.DrawInputText("", 0);
+                    continue;
                 }
-                continue;
-            }
 
-            if (k.Key == ConsoleKey.V && k.Modifiers.HasFlag(ConsoleModifiers.Control))
-            {
-                var p = ReadClipboard();
-                if (p is not null)
+                if (k.Key == ConsoleKey.W && k.Modifiers.HasFlag(ConsoleModifiers.Control))
                 {
-                    if (sugVis) { suggestions.HideSuggestions(_bgInputBuf.ToString()); sugVis = false; }
-                    _bgInputBuf.Append(p.Replace("\r\n", "\n").Replace('\r', '\n'));
-                    if (!painter.PaintInProgress) painter.DrawInputText(_bgInputBuf.ToString(), _bgInputBuf.Length);
+                    string? ws = null;
+                    lock (_bgInputLock)
+                    {
+                        if (_bgInputBuf.Length > 0)
+                        {
+                            var s   = _bgInputBuf.ToString();
+                            var end = s.Length;
+                            while (end > 0 && s[end - 1] == ' ') end--;
+                            while (end > 0 && s[end - 1] != ' ') end--;
+                            _bgInputBuf.Clear();
+                            _bgInputBuf.Append(s[..end]);
+                            ws = _bgInputBuf.ToString();
+                        }
+                    }
+                    if (ws is not null)
+                    {
+                        suggestions.UpdateSuggestions(ws, ref sugVis);
+                        painter.DrawInputText(ws, ws.Length);
+                    }
+                    continue;
                 }
-                continue;
+
+                if (k.Key == ConsoleKey.Home && k.Modifiers.HasFlag(ConsoleModifiers.Control))
+                { painter.ScrollToTop(); painter.Paint(); continue; }
+
+                if (k.Key == ConsoleKey.End && k.Modifiers.HasFlag(ConsoleModifiers.Control))
+                { painter.ScrollToBottom(); painter.Paint(); continue; }
+
+                if (k.Key == ConsoleKey.UpArrow && sugVis && suggestions.FilteredCommands.Count > 0)
+                { suggestions.MoveSuggestionSelection(-1); suggestions.DrawSuggestions(SnapshotBgInput()); continue; }
+                if (k.Key == ConsoleKey.DownArrow && sugVis && suggestions.FilteredCommands.Count > 0)
+                { suggestions.MoveSuggestionSelection(+1); suggestions.DrawSuggestions(SnapshotBgInput()); continue; }
+
+                if (k.Key == ConsoleKey.Tab && sugVis && suggestions.FilteredCommands.Count > 0)
+                {
+                    var idx  = suggestions.SuggestionIndex >= 0 ? suggestions.SuggestionIndex : 0;
+                    var comp = suggestions.FilteredCommands[idx].Name;
+                    lock (_bgInputLock)
+                    {
+                        _bgInputBuf.Clear();
+                        _bgInputBuf.Append(comp);
+                    }
+                    suggestions.HideSuggestions(comp);
+                    sugVis = false;
+                    painter.DrawInputText(comp, comp.Length);
+                    continue;
+                }
+
+                if (k.Key == ConsoleKey.Enter)
+                {
+                    string text;
+                    lock (_bgInputLock) text = _bgInputBuf.ToString().Trim();
+
+                    if (sugVis && suggestions.SuggestionIndex >= 0 &&
+                        suggestions.FilteredCommands.Count > 0 &&
+                        suggestions.SuggestionIndex < suggestions.FilteredCommands.Count)
+                    {
+                        text = suggestions.FilteredCommands[suggestions.SuggestionIndex].Name;
+                        lock (_bgInputLock)
+                        {
+                            _bgInputBuf.Clear();
+                            _bgInputBuf.Append(text);
+                        }
+                    }
+                    suggestions.HideSuggestions(SnapshotBgInput());
+                    sugVis = false;
+
+                    if (text is "exit" or "quit" or "q" or "/quit" or "/exit" or "/q")
+                    {
+                        CurrentTurnCts?.Cancel();
+                        lock (_bgInputLock) _bgInputBuf.Clear();
+                        painter.DrawInputText("", 0);
+                        continue;
+                    }
+                    if (text.Length > 0 && !(TryDispatchDuringTurn?.Invoke(text) ?? false))
+                        painter.EnqueueUserMessage(text);
+                    lock (_bgInputLock) _bgInputBuf.Clear();
+                    painter.DrawInputText("", 0);
+                    continue;
+                }
+
+                if (k.Key == ConsoleKey.Backspace)
+                {
+                    string? bs = null;
+                    lock (_bgInputLock)
+                    {
+                        if (_bgInputBuf.Length > 0)
+                        {
+                            _bgInputBuf.Remove(_bgInputBuf.Length - 1, 1);
+                            bs = _bgInputBuf.ToString();
+                        }
+                    }
+                    if (bs is not null)
+                    {
+                        suggestions.UpdateSuggestions(bs, ref sugVis);
+                        painter.DrawInputText(bs, bs.Length);
+                    }
+                    continue;
+                }
+
+                if (k.Key == ConsoleKey.V && k.Modifiers.HasFlag(ConsoleModifiers.Control))
+                {
+                    if (PasteImage())
+                    {
+                        continue;
+                    }
+                    var p = ReadClipboard();
+                    if (p is not null)
+                    {
+                        if (sugVis) { suggestions.HideSuggestions(SnapshotBgInput()); sugVis = false; }
+                        string ps;
+                        lock (_bgInputLock)
+                        {
+                            _bgInputBuf.Append(p.Replace("\r\n", "\n").Replace('\r', '\n'));
+                            ps = _bgInputBuf.ToString();
+                        }
+                        painter.DrawInputText(ps, ps.Length);
+                    }
+                    continue;
+                }
+
+                if (k.Modifiers.HasFlag(ConsoleModifiers.Alt))
+                    continue;
+
+                if (k.KeyChar != '\0' && !char.IsControl(k.KeyChar))
+                {
+                    string cs;
+                    lock (_bgInputLock)
+                    {
+                        _bgInputBuf.Append(k.KeyChar);
+                        cs = _bgInputBuf.ToString();
+                    }
+                    suggestions.UpdateSuggestions(cs, ref sugVis);
+                    painter.DrawInputText(cs, cs.Length);
+                }
             }
 
-            if (k.Modifiers.HasFlag(ConsoleModifiers.Alt))
-                continue;
-
-            if (k.KeyChar != '\0' && !char.IsControl(k.KeyChar))
-            {
-                _bgInputBuf.Append(k.KeyChar);
-                var cs = _bgInputBuf.ToString();
-                suggestions.UpdateSuggestions(cs, ref sugVis);
-                if (!painter.PaintInProgress) painter.DrawInputText(cs, _bgInputBuf.Length);
-            }
+            if (_bgInputActive) Thread.Sleep(20);
         }
     }
 
@@ -382,20 +457,28 @@ internal sealed class AnsiInputReader(
 
     public Task<string> AskUserAsync(string question, CancellationToken ct)
     {
-        var saved = _bgInputBuf.ToString();
+        var saved = SnapshotBgInput();
         painter.AddMessage(new AnsiPainter.Msg("sys", $"? {question}"));
         StopBackgroundInput();
-        painter.Sz();
-        var wrapped = AnsiPainter.Wrap($"? {question}", Math.Max(1, painter.ComputeLayout("").MainW - 2));
-        painter.PaintActionLaneLines(wrapped,
-            $"  {AnsiPainter.Fk}Type your answer and press Enter{AnsiPainter.R}");
-        painter.PaintConvThrottled(force: true);
 
-        var ans = ReadInputCore(interactive: true);
+        // The question lives in the lane (registered as a lane overlay so the paint
+        // thread suppresses the normal input box while it is up, and redraws it on
+        // every full repaint). ReadInputCore draws the answer in the same lane.
+        string ans;
+        try
+        {
+            painter.SetActionLane(question);
+            painter.PaintConvThrottled(force: true);
+            ans = ReadInputCore(interactive: true);
+        }
+        finally
+        {
+            painter.ClearActionLane();
+            painter.Paint();
+            StartBackgroundInput(saved);
+        }
         painter.AddMessage(new AnsiPainter.Msg("user", ans));
-        painter.PaintActionLane("", "", "");
         painter.Paint();
-        StartBackgroundInput(saved);
         return Task.FromResult(ans);
     }
 
@@ -405,37 +488,39 @@ internal sealed class AnsiInputReader(
     /// history, suggestions, or background buffer. Returns chars owned by
     /// the caller (hand to <c>HostIdentity</c> or zero them).
     /// </summary>
-    public Task<char[]> AskSecretAsync(string question, CancellationToken ct)
+    public bool Interactive => true;
+
+    public Task<char[]?> AskSecretAsync(string question, CancellationToken ct)
     {
-        var saved = _bgInputBuf.ToString();
+        var saved = SnapshotBgInput();
         painter.AddMessage(new AnsiPainter.Msg("sys", $"? {question}"));
         StopBackgroundInput();
-        painter.Sz();
-        var wrapped = AnsiPainter.Wrap($"? {question}", Math.Max(1, painter.ComputeLayout("").MainW - 2));
-        painter.PaintActionLaneLines(wrapped,
-            $"  {AnsiPainter.Fk}Secret input — masked, Enter confirm · Esc cancel{AnsiPainter.R}");
-        painter.PaintConvThrottled(force: true);
 
-        char[] secret;
+        char[]? secret;
         try
         {
+            painter.SetActionLane(question,
+                $"  {AnsiPainter.Fk}Secret input — masked, Enter confirm · Esc cancel{AnsiPainter.R}");
+            painter.PaintConvThrottled(force: true);
             secret = ReadSecretCore(ct);
         }
         finally
         {
-            painter.PaintActionLane("", "", "");
+            painter.ClearActionLane();
             painter.Paint();
             StartBackgroundInput(saved);
         }
-        if (secret.Length > 0)
+        if (secret is null)
+            painter.AddMessage(new AnsiPainter.Msg("sys", "• hidden input cancelled"));
+        else if (secret.Length > 0)
             painter.AddMessage(new AnsiPainter.Msg("sys", "• hidden input provided (not shown)"));
         else
-            painter.AddMessage(new AnsiPainter.Msg("sys", "• hidden input cancelled"));
+            painter.AddMessage(new AnsiPainter.Msg("sys", "• empty input submitted"));
         painter.Paint();
         return Task.FromResult(secret);
     }
 
-    private char[] ReadSecretCore(CancellationToken ct)
+    private char[]? ReadSecretCore(CancellationToken ct)
     {
         painter.Sz();
         painter.Write($"{AnsiPainter.E}[?25h");
@@ -504,10 +589,12 @@ internal sealed class AnsiInputReader(
                         else if (scroll != 0) { ApplyScroll(scroll); }
                         continue;
                     }
-                    // Esc alone = cancel. Wipe what was typed.
+                    // Esc alone = cancel. Wipe what was typed. Distinct from
+                    // an empty Enter (empty array) — the elevation flow counts
+                    // an empty submit as an attempt but a cancel ends it.
                     for (var i = 0; i < buf.Count; i++) buf[i] = '\0';
                     buf.Clear();
-                    return [];
+                    return null;
                 }
 
                 if (k.Key == ConsoleKey.Enter)
@@ -678,7 +765,7 @@ internal sealed class AnsiInputReader(
 
     public Task<PermissionResponse> AskPermissionAsync(string tool, string summary, CancellationToken ct)
     {
-        var saved = _bgInputBuf.ToString();
+        var saved = SnapshotBgInput();
         StopBackgroundInput();
 
         // Alert the user in case the terminal/window isn't focused. Inside the
@@ -703,9 +790,43 @@ internal sealed class AnsiInputReader(
         return Task.FromResult(response);
     }
 
+    /// <summary>
+    /// Elevated (sudo) host-execution consent card. Deliberately distinct from
+    /// the normal permission card — red banner + double warning — so root
+    /// escalation can never be mistaken for an ordinary tool approval. Any
+    /// allow here is followed by the masked password prompt (the caller runs
+    /// the attempt loop), which is the actual elevation consent.
+    /// </summary>
+    public Task<PermissionResponse> AskElevatedPermissionAsync(
+        string tool, string summary, string command, CancellationToken ct)
+    {
+        var saved = SnapshotBgInput();
+        StopBackgroundInput();
+
+        Utils.DesktopNotifier.Alert(
+            "OpenMono — ELEVATED permission needed",
+            $"The agent needs root (sudo) on the host to run: {command}");
+
+        painter.AddMessage(new AnsiPainter.Msg("sys",
+            $"{AnsiPainter.Fr}{AnsiPainter.B}⚠ ELEVATED host execution — runs as root (sudo){AnsiPainter.R}\n" +
+            $"{AnsiPainter.Fr}{command}{AnsiPainter.R}\n" +
+            $"{AnsiPainter.Fk}Approving asks for your sudo password; nothing runs without it.{AnsiPainter.R}"));
+        painter.PaintConvThrottled(force: true);
+
+        var title = $"{AnsiPainter.Fr}{AnsiPainter.B}⚠ ELEVATED permission required: {tool} (sudo){AnsiPainter.R}  {AnsiPainter.Fk}↑/↓ move · Enter confirm{AnsiPainter.R}";
+        var summaryLine = $"{AnsiPainter.Fr}{summary}{AnsiPainter.R}";
+
+        PermissionResponse response;
+        try { response = ReadPermissionMenu(title, summaryLine); }
+        finally { painter.ClearLane(); }
+        painter.Paint();
+        StartBackgroundInput(saved);
+        return Task.FromResult(response);
+    }
+
     public Task<bool> RequestPlaybookApprovalAsync(PlaybookToolPlan plan, CancellationToken ct)
     {
-        var saved = _bgInputBuf.ToString();
+        var saved = SnapshotBgInput();
         StopBackgroundInput();
 
         var stepsStr = string.Join(", ", plan.Steps.Select(s => s.Id));
@@ -757,15 +878,26 @@ internal sealed class AnsiInputReader(
             if (queued is not null) return queued;
         }
 
+        // Single-reader discipline: ReadInputCore owns the console here. Any overlay
+        // (model picker, AskUser, permission menu) leaves a background key-reader
+        // running on exit (StartBackgroundInput) — if that thread is still alive
+        // when the main loop re-enters ReadInputCore, BOTH readers steal keystrokes
+        // and each draws its own buffer into the input lane: the "two boxes on top
+        // of each other, one character in each" garbling. Stop it before reading.
+        StopBackgroundInput();
+
         painter.Sz();
         painter.Write($"{AnsiPainter.E}[?25h");
         painter.Write($"{AnsiPainter.E}[?2004h");
 
         var buf = new StringBuilder();
-        if (_bgInputBuf.Length > 0)
+        lock (_bgInputLock)
         {
-            buf.Append(_bgInputBuf);
-            _bgInputBuf.Clear();
+            if (_bgInputBuf.Length > 0)
+            {
+                buf.Append(_bgInputBuf);
+                _bgInputBuf.Clear();
+            }
         }
         var cur = buf.Length;
         _liveMainInput = () => buf.ToString();
@@ -825,6 +957,8 @@ internal sealed class AnsiInputReader(
                 if ((k.Key == ConsoleKey.V && k.Modifiers.HasFlag(ConsoleModifiers.Control)) ||
                     (k.Key == ConsoleKey.Insert && k.Modifiers.HasFlag(ConsoleModifiers.Shift)))
                 {
+                    if (PasteImage())
+                        continue;
                     var p = ReadClipboard();
                     if (p is not null)
                     {
@@ -1122,6 +1256,82 @@ internal sealed class AnsiInputReader(
         finally { Console.TreatControlCAsInput = prev; }
     }
 
+    /// <summary>
+    /// Standardized selection menu: renders <paramref name="options"/> in the input lane
+    /// (like the <c>@</c> overlay) and lets the user navigate with ↑/↓, select with Enter,
+    /// or cancel with Esc. Returns the chosen option, or <c>null</c> on cancel.
+    /// </summary>
+    public Task<string?> SelectOptionAsync(string title, IReadOnlyList<string> options, int initial, CancellationToken ct)
+    {
+        if (options.Count == 0) return Task.FromResult<string?>(null);
+
+        var saved = SnapshotBgInput();
+        StopBackgroundInput();
+
+        string? ans;
+        try { ans = ReadSelectMenu(title, options, initial, ct); }
+        finally
+        {
+            painter.ClearLane();
+            painter.Paint();
+            StartBackgroundInput(saved);
+        }
+        return Task.FromResult(ans);
+    }
+
+    private string? ReadSelectMenu(string title, IReadOnlyList<string> options, int initial, CancellationToken ct)
+    {
+        var count = options.Count;
+        var selected = Math.Clamp(initial, 0, count - 1);
+
+        void Repaint() => painter.PaintSelectMenu(title, options, selected);
+        Repaint();
+
+        var prev = Console.TreatControlCAsInput;
+        Console.TreatControlCAsInput = true;
+        try
+        {
+            while (true)
+            {
+                if (ct.IsCancellationRequested) return null;
+
+                var result = terminal.TryReadKey();
+                if (result is null) { Thread.Sleep(20); continue; }
+                var k = result.Value;
+
+                if (k.Key == ConsoleKey.Escape)
+                {
+                    if (!Console.KeyAvailable) { var ms = 0; while (!Console.KeyAvailable && ms < 50) { Thread.Sleep(1); ms++; } }
+                    if (Console.KeyAvailable) { TryReadEscapeSequence(); continue; }
+                    return null;
+                }
+
+                if (k.Key == ConsoleKey.C && k.Modifiers.HasFlag(ConsoleModifiers.Control))
+                {
+                    ProcessWatchdog.ScheduleHardKill();
+                    OnSafeExit();
+                    Environment.Exit(0);
+                }
+
+                if (k.Key is ConsoleKey.UpArrow or ConsoleKey.LeftArrow)
+                { selected = (selected - 1 + count) % count; Repaint(); continue; }
+                if (k.Key is ConsoleKey.DownArrow or ConsoleKey.RightArrow or ConsoleKey.Tab)
+                { selected = (selected + 1) % count; Repaint(); continue; }
+
+                if (k.Key == ConsoleKey.Enter)
+                    return options[selected];
+
+                // Digit keys (matching the [N] labels) jump-and-confirm.
+                if (k.KeyChar is >= '1' and <= '9')
+                {
+                    var idx = k.KeyChar - '0' - 1;
+                    if (idx < count) return options[idx];
+                }
+            }
+        }
+        finally { Console.TreatControlCAsInput = prev; }
+    }
+
     private PermissionResponse ReadPermissionMenu(string title, string summary)
     {
         var options = new (string Label, PermissionResponse Resp)[]
@@ -1239,5 +1449,163 @@ internal sealed class AnsiInputReader(
             return t;
         }
         catch { return null; }
+    }
+
+    /// <summary>
+    /// Reads the clipboard as a binary image when the clipboard holds one.
+    /// Supports X11 (<c>xclip</c>) and Wayland (<c>wl-paste</c>), enumerating
+    /// available targets and, if an <c>image/*</c> target is present, fetching
+    /// its bytes. Returns (mimeType, bytes) or null if the clipboard holds no
+    /// image / the tooling is unavailable / the image is oversized. This is the
+    /// path that makes Ctrl+V with an image work.
+    /// </summary>
+    private static (string mime, byte[] bytes)? ReadBinaryClipboard()
+    {
+        try
+        {
+            var env = Environment.GetEnvironmentVariable("WAYLAND_DISPLAY");
+            if (!string.IsNullOrEmpty(env))
+                return TryReadBinaryClipboardWayland();
+
+            // -t TARGETS -o lists the available targets; plain `-t` (no target
+            // argument) makes xclip error out, which used to kill every X11 paste.
+            ProcessStartInfo psi = new("xclip", new[] { "-selection", "clipboard", "-t", "TARGETS", "-o" }) { RedirectStandardOutput = true, UseShellExecute = false };
+            using var p = Process.Start(psi);
+            if (p is null) return null;
+            var targets = ReadProbeOutput(p);
+
+            var mime = FirstImageMime(targets);
+            if (mime is null) return null;
+
+            // Fetch the raw bytes for that MIME target (ArgumentList so the
+            // MIME can never be shell-interpolated).
+            ProcessStartInfo psi2 = new("xclip", new[] { "-selection", "clipboard", "-t", mime, "-o" }) { RedirectStandardOutput = true, UseShellExecute = false };
+            using var p2 = Process.Start(psi2);
+            if (p2 is null) return null;
+            var bytes = ReadOutputBytes(p2);
+            return bytes.Length > 0 ? (mime, bytes) : null;
+        }
+        catch { return null; }
+    }
+
+    private static (string mime, byte[] bytes)? TryReadBinaryClipboardWayland()
+    {
+        try
+        {
+            ProcessStartInfo psi = new("wl-paste", new[] { "--types" }) { RedirectStandardOutput = true, UseShellExecute = false };
+            using var p = Process.Start(psi);
+            if (p is null) return null;
+            var targets = ReadProbeOutput(p);
+
+            var mime = FirstImageMime(targets);
+            if (mime is null) return null;
+
+            ProcessStartInfo psi2 = new("wl-paste", new[] { "--type", mime }) { RedirectStandardOutput = true, UseShellExecute = false };
+            using var p2 = Process.Start(psi2);
+            if (p2 is null) return null;
+            var bytes = ReadOutputBytes(p2);
+            return bytes.Length > 0 ? (mime, bytes) : null;
+        }
+        catch { return null; }
+    }
+
+    private static string? FirstImageMime(string targets)
+    {
+        foreach (var line in targets.Split('\n'))
+        {
+            var t = line.Trim();
+            if (t.StartsWith("image/", StringComparison.Ordinal))
+                return t;
+        }
+        return null;
+    }
+
+    // Hard cap so a huge clipboard image cannot OOM the TUI; reads also carry a
+    // wall-clock timeout — a hung xclip/wl-paste is killed instead of blocking
+    // the input thread forever.
+    private const int MaxClipboardImageBytes = 20 * 1024 * 1024;
+    private const int ClipboardReadTimeoutMs = 2000;
+
+    /// <summary>
+    /// Reads a small text probe (TARGETS / --types) from stdout through the
+    /// same bounded read as the image fetch: a hung clipboard owner gets the
+    /// 2s deadline and is killed, instead of blocking ReadToEnd() (and the TUI
+    /// input thread) until the tool exits on its own.
+    /// </summary>
+    internal static string ReadProbeOutput(Process p) =>
+        Encoding.UTF8.GetString(ReadOutputBytes(p));
+
+    /// <summary>
+    /// Reads the process standard output as raw bytes (not text), preserving
+    /// binary image data. Bounded by <see cref="MaxClipboardImageBytes"/> and a
+    /// <see cref="ClipboardReadTimeoutMs"/> timeout; on either limit the process
+    /// is killed and an empty array is returned.
+    /// </summary>
+    private static byte[] ReadOutputBytes(Process p)
+    {
+        using var ms = new MemoryStream();
+        var stream = p.StandardOutput.BaseStream;
+        var buffer = new byte[81920];
+        var deadline = Environment.TickCount64 + ClipboardReadTimeoutMs;
+        try
+        {
+            while (true)
+            {
+                var remainingMs = deadline - Environment.TickCount64;
+                if (remainingMs <= 0) return Array.Empty<byte>();
+                var readTask = stream.ReadAsync(buffer, 0, buffer.Length);
+                if (!readTask.Wait((int)Math.Min(remainingMs, int.MaxValue - 1))) return Array.Empty<byte>();
+                var n = readTask.Result;
+                if (n <= 0) break;
+                ms.Write(buffer, 0, n);
+                if (ms.Length > MaxClipboardImageBytes)
+                    return Array.Empty<byte>();
+            }
+        }
+        catch { return Array.Empty<byte>(); }
+        finally
+        {
+            try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
+        }
+        return ms.ToArray();
+    }
+
+    /// <summary>
+    /// Drains any images stashed by a binary-clipboard paste and returns them
+    /// (and clears the stash). Callers use the result as the <c>imageParts</c>
+    /// argument to RunTurnAsync.
+    /// </summary>
+    public IReadOnlyList<ImagePart>? GetPendingImageParts()
+    {
+        lock (_pendingImagePartsLock)
+        {
+            var count = _pendingImageParts.Count;
+            var outParts = count > 0 ? _pendingImageParts.ToArray() : null;
+            _pendingImageParts.Clear();
+            return outParts;
+        }
+    }
+
+    private void StashImagePart(string mime, byte[] bytes)
+    {
+        lock (_pendingImagePartsLock)
+            _pendingImageParts.Add(new ImagePart($"data:{mime};base64,{Convert.ToBase64String(bytes)}"));
+        painter.ShowToast($"[image] pasted ({mime}, {bytes.Length / 1024}KB) — send with Enter");
+    }
+
+    /// <summary>
+    /// Attempts a binary image paste. Returns <c>true</c> if an image was found
+    /// and stashed (caller should skip the text paste); <c>false</c> if the
+    /// clipboard holds no image (caller falls through to normal text paste).
+    /// </summary>
+    private bool PasteImage()
+    {
+        if (ReadBinaryClipboard() is not { } result)
+            return false;
+
+        var (mime, bytes) = result;
+        if (bytes.Length == 0) return false;
+        StashImagePart(mime, bytes);
+        return true;
     }
 }

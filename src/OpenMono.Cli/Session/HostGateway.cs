@@ -25,6 +25,9 @@ public sealed record HostExecOutcome(
     public const string ErrUnreachable = "daemon_unreachable";
     public const string ErrUserDenied = "user_denied";
     public const string ErrExecFailed = "host_execution_failed";
+    // The daemon rejected the per-exec sudo password; the client may re-prompt
+    // (long-lived consent modal) rather than surface this to the model yet.
+    public const string ErrPasswordFailure = "sudo_password_failure";
 }
 
 /// <summary>
@@ -253,16 +256,39 @@ public sealed class HostGateway : IDisposable
     }
 
     /// <summary>
+    /// Verify a candidate sudo password on the host without running anything
+    /// (daemon route /sudo/verify). Part of the elevation consent flow: the
+    /// surface collects the password in its card, verifies it here, retries
+    /// on auth failure, and only hands the VERIFIED password to the
+    /// subsequent <see cref="RunAsync"/> for the real command. The password
+    /// rides this one request and is wiped on every return path — never
+    /// logged, cached, or persisted.
+    /// </summary>
+    public async Task<SudoVerifyResponse> VerifySudoPasswordAsync(bool asRoot, string? password, CancellationToken ct)
+    {
+        if (_token is null)
+            return new SudoVerifyResponse(false, Denied: true, Error: "unpaired_or_bad_token",
+                Output: "HOST EXECUTION refused: this session is not paired with a host daemon (/host on).");
+        return await _client.SudoVerifyAsync(new SudoVerifyRequest(_token, _sessionId, asRoot, password ?? ""), ct);
+    }
+
+    /// <summary>
     /// Run one HOST_EXEC request through consent + daemon relay. Never throws
     /// on policy/denial — every refusal comes back as a typed
     /// <see cref="HostExecOutcome"/> carrying the same textual answers the
     /// operator bridge produces, so callers can render an honest failure.
     /// <paramref name="consent"/> is the surface-specific human prompt.
     /// </summary>
+    /// <param name="sudoPassword">
+    /// One-shot sudo password from the client consent card (extension path).
+    /// Carried to the daemon for THIS exec only, wiped on every return path —
+    /// never cached, logged, or persisted.
+    /// </param>
     public async Task<HostExecOutcome> RunAsync(
         HostExecRequest request,
         Func<string, bool, CancellationToken, Task<HostConsentDecision>> consent,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? sudoPassword = null)
     {
         if (_token is null)
             return new HostExecOutcome(false, false, HostExecOutcome.ErrStale,
@@ -300,14 +326,14 @@ public sealed class HostGateway : IDisposable
         }
 
         var token = _token;
-        var resp = await _client.ExecAsync(new ExecRequest(token!, _sessionId, request), ct);
+        var resp = await _client.ExecAsync(new ExecRequest(token!, _sessionId, request, sudoPassword), ct);
 
         // Stale pairing self-heal: the refused exec never ran, so retrying
         // after a silent re-pair is safe. One flight at a time so parallel
         // execs cannot race token rotations against each other.
         if (resp.Denied && resp.Error == "unpaired_or_bad_token")
         {
-            resp = await RepairAndRetryAsync(token!, request, ct);
+            resp = await RepairAndRetryAsync(token!, request, ct, sudoPassword);
         }
 
         if (resp.Denied && resp.Error is not null)
@@ -318,6 +344,12 @@ public sealed class HostGateway : IDisposable
             if (resp.Error == "daemon unreachable")
                 return new HostExecOutcome(false, false, HostExecOutcome.ErrUnreachable,
                     $"HOST EXECUTION refused: the host daemon at {BaseUrl} is unreachable (is it still running?). No host command ran.");
+            if (resp.Error == "password_failure")
+            {
+                var target = request.AsRoot ? "root" : "the target user";
+                return new HostExecOutcome(false, true, HostExecOutcome.ErrPasswordFailure,
+                    $"sudo authentication failed for {target}: the password was wiped on the host. The user may retry from the consent card: {request.Command}");
+            }
             return new HostExecOutcome(false, true, HostExecOutcome.ErrPolicy,
                 $"Host execution denied by host-bridge policy: {request.Command}");
         }
@@ -350,7 +382,7 @@ public sealed class HostGateway : IDisposable
     /// exec comes back with the original fail-closed answer.
     /// Safe to retry because a refused exec never ran.
     /// </summary>
-    private async Task<ExecResponse> RepairAndRetryAsync(string deadToken, HostExecRequest request, CancellationToken ct)
+    private async Task<ExecResponse> RepairAndRetryAsync(string deadToken, HostExecRequest request, CancellationToken ct, string? sudoPassword = null)
     {
         await _repairGate.WaitAsync(ct);
         try
@@ -365,7 +397,7 @@ public sealed class HostGateway : IDisposable
             }
             if (_token is null)
                 return new ExecResponse(false, Denied: true, Error: "unpaired_or_bad_token");
-            return await _client.ExecAsync(new ExecRequest(_token, _sessionId, request), ct);
+            return await _client.ExecAsync(new ExecRequest(_token, _sessionId, request, sudoPassword), ct);
         }
         finally
         {

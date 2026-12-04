@@ -38,6 +38,11 @@ public sealed class ConversationLoop : IDisposable
     private readonly IReadOnlyList<ITool>? _toolSubset;
     private readonly Func<string?>? _dequeuePendingUserInput;
     private readonly Action<string>? _onPendingUserInputInjected;
+    // Pops a mode toggle the user parked mid-turn (Plan↔Build). Applied at the
+    // tool-call seam (top of each iteration) instead of at end-of-turn, so the
+    // model runs the REST of this turn under the new mode instead of finishing
+    // the old one. Null on the TUI path (its /mode command flips directly).
+    private readonly Func<string?>? _popPendingModeAction;
 
     private readonly DoomLoopDetector _doomLoop = new();
 
@@ -48,6 +53,23 @@ public sealed class ConversationLoop : IDisposable
 
     private readonly int _maxIterations;
     private readonly int _agentDepth;
+
+    /// <summary>
+    /// The model name for this session: the session's explicit model (set by <c>/model</c> or
+    /// <c>/models</c> when a backend is chosen) if present, else the process-wide config model.
+    /// This is what is sent to the LLM and what token estimates / reasoning profiles key off, so
+    /// a per-session backend/model switch takes effect immediately.
+    /// </summary>
+    private string ActiveModel =>
+        string.IsNullOrWhiteSpace(_session.Model) ? _config.Llm.Model : _session.Model;
+
+    /// <summary>
+    /// Per-session context window: the value adopted when this session switched to a
+    /// backend whose server advertises a different n_ctx (session metadata), else the
+    /// process-wide config value. Per-session so one ACP session's backend switch
+    /// cannot warp another session's compaction threshold or context gauge.
+    /// </summary>
+    private int ContextSize => _session.Meta.ContextWindow ?? _config.Llm.ContextSize;
 
     public ConversationLoop(
         ILlmClient llm,
@@ -73,6 +95,7 @@ public sealed class ConversationLoop : IDisposable
         int agentDepth = 0,
         Func<string?>? dequeuePendingUserInput = null,
         Action<string>? onPendingUserInputInjected = null,
+        Func<string?>? popPendingModeAction = null,
         PermissionStore? store = null)
     {
         _llm = llm;
@@ -100,8 +123,8 @@ public sealed class ConversationLoop : IDisposable
         _liveFeedback = liveFeedback;
         _config = config;
         _session = session;
-        _compactor = compactor ?? new Compactor(llm, config.Llm.ContextSize);
-        _checkpointer = checkpointer ?? new Checkpointer(llm, config.Llm.ContextSize);
+        _compactor = compactor ?? new Compactor(llm, ContextSize);
+        _checkpointer = checkpointer ?? new Checkpointer(llm, ContextSize);
         _memoryStore = memoryStore;
         _hookRunner = hookRunner ?? new HookRunner(config, msg => _output.WriteWarning(msg));
         _journal = journal ?? TurnJournal.ForSession(session, config);
@@ -128,6 +151,7 @@ public sealed class ConversationLoop : IDisposable
         _agentDepth = agentDepth;
         _dequeuePendingUserInput = dequeuePendingUserInput;
         _onPendingUserInputInjected = onPendingUserInputInjected;
+        _popPendingModeAction = popPendingModeAction;
     }
 
     public void Dispose()
@@ -345,17 +369,19 @@ public sealed class ConversationLoop : IDisposable
         var parentMsgId = _session.Messages.Count > 1
             ? _session.Messages[^2].ToolCallId ?? $"msg_{_session.Messages.Count - 2}"
             : null;
-        _journal.StartTurn(_session.TurnCount, parentMsgId, _config.Llm.Model);
+        _journal.StartTurn(_session.TurnCount, parentMsgId, ActiveModel);
         _turnUsageReported = false;
 
         _output.WriteDebug($"[Turn] #{_session.TurnCount} — {_session.Messages.Count} messages, ~{_session.TotalTokensUsed} tokens used");
 
-        var preForwardEstimate = TokenEstimate.EstimatePayload(_checkpointer.BuildContextWindow(_session), _tools.BuildToolDefinitionsFor(_tools.All.Select(t => t.Name)), _config.Llm.Model);
-        _output.WriteDebug($"[OMA_TRIGGER] pre-turn forward={preForwardEstimate} contextSize={_config.Llm.ContextSize}");
+        var preForwardEstimate = TokenEstimate.EstimatePayload(_checkpointer.BuildContextWindow(_session), _tools.BuildToolDefinitionsFor(_tools.All.Select(t => t.Name)), ActiveModel);
+        _output.WriteDebug($"[OMA_TRIGGER] pre-turn forward={preForwardEstimate} contextSize={ContextSize}");
 
         if (_checkpointer.NeedsCheckpoint(_session, preForwardEstimate))
         {
             _output.WriteDebug($"[Checkpoint] Triggered pre-turn — messages={_session.Messages.Count} forward={preForwardEstimate}");
+            _session.Meta.IsCheckpointing = true;
+            _output.ShowWaitingIndicator("Checkpointing");
             if (_sink is not null)
                 await _sink.OnCheckpointStartedAsync("pre-turn", preForwardEstimate);
             var cpSw = Stopwatch.StartNew();
@@ -373,6 +399,11 @@ public sealed class ConversationLoop : IDisposable
                     await _sink.OnSubAgentLogAsync($"Checkpoint failed: {ex.Message}");
                 throw;
             }
+            finally
+            {
+                _session.Meta.IsCheckpointing = false;
+                _output.ClearWaitingIndicator();
+            }
             _output.WriteDebug($"[Checkpoint] Done — effective window={_checkpointer.BuildContextWindow(_session).Count} messages");
         }
 
@@ -385,11 +416,17 @@ public sealed class ConversationLoop : IDisposable
 
         var thinking = _session.Meta.ThinkingEnabled;
         var thinkingLevel = _session.Meta.ThinkingLevel ?? "off";
-        var profile = Utils.ModelReasoningProfile.Resolve(_config.Llm.Model, _config.Llm.ServerReasoning);
+        var profile = Utils.ModelReasoningProfile.Resolve(ActiveModel, _config.Llm.ServerReasoning);
+        var requestEffort = Utils.ModelReasoningProfile.SelectRequestEffort(
+            _config.Llm.ReasoningEffort, thinkingLevel, thinking, profile.Kind);
+        // llm.reasoning_effort is sent even when the session thinking flag is off,
+        // so the 3060 profile can force "low" without the effort proxy. Sampler
+        // overrides stay tied to the session flag.
+        var enableThinking = thinking || Utils.ModelReasoningProfile.IsActiveEffort(requestEffort);
 
         var options = new LlmOptions
         {
-            Model = _config.Llm.Model,
+            Model = ActiveModel,
             MaxTokens = _config.Llm.MaxOutputTokens,
             TopP = thinking && profile.ThinkingTopP is { } ttp ? ttp : _config.Llm.TopP,
             TopK = _config.Llm.TopK,
@@ -398,13 +435,18 @@ public sealed class ConversationLoop : IDisposable
 
             Temperature = thinking && profile.ThinkingTemperature is { } tt ? tt : _config.Llm.Temperature,
             PresencePenalty = thinking ? 0.0 : _config.Llm.PresencePenalty,
-            EnableThinking = thinking,
-            ReasoningEffort = profile.Kind == ReasoningKind.EffortLevels && thinking && !string.IsNullOrEmpty(thinkingLevel) && thinkingLevel != "off" ? thinkingLevel : null,
+            EnableThinking = enableThinking,
+            ReasoningEffort = requestEffort,
             PreserveThinking = profile.PreserveThinking && thinking,
         };
 
         var maxIterations = _maxIterations;
         var overflowRecoveredThisTurn = false;
+        // Truncation retries are bounded per turn: a model stuck on a payload
+        // larger than max_tokens must not burn the whole iteration budget
+        // re-emitting the same discarded call forever.
+        const int MaxTruncationRetries = 3;
+        var truncationRetries = 0;
 
         for (var i = 0; i < maxIterations; i++)
         {
@@ -421,11 +463,45 @@ public sealed class ConversationLoop : IDisposable
                     }
                 }
 
-                var iterForwardEstimate = TokenEstimate.EstimatePayload(_checkpointer.BuildContextWindow(_session), _tools.BuildToolDefinitionsFor(_tools.All.Select(t => t.Name)), _config.Llm.Model);
-                _output.WriteDebug($"[OMA_TRIGGER] mid-turn forward={iterForwardEstimate} contextSize={_config.Llm.ContextSize}");
+                // Tool-call seam: a Plan↔Build toggle the user parked mid-turn is
+                // applied HERE — after the previous iteration's tools landed, before
+                // the next LLM call. The tool set (below) and the ephemeral mode
+                // banner are recomputed from _session.Meta.PlanMode every iteration,
+                // so the model sees the new mode for the rest of this turn. The
+                // frontend learns about it via OnModeChangedAsync (same live push an
+                // agent-initiated flip uses) instead of waiting for end-of-turn.
+                if (_popPendingModeAction is not null)
+                {
+                    var pendingMode = _popPendingModeAction();
+                    if (!string.IsNullOrEmpty(pendingMode))
+                    {
+                        var wantPlan = pendingMode.Equals("plan", StringComparison.OrdinalIgnoreCase);
+                        if (_session.Meta.PlanMode != wantPlan)
+                        {
+                            if (_sink is not null)
+                                await _sink.OnModeChangedAsync(wantPlan ? "plan" : "build");
+                            else
+                                _session.Meta.PlanMode = wantPlan;
+                            _session.AddMessage(new Message
+                            {
+                                Role = MessageRole.User,
+                                Content = wantPlan ? ModeInstructions.SwitchedToPlan : ModeInstructions.SwitchedToBuild,
+                            });
+                            _output.WriteInfo(wantPlan
+                                ? "✓ Switched to Plan mode — only read-only tools are available"
+                                : "✓ Switched to Build mode — all tools are available");
+                            Log.Info($"[OMA_MODE] Iteration {i}: applied parked mode toggle '{pendingMode}' at tool seam → {(_session.Meta.PlanMode ? "plan" : "build")}");
+                        }
+                    }
+                }
+
+                var iterForwardEstimate = TokenEstimate.EstimatePayload(_checkpointer.BuildContextWindow(_session), _tools.BuildToolDefinitionsFor(_tools.All.Select(t => t.Name)), ActiveModel);
+                _output.WriteDebug($"[OMA_TRIGGER] mid-turn forward={iterForwardEstimate} contextSize={ContextSize}");
                 if (_checkpointer.NeedsCheckpoint(_session, iterForwardEstimate))
                 {
                     _output.WriteDebug($"[Checkpoint] Triggered mid-turn — messages={_session.Messages.Count} forward={iterForwardEstimate}");
+                    _session.Meta.IsCheckpointing = true;
+                    _output.ShowWaitingIndicator("Checkpointing");
                     if (_sink is not null)
                         await _sink.OnCheckpointStartedAsync("mid-turn", iterForwardEstimate);
                     var cpSw = Stopwatch.StartNew();
@@ -442,6 +518,11 @@ public sealed class ConversationLoop : IDisposable
                         if (_sink is not null)
                             await _sink.OnSubAgentLogAsync($"Checkpoint failed: {ex.Message}");
                         throw;
+                    }
+                    finally
+                    {
+                        _session.Meta.IsCheckpointing = false;
+                        _output.ClearWaitingIndicator();
                     }
                     _output.WriteDebug($"[Checkpoint] Done — effective window={_checkpointer.BuildContextWindow(_session).Count} messages");
                     _doomLoop.Reset();
@@ -523,8 +604,8 @@ public sealed class ConversationLoop : IDisposable
 
             {
                 var estTools = _tools.BuildToolDefinitionsFor(allowedToolNames);
-                var estTokens = TokenEstimate.EstimatePayload(contextWindow, estTools, _config.Llm.Model);
-                var ctxSize = _config.Llm.ContextSize;
+                var estTokens = TokenEstimate.EstimatePayload(contextWindow, estTools, ActiveModel);
+                var ctxSize = ContextSize;
                 var pct = ctxSize > 0 ? (double)estTokens / ctxSize : 0;
                 Log.Info($"[OMA_TOKENEST] forward={estTokens} contextSize={ctxSize} pct={pct:P0} " +
                          $"threshold80={(int)(ctxSize * 0.80)} threshold65={(int)(ctxSize * 0.65)}");
@@ -669,7 +750,7 @@ public sealed class ConversationLoop : IDisposable
                 overflowRecoveredThisTurn = true;
                 Log.Warn($"[OMA_OVERFLOW] context overflow detected — compacting and retrying once: {overflow.Message}");
                 _output.WriteWarning("Context overflow — compacting and retrying…");
-                var preRetryEstimate = TokenEstimate.EstimatePayload(contextWindow, toolDefs, _config.Llm.Model);
+                var preRetryEstimate = TokenEstimate.EstimatePayload(contextWindow, toolDefs, ActiveModel);
                 await RunCompactionAsync(preRetryEstimate, customInstructions: null, ct, reason: "auto");
                 _doomLoop.Reset();
                 i = -1;
@@ -737,6 +818,19 @@ public sealed class ConversationLoop : IDisposable
 
                 if (toolCalls.Count == 0)
                 {
+                    truncationRetries++;
+                    if (truncationRetries > MaxTruncationRetries)
+                    {
+                        // Endless truncation — the model cannot fit a smaller
+                        // answer. Stop retrying and say so instead of looping.
+                        _output.WriteWarning(
+                            $"⚠ Output kept exceeding the token limit after {MaxTruncationRetries} retries — stopping the turn. " +
+                            "Try narrowing the request or a model with a larger output limit.");
+                        if (_sink is not null)
+                            await _sink.OnSubAgentLogAsync("Truncation retries exhausted — turn stopped.");
+                        _journal.FinishTurn("truncation_retry_cap");
+                        break;
+                    }
                     // Nothing survived — continue the iteration loop (bounded by maxIterations)
                     // so it re-enters with the truncation notice in context and the model retries
                     // with smaller content instead of the turn silently ending.
@@ -891,7 +985,7 @@ public sealed class ConversationLoop : IDisposable
                     if (_sink is not null)
                     {
                         // Extension: render the plan + options as a card with buttons.
-                        await _sink.OnPlanReadyAsync(planText, _session.Meta.LastPlanPath);
+                        await _sink.OnPlanReadyAsync(planText, _session.Meta.LastPlanPath, _session.Meta.LastPlanId ?? "");
                     }
                     else
                     {
@@ -1074,9 +1168,9 @@ public sealed class ConversationLoop : IDisposable
         var estimate = TokenEstimate.EstimatePayload(
             _checkpointer.BuildContextWindow(_session),
             _tools.BuildToolDefinitionsFor(_tools.All.Select(t => t.Name)),
-            _config.Llm.Model);
+            ActiveModel);
 
-        if (estimate <= _config.Llm.ContextSize)
+        if (estimate <= ContextSize)
             return false;
 
         var systemMessages = _session.Messages
@@ -1086,36 +1180,46 @@ public sealed class ConversationLoop : IDisposable
         var baseEstimate = TokenEstimate.EstimatePayload(
             systemMessages,
             _tools.BuildToolDefinitionsFor(_tools.All.Select(t => t.Name)),
-            _config.Llm.Model);
+            ActiveModel);
 
         _output.WriteError(
             $"Context still exceeds the window after compaction: ~{estimate} of " +
-            $"{_config.Llm.ContextSize} tokens. " +
-            (baseEstimate > _config.Llm.ContextSize
+            $"{ContextSize} tokens. " +
+            (baseEstimate > ContextSize
                 ? $"The base prompt (system + {_tools.All.Count} tool definitions) alone is ~{baseEstimate} tokens — " +
                   "larger than the configured context_size, so no conversation can fit. " +
                   "Raise context_size, or remove tool definitions to shrink the base prompt."
                 : "The most recent turns are too large to summarise away. " +
                   "Trim the latest messages or raise context_size."));
-        _output.WriteDebug($"[OMA_OVERFLOW] post-compaction still overflows — estimate={estimate} base={baseEstimate} contextSize={_config.Llm.ContextSize}");
+        _output.WriteDebug($"[OMA_OVERFLOW] post-compaction still overflows — estimate={estimate} base={baseEstimate} contextSize={ContextSize}");
         return true;
     }
 
     private async Task RenderCheckpoint(CheckpointEntry entry, TimeSpan elapsed, string trigger)
     {
+        var contextWindow = _checkpointer.BuildContextWindow(_session);
         var report = new CheckpointReport
         {
             CheckpointIndex = _session.Checkpoints.Count,
             MessagesCompressed = entry.MessagesCompressed,
-            MessagesKept = _checkpointer.BuildContextWindow(_session).Count,
+            MessagesKept = contextWindow.Count,
             Duration = elapsed,
             Trigger = trigger,
             SummaryText = entry.Summary,
         };
         report.RenderTo(_output.WriteInfo);
 
+        // Reflect the new (smaller) occupancy immediately, mirroring the compaction path —
+        // otherwise the pre-checkpoint number stays on the context ring until the next real
+        // usage event arrives (which can take a long time over a slow relay).
+        var tokensAfter = TokenEstimate.EstimatePayload(contextWindow, _tools.BuildToolDefinitionsFor(_tools.All.Select(t => t.Name)), ActiveModel);
+        _session.Meta.TokenTracker?.SetEstimatedPromptTokens(tokensAfter);
+
         if (_sink is not null)
-            await _sink.OnCheckpointAsync(entry.MessagesCompressed, elapsed.TotalSeconds, report.CheckpointIndex, entry.Summary, trigger, report.MessagesKept);
+        {
+            await _sink.OnCheckpointAsync(entry.MessagesCompressed, elapsed.TotalSeconds, report.CheckpointIndex, entry.Summary, trigger, report.MessagesKept, tokensAfter);
+            await EmitUsageAsync();
+        }
     }
 
     private async Task RunCompactionAsync(int promptTokens, string? customInstructions, CancellationToken ct, string reason)
@@ -1189,7 +1293,7 @@ public sealed class ConversationLoop : IDisposable
             tracker.TotalCompletionTokens,
             tracker.TotalTokens,
             tracker.LastPromptTokens,
-            _config.Llm.ContextSize,
+            ContextSize,
             tracker.LastGenTokensPerSecond,
             tracker.AvgGenTokensPerSecond);
     }
@@ -1420,6 +1524,13 @@ public sealed class ConversationLoop : IDisposable
         },
         AskUser = (question, ct) => _input.AskUserAsync(question, ct),
         AskUserWithOptions = (question, options, ct) => _input.AskUserAsync(question, options, ct),
+        // Masked in-place secret prompt for the sudo elevation flow. Only a
+        // truly interactive surface gets it: a redirected terminal would
+        // "answer" three placeholder prompts, so the flow fails honestly
+        // instead (null channel).
+        AskSecret = _input.Interactive
+            ? (question, ct) => _input.AskSecretAsync(question, ct)
+            : null,
         FileHistory = _session.Meta.FileHistory,
         Cursors = _cursorStore,
         BeginResponse = _output.StartAssistantResponse,

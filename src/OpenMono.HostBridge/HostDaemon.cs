@@ -226,6 +226,13 @@ public sealed class HostDaemon : IAsyncDisposable
             return;
         }
 
+        if (method == "POST" && path == "/sudo/verify")
+        {
+            var req = await ReadJsonAsync<SudoVerifyRequest>(ctx);
+            await HandleSudoVerifyAsync(ctx, req);
+            return;
+        }
+
         if (method == "POST" && path == "/revoke")
         {
             var req = await ReadJsonAsync<RevokeRequest>(ctx);
@@ -565,23 +572,123 @@ public sealed class HostDaemon : IAsyncDisposable
             return;
         }
 
-        // Sudo: there is no human at the daemon to answer an "ask", so any
-        // escalation needs an explicit allow_sudo=allow. Ask/Deny → fail closed.
-        if (_executor.RequiresElevation(req.Request) && _identity.Sudo != SudoPolicy.Allow)
+        // Sudo: there is no human at the daemon to answer an "ask", so an
+        // escalation needs either an explicit allow_sudo=allow or a per-exec
+        // password carried by THIS request from the client consent card (the
+        // operator consented to exactly this command and typed a password
+        // there). Neither → fail closed.
+        var elevation = _executor.RequiresElevation(req.Request);
+        var perExecPassword = elevation && !_identity.HasPassword
+            && !string.IsNullOrWhiteSpace(req.Password);
+        if (elevation && _identity.Sudo != SudoPolicy.Allow && !perExecPassword)
         {
             AuditLog.WriteCommand(_identity.RunAsUser, req.Request.AsRoot, req.Request.Command,
-                -1, 0, false, "sudo refused by daemon (no human at daemon; allow_sudo not allow)");
+                -1, 0, false, "sudo refused by daemon (no human at daemon; allow_sudo not allow and no per-exec password)");
             WriteJson(ctx, 200, new ExecResponse(false,
-                Output: "Host execution denied by host-bridge policy (sudo needs allow_sudo=allow for unattended host mode).",
+                Output: "Host execution denied by host-bridge policy (sudo needs a per-exec password from the client consent card, or allow_sudo=allow for unattended host mode).",
                 Denied: true));
             return;
         }
 
+        if (perExecPassword)
+            AuditLog.WriteNote("exec used a per-exec sudo password (value never logged)");
+
         // No prompter: a command that blocks on a stdin secret cannot be served
         // unattended; the executor's prompt loop fails fast with guidance.
-        var output = await _executor.ExecuteAsync(req.Request, _config.TimeoutMs, _cts.Token, prompter: null);
+        // The per-exec password is threaded straight into ExecuteAsync — it is
+        // NEVER set on the shared _identity, so concurrent elevated requests
+        // from different sessions cannot see or wipe each other's password. The
+        // executor wipes the char[] in its finally; we re-wipe here defensively
+        // (clearing is idempotent) so every return path leaves nothing behind.
+        char[]? oneShotPassword = perExecPassword ? req.Password!.ToCharArray() : null;
+        string output;
+        try
+        {
+            output = await _executor.ExecuteAsync(req.Request, _config.TimeoutMs, _cts.Token,
+                prompter: null, oneShotPassword: oneShotPassword);
+        }
+        finally
+        {
+            if (oneShotPassword is not null)
+                Array.Clear(oneShotPassword, 0, oneShotPassword.Length);
+        }
         var denied = output.StartsWith("ERROR:", StringComparison.Ordinal);
+        if (perExecPassword && HostExecutor.IsPasswordFailure(output))
+        {
+            // Wrong password: the executor already wiped the cached timestamp
+            // probe; tell the client it may re-prompt (long-lived consent
+            // modal) instead of surfacing this as a policy denial. The
+            // operator's in-memory secret (password file) is untouched.
+            HostExecutor.NoteAuthenticationFailure(req.Request.AsRoot ? "root" : _identity.RunAsUser);
+            AuditLog.WriteCommand(_identity.RunAsUser, req.Request.AsRoot, req.Request.Command,
+                -1, 0, false, "sudo authentication failed; per-exec password wiped, client may retry");
+            WriteJson(ctx, 200, new ExecResponse(false,
+                Output: "sudo authentication failed — the password was wiped; the user may retry.",
+                Denied: true, Error: "password_failure"));
+            return;
+        }
         WriteJson(ctx, 200, new ExecResponse(!denied, output, denied));
+    }
+
+    /// <summary>
+    /// Verify a client-typed sudo password for THIS session only: the consent
+    /// card (TUI elevation card / ACP permission card) runs it before the
+    /// real as_root exec so wrong passwords re-prompt in the card. Nothing
+    /// runs on the host here — sudo -v validates the credential only. The
+    /// password never touches the daemon identity (the operator's in-memory
+    /// secret is never replaced or wiped by client attempts), is never
+    /// logged, and its copy is wiped inside the executor.
+    /// </summary>
+    private async Task HandleSudoVerifyAsync(HttpListenerContext ctx, SudoVerifyRequest? req)
+    {
+        if (req is null || string.IsNullOrWhiteSpace(req.SessionId))
+        {
+            WriteJson(ctx, 400, new SudoVerifyResponse(false, Denied: true, Error: "invalid_json"));
+            return;
+        }
+
+        // Same session lock as exec: no token, expired token, wrong session =
+        // refuse. A stranger cannot use verify as a sudo-password oracle.
+        if (!ValidateToken(req.SessionId, req.Token, out _))
+        {
+            AuditLog.WriteNote("sudo verify refused: no live session token (fail closed)");
+            WriteJson(ctx, 403, new SudoVerifyResponse(false, Denied: true, Error: "unpaired_or_bad_token"));
+            return;
+        }
+
+        if (_identity.Sudo == SudoPolicy.Deny)
+        {
+            AuditLog.WriteNote("sudo verify refused: allow_sudo=deny");
+            WriteJson(ctx, 200, new SudoVerifyResponse(false, Denied: true,
+                Error: "sudo_denied", Output: "sudo is denied on this host (allow_sudo=deny)."));
+            return;
+        }
+
+        var targetUser = req.AsRoot ? "root" : _identity.RunAsUser;
+        var result = await _executor.VerifySudoPasswordAsync(targetUser, req.Password, _cts.Token);
+        switch (result.Outcome)
+        {
+            case SudoVerifyOutcome.Success:
+                AuditLog.WriteNote($"sudo verify ok for '{targetUser}' (per-exec password, value never logged)");
+                WriteJson(ctx, 200, new SudoVerifyResponse(true));
+                break;
+            case SudoVerifyOutcome.AuthFailure:
+                // Wrong (or empty) password: drop any stale passwordless-probe
+                // entry so the next NeedsPassword check re-probes, and tell the
+                // client it may re-prompt (the attempt loop owns the count).
+                HostExecutor.NoteAuthenticationFailure(targetUser);
+                AuditLog.WriteNote($"sudo verify auth failure for '{targetUser}' ({result.Reason}); client may retry");
+                WriteJson(ctx, 200, new SudoVerifyResponse(false, Denied: true,
+                    Error: "password_failure", Output: $"sudo authentication failed: {result.Reason}"));
+                break;
+            default:
+                // No sudo binary / user cannot sudo / sudo itself failed.
+                // Terminal for the attempt loop — re-typing cannot fix it.
+                AuditLog.WriteNote($"sudo verify unavailable for '{targetUser}': {result.Reason}");
+                WriteJson(ctx, 200, new SudoVerifyResponse(false, Denied: true,
+                    Error: "sudo_unavailable", Output: result.Reason));
+                break;
+        }
     }
 
     private async Task HandleRevokeAsync(HttpListenerContext ctx, RevokeRequest? req)

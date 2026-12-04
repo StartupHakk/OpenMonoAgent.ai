@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
+using OpenMono.Config;
+using OpenMono.Cli.Git;
 using OpenMono.Permissions;
 
 namespace OpenMono.Tools;
@@ -83,7 +85,7 @@ public sealed class BashTool : ToolBase
             && b.ValueKind == JsonValueKind.True;
 
         if (background)
-            return RunBackground(command, context);
+            return await RunBackgroundAsync(command, context, ct);
 
         var timeoutMs = input.TryGetProperty("timeout_ms", out var t) ? t.GetInt32() : 300_000;
         if (timeoutMs <= 0) timeoutMs = 300_000;
@@ -103,6 +105,20 @@ public sealed class BashTool : ToolBase
 
         psi.Environment["HOME"] = Environment.GetEnvironmentVariable("HOME") ?? "/root";
         psi.Environment["PATH"] = Environment.GetEnvironmentVariable("PATH") ?? "/usr/local/bin:/usr/bin:/bin";
+
+        // Per-session git auth (hot-swappable): layer this session's selected
+        // profile onto this child only. No-op (host pass-through) when none set.
+        // The passphrase PAUSE and the HTTPS credential injection are both gated
+        // on the command actually consulting git auth — `dotnet build` and
+        // local-only git must never nag for the key, and a plain `env` must never
+        // see the PAT.
+        var mayNeedGitAuth = GitCommandDetector.CommandMayRequireGitAuth(command);
+        var gitPass = mayNeedGitAuth
+            ? await ResolveGitPassphraseAsync(context, ct)
+            : ((string? Passphrase, string? Refusal)) (null, null);
+        if (gitPass.Refusal is not null)
+            return ToolResult.PermissionDenied(gitPass.Refusal);
+        GitAuthApplier.ApplyTo(psi, context.Session.Meta.GitProfileName, context.Config.Git, gitPass.Passphrase, mayNeedGitAuth);
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(timeoutMs);
@@ -182,7 +198,85 @@ public sealed class BashTool : ToolBase
         }
     }
 
-    private static ToolResult RunBackground(string command, ToolContext context)
+    /// <summary>
+    /// Git SSH passphrase resolution at USE time (the sudo 'ask' analogue). Returns
+    /// the verified ephemeral passphrase to inject, or a model-directed refusal text
+    /// when the key is protected and could not be unlocked. Null-passphrase + null
+    /// refusal means "nothing to do" (no profile, HTTPS, or an unprotected key).
+    /// NEVER reads a stored passphrase — there is none; it collects it on demand via
+    /// the protected secret channel and caches the unlock in memory for the session.
+    /// </summary>
+    private static async Task<(string? Passphrase, string? Refusal)> ResolveGitPassphraseAsync(
+        ToolContext context, CancellationToken ct)
+    {
+        var profileName = context.Session.Meta.GitProfileName;
+        if (string.IsNullOrWhiteSpace(profileName))
+            return (null, null);
+
+        // Already unlocked this session? Reuse the in-memory passphrase; never re-prompt.
+        if (SessionSecretRegistry.IsUnlocked(context.Session.Id, profileName))
+            return (SessionSecretRegistry.Peek(context.Session.Id, profileName)!.Passphrase, null);
+
+        // A previous attempt was refused (one-shot) — report it once, then clear.
+        var pending = SessionSecretRegistry.Peek(context.Session.Id, profileName);
+        if (pending is { IsUnlocked: false })
+            return (null, pending.Failure);
+
+        // Resolve the key path; if it is not an SSH key (or no key), nothing to do.
+        string? keyPath;
+        try
+        {
+            // Resolve by the session's selected profile NAME (session meta — the
+            // same name ApplyTo uses at spawn), not the env-only config path: an
+            // extension-set profile lives on the session, not OPENMONO_GIT_PROFILE,
+            // so ResolveSelectedSshKey(config) would return null and skip the
+            // passphrase pause, leaving a protected key to fail BatchMode.
+            keyPath = GitAuthApplier.ResolveSshKeyFor(profileName, context.Config.Git);
+        }
+        catch (ArgumentException ex)
+        {
+            return (null, $"git SSH key for profile '{profileName}' could not be resolved: {ex.Message} " +
+                "The git command did NOT run. Do NOT retry — switch git profiles or ask the user. " +
+                "Local-only git (status, add, commit, log, diff, branch, checkout, stash) runs " +
+                "unlocked and does NOT need this key.");
+        }
+        if (string.IsNullOrEmpty(keyPath))
+            return (null, null); // https profile / no ssh key — no passphrase concept
+
+        // Unprotected key (or ssh-keygen unavailable) → the normal BatchMode path.
+        if (!GitAuthApplier.KeyNeedsPassphrase(keyPath))
+            return (null, null);
+
+        // Protected + locked → collect the passphrase on demand, exactly like sudo.
+        if (context.Interaction is not null)
+        {
+            // ACP surface: throws PendingUserResponseException (a Secret pause). The
+            // resume branch verifies + attaches an UNLOCKED grant, then re-drives us
+            // and we fall into the IsUnlocked fast path above.
+            await context.Interaction.RequestSecretAsync(
+                $"Unlock SSH key for git profile '{profileName}'", profileName, keyPath, ct);
+            // Unreachable in ACP (throws); defensive fallback for completeness.
+            var afterPause = SessionSecretRegistry.Peek(context.Session.Id, profileName);
+            return afterPause switch
+            {
+                null => (null, $"No passphrase was supplied for git profile '{profileName}'. The git command did " +
+                    "NOT run. Re-send so the user can unlock the key. Local-only git (status, add, commit, log, " +
+                    "diff, branch, checkout, stash) runs unlocked and does NOT need this key."),
+                { IsUnlocked: true } => (afterPause.Passphrase, null),
+                _ => (null, afterPause.Failure),
+            };
+        }
+
+        // TUI / operator surface: run the attempt loop in place (AskSecret prompt).
+        var flow = await SshPassphraseFlow.RunAsync(context.AskSecret, keyPath, profileName, ct);
+        if (!flow.Verified)
+            return (null, flow.ModelMessage);
+        SessionSecretRegistry.Attach(context.Session.Id, profileName, SshPassphraseGrant.Unlocked(flow.Passphrase!));
+        context.Output?.WriteInfo($"\u2713 SSH key unlocked for git profile '{profileName}' (held in memory this session).");
+        return (flow.Passphrase, null);
+    }
+
+    private static async Task<ToolResult> RunBackgroundAsync(string command, ToolContext context, CancellationToken ct)
     {
         // Logs live in the temp scratch dir (e.g. /tmp) — NOT under $HOME. Two
         // reasons: (1) $HOME in the container is /home/agent, which is ephemeral
@@ -215,6 +309,14 @@ public sealed class BashTool : ToolBase
         };
         psi.Environment["HOME"] = Environment.GetEnvironmentVariable("HOME") ?? "/root";
         psi.Environment["PATH"] = Environment.GetEnvironmentVariable("PATH") ?? "/usr/local/bin:/usr/bin:/bin";
+
+        var bgMayNeedGitAuth = GitCommandDetector.CommandMayRequireGitAuth(command);
+        var bgPass = bgMayNeedGitAuth
+            ? await ResolveGitPassphraseAsync(context, ct)
+            : ((string? Passphrase, string? Refusal)) (null, null);
+        if (bgPass.Refusal is not null)
+            return ToolResult.PermissionDenied(bgPass.Refusal);
+        GitAuthApplier.ApplyTo(psi, context.Session.Meta.GitProfileName, context.Config.Git, bgPass.Passphrase, bgMayNeedGitAuth);
 
         Process? process;
         try

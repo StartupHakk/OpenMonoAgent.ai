@@ -1,6 +1,9 @@
+using System.Text;
 using System.Text.Json;
+using OpenMono.Cli.Git;
 using OpenMono.Config;
 using OpenMono.HostBridge;
+using OpenMono.Llm;
 using OpenMono.Memory;
 using OpenMono.Permissions;
 using OpenMono.Playbooks;
@@ -44,13 +47,27 @@ public sealed class AcpTurnRunner : IAcpEventSink
     private readonly IAcpUserInteraction _interaction;
     private readonly PlaybookRegistry? _playbookRegistry;
     private readonly MemoryStore? _memoryStore;
+    private readonly BackendRegistry _backendRegistry;
+    private readonly LlmClientPool _clientPool;
     private string? _cachedSystemPrompt;
+
+    /// <summary>The session's single settings pipeline (attached by the store).</summary>
+    private OpenMono.Session.SessionSettings Settings => _acpSession.Settings
+        ??= OpenMono.Session.SessionSettings.Attach(
+            _acpSession.State, "acp",
+            reasoningProfile: () => ModelReasoningProfile.Resolve(
+                _acpSession.State.Model,
+                _backendRegistry.ResolveEndpoint(_acpSession.State.ActiveBackend) is { } ep
+                    ? _loopFactory.Config.Capabilities.Get(ep, _acpSession.State.Model) ?? _loopFactory.Config.Llm.ServerReasoning
+                    : _loopFactory.Config.Llm.ServerReasoning));
 
     public AcpTurnRunner(
         AcpSession session,
         SseWriter writer,
         ConversationLoopFactory loopFactory,
         AcpServerSettings settings,
+        BackendRegistry backendRegistry,
+        LlmClientPool clientPool,
         PlaybookRegistry? playbookRegistry = null,
         MemoryStore? memoryStore = null)
     {
@@ -60,6 +77,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
         _settings = settings;
         _playbookRegistry = playbookRegistry;
         _memoryStore = memoryStore;
+        _backendRegistry = backendRegistry;
+        _clientPool = clientPool;
         _interaction = new AcpUserInteractionForwarder(session, writer, settings.PendingUserResponseTimeout);
 
         // Log system prompt availability on first turn for this session
@@ -69,14 +88,72 @@ public sealed class AcpTurnRunner : IAcpEventSink
         }
     }
 
+    /// <summary>
+    /// Resolves the LLM client for the current session. The client is derived from the
+    /// session's active backend (falling back to the "default" backend), so a mid-session
+    /// backend switch takes effect on the very next turn. The client is cached in the
+    /// <see cref="LlmClientPool"/> and invalidated when the backend's key/endpoint changes.
+    /// </summary>
+    private ILlmClient ResolveLlmClient()
+    {
+        var backendName = string.IsNullOrWhiteSpace(_acpSession.State.ActiveBackend)
+            ? _backendRegistry.DefaultName
+            : _acpSession.State.ActiveBackend;
+
+        var backend = _backendRegistry.Get(backendName)
+            ?? _backendRegistry.Get(BackendRegistry.DefaultBackendName)
+            ?? throw new InvalidOperationException($"Unknown backend '{backendName}' and no 'default' backend configured.");
+
+        var apiKey = _backendRegistry.GetKey(backendName);
+        // The default backend's key comes from settings.json (config.Llm.ApiKey) — it is
+        // never pushed into the in-memory registry, so fall back to the process-wide key
+        // or a named backend (e.g. "local") would hit the endpoint unauthenticated.
+        if (apiKey is null && backend.Name.Equals(BackendRegistry.DefaultBackendName, StringComparison.OrdinalIgnoreCase))
+            apiKey = _loopFactory.Config.Llm.ApiKey;
+        var model = _acpSession.State.Model;
+
+        return _clientPool.GetOrCreate(backend, apiKey, model);
+    }
+
 
 
     public async Task RunUserMessageAsync(string userText, CancellationToken ct)
     {
+        await using var _ = new EventSinkScope(_acpSession, _writer);
         var trimmed = userText.TrimStart();
         if (trimmed.StartsWith('/') && await TryHandleSlashCommandAsync(trimmed.Trim(), ct))
             return;
-        await SubmitUserMessageAsync(userText, ct);
+        await SubmitUserMessageAsync(userText, null, ct);
+    }
+
+    public async Task RunUserMessageAsync(string userText, IReadOnlyList<ContentPart>? imageParts, CancellationToken ct)
+    {
+        await using var _ = new EventSinkScope(_acpSession, _writer);
+        var trimmed = userText.TrimStart();
+        if (trimmed.StartsWith('/') && await TryHandleSlashCommandAsync(trimmed.Trim(), ct))
+            return;
+        await SubmitUserMessageAsync(userText, imageParts, ct);
+    }
+
+    /// <summary>
+    /// Publishes this turn's SSE writer as the session's broadcast sink for the
+    /// turn's duration, so out-of-turn state mutations (REST toggles from the
+    /// extension, or another process's edits surfaced by the store's disk
+    /// refresh) land on whichever stream is currently connected.
+    /// </summary>
+    private sealed class EventSinkScope : IAsyncDisposable
+    {
+        private readonly AcpSession _session;
+        public EventSinkScope(AcpSession session, SseWriter writer)
+        {
+            _session = session;
+            session.CurrentEventSink = (evt, payload) => writer.WriteEventAsync(evt, payload);
+        }
+        public ValueTask DisposeAsync()
+        {
+            _session.CurrentEventSink = null;
+            return ValueTask.CompletedTask;
+        }
     }
 
     private static string SlashHelpText() =>
@@ -87,6 +164,7 @@ public sealed class AcpTurnRunner : IAcpEventSink
         "- `/think` — toggle / set thinking (no arg cycles; `/think [level]` sets a level)\n" +
         "- `/compact [focus]` — summarize history to free context space\n" +
         "- `/playbook <name> [--resume] [--key=value...]` — run a playbook directly (no LLM narration)\n" +
+        "- `/plans` — list this session's plans and their statuses\n" +
         "- `/help` — show this list\n\n" +
         "Also available: `/clear`, `/sessions`, `/undo`, `/redo`, `/stop`.";
 
@@ -104,7 +182,7 @@ public sealed class AcpTurnRunner : IAcpEventSink
                 return true;
 
             case "/mode":
-                _acpSession.PlanMode = !_acpSession.PlanMode;
+                await Settings.SetPlanModeAsync(!_acpSession.PlanMode, ct);
                 await OnModeChangedAsync(_acpSession.PlanMode ? "plan" : "build");
                 await OnTextDeltaAsync(_acpSession.PlanMode
                     ? "Switched to **Plan mode** — read-only. I'll investigate and propose a plan before changes."
@@ -113,7 +191,7 @@ public sealed class AcpTurnRunner : IAcpEventSink
                 return true;
 
             case "/build":
-                _acpSession.PlanMode = false;
+                await Settings.SetPlanModeAsync(false, ct);
                 await OnModeChangedAsync("build");
                 await OnTextDeltaAsync("Switched to **Build mode** — I can make changes now.");
                 await _writer.WriteEventAsync("done", new { });
@@ -121,38 +199,17 @@ public sealed class AcpTurnRunner : IAcpEventSink
 
             case "/think":
             {
-                var profile = ModelReasoningProfile.Resolve(_loopFactory.Config.Llm.Model, _loopFactory.Config.Llm.ServerReasoning);
-                if (profile.Kind == ReasoningKind.EffortLevels)
-                {
-                    var levels = profile.Levels;
-                    var current = _acpSession.State.Meta.ThinkingLevel ?? "off";
-                    var idx = Array.IndexOf(levels, current);
-                    if (idx < 0) idx = 0;
-                    var nextIdx = !string.IsNullOrEmpty(args)
-                        ? ThinkingLevels.Resolve(args, levels)
-                        : (idx + 1) % levels.Length;
-                    if (nextIdx < 0)
-                    {
-                        await OnTextDeltaAsync($"Unknown level '{args}'. Use: {string.Join(", ", levels)}");
-                    }
-                    else
-                    {
-                        var level = levels[nextIdx];
-                        _acpSession.State.Meta.ThinkingLevel = level;
-                        _acpSession.State.Meta.ThinkingEnabled = level != "off";
-                        await OnTextDeltaAsync(level == "off"
-                            ? "**Thinking: OFF** — fast direct responses"
-                            : $"**Thinking: {level.ToUpperInvariant()}** — {ThinkingLevels.Describe(level)}");
-                        await EmitThinkingChangedAsync();
-                    }
-                }
+                var result = !string.IsNullOrEmpty(args)
+                    ? await Settings.SetThinkingAsync(args, ct)
+                    : await Settings.CycleThinkingAsync(ct: ct);
+                if (!result.Applied && result.Error is not null)
+                    await OnTextDeltaAsync(result.Error);
                 else
                 {
-                    _acpSession.State.Meta.ThinkingEnabled = !_acpSession.State.Meta.ThinkingEnabled;
-                    _acpSession.State.Meta.ThinkingLevel = _acpSession.State.Meta.ThinkingEnabled ? "on" : "off";
-                    await OnTextDeltaAsync(_acpSession.State.Meta.ThinkingEnabled
-                        ? "**Thinking mode ON** — I'll reason step-by-step before responding (uses extra context)."
-                        : "**Thinking mode OFF** — I'll respond directly.");
+                    var level = _acpSession.State.Meta.ThinkingLevel;
+                    await OnTextDeltaAsync(level == "off"
+                        ? "**Thinking: OFF** — fast direct responses"
+                        : $"**Thinking: {(level ?? "off").ToUpperInvariant()}** — {ThinkingLevels.Describe(level ?? "off")}");
                     await EmitThinkingChangedAsync();
                 }
                 await _writer.WriteEventAsync("done", new { });
@@ -161,7 +218,9 @@ public sealed class AcpTurnRunner : IAcpEventSink
 
             case "/compact":
             {
-                var loop = _loopFactory.Create(_acpSession.State, this, _interaction, _acpSession.Store);
+                var llm = ResolveLlmClient();
+                var loop = _loopFactory.Create(llm, _acpSession.State, this, _interaction, _acpSession.Store,
+                    popPendingModeAction: _acpSession.PopPendingModeAction);
                 var before = _acpSession.State.Messages.Count;
                 await loop.RunManualCompactionAsync(string.IsNullOrWhiteSpace(args) ? null : args, ct);
                 var after = _acpSession.State.Messages.Count;
@@ -177,7 +236,7 @@ public sealed class AcpTurnRunner : IAcpEventSink
                 await OnModeChangedAsync("plan");
                 if (args.Length > 0)
                 {
-                    await SubmitUserMessageAsync(ModeInstructions.PlanTask(args), ct);
+                    await SubmitUserMessageAsync(ModeInstructions.PlanTask(args), null, ct);
                 }
                 else
                 {
@@ -190,16 +249,45 @@ public sealed class AcpTurnRunner : IAcpEventSink
                 await RunPlaybookDirectAsync(args, ct);
                 return true;
 
+            case "/plans":
+            {
+                var plans = _acpSession.State.Meta.Plans;
+                if (plans.Count == 0)
+                {
+                    await OnTextDeltaAsync("No plans yet this session — use `/plan [task]` to get one.");
+                    await _writer.WriteEventAsync("done", new { });
+                    return true;
+                }
+                var sb = new StringBuilder("**Plans this session** (newest first):\n");
+                var i = 1;
+                foreach (var p in plans.OrderByDescending(p => p.CreatedAtUtc))
+                {
+                    var title = p.Content.Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.Length > 0)?.TrimStart('#', ' ') ?? "(untitled)";
+                    if (title.Length > 70) title = title[..69] + "…";
+                    var current = p.Id == _acpSession.State.Meta.LastPlanId ? " *(latest)*" : "";
+                    sb.AppendLine($"{i++}. **{p.Status}** · {p.CreatedAtUtc.ToLocalTime():g} · {title}{current}");
+                }
+                sb.AppendLine("\nAsk me to open one and I'll re-print it.");
+                await OnTextDeltaAsync(sb.ToString());
+                await _writer.WriteEventAsync("done", new { });
+                return true;
+            }
+
             default:
                 return false;
         }
     }
 
-    private async Task SubmitUserMessageAsync(string userText, CancellationToken ct)
+    private async Task SubmitUserMessageAsync(string userText, IReadOnlyList<ContentPart>? imageParts, CancellationToken ct)
     {
         // A fresh user message is genuine new direction: it acknowledges any pending
         // escalation barrier (same rule as interactive RunTurnAsync).
         _acpSession.State.Meta.AwaitingEscalationAck = false;
+        // A new user message also abandons any outstanding consent modal: answering a
+        // pause goes through the permission-response path, never here. Dropping the
+        // abandoned pauses (pending TCS + in-flight permission id + queue) prevents an
+        // unanswered prompt from permanently blocking every later permission request.
+        _acpSession.CancelAllPending();
         // Ensure system prompt is set on first message
         if (_acpSession.Messages.Count == 0 || _acpSession.Messages[0].Role != MessageRole.System)
         {
@@ -242,10 +330,45 @@ public sealed class AcpTurnRunner : IAcpEventSink
         // Transform relative @ file references to absolute paths (e.g., @file.md → @/workspace/file.md)
         var transformedText = FileReferenceResolver.TransformRelativeReferences(userText, _loopFactory.Config.WorkingDirectory);
 
-        _acpSession.Messages.Add(new Message { Role = MessageRole.User, Content = transformedText });
+        _acpSession.Messages.Add(new Message
+        {
+            Role = MessageRole.User,
+            Content = imageParts is { Count: > 0 }
+                ? $"[{imageParts.Count} image(s)] {transformedText}"
+                : transformedText,
+            ContentParts = imageParts is { Count: > 0 }
+                ? [new TextPart(transformedText), ..imageParts]
+                : null
+        });
+
+        // Vision gate (mirrors ConversationLoop.RunTurnAsync): an image can only be
+        // sent to the model when the inference server actually supports it.
+        if (imageParts is { Count: > 0 } && !_loopFactory.Config.VisionEnabled)
+        {
+            var warning = "Image attached but vision is not enabled \u2014 enable it with: openmono config set inference.vision_enabled true (the inference server must serve a vision-capable model). Re-run 'openmono setup' on the inference box to install the projector.";
+            await _writer.WriteEventAsync("text_delta", new { content = warning });
+            await _writer.WriteEventAsync("done", new { });
+            Log.Info($"[OMA_VISION] Session {_acpSession.Id}: {imageParts.Count} image(s) attached but vision disabled \u2014 turn not run.");
+            return;
+        }
+
         _acpSession.TurnCount++;
         Log.Info($"[OMA_TURN] Session {_acpSession.Id} turn {_acpSession.TurnCount}: Processing message with {_acpSession.Messages.Count} total messages (first is System: {_acpSession.Messages[0].Role == MessageRole.System})");
         await DriveLoopAsync(ct);
+    }
+
+    /// <summary>
+    /// Label identifying the model for the current turn, matching the webview
+    /// chip's format ("backend · model") so a history divider reads the same as
+    /// the live one. Null when neither backend nor model is set.
+    /// </summary>
+    private string? ModelLabelForHistory()
+    {
+        var backend = _acpSession.State.ActiveBackend;
+        var model = _acpSession.State.Model;
+        if (!string.IsNullOrWhiteSpace(backend) && !string.IsNullOrWhiteSpace(model))
+            return $"{backend} · {model}";
+        return string.IsNullOrWhiteSpace(model) ? null : model;
     }
 
     /// <summary>
@@ -285,7 +408,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
 
         var sessionState = _acpSession.State;
         sessionState.Meta.TokenTracker ??= new TokenTracker();
-        using var loop = _loopFactory.Create(sessionState, sink: this, interaction: _interaction, store: _acpSession.Store);
+        using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store,
+            popPendingModeAction: _acpSession.PopPendingModeAction);
         try
         {
             var result = await loop.ExecutePlaybookDirectAsync(name, playbookArgs, resume, ct);
@@ -330,6 +454,122 @@ public sealed class AcpTurnRunner : IAcpEventSink
         // Default: "once" if not specified by extension
         var scope = (payload.TryGetProperty("scope", out var sEl) ? sEl.GetString() : null) ?? "once";
 
+        // ELEVATED (root) permission pause: an allow must carry the user's
+        // sudo password. It is verified against the host daemon BEFORE the
+        // pause resolves; a wrong password re-enters this SAME pause (attempt
+        // event, pause stays pending, conversation loop stays suspended) so
+        // the model never continues mid-prompt. A verified password is handed
+        // to the HostExec tool through a one-shot registry entry; a terminal
+        // failure is handed over as a refusal reason so the tool reports the
+        // precise outcome instead of a generic "user denied".
+        var password = payload.TryGetProperty("password", out var pwEl) && pwEl.ValueKind == JsonValueKind.String
+            ? pwEl.GetString()
+            : null;
+        var elevated = _acpSession.IsPauseElevated(id);
+        if (elevated)
+        {
+            // An elevated (sudo) decision is one-shot by design: PermissionEngine
+            // lets ONLY a GrantScope.Once grant cover an as_root call, so a client
+            // sending scope:"session" would store a grant that never matches and
+            // the resumed exec would re-prompt forever. Collapse it to "once".
+            scope = "once";
+            if (!allow)
+            {
+                HostElevationRegistry.Clear(_acpSession.Id);
+            }
+            else
+            {
+                string? elevationFailure = null;
+                var gateway = HostGatewayRegistry.Get(_acpSession.Id);
+                if (gateway is null)
+                {
+                    elevationFailure =
+                        "Host pairing disappeared before the sudo password could be verified, so the command " +
+                        "did NOT run. Do NOT retry — ask the user to re-pair (Host toggle / /host on).";
+                }
+                else
+                {
+                    var verdict = await gateway.VerifySudoPasswordAsync(asRoot: true, password ?? "", ct);
+                    if (verdict.Ok && !string.IsNullOrEmpty(password))
+                    {
+                        HostElevationRegistry.Attach(_acpSession.Id, ElevationGrant.Verified(password));
+                        // Tell the client the password verified BEFORE the pause
+                        // resolves: the webview closes its modal and swaps the
+                        // attempt banner to a success state while the command
+                        // starts, instead of sitting on the last error until
+                        // the whole turn finishes.
+                        var attemptNo = (_acpSession.LookupSudoAttemptState(id)?.SudoAttempt ?? 0) + 1;
+                        await _writer.WriteEventAsync("permission_attempt", new
+                        {
+                            id,
+                            ok = true,
+                            attempt = attemptNo,
+                            max = SudoAttemptFlow.MaxAttempts,
+                        });
+                        Utils.Log.Info(
+                            $"[OMA_SUDO] permission pause {id}: password verified on attempt {attemptNo}; " +
+                            "elevation grant attached");
+                    }
+                    else if (verdict.Error == "password_failure")
+                    {
+                        _acpSession.TouchPauseActivity(id);
+                        var priorAttempt = _acpSession.LookupSudoAttemptState(id);
+                        var nextAttempt = (priorAttempt?.SudoAttempt ?? 0) + 1;
+                        _acpSession.RecordSudoAttempt(id, nextAttempt, null);
+
+                        if (nextAttempt < SudoAttemptFlow.MaxAttempts)
+                        {
+                            await _writer.WriteEventAsync("permission_attempt", new
+                            {
+                                id,
+                                ok = false,
+                                attempt = nextAttempt,
+                                max = SudoAttemptFlow.MaxAttempts,
+                            });
+                            Utils.Log.Info(
+                                $"[OMA_SUDO] permission pause {id}: attempt {nextAttempt}/{SudoAttemptFlow.MaxAttempts} " +
+                                "failed; pause remains pending");
+                            return; // pause stays pending — no loop resume, no card churn
+                        }
+
+                        elevationFailure =
+                            $"sudo authentication failed after {SudoAttemptFlow.MaxAttempts} attempts " +
+                            "(any password material was wiped): the command did NOT run. Do NOT retry this call. " +
+                            "Ask the user to check their sudo setup, or re-send without \"as_root\": true.";
+                    }
+                    else
+                    {
+                        elevationFailure =
+                            $"Sudo elevation is unavailable on this host: {verdict.Output} The command did NOT run. " +
+                            "Do NOT retry — tell the user, or re-send without \"as_root\": true.";
+                    }
+                }
+
+                if (elevationFailure is not null)
+                {
+                    // Terminal failure: emit a closing attempt event BEFORE the
+                    // pause resolves. Without it the client's consent modal sits
+                    // on the last error (or spins on "waiting") while the turn
+                    // resumes underneath — a correct-looking card for a command
+                    // that will never run. terminal:true tells the webview to
+                    // close now and render the outcome as refused.
+                    var terminalAttempt = _acpSession.LookupSudoAttemptState(id)?.SudoAttempt ?? 0;
+                    await _writer.WriteEventAsync("permission_attempt", new
+                    {
+                        id,
+                        ok = false,
+                        terminal = true,
+                        attempt = terminalAttempt == 0 ? 1 : terminalAttempt,
+                        max = SudoAttemptFlow.MaxAttempts,
+                    });
+                    // Never run the command, but let the tool itself refuse so
+                    // the model receives this exact reason (not "user denied").
+                    allow = true;
+                    HostElevationRegistry.Attach(_acpSession.Id, ElevationGrant.Failed(elevationFailure));
+                }
+            }
+        }
+
         var ctx = _acpSession.LookupPauseContext(id)
             ?? throw new InvalidOperationException($"permission_response for unknown or already-resolved pause id: {id}");
         if (ctx.Kind != PendingResponseKind.Permission)
@@ -347,6 +587,14 @@ public sealed class AcpTurnRunner : IAcpEventSink
 
         Log.Info($"[OMA_PERM] Resolved: id={id} decision={decision} scope={scope} caching={isCaching} contextKey={ctx.ContextKey}");
 
+        // Clear the in-flight marker BEFORE re-driving pending tool calls. The
+        // next unanswered tool in the batch calls RequestPermissionAsync during
+        // ResolvePendingToolCallsAsync; if the slot still named THIS id, that
+        // request would queue silently (no card) and the pending-pause throw
+        // would skip the dequeue below entirely — the turn deadlocks with a
+        // tool stuck awaiting a permission the user was never asked for.
+        _acpSession.ClearPermissionInFlight(id);
+
         // Execute-on-resume: actually run (or, if denied, refuse) the pending tool call and
         // feed the REAL result back to the model. This replaces the old "re-issue the tool
         // call" handshake, which never executed the tool (file unwritten) and let the model
@@ -354,7 +602,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
         // Uses shared session state; modifications are persisted automatically.
         var sessionState = _acpSession.State;
         sessionState.Meta.TokenTracker ??= new TokenTracker();
-        using var loop = _loopFactory.Create(sessionState, sink: this, interaction: _interaction, store: _acpSession.Store);
+        using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store,
+            popPendingModeAction: _acpSession.PopPendingModeAction);
         try
         {
             try
@@ -363,9 +612,15 @@ public sealed class AcpTurnRunner : IAcpEventSink
             }
             finally
             {
-                // Strict "once": the temporary grant only ever covers the resumed execution.
-                if (!isCaching)
+                // Strict "once": the temporary grant only ever covers the resumed
+                // execution — UNLESS the resumed tool call then paused mid-body for
+                // a SECRET (use-time SSH passphrase). In that case the permission
+                // grant must survive so the secret-resume can re-drive the same
+                // call without a redundant permission card.
+                if (!isCaching && !_acpSession.HasPendingSecret())
                     _acpSession.Store.Forget(ctx.ContextKey);
+                else if (!isCaching)
+                    _acpSession.PreservedGrant = (ctx.ContextKey, false);
             }
 
             // Check if there are queued permissions to process
@@ -375,17 +630,25 @@ public sealed class AcpTurnRunner : IAcpEventSink
                 var next = nextQueued.Value;
                 Log.Info($"[OMA_PERM_QUEUE] Processing next queued permission: id={next.Id} tool={next.ToolName}");
 
-                // Register the next permission pause
+                // Register the next permission pause. Use the ORIGINAL contextKey
+                // carried on the queue entry — an elevated entry must keep its
+                // ":elevated" suffix so its one-shot grant can't clobber the
+                // plain HostExec session grant.
                 var nextTcs = _acpSession.RegisterPause(next.Id, PendingResponseKind.Permission,
-                    AcpUserInteractionForwarder.PermissionContextKey(next.ToolName, next.Summary));
+                    next.ContextKey ?? AcpUserInteractionForwarder.PermissionContextKey(next.ToolName, next.Summary));
+                if (next.Elevated) _acpSession.MarkPauseElevated(next.Id);
 
-                // Emit the next permission_request
+                // Emit the next permission_request (elevated fields included so a
+                // queued root-execution card keeps its password channel).
                 await _writer.WriteEventAsync("permission_request", new
                 {
                     id = next.Id,
                     tool = next.ToolName,
                     summary = next.Summary,
                     dangerous = next.Dangerous,
+                    elevated = next.Elevated,
+                    needs_password = next.Elevated,
+                    command = next.Command,
                 });
 
                 // Alert the user in case they've switched away from this agent's tab.
@@ -424,28 +687,11 @@ public sealed class AcpTurnRunner : IAcpEventSink
             throw new InvalidOperationException($"pause {id} is not a UserInput pause (was {ctx.Kind})");
 
         var resolvedValue = value ?? "";
+
         if (!_acpSession.TryResolvePause(id, new AcpUserInputResponse(resolvedValue)))
             throw new InvalidOperationException($"failed to resolve pause id: {id}");
 
-        // Host mode on the ACP surface: the pause's question WAS a HOST_EXEC
-        // envelope (the client UI showed it as the consent card). The answer is
-        // the user's consent; on approval the command runs on bare metal via
-        // the daemon and the model is fed the execution result, not the answer.
-        if (HostExecRequest.LooksLikeHostExec(ctx.ContextKey))
-        {
-            var gateway = HostGatewayRegistry.Get(_acpSession.Id);
-            if (gateway is not null)
-            {
-                var answer = await RunHostExecOnResumeAsync(ctx.ContextKey, resolvedValue, gateway, ct);
-                AppendSyntheticToolMessages(answer);
-                _acpSession.State.Meta.AwaitingEscalationAck = false;
-                await DriveLoopAsync(ct);
-                return;
-            }
-        }
-
         // No general user-input caching: each free-form question prompts fresh.
-        // (HOST_EXEC authorization is grant-cached bridge-side, never as answers.)
         AppendSyntheticToolMessages(resolvedValue);
 
         // A user_input answer is genuine user direction.
@@ -454,36 +700,191 @@ public sealed class AcpTurnRunner : IAcpEventSink
     }
 
     /// <summary>
-    /// Execute a HOST_EXEC envelope on resume, after the ACP client answered
-    /// the envelope (the consent card). The answer maps through the shared
-    /// consent vocabulary; on approval the command runs on bare metal via the
-    /// daemon and the execution output is the tool answer to the model.
+    /// Resume a SECRET pause (use-time SSH key passphrase) — the git analogue of the
+    /// elevated-sudo password flow. The submitted passphrase is verified with
+    /// ssh-keygen BEFORE the pause resolves; a wrong passphrase re-enters the SAME
+    /// pause (attempt event, pause stays pending, the model never continues
+    /// mid-prompt); a terminal failure attaches a Refused grant so the re-driven
+    /// Bash tool reports the honest reason. A verified passphrase is attached to the
+    /// session-scoped SessionSecretRegistry (never logged/persisted) and the same
+    /// tool call is re-driven with the permission grant preserved.
     /// </summary>
-    private async Task<string> RunHostExecOnResumeAsync(
-        string question,
-        string answer,
-        HostGateway gateway,
-        CancellationToken ct)
+    public async Task ResumeWithSecretAsync(JsonElement payload, CancellationToken ct)
     {
-        if (!HostExecRequest.TryParse(question, out var request) || request is null)
-            return HostExecRequest.MalformedEnvelopeAnswer(question);
+        var id = payload.GetProperty("id").GetString()
+            ?? throw new InvalidOperationException("secret_response missing `id`");
 
-        var decision = HostConsent.Map(answer);
+        var ctx = _acpSession.LookupPauseContext(id)
+            ?? throw new InvalidOperationException($"secret_response for unknown or already-resolved pause id: {id}");
+        if (ctx.Kind != PendingResponseKind.Secret)
+            throw new InvalidOperationException($"pause {id} is not a Secret pause (was {ctx.Kind})");
 
-        // The client already gave its consent (the envelope question IS the
-        // consent card); hand the mapped decision to the gateway so it records
-        // the session grant the same way the TUI card does. Always route
-        // through RunAsync — a DenyAll must set the gateway's deny-all flag so
-        // later commands never re-prompt, exactly like the TUI surface.
-        // No tool card on this path (synthetic messages only), so the text
-        // answer is fed to the model verbatim, exactly as before.
-        return (await gateway.RunAsync(request,
-            (_, _, _) => Task.FromResult(decision), ct)).Answer;
+        var secretCtx = _acpSession.LookupSecretContext(id)
+            ?? throw new InvalidOperationException($"secret pause {id} is missing its key/profile context");
+        var (keyPath, profile) = secretCtx;
+
+        var passphrase = payload.TryGetProperty("password", out var pwEl) && pwEl.ValueKind == JsonValueKind.String
+            ? pwEl.GetString()
+            : null;
+
+        // The user cancelled the modal (no value at all) — terminal refusal.
+        if (passphrase is null)
+        {
+            SessionSecretRegistry.Attach(_acpSession.Id, profile, SshPassphraseGrant.Refused(
+                $"The user dismissed the SSH key passphrase prompt for profile '{profile}' (no passphrase was " +
+                "submitted). The git command did NOT run. Do NOT retry this call — ask the user how to proceed, " +
+                "or switch git profiles."));
+            await _writer.WriteEventAsync("secret_attempt", new
+            {
+                id, ok = false, terminal = true, attempt = 1, max = SshPassphraseFlow.MaxAttempts,
+            });
+            await ResolveSecretPauseAndResumeAsync(id, ct);
+            return;
+        }
+
+        // Verify the submitted passphrase against the key with ssh-keygen.
+        var verified = GitAuthApplier.VerifyPassphrase(keyPath, passphrase);
+        if (verified)
+        {
+            SessionSecretRegistry.Attach(_acpSession.Id, profile, SshPassphraseGrant.Unlocked(passphrase));
+            var attemptNo = (_acpSession.LookupSudoAttemptState(id)?.SudoAttempt ?? 0) + 1;
+            await _writer.WriteEventAsync("secret_attempt", new
+            {
+                id, ok = true, attempt = attemptNo, max = SshPassphraseFlow.MaxAttempts,
+            });
+            Utils.Log.Info(
+                $"[OMA_GITPASS] secret pause {id}: passphrase verified on attempt {attemptNo}; " +
+                "session-scoped unlock attached");
+            await ResolveSecretPauseAndResumeAsync(id, ct);
+            return;
+        }
+
+        // Wrong passphrase: bump the attempt counter; re-enter the SAME pause unless
+        // we have exhausted MaxAttempts.
+        _acpSession.TouchPauseActivity(id);
+        var nextAttempt = (_acpSession.LookupSudoAttemptState(id)?.SudoAttempt ?? 0) + 1;
+        _acpSession.RecordSudoAttempt(id, nextAttempt, null);
+
+        if (nextAttempt < SshPassphraseFlow.MaxAttempts)
+        {
+            await _writer.WriteEventAsync("secret_attempt", new
+            {
+                id, ok = false, attempt = nextAttempt, max = SshPassphraseFlow.MaxAttempts,
+            });
+            Utils.Log.Info(
+                $"[OMA_GITPASS] secret pause {id}: attempt {nextAttempt}/{SshPassphraseFlow.MaxAttempts} " +
+                "failed; pause remains pending");
+            return; // pause stays pending — no loop resume, no card churn
+        }
+
+        SessionSecretRegistry.Attach(_acpSession.Id, profile, SshPassphraseGrant.Refused(
+            $"SSH key unlock failed after {SshPassphraseFlow.MaxAttempts} attempts for profile '{profile}' — the " +
+            "git command did NOT run and any passphrase material was wiped. Do NOT retry this call. Ask the user " +
+            "to re-check the key, or switch git profiles."));
+        await _writer.WriteEventAsync("secret_attempt", new
+        {
+            id, ok = false, terminal = true, attempt = nextAttempt, max = SshPassphraseFlow.MaxAttempts,
+        });
+        await ResolveSecretPauseAndResumeAsync(id, ct);
     }
 
-    public async Task ResumeWithPlanDecisionAsync(string decision, CancellationToken ct)
+    /// <summary>Resolve a Secret pause and re-drive the suspended Bash call with the
+    /// preserved permission grant, so the unlock is consumed by the very command that
+    /// triggered the prompt (mirrors the elevated-sudo permission resume).</summary>
+    private async Task ResolveSecretPauseAndResumeAsync(string id, CancellationToken ct)
     {
+        if (!_acpSession.TryResolvePause(id, new AcpSecretResponse()))
+            throw new InvalidOperationException($"failed to resolve secret pause id: {id}");
+
+        var sessionState = _acpSession.State;
+        sessionState.Meta.TokenTracker ??= new TokenTracker();
+        var preserved = _acpSession.PreservedGrant;
+        _acpSession.PreservedGrant = null;
+
+        using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store,
+            popPendingModeAction: _acpSession.PopPendingModeAction);
+        try
+        {
+            // Re-drive the suspended Bash call. Its permission grant was deliberately
+            // NOT forgotten when it paused for this secret, so the store still covers
+            // it; in the rare case the entry is gone, seed a temporary "once" grant so
+            // this execution does not re-prompt. A non-caching ("once") grant is then
+            // forgotten after the re-drive exactly like the normal permission resume,
+            // so it cannot wrongly auto-allow a later Bash call; a session grant stays.
+            var preserveKey = preserved?.ContextKey;
+            var preserveWasOnce = preserved is not null && !preserved.Value.IsCaching;
+            var seeded = preserveWasOnce
+                && _acpSession.Store.TryResolve(preserveKey!) is not { Allow: true };
+            if (seeded)
+                _acpSession.Store.Remember(preserveKey!, true, GrantScope.Once);
+
+            try
+            {
+                await loop.ResolvePendingToolCallsAsync(true, ct);
+            }
+            finally
+            {
+                if (preserveWasOnce)
+                    _acpSession.Store.Forget(preserveKey!);
+            }
+
+            var nextQueued = _acpSession.DequeueNextPermission();
+            if (nextQueued.HasValue)
+            {
+                var next = nextQueued.Value;
+                var nextTcs = _acpSession.RegisterPause(next.Id, PendingResponseKind.Permission,
+                    next.ContextKey ?? AcpUserInteractionForwarder.PermissionContextKey(next.ToolName, next.Summary));
+                if (next.Elevated) _acpSession.MarkPauseElevated(next.Id);
+                await _writer.WriteEventAsync("permission_request", new
+                {
+                    id = next.Id,
+                    tool = next.ToolName,
+                    summary = next.Summary,
+                    dangerous = next.Dangerous,
+                    elevated = next.Elevated,
+                    needs_password = next.Elevated,
+                    command = next.Command,
+                });
+                return;
+            }
+
+            await loop.ContinueTurnAsync(ct);
+            await _writer.WriteEventAsync("done", new { });
+        }
+        catch (PendingUserResponseException)
+        {
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+        catch (Exception e)
+        {
+            await _writer.WriteEventAsync("error", new { message = e.Message });
+        }
+    }
+
+    public async Task ResumeWithPlanDecisionAsync(string decision, string? planId, CancellationToken ct)
+    {
+        // Stale-card guard: only the newest plan accepts a decision. A click on a
+        // superseded card (the stacked-plan-cards bug) must not switch modes or
+        // drive a turn. Legacy clients omit planId and act on the newest plan.
+        var target = planId is null
+            ? _acpSession.State.Meta.Plans.LastOrDefault(p => p.Status == PlanStatus.Pending)
+            : _acpSession.State.Meta.Plans.LastOrDefault(p => p.Id == planId);
+        if (planId is not null && (target is null || target.Status != PlanStatus.Pending))
+        {
+            Log.Info($"[OMA_PLAN] stale plan_decision id={planId} (current={_acpSession.State.Meta.LastPlanId}) — ignored");
+            await _writer.WriteEventAsync("done", new { });
+            return;
+        }
+
         var (implement, autoApprove, instruction) = ModeInstructions.ResolvePlanDecision(decision);
+
+        if (target is not null)
+        {
+            target.Status = implement ? PlanStatus.Implementing : PlanStatus.KeptPlanning;
+            target.DecidedAtUtc = DateTime.UtcNow;
+        }
 
         if (!implement)
         {
@@ -537,7 +938,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
 
         var sessionState = _acpSession.State;
         sessionState.Meta.TokenTracker ??= new TokenTracker();
-        using var loop = _loopFactory.Create(sessionState, sink: this, interaction: _interaction, store: _acpSession.Store);
+        using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store,
+            popPendingModeAction: _acpSession.PopPendingModeAction);
         try
         {
             await loop.ResolvePendingToolCallsAsync(true, ct);
@@ -596,7 +998,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
         // pause icon → cog → check.
         var sessionState = _acpSession.State;
         sessionState.Meta.TokenTracker ??= new TokenTracker();
-        using var loop = _loopFactory.Create(sessionState, sink: this, interaction: _interaction, store: _acpSession.Store);
+        using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store,
+            popPendingModeAction: _acpSession.PopPendingModeAction);
         try
         {
             try
@@ -638,11 +1041,13 @@ public sealed class AcpTurnRunner : IAcpEventSink
         var sessionState = _acpSession.State;
         sessionState.Meta.TokenTracker ??= new TokenTracker();
 
-        using var loop = _loopFactory.Create(sessionState, sink: this, interaction: _interaction, store: _acpSession.Store);
+        using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store,
+            popPendingModeAction: _acpSession.PopPendingModeAction);
 
         try
         {
             await loop.ContinueTurnAsync(ct);
+            await MarkImplementingPlansCompletedAsync(ct);
             await _writer.WriteEventAsync("done", new { });
         }
         catch (PendingUserResponseException)
@@ -656,6 +1061,60 @@ public sealed class AcpTurnRunner : IAcpEventSink
             await _writer.WriteEventAsync("error", new { message = e.Message });
         }
     }
+
+    /// <summary>
+    /// A plan's Implementing status ends with the turn that implements it. Only
+    /// reached on CLEAN completion: permission/input pauses throw earlier and
+    /// leave the plan Implementing (a later turn can still finish it), as do
+    /// errors and Stop. The newest Implementing plan becomes Completed — a
+    /// terminal status — so UIs stop showing a live "implementing" badge after
+    /// the work is done. The final assistant message of the turn is stored as
+    /// the plan's ImplementationSummary and appended to the plan's saved file,
+    /// so the plan keeps a durable record of its outcome.
+    /// </summary>
+    private async Task MarkImplementingPlansCompletedAsync(CancellationToken ct)
+    {
+        var finalText = _acpSession.Messages
+            .LastOrDefault(m => m.Role == MessageRole.Assistant && !string.IsNullOrWhiteSpace(m.Content))
+            ?.Content;
+        foreach (var plan in _acpSession.State.Meta.Plans)
+        {
+            if (plan.Status != PlanStatus.Implementing) continue;
+            plan.Status = PlanStatus.Completed;
+            if (!string.IsNullOrWhiteSpace(finalText))
+                plan.ImplementationSummary = Truncate(finalText, MaxSummaryChars);
+            await AppendSummaryToPlanFileAsync(plan, ct);
+            Log.Info($"[OMA_PLAN] plan {plan.Id} implementation finished → Completed");
+        }
+    }
+
+    private const int MaxSummaryChars = 4000;
+    private const string SummarySectionHeader = "\n\n## Implementation result\n\n";
+
+    /// <summary>
+    /// Appends the ImplementationSummary section to the plan's saved .md file
+    /// (idempotent — guarded by the section header so a re-run never duplicates it).
+    /// Best-effort: a failure here must not fail the turn.
+    /// </summary>
+    private async Task AppendSummaryToPlanFileAsync(PlanRecord plan, CancellationToken ct)
+    {
+        if (plan.Path is null || plan.ImplementationSummary is null) return;
+        try
+        {
+            var fullPath = Path.Combine(_loopFactory.Config.WorkingDirectory, plan.Path);
+            if (!File.Exists(fullPath)) return;
+            var existing = await File.ReadAllTextAsync(fullPath, ct);
+            if (existing.Contains("## Implementation result", StringComparison.Ordinal)) return;
+            await File.AppendAllTextAsync(fullPath, SummarySectionHeader + plan.ImplementationSummary + "\n", ct);
+        }
+        catch (Exception e)
+        {
+            Log.Error($"[OMA_PLAN] failed to append implementation summary to {plan.Path}: {e.Message}");
+        }
+    }
+
+    private static string Truncate(string text, int maxChars)
+        => text.Length <= maxChars ? text : text[..maxChars] + "\n\n…(truncated)";
 
 
 
@@ -748,8 +1207,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
         return _writer.WriteEventAsync("mode_changed", new { mode });
     }
 
-    public Task OnPlanReadyAsync(string planContent, string? planPath)
-        => _writer.WriteEventAsync("plan_ready", new { plan = planContent, plan_path = planPath });
+    public Task OnPlanReadyAsync(string planContent, string? planPath, string planId)
+        => _writer.WriteEventAsync("plan_ready", new { id = planId, plan = planContent, plan_path = planPath });
 
     public Task OnThinkingChangedAsync(string level, bool enabled, string[] levels, string description)
         => _writer.WriteEventAsync("thinking_changed", new
@@ -819,7 +1278,7 @@ public sealed class AcpTurnRunner : IAcpEventSink
             prompt_tokens = promptTokens,
         });
 
-    public Task OnCheckpointAsync(int messagesCompressed, double durationSeconds, int checkpointIndex, string? summaryText = null, string? trigger = null, int messagesKept = 0)
+    public Task OnCheckpointAsync(int messagesCompressed, double durationSeconds, int checkpointIndex, string? summaryText = null, string? trigger = null, int messagesKept = 0, int tokensAfter = 0)
         => _writer.WriteEventAsync("checkpoint", new
         {
             kind = "checkpoint",
@@ -831,6 +1290,7 @@ public sealed class AcpTurnRunner : IAcpEventSink
             duration_seconds = durationSeconds,
             checkpoint_index = checkpointIndex,
             summary_text = summaryText,
+            tokens_after = tokensAfter,
         });
 
     public Task OnUsageAsync(int inputTokens, int outputTokens, int totalTokens, int contextTokens, int contextWindow, double genTps, double avgTps)

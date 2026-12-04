@@ -68,6 +68,8 @@ source "$SCRIPT_DIR/lib/model-catalog.sh"
 source "$SCRIPT_DIR/lib/vision.sh"
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/lib/inference-settings.sh"
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/lib/versions.sh"
 
 # ── Context size presets (tokens) — edit here to change globally ─────────────
 CTX_24G=196608       # GPU 24GB+  q8_0 KV  (~8GB KV + 15GB weights ≈ 23GB)
@@ -93,10 +95,12 @@ select_model() {
 # (Bonsai model selection lives in scripts/lib/prism.sh as
 # select_bonsai_model(), shared with the macOS installer.)
 
-# Unified model + engine picker. ALWAYS defaults to Qwen on stock llama.cpp —
-# the same default as main. Bonsai (Prism CUDA/Vulkan) and Qwen3.8-Flash-Next
-# (Strata, NVIDIA/CUDA 13) are offered ONLY when the caller's CAN_BONSAI /
-# CAN_STRATA capability flags say this box can run them. Honors OPENMONO_MODEL
+# Unified model + engine picker. Row 1 / bare Enter / non-TTY all default to
+# the hardware gate's pick (mc_auto_pick) — the exact model a run WITHOUT
+# --options installs — named concretely per tier. Bonsai (Prism CUDA/Vulkan)
+# and Qwen3.8-Flash-Next (Strata, NVIDIA/CUDA 13) are offered ONLY when the
+# caller's CAN_BONSAI / CAN_STRATA capability flags say this box can run them.
+# Honors OPENMONO_MODEL
 # (auto|qwen|bonsai-pq2|bonsai-ptq1|flash-next) and an explicit
 # OPENMONO_INFERENCE_BACKEND=strata. Sets INFERENCE_BACKEND; for llama choices
 # also MODEL_* / IS_BONSAI (via select_bonsai_model). Requires _GPU_TIER,
@@ -123,30 +127,81 @@ prompt_model_choice() {
         qwen)                  INFERENCE_BACKEND=llama; return 0 ;;
     esac
 
-    # choice == auto. Non-interactive: safe default = Qwen on stock llama.cpp.
+    # choice == auto with no TTY (e.g. --options piped in CI): honor the same
+    # hardware gate a no-options run uses, so the default never disagrees
+    # between the two paths. Named concretely so the log says what was picked.
     if [ ! -t 0 ]; then
-        INFERENCE_BACKEND=llama
-        info "Model: Qwen on stock llama.cpp (default). For another engine: --model=flash-next (Strata, NVIDIA) or --model=bonsai-pq2|bonsai-ptq1."
+        local _ni_id _ni_key
+        _ni_id="$(mc_auto_pick)"
+        _ni_key="${_GPU_TIER:-0}"; case "$_ni_key" in 24|16|12) ;; *) _ni_key=cpu ;; esac
+        case "$_ni_id" in
+            flash-next)
+                INFERENCE_BACKEND=strata
+                info "Model: $(mc_menu flash-next line) (hardware auto-pick: $(mc_auto_reason))."
+                ;;
+            bonsai-pq2|bonsai-ptq1)
+                select_bonsai_model "${_ni_id#bonsai-}"
+                INFERENCE_BACKEND=llama
+                info "Model: $_MODEL_LABEL (hardware auto-pick: $(mc_auto_reason))."
+                ;;
+            *)
+                INFERENCE_BACKEND=llama
+                info "Model: $(mc_qwen_menu_line linux "$_ni_key") (hardware auto-pick: $(mc_auto_reason))."
+                ;;
+        esac
+        info "For another engine: --model=flash-next (Strata, NVIDIA) | --model=qwen | --model=bonsai-pq2 | --model=bonsai-ptq1."
         return 0
     fi
 
-    # Interactive: show only options this box can run; default = Qwen (1).
+    # Interactive: show only options this box can run; row 1 = the no-options
+    # hardware-gate pick, so bare Enter installs exactly what no-options would.
     flush_stdin
     echo ""
-    echo "  Which model + engine for this box? (GPU tier: ${_GPU_TIER:-CPU})"
-    echo ""
-    printf '  1) %s\n' "$(mc_menu qwen line)"
-    local bonsai_pq2=0 bonsai_ptq1=0 strata_n=0 n=1 _ln
-    _ln="$(mc_menu bonsai-pq2 line)"
-    if [ -n "$_ln" ] && [ "$(mc_flag "$(mc_requires bonsai-pq2)")" = "1" ]; then
-        bonsai_pq2=$(( n + 1 ));  printf '  %s) %s\n' "$bonsai_pq2"  "$_ln"
-        _ln="$(mc_menu bonsai-ptq1 line)"
-        bonsai_ptq1=$(( n + 2 )); printf '  %s) %s\n' "$bonsai_ptq1" "$_ln"
-        n=$(( n + 2 ))
+    local _tier_txt="GPU tier: ${_GPU_TIER:-CPU}"
+    if [ "${_GPU_TIER:-0}" = "0" ]; then
+        [ "${AMD_IGPU_MODE:-0}" = "1" ] && _tier_txt="AMD iGPU (shared RAM)" || _tier_txt="CPU only"
     fi
-    _ln="$(mc_menu flash-next line)"
-    if [ -n "$_ln" ] && [ "$(mc_flag "$(mc_requires flash-next)")" = "1" ]; then
-        strata_n=$(( n + 1 )); printf '  %s) %s\n' "$strata_n" "$_ln"
+    echo "  Which model + engine for this box? (${_tier_txt})"
+    echo ""
+    # Row 1 is always what setup picks WITHOUT --options (the hardware gate,
+    # mc_auto_pick) and is named by the concrete model for this tier — so bare
+    # Enter here is exactly the same install as running without --options.
+    local _auto_id _auto_line _qwen_key _qwen_n=0 bonsai_pq2=0 bonsai_ptq1=0 strata_n=0 n=1 _ln
+    # Qwen tier key for this box — same mapping select_model uses (8GB GPUs land
+    # on the cpu row there because no Qwen GGUF targets 8GB).
+    _qwen_key="${_GPU_TIER:-0}"
+    case "$_qwen_key" in 24|16|12) ;; *) _qwen_key=cpu ;; esac
+    _auto_id="$(mc_auto_pick)"
+    _auto_line="$(mc_auto_pick_menu_line linux "$_qwen_key")"
+    printf '  1) %s (default)\n' "$_auto_line"
+    # The gate picked another engine — list Qwen as the llama fallback below it.
+    # (Qwen runs everywhere — it is the stock llama.cpp default — so this row
+    # never depends on the Bonsai/Strata capability gates.)
+    if [ "$_auto_id" != "qwen" ]; then
+        _ln="$(mc_qwen_menu_line linux "$_qwen_key")"
+        n=$(( n + 1 )); _qwen_n=$n; printf '  %s) %s (llama.cpp fallback)\n' "$n" "$_ln"
+    fi
+    # Offer the other engine rows the box can run (skipping whichever one is
+    # already row 1, so the box never sees the same model twice).
+    if [ "$_auto_id" != "bonsai-pq2" ] && [ "$(mc_flag CAN_BONSAI)" = "1" ]; then
+        _ln="$(mc_menu_line bonsai-pq2 linux)"
+        if [ -n "$_ln" ]; then
+            bonsai_pq2=$(( n + 1 )); printf '  %s) %s\n' "$bonsai_pq2" "$_ln"
+            n=$(( n + 1 ))
+        fi
+    fi
+    if [ "$_auto_id" != "bonsai-ptq1" ] && [ "$(mc_flag CAN_BONSAI)" = "1" ]; then
+        _ln="$(mc_menu_line bonsai-ptq1 linux)"
+        if [ -n "$_ln" ]; then
+            bonsai_ptq1=$(( n + 1 )); printf '  %s) %s\n' "$bonsai_ptq1" "$_ln"
+            n=$(( n + 1 ))
+        fi
+    fi
+    if [ "$_auto_id" != "flash-next" ] && [ "$(mc_flag CAN_STRATA)" = "1" ]; then
+        _ln="$(mc_menu flash-next line)"
+        if [ -n "$_ln" ]; then
+            strata_n=$(( n + 1 )); printf '  %s) %s\n' "$strata_n" "$_ln"
+        fi
     fi
     echo ""
     printf "  Enter choice [default: 1]: "
@@ -162,7 +217,18 @@ prompt_model_choice() {
     if [ "$bonsai_ptq1" != "0" ] && [ "$_mc" = "$bonsai_ptq1" ]; then
         select_bonsai_model ptq1; INFERENCE_BACKEND=llama; return 0
     fi
-    # anything else (incl. bare Enter) → default Qwen on stock llama.cpp
+    # Explicit pick of the Qwen llama fallback row — MODEL_* already holds the
+    # qwen tier identity (select_model ran before the picker).
+    if [ "$_qwen_n" != "0" ] && [ "$_mc" = "$_qwen_n" ]; then
+        INFERENCE_BACKEND=llama; return 0
+    fi
+    # Row 1 or anything else (incl. bare Enter) → exactly what the no-options
+    # hardware gate would have picked.
+    case "$_auto_id" in
+        flash-next) INFERENCE_BACKEND=strata; return 0 ;;
+        bonsai-pq2) select_bonsai_model pq2;  INFERENCE_BACKEND=llama; return 0 ;;
+        bonsai-ptq1) select_bonsai_model ptq1; INFERENCE_BACKEND=llama; return 0 ;;
+    esac
     INFERENCE_BACKEND=llama
 }
 
@@ -225,9 +291,15 @@ case "$OPENMONO_ROLE" in
     *) err "Invalid OPENMONO_ROLE='$OPENMONO_ROLE' (expected: full, inference, agent)"; exit 1 ;;
 esac
 
+# Record what is on this box in the per-box lock file so `openmono upgrade`
+# knows what to reconcile.
+vp_box_ensure
+vp_box_set_role "$OPENMONO_ROLE"
+
 # ── Inference backend (Linux only; macOS uses its native path) ───────────────
 # The backend is FINALIZED by the unified picker further below (analyze the
-# box → present only runnable options → default Qwen on stock llama.cpp). The
+# box → present only runnable options → default = the hardware gate's pick).
+# The
 # default here is llama to match main; only an explicit
 # OPENMONO_INFERENCE_BACKEND=strata short-circuits ahead of the picker.
 # Agent role needs no local engine, so the backend is informational there.
@@ -241,7 +313,7 @@ case "$INFERENCE_BACKEND" in
     *) err "Invalid OPENMONO_INFERENCE_BACKEND='$INFERENCE_BACKEND' (expected: strata, llama)"; exit 1 ;;
 esac
 if [ "${OPENMONO_INFERENCE_BACKEND:-}" = "strata" ]; then
-    info "Inference backend: Strata (Qwen3.8-Flash-Next) — explicitly selected via OPENMONO_INFERENCE_BACKEND"
+    info "Inference backend: Strata — explicitly selected via OPENMONO_INFERENCE_BACKEND"
     info "Docs: docs/STRATA.md — Strata is MIT-licensed upstream (github.com/Niko1221/Strata)"
 fi
 
@@ -388,6 +460,9 @@ next_step "Checking system requirements"
 # GPU_MODE is exported by install_prereqs.sh (1 = GPU, 0 = CPU).
 _VRAM_MB=0
 _GPU_TIER=0
+# RTX 3060 12GB profile (this branch). Stays 0 on every other GPU.
+_RTX3060_PROFILE=0
+_RTX3060_SERVING=0
 MODEL_NAME=""
 MODEL_ACCURACY=""
 MODEL_ALIAS=""
@@ -397,7 +472,7 @@ IS_BONSAI=0
 CAN_BONSAI=0
 CAN_STRATA=0
 # Analyze the box, keep only the options it can actually run, then pick
-# (default Qwen on stock llama.cpp). Sets INFERENCE_BACKEND + MODEL_* that every
+# (default = the hardware gate's pick, mc_auto_pick). Sets INFERENCE_BACKEND + MODEL_* that every
 # downstream step (download, docker env, start) reads. Runs for EVERY
 # inference-capable role, regardless of backend.
 if [ "$OPENMONO_ROLE" != "agent" ]; then
@@ -460,8 +535,43 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
         _MEM_GB=$(awk '/^MemTotal:/{printf "%d", $2/1048576}' /proc/meminfo 2>/dev/null || echo 0)
         if [ "${_MEM_GB:-0}" -lt 44 ]; then
             CAN_STRATA=0
-            info "RAM: ${_MEM_GB}GB — Strata (Qwen3.8-Flash-Next, ~70GB weights) not offered; it needs a 48GB-class box."
+            info "RAM: ${_MEM_GB}GB — Strata (~70GB weights) not offered; it needs a 48GB-class box."
         fi
+    fi
+    # RTX 3060 12GB only. A different 12 GB card keeps the stock Bonsai pick.
+    # Explicit --model, --options, or OPENMONO_INFERENCE_BACKEND=llama still win.
+    _rtx3060_detect="$(bash "$SCRIPT_DIR/rtx3060-12gb.sh" detect 2>/dev/null || true)"
+    if printf '%s\n' "$_rtx3060_detect" | grep -q '^RTX3060_MATCH=1$'; then
+        if printf '%s\n' "$_rtx3060_detect" | grep -Eqv '^[A-Z0-9_]+=[A-Za-z0-9]+$'; then
+            warn "RTX 3060 detector returned unexpected output — keeping the stock model"
+        else
+            _RTX3060_PROFILE=1
+            # shellcheck disable=SC2086
+            eval "$_rtx3060_detect"
+            ok "RTX 3060 12GB detected — RAM profile ${RTX3060_RAM_PROFILE}"
+        fi
+    fi
+    if [ "$_RTX3060_PROFILE" = "1" ] \
+        && [ "${GPU_MODE:-0}" = "1" ] \
+        && [ "${OPENMONO_SETUP_OPTIONS:-0}" != "1" ] \
+        && { [ "${OPENMONO_MODEL:-auto}" = "auto" ] || [ "${OPENMONO_MODEL}" = "inkling-2-mini" ]; } \
+        && { [ -z "${OPENMONO_INFERENCE_BACKEND:-}" ] || [ "${OPENMONO_INFERENCE_BACKEND}" = "strata" ]; }; then
+        _RTX3060_SERVING=1
+        OPENMONO_MODEL=inkling-2-mini
+        export OPENMONO_MODEL
+        INFERENCE_BACKEND=strata
+        STRATA_FLAVOR=cli-0.2.22
+        STRATA_CONTEXT="$RTX3060_CONTEXT"
+        STRATA_CONTEXT_MAX="$RTX3060_CONTEXT_MAX"
+        STRATA_KV="$RTX3060_KV"
+        STRATA_VISION=no
+        export STRATA_FLAVOR STRATA_CONTEXT STRATA_CONTEXT_MAX STRATA_KV STRATA_VISION
+        export INFERENCE_PORT="${INFERENCE_PORT:-7474}"
+        info "RTX 3060 12GB profile: Inkling 2 Mini SQ-10, Strata 0.2.22, KV ${STRATA_KV}, context ${STRATA_CONTEXT} (max ${STRATA_CONTEXT_MAX}), 1 slot, reasoning effort low"
+        if [ "$RTX3060_RAM_PROFILE" = "16gb" ]; then
+            warn "16 GB RAM profile is an estimate (not measured on the 32 GB bench). Context stays at 32K. A larger window will swap."
+        fi
+        info "Pass --options or --model=qwen to keep the stock model on this card. OPENMONO_RTX3060_OC=0 skips the overclock."
     fi
     # Unified picker: only offers what this box can run. Sets INFERENCE_BACKEND.
     # Without --options, hardware decides the model: export the policy pick so the
@@ -473,7 +583,14 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
         info "Pass --options to choose the model, vision and parallel slots yourself"
     fi
     # offered only when this box supports them. Sets INFERENCE_BACKEND.
-    prompt_model_choice
+    # The 3060 profile already chose Strata 0.2.22. prompt_model_choice does not
+    # know that model and would fall back to llama.cpp.
+    if [ "${_RTX3060_SERVING:-0}" = "1" ]; then
+        INFERENCE_BACKEND=strata
+        info "RTX 3060 12GB profile selected — skipping the model menu"
+    else
+        prompt_model_choice
+    fi
     # Vision is a user choice (when the hardware+model allow it): ask it FIRST,
     # right after model selection, before the parallel-slots prompt. Asking
     # vision before slots keeps the slots question last, so a stray buffered
@@ -619,6 +736,12 @@ cd "$INSTALL_DIR"
 
 if [ "$INFERENCE_BACKEND" = "strata" ] && [ "$OPENMONO_ROLE" != "agent" ]; then
     next_step "Strata model setup (delegated to Strata installer)"
+    if [ "${_RTX3060_SERVING:-0}" = "1" ]; then
+        info "RTX 3060 12GB — Strata 0.2.22 and Inkling 2 Mini SQ-10 (not the Qwen3.8-Flash-Next clone)."
+        if ! STRATA_FLAVOR=cli-0.2.22 bash "$SCRIPT_DIR/rtx3060-12gb.sh" prepare; then
+            die "RTX 3060 profile install failed — retry: bash scripts/rtx3060-12gb.sh prepare"
+        fi
+    else
     info "Strata downloads its own Qwen3.8-Flash-Next weights (~70 GB, resumable)."
     _strata_flags=()
     # Default route: Strata must not ask anything. Unlike the llama.cpp backend,
@@ -638,6 +761,7 @@ if [ "$INFERENCE_BACKEND" = "strata" ] && [ "$OPENMONO_ROLE" != "agent" ]; then
     fi
     if ! STRATA_YES="$([[ ! -t 0 || "${OPENMONO_SETUP_OPTIONS:-0}" != "1" ]] && echo 1 || echo 0)" bash "$SCRIPT_DIR/strata.sh" install "${_strata_flags[@]}"; then
         die "Strata install failed — retry: bash scripts/strata.sh install (see docs/STRATA.md). Strata's own output: ~/.openmono/strata-setup.log"
+    fi
     fi
     ok "Strata model ready (server starts in the final step)"
 fi
@@ -835,7 +959,9 @@ if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" != "strata" ]; then
     
     if [ "${GPU_MODE:-0}" = "1" ]; then
         # Bonsai path: prebuilt Prism CUDA image from Docker Hub (stock llama.cpp rejects PQ2_0/PTQ1_0).
-        _LLAMA_IMAGE="ghcr.io/ggml-org/llama.cpp:server-cuda"
+        # Pinned in versions.json (override with LLAMA_IMAGE in docker/.env).
+        _LLAMA_IMAGE="$(vp_effective_image llama_cuda llama)"
+        _LLAMA_IMAGE="${_LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-cuda-b12110}"
         if [ "${IS_BONSAI:-0}" = "1" ]; then
             pull_prism_image cuda || die "Prism image pull failed — cannot run Bonsai without it"
             _LLAMA_IMAGE="$(prism_image_ref cuda)"
@@ -963,7 +1089,9 @@ elif [ "${AMD_IGPU_MODE:-0}" = "1" ]; then
 
     # Bonsai on the 7940HS path uses the Prism Vulkan image from Docker Hub;
     # stock Qwen keeps the upstream Vulkan image.
-    _VULKAN_IMAGE="ghcr.io/ggml-org/llama.cpp:server-vulkan-b9070"
+    # Pinned in versions.json (override with LLAMA_IMAGE in docker/.env).
+    _VULKAN_IMAGE="$(vp_effective_image llama_vulkan llama)"
+    _VULKAN_IMAGE="${_VULKAN_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-vulkan-b12110}"
     if [ "${IS_BONSAI:-0}" = "1" ]; then
         pull_prism_image vulkan || die "Prism Vulkan image pull failed — cannot run Bonsai without it"
         _VULKAN_IMAGE="$(prism_image_ref vulkan)"
@@ -1056,7 +1184,9 @@ else
     if [ "${IS_BONSAI:-0}" = "1" ]; then
         die "Bonsai on CPU is unsupported — no Prism CPU image exists (CUDA: $(prism_image_cuda), Vulkan: $(prism_image_vulkan)). Re-run with --model=qwen."
     fi
-    _CPU_IMAGE="ghcr.io/ggml-org/llama.cpp:server"
+    # Pinned in versions.json (override with LLAMA_IMAGE in docker/.env).
+    _CPU_IMAGE="$(vp_effective_image llama_cpu llama)"
+    _CPU_IMAGE="${_CPU_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-b12110}"
     _CPU_COMMENT="# CPU-only configuration (auto-generated by install.sh)"
     cat > "$OVERRIDE_FILE" <<EOF
 $_CPU_COMMENT
@@ -1153,10 +1283,24 @@ fi
 # what lets a box that previously ran Strata switch back to --model=qwen without
 # the launcher (which reads this file) still trying to route to a Strata server.
 if [ -f "$DOCKER_ENV_FILE" ]; then
-    grep -v -E "^MODEL_NAME=|^MODEL_ALIAS=|^MODEL_MMPROJ=|^OPENMONO_VISION_ENABLED=|^CTX_SIZE=|^INFERENCE_BACKEND=|^INFERENCE_PORT=|^LLAMA_PORT=|^STRATA_PORT=|^LLAMA_UPSTREAM=|^INFERENCE_PARALLEL=|^LLAMA_PARALLEL=|^STRATA_PARALLEL=" "$DOCKER_ENV_FILE" > "${DOCKER_ENV_FILE}.tmp" || true
+    grep -v -E "^MODEL_NAME=|^MODEL_ALIAS=|^MODEL_MMPROJ=|^OPENMONO_VISION_ENABLED=|^CTX_SIZE=|^INFERENCE_BACKEND=|^INFERENCE_PORT=|^LLAMA_PORT=|^STRATA_PORT=|^LLAMA_UPSTREAM=|^INFERENCE_PARALLEL=|^LLAMA_PARALLEL=|^STRATA_PARALLEL=|^GPU_MODE=|^AMD_IGPU_MODE=" "$DOCKER_ENV_FILE" > "${DOCKER_ENV_FILE}.tmp" || true
     mv "${DOCKER_ENV_FILE}.tmp" "$DOCKER_ENV_FILE"
 fi
 printf "INFERENCE_BACKEND=llama\nINFERENCE_PORT=%s\nLLAMA_UPSTREAM=llama-server:7474\nMODEL_NAME=%s\nMODEL_ALIAS=%s\nMODEL_MMPROJ=%s\nCTX_SIZE=%s\nINFERENCE_PARALLEL=%s\n" "${INFERENCE_PORT:-7474}" "$MODEL_NAME" "$MODEL_ALIAS" "${MODEL_MMPROJ:-}" "${_CTX:-$CTX_CPU}" "${PARALLEL_SLOTS:-1}" >> "$DOCKER_ENV_FILE"
+# Record the acceleration mode too — 'openmono upgrade' reads these to pick the
+# llama image flavor (cuda|vulkan|cpu). Without them a Vulkan iGPU box was
+# misread as CPU and its llama-server silently downgraded to the CPU image.
+printf "GPU_MODE=%s\nAMD_IGPU_MODE=%s\n" "${GPU_MODE:-0}" "${AMD_IGPU_MODE:-0}" >> "$DOCKER_ENV_FILE"
+# Mirror the model config into settings.json so it is the single source of
+# truth. `openmono upgrade` (and `openmono start`) re-apply it from here into
+# docker/.env, so a model swap or ctx change survives a git pull + image
+# rebuild.
+om_persist_model_name "$MODEL_NAME"
+om_persist_model_alias "$MODEL_ALIAS"
+om_persist_mmproj "${MODEL_MMPROJ:-}"
+om_persist_ctx_size "${_CTX:-$CTX_CPU}"
+om_persist_gpu_tier "${_GPU_TIER:-0}"
+om_persist_model_accuracy "${MODEL_ACCURACY:-full}"
 if [ -n "${MODEL_MMPROJ:-}" ]; then
     printf "OPENMONO_VISION_ENABLED=1\n" >> "$DOCKER_ENV_FILE"
     om_persist_vision true
@@ -1378,6 +1522,15 @@ if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" = "strata" ]; then
         warn "Strata did not become healthy yet — first boot can take several minutes."
         warn "Check: bash scripts/strata.sh logs   (or: openmono logs)"
     fi
+    if [ "${_RTX3060_SERVING:-0}" = "1" ]; then
+        info "RTX 3060 12GB — enabling the Strata boot service (and the overclock, unless OPENMONO_RTX3060_OC=0)"
+        if bash "$SCRIPT_DIR/rtx3060-12gb.sh" install-services; then
+            ok "RTX 3060 boot services enabled"
+        else
+            warn "RTX 3060 boot services were not enabled. Inference setup continues."
+            warn "After setup: bash scripts/rtx3060-12gb.sh install-services"
+        fi
+    fi
 fi
 
 if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" != "strata" ]; then
@@ -1489,4 +1642,57 @@ ENVEOF
     _log "Wrote install environment to: $OPENMONO_ENV_FILE"
 else
     warn "OPENMONO_ENV_FILE not set (openmono cmd_setup should have set this)"
+fi
+
+# ── Write-after-install: record the ACTUAL installed refs ─────────────────────
+# The per-box manifest must always show what is really on this machine (on any
+# OS), not a placeholder. After the install brings components up, probe each one
+# that is present and write its concrete ref (preserving any user pin status).
+# Components that are absent are left out of the file.
+if command -v vp_box_record_installed &>/dev/null && command -v vp_box_ensure &>/dev/null; then
+    vp_box_ensure
+    for _comp in frp llama caddy searxng scrapling strata agent; do
+        case "$_comp" in
+            frp)      _om_present=false; command -v frpc &>/dev/null && _om_present=true ;;
+            llama)    _om_present=false
+                      if [ "${OPENMONO_INFERENCE_BACKEND:-}" != "strata" ]; then
+                          command -v docker &>/dev/null \
+                              && docker ps -a --filter "name=llama-server" --format '{{.Image}}' 2>/dev/null | grep -q . \
+                              && _om_present=true
+                      fi ;;
+            caddy)    _om_present=false; command -v docker &>/dev/null \
+                      && docker ps -a --filter "name=openmono-gateway" --format '{{.Image}}' 2>/dev/null | grep -q . \
+                      && _om_present=true ;;
+            searxng)  _om_present=false; command -v docker &>/dev/null \
+                      && docker ps -a --filter "name=openmono-searxng" --format '{{.Image}}' 2>/dev/null | grep -q . \
+                      && _om_present=true ;;
+            scrapling) _om_present=false; command -v docker &>/dev/null \
+                      && docker ps -a --filter "name=openmono-scrapling" --format '{{.Image}}' 2>/dev/null | grep -q . \
+                      && _om_present=true ;;
+            strata)   _om_present=false; command -v strata &>/dev/null && _om_present=true ;;
+            agent)    _om_present=false; command -v docker &>/dev/null \
+                      && docker ps -a --filter "name=openmono-agent" --format '{{.Image}}' 2>/dev/null | grep -q . \
+                      && _om_present=true ;;
+        esac
+        if [ "$_om_present" = true ]; then
+            _om_ref=""
+            case "$_comp" in
+                frp)      _om_ref="$(frpc --version 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[a-zA-Z0-9.]*' | head -1 || true)" ;;
+                llama)    if [ "${NATIVE_INFERENCE:-}" = "true" ] && [ -d "$HOME/.openmono/prism-llama.cpp/.git" ]; then
+                              _om_ref="$(git -C "$HOME/.openmono/prism-llama.cpp" describe --tags 2>/dev/null || git -C "$HOME/.openmono/prism-llama.cpp" rev-parse HEAD 2>/dev/null || true)"
+                          else
+                              _om_ref="$(docker ps -a --filter "name=llama-server" --format '{{.Image}}' 2>/dev/null | head -1 || true)"
+                          fi ;;
+                caddy)    _om_ref="$(docker ps -a --filter "name=openmono-gateway" --format '{{.Image}}' 2>/dev/null | head -1 || true)" ;;
+                searxng)  _om_ref="$(docker ps -a --filter "name=openmono-searxng" --format '{{.Image}}' 2>/dev/null | head -1 || true)" ;;
+                scrapling) _om_ref="$(docker ps -a --filter "name=openmono-scrapling" --format '{{.Image}}' 2>/dev/null | head -1 || true)" ;;
+                strata)   _om_ref="$(strata --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[a-zA-Z0-9.]*' | head -1 || true)" ;;
+                agent)    _om_ref="openmono-agent:latest" ;;
+            esac
+            if [ -n "$_om_ref" ]; then
+                vp_box_record_installed "$_comp" "$_om_ref"
+                detail "Recorded $_comp = $_om_ref in ~/.openmono/versions.json"
+            fi
+        fi
+    done
 fi

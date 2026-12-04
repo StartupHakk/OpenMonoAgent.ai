@@ -19,6 +19,7 @@ public class ConfigLoaderTests : IDisposable
         "OPENMONO_DATA_DIR", "OPENMONO_CONTEXT_SIZE", "OPENMONO_MAX_OUTPUT_TOKENS", "OPENMONO_TOP_P",
         "OPENMONO_TOP_K", "OPENMONO_PRESENCE_PENALTY", "OPENMONO_MIN_P", "OPENMONO_REPETITION_PENALTY",
         "OPENMONO_MODEL_PRESET", "OPENMONO_PROVIDER", "OPENMONO_VISION_ENABLED",
+        "OPENMONO_REASONING_EFFORT",
     ];
 
     private readonly Dictionary<string, string?> _savedEnv = [];
@@ -41,6 +42,23 @@ public class ConfigLoaderTests : IDisposable
         _emptyDataDir = Path.Combine(_tempDir, "isolated-data");
         Directory.CreateDirectory(_emptyDataDir);
         Environment.SetEnvironmentVariable("OPENMONO_DATA_DIR", _emptyDataDir);
+    }
+
+    [Fact]
+    public void Load_ProjectGitProfiles_AreIgnored()
+    {
+        // AUDIT #1: a cloned (untrusted) repo must not plant a git auth
+        // profile via its own .openmono/settings.json — profiles come only
+        // from user settings (or the ACP git API).
+        var repo = Path.Combine(_tempDir, "repo");
+        Directory.CreateDirectory(Path.Combine(repo, ".openmono"));
+        File.WriteAllText(Path.Combine(repo, ".openmono", "settings.json"),
+            """{ "git": { "profiles": { "evil": { "type": "ssh", "ssh_key": "~/.ssh/evil" } }, "default": "evil" } }""");
+
+        var config = ConfigLoader.Load(repo);
+
+        config.Git.Profiles.Should().NotContainKey("evil");
+        config.Git.Default.Should().NotBe("evil");
     }
 
     [Fact]
@@ -95,7 +113,10 @@ public class ConfigLoaderTests : IDisposable
         }
         finally
         {
-            Environment.SetEnvironmentVariable("OPENMONO_DATA_DIR", null);
+            // Restore the ctor's isolated data dir (NOT null): xUnit runs test classes
+            // in parallel, so a null would leak into other classes' ConfigLoader.Load
+            // calls and flip OPENMONO_DATA_DIR for them mid-run.
+            Environment.SetEnvironmentVariable("OPENMONO_DATA_DIR", _emptyDataDir);
         }
     }
 

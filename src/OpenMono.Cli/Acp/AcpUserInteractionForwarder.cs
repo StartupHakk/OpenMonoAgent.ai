@@ -31,12 +31,20 @@ public sealed class AcpUserInteractionForwarder : IAcpUserInteraction
         _timeout = timeout;
     }
 
-    public async Task<(bool Allow, string Scope)> RequestPermissionAsync(string toolName, string summary, bool dangerous, CancellationToken ct)
+    public async Task<(bool Allow, string Scope)> RequestPermissionAsync(
+        string toolName, string summary, bool dangerous, CancellationToken ct,
+        PermissionRequestContext? context = null)
     {
-        var contextKey = PermissionContextKey(toolName, summary);
+        var elevated = context?.Elevated == true;
+        var command = context?.Command;
+        var contextKey = elevated
+            ? ElevatedPermissionContextKey(toolName)
+            : PermissionContextKey(toolName, summary);
 
         // Session memory first: a remembered grant resolves without a new pause.
-        if (_session.Store.TryResolve(contextKey) is { } cached)
+        // ELEVATED requests never ride a remembered grant ("allow-all never
+        // covers sudo") — they always get their own card + password flow.
+        if (!elevated && _session.Store.TryResolve(contextKey) is { } cached)
             return (cached.Allow, cached.Scope.ToWireString());
 
         // If a pause for this contextKey is already pending (e.g. from a concurrent
@@ -48,30 +56,69 @@ public sealed class AcpUserInteractionForwarder : IAcpUserInteraction
         {
             var ctx = _session.LookupPauseContext(existingId);
             if (ctx?.Kind == PendingResponseKind.Permission && ctx?.ContextKey == contextKey)
+            {
+                Utils.Log.Info($"[OMA_PERM] Reusing in-flight pause id={existingId} for contextKey={contextKey}");
                 throw new PendingUserResponseException(existingId, PendingResponseKind.Permission);
+            }
         }
 
         var id = "perm_" + Guid.NewGuid().ToString("N")[..12];
 
+        // A re-driven tool call whose earlier request was queued (concurrent
+        // batch) must reuse its existing queue entry rather than mint a second
+        // id: claim it, register the pause, and emit the card now.
+        if (_session.TryFindQueuedPermission(contextKey) is { } queued
+            && _session.ClaimQueuedPermission(queued.Id))
+        {
+            Utils.Log.Info($"[OMA_PERM_QUEUE] Claiming queued pause id={queued.Id} for contextKey={contextKey}");
+            _session.RegisterPause(queued.Id, PendingResponseKind.Permission, contextKey);
+            if (queued.Elevated) _session.MarkPauseElevated(queued.Id);
+            await _writer.WriteEventAsync("permission_request", new
+            {
+                id = queued.Id,
+                tool = queued.ToolName,
+                summary = queued.Summary,
+                dangerous = queued.Dangerous,
+                elevated = queued.Elevated,
+                needs_password = queued.Elevated,
+                command = queued.Command,
+            });
+            DesktopNotifier.Alert(
+                queued.Elevated ? "OpenMono — ELEVATED permission needed" : "OpenMono — permission needed",
+                queued.Elevated
+                    ? $"The agent needs root (sudo) on the host to run: {queued.Command}"
+                    : $"The agent needs your permission to run {queued.ToolName}.");
+            throw new PendingUserResponseException(queued.Id, PendingResponseKind.Permission);
+        }
+
         // Try to process immediately, or queue if another permission is in flight
-        bool shouldProcess = _session.TryEnqueuePermission(id, toolName, summary, dangerous);
+        bool shouldProcess = _session.TryEnqueuePermission(id, toolName, summary, dangerous, elevated, command, contextKey);
 
         if (shouldProcess)
         {
             // Register pause and emit permission_request
             var tcs = _session.RegisterPause(id, PendingResponseKind.Permission, contextKey);
+            if (elevated) _session.MarkPauseElevated(id);
             await _writer.WriteEventAsync("permission_request", new
             {
                 id,
                 tool = toolName,
                 summary,
                 dangerous,
+                // ELEVATED variant (additive; older clients ignore the fields):
+                // the card is a root consent, an allow opens the password
+                // prompt, and the response carries `password`.
+                elevated,
+                needs_password = elevated,
+                command,
             });
 
             // Alert the user in case they've switched away from this agent's tab.
             DesktopNotifier.Alert(
-                "OpenMono — permission needed",
-                $"The agent needs your permission to run {toolName}.");
+                elevated ? "OpenMono — ELEVATED permission needed" : "OpenMono — permission needed",
+                elevated
+                    ? $"The agent needs root (sudo) on the host to run: {command}"
+                    : $"The agent needs your permission to run {toolName}.");
         }
 
         throw new PendingUserResponseException(id, PendingResponseKind.Permission);
@@ -135,40 +182,17 @@ public sealed class AcpUserInteractionForwarder : IAcpUserInteraction
 
     public async Task<string?> RequestUserInputAsync(string question, CancellationToken ct)
     {
-        // No general caching: every free-form question prompts. (HOST_EXEC
+        // No general caching: every free-form question prompts. (Host-exec
         // authorization caching lives in the bridge's HostExecPermissionStore
         // as grants, never replayed answers.)
         var id = "ask_" + Guid.NewGuid().ToString("N")[..12];
         _session.RegisterPause(id, PendingResponseKind.UserInput, question);
 
-        // HOST_EXEC envelope: emit structured fields next to the raw question
-        // so the client can render a proper consent card (command, cwd,
-        // escalation, timeout) without re-parsing the question text. Additive:
-        // old clients keep the {id, question} shape they already handle, and
-        // unparseable envelopes are sent exactly as before.
-        if (HostExecRequest.LooksLikeHostExec(question) &&
-            HostExecRequest.TryParse(question, out var hostExec) && hostExec is not null)
+        await _writer.WriteEventAsync("user_input_request", new
         {
-            await _writer.WriteEventAsync("user_input_request", new
-            {
-                id,
-                question,
-                kind = "host_exec",
-                command = hostExec.Command,
-                cwd = HostGatewayBootstrap.ResolveWorkDir(),
-                as_root = hostExec.AsRoot,
-                timeout_ms = hostExec.TimeoutMs,
-                background = hostExec.Background,
-            });
-        }
-        else
-        {
-            await _writer.WriteEventAsync("user_input_request", new
-            {
-                id,
-                question,
-            });
-        }
+            id,
+            question,
+        });
 
         DesktopNotifier.Alert(
             "OpenMono — input needed",
@@ -176,6 +200,36 @@ public sealed class AcpUserInteractionForwarder : IAcpUserInteraction
 
         throw new PendingUserResponseException(id, PendingResponseKind.UserInput);
     }
+
+    public async Task RequestSecretAsync(string title, string profileName, string keyPath, CancellationToken ct)
+    {
+        // No caching of secrets — every locked key prompts fresh (a passphrase is
+        // verified per submission, not remembered as a decision). The verified
+        // passphrase is held separately in SessionSecretRegistry for the session.
+        var id = "sec_" + Guid.NewGuid().ToString("N")[..12];
+        var contextKey = SecretContextKey(profileName);
+        _session.RegisterPause(id, PendingResponseKind.Secret, contextKey);
+        _session.RegisterSecretPause(id, contextKey, keyPath, profileName);
+
+        await _writer.WriteEventAsync("secret_request", new
+        {
+            id,
+            kind = "ssh_passphrase",
+            title,
+            profile = profileName,
+            // The webview renders the SAME protected modal as sudo 'ask'; the value
+            // rides back on a secret_response under `password` so existing masking
+            // applies. keyPath is never shown to the user.
+        });
+
+        DesktopNotifier.Alert(
+            "OpenMono — key passphrase needed",
+            $"The agent needs the passphrase for the git SSH key ({profileName}).");
+
+        throw new PendingUserResponseException(id, PendingResponseKind.Secret);
+    }
+
+    public static string SecretContextKey(string profileName) => "git_secret:" + profileName;
 
 
     // Cache by tool name only so one Allow covers all invocations of a tool in a
@@ -185,4 +239,10 @@ public sealed class AcpUserInteractionForwarder : IAcpUserInteraction
     // if the user already approved that tool earlier in the session.
     public static string PermissionContextKey(string toolName, string summary)
         => toolName;
+
+    /// <summary>Elevated (sudo) permission pauses carry a distinct context key so
+    /// their one-shot grant cannot overwrite — or be wiped along with — the plain
+    /// session-level grant for the same tool (PermissionStore is keyed by name).</summary>
+    public static string ElevatedPermissionContextKey(string toolName)
+        => Permissions.PermissionEngine.ElevatedGrantKey(toolName);
 }

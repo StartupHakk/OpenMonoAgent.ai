@@ -1,6 +1,7 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using OpenMono.Acp;
+using OpenMono.Cli.Git;
 using OpenMono.Commands;
 using OpenMono.Config;
 using OpenMono.History;
@@ -26,6 +27,14 @@ var acpOnly = false;
 
 if (EnvFlag_Truthy(Environment.GetEnvironmentVariable("OPENMONO_ACP_ONLY")))
     acpOnly = true;
+
+// Top-level `config` subcommand — non-interactive, edits settings/backends and exits.
+if (args.Length > 0 && args[0].Equals("config", StringComparison.OrdinalIgnoreCase))
+{
+    var (output, exitCode) = ConfigCommand.Run(args[1..]);
+    Console.WriteLine(output);
+    return exitCode;
+}
 
 for (var i = 0; i < args.Length; i++)
 {
@@ -73,6 +82,11 @@ for (var i = 0; i < args.Length; i++)
             Console.WriteLine("  --help, -h         Show this help message");
             Console.WriteLine("  --version          Show version");
             Console.WriteLine();
+            Console.WriteLine("Subcommands:");
+            Console.WriteLine("  config get [key]   Read settings.json (or a dotted key)");
+            Console.WriteLine("  config set k v     Set a settings.json key (e.g. llm.endpoint)");
+            Console.WriteLine("  config backends    Manage inference backends (list/add/remove/set-key)");
+            Console.WriteLine();
             Console.WriteLine("Slash commands (type / inside the REPL, or use Ctrl+P):");
             Console.WriteLine("  /help              List all commands");
             Console.WriteLine("  /status            Current session info (turns, tokens, model)");
@@ -101,7 +115,7 @@ for (var i = 0; i < args.Length; i++)
             Console.WriteLine("  PgUp / PgDn        Scroll conversation");
             return 0;
         case "--version":
-            Console.WriteLine("OpenMono.ai v1.9.0");
+            Console.WriteLine("OpenMono.ai v1.10.0");
             return 0;
     }
 }
@@ -116,6 +130,13 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
 {
 
     IRenderer renderer = new TerminalRenderer();
+    // Container mode (launcher sets OPENMONO_HOST_WORKSPACE): the container's own
+    // loopback isn't the host, so outbound calls to localhost endpoints are redirected
+    // to the Docker host-gateway at the HTTP call sites. Stored config stays canonical
+    // so host-mounted settings/backends files never see the alias.
+    var hostWorkspace = Environment.GetEnvironmentVariable("OPENMONO_HOST_WORKSPACE");
+    if (!string.IsNullOrWhiteSpace(hostWorkspace))
+        LoopbackAlias.Set("host.docker.internal");
     var config = ConfigLoader.Load(workdir, configPath, warn: msg => renderer.WriteWarning(msg));
     if (endpoint is not null) config.Llm.Endpoint = endpoint;
 
@@ -134,13 +155,44 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
     Log.Initialize(config.DataDirectory);
     Log.Info($"Session starting — model={config.Llm.Model} endpoint={config.Llm.Endpoint} workdir={config.WorkingDirectory}");
 
+    // Git auth profile: the session's own persisted choice (from a resumed session)
+    // → OPENMONO_GIT_PROFILE → git.default → host pass-through. The env vars are
+    // layered onto each Bash child at spawn time by GitAuthApplier.ApplyTo
+    // (see /git for hot-swapping), not set process-globally.
     var sessionManager = new SessionManager(config);
     var session = SessionManager.CreateSession();
+    try
+    {
+        var (gitProfileName, gitWarning) = GitProfileSelection.Resolve(config.Git, session);
+        if (gitWarning is not null)
+            renderer.WriteWarning(gitWarning);
+        if (gitProfileName is not null)
+        {
+            session.Meta.GitProfileName = gitProfileName;
+            session.Meta.GitProfileTouched = config.Git.SessionProfile is not null;
+            Log.Info($"git auth: profile '{gitProfileName}' ({config.Git.Profiles[gitProfileName].Type})");
+        }
+    }
+    catch (Exception ex)
+    {
+        renderer.WriteWarning($"git auth setup failed: {ex.Message} — continuing with host git credentials");
+    }
 
     var reasoningProfile = OpenMono.Utils.ModelReasoningProfile.Resolve(config.Llm.Model, config.Llm.ServerReasoning);
-    session.Meta.ThinkingLevel = reasoningProfile.DefaultLevel;
-    session.Meta.ThinkingEnabled = reasoningProfile.DefaultEnabled && reasoningProfile.DefaultLevel != "off";
+    var seeded = OpenMono.Utils.ModelReasoningProfile.SessionThinking(reasoningProfile, config.Llm.ReasoningEffort);
+    session.Meta.ThinkingLevel = seeded.Level;
+    session.Meta.ThinkingEnabled = seeded.Enabled;
 
+    // Single mutation pipeline for every mutable session setting: clamps to
+    // server-advertised capabilities, bumps the header revision, write-throughs
+    // to disk. TUI slash-commands (and /model re-probe) mutate through it.
+    session.Settings = OpenMono.Session.SessionSettings.Attach(
+        session,
+        "tui",
+        persist: s => sessionManager.SaveAsync(s, CancellationToken.None),
+        reasoningProfile: () => ModelReasoningProfile.Resolve(
+            session.Model ?? config.Llm.Model,
+            config.Capabilities.Get(config.Llm.Endpoint, session.Model) ?? config.Llm.ServerReasoning));
     var enableTui = !acpOnly && (useTui ?? (!Console.IsInputRedirected && !Console.IsOutputRedirected));
     AnsiTuiRenderer? ansiTui = null;
     AppDomain.CurrentDomain.UnhandledException += (_, _) => ansiTui?.SafeExit();
@@ -165,6 +217,139 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
         openAiClient.OnModelReported = m => config.Llm.Model = m;
     }
     if (llm is AnthropicClient anthropicClient) anthropicClient.OnDebug = debugCallback;
+
+    // ── Backend (inference endpoint) registry + per-backend client pool ─────────
+    // Backends are defined (persisted to backends.json without secrets) and their keys live
+    // in-memory only. The interactive path uses a routing client that resolves the active
+    // backend per LLM request; the ACP path resolves per turn via AcpTurnRunner.
+    var backendRegistry = new BackendRegistry();
+    var backendsFile = Path.Combine(config.DataDirectory, "backends.json");
+    backendRegistry.LoadFromFile(backendsFile);
+    // NOTE: backends.json freshness is handled by BackendRegistry.ReloadIfChanged,
+    // called from the ACP read handlers (GET /backends, /models).
+    if (!backendRegistry.Has(BackendRegistry.DefaultBackendName))
+    {
+        backendRegistry.Add(new BackendDefinition
+        {
+            Name = BackendRegistry.DefaultBackendName,
+            Endpoint = config.Llm.Endpoint,
+            DefaultModel = config.Llm.Model,
+            IsLocal = true,
+        });
+    }
+    // Seed the process-wide API key into the registry so has_key probes (/models,
+    // GET /api/v1/backends, the extension model menu) report the default backend as
+    // keyed when the key comes from config/env rather than a runtime entry.
+    var defaultBackendKey = backendRegistry.GetKey(BackendRegistry.DefaultBackendName)
+        ?? config.Llm.ApiKey
+        ?? Environment.GetEnvironmentVariable("OPENMONO_API_KEY");
+    if (!string.IsNullOrWhiteSpace(defaultBackendKey))
+        backendRegistry.SetKey(BackendRegistry.DefaultBackendName, defaultBackendKey!);
+    foreach (var (providerName, ps) in config.Providers)
+    {
+        if (string.IsNullOrWhiteSpace(ps.Endpoint)) continue;
+        if (!backendRegistry.Has(providerName))
+        {
+            backendRegistry.Add(new BackendDefinition
+            {
+                Name = providerName,
+                Endpoint = ps.Endpoint,
+                DefaultModel = ps.Model,
+                IsLocal = providerName is "local" or "strata",
+            });
+        }
+        if (!backendRegistry.HasKey(providerName) && !string.IsNullOrWhiteSpace(ps.ApiKey))
+            backendRegistry.SetKey(providerName, ps.ApiKey!);
+    }
+    var clientPool = new LlmClientPool();
+    // Seed the routing client with the process-wide key so the default backend (when no
+    // per-backend key has been supplied at runtime) keeps working exactly as before.
+    var routingLlm = new RoutingLlmClient(session, backendRegistry, clientPool, llm);
+    // The process-wide fallback client we currently own (the original `llm`, or
+    // the most recently rebuilt one). Each settings reload that rebuilds the
+    // client must dispose exactly this one — disposing only when it still
+    // matches `llm` leaked every rebuild after the first.
+    ILlmClient ownedFallback = llm;
+    ansiTui?.SetBackendsProvider(() => backendRegistry.All);
+
+    // ── Settings hot-reload ────────────────────────────────────────────────────────
+    // openmono config set llm.* (or a manual edit of settings.json) is picked up in a
+    // running session: the file is watched, and on change the default backend is re-synced
+    // from llm.*, the process-wide client is rebuilt when endpoint/api_key changed, and
+    // the session's active model follows llm.model. See ReloadSettingsLlmAsync.
+    using var settingsReloader = new SettingsReloader(
+        Path.Combine(config.DataDirectory, "settings.json"),
+        () => ReloadSettingsLlmAsync(routingLlm),
+        msg => renderer.WriteWarning(msg));
+
+    async Task ReloadSettingsLlmAsync(RoutingLlmClient routing)
+    {
+        // Re-load the same precedence chain the process started with. On a parse error
+        // the loader falls back to the previous in-memory values, so a torn write is
+        // tolerated; the next clean write triggers again.
+        var newConfig = ConfigLoader.Load(workdir, configPath);
+        newConfig.ResolveVision();
+
+        var endpointChanged = newConfig.Llm.Endpoint != config.Llm.Endpoint;
+        var apiKeyChanged = newConfig.Llm.ApiKey != config.Llm.ApiKey;
+
+        // Sampling params (temperature/top_p/top_k/context) are read live from
+        // config.Llm on every turn, so mutating the live object is enough for them.
+        config.Llm.MergeFrom(newConfig.Llm);
+
+        // Re-sync the "default" backend in the registry so GET /backends, /models and
+        // the ACP default-backend path (which resolves through the pool) see the new
+        // endpoint/model/key.
+        var def = backendRegistry.Get(BackendRegistry.DefaultBackendName);
+        if (def is not null)
+        {
+            backendRegistry.Add(def with
+            {
+                Endpoint = newConfig.Llm.Endpoint,
+                DefaultModel = string.IsNullOrEmpty(newConfig.Llm.Model) ? def.DefaultModel : newConfig.Llm.Model,
+            });
+            if (!string.IsNullOrWhiteSpace(newConfig.Llm.ApiKey))
+                backendRegistry.SetKey(BackendRegistry.DefaultBackendName, newConfig.Llm.ApiKey!);
+        }
+
+        // Re-seed the model catalog so /model and inline suggestions offer the
+        // (possibly new) endpoint's models. Only seed when a model is configured, so a
+        // model-less endpoint change does not wipe the catalog before the refresh lands.
+        if (!string.IsNullOrEmpty(newConfig.Llm.Model))
+            ModelCatalog.Set([newConfig.Llm.Model]);
+        _ = ModelCatalog.RefreshAsync(newConfig.Llm.Endpoint, newConfig.Llm.ApiKey);
+
+        // A live model switch takes effect on the next LLM call via the routing
+        // client's session-model injection (default-backend path).
+        if (!string.IsNullOrEmpty(newConfig.Llm.Model))
+            session.Model = newConfig.Llm.Model;
+
+        // Endpoint or key changed: the baked-in default-backend client must be rebuilt.
+        // The TUI default path uses the process-wide fallback (swap it atomically so we
+        // keep OnModelReported + active-provider selection); the ACP default path routes
+        // through the pool, so invalidate its entry to force a rebuild next turn.
+        if (endpointChanged || apiKeyChanged)
+        {
+            var rebuilt = providerRegistry.CreateClient(newConfig);
+            if (rebuilt is OpenAiCompatClient oai)
+            {
+                oai.OnDebug = debugCallback;
+                oai.OnModelReported = m => config.Llm.Model = m;
+            }
+            if (rebuilt is AnthropicClient ant) ant.OnDebug = debugCallback;
+            var oldFallback = routing.Fallback;
+            routing.SetFallback(rebuilt);
+            if (ReferenceEquals(oldFallback, ownedFallback))
+                ownedFallback.Dispose(); // free the HttpClient of the fallback we just replaced
+            ownedFallback = rebuilt;
+            clientPool.Invalidate(BackendRegistry.DefaultBackendName);
+            renderer.WriteInfo($"Applied settings change: {config.Llm.Endpoint} (takes effect on your next message).");
+        }
+        else
+        {
+            renderer.WriteInfo($"Applied settings change: model={config.Llm.Model ?? "(unchanged)"} (takes effect on your next message).");
+        }
+    }
 
     var fileHistory = new FileHistory(config);
     session.Meta.FileHistory = fileHistory;
@@ -304,13 +489,14 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
         acpServices.AddSingleton<IInputReader>(renderer);
         acpServices.AddSingleton<ILiveFeedback>(renderer);
 
-        acpServices.AddSingleton(new AcpSessionStore(config, acp));
+        acpServices.AddSingleton(backendRegistry);
+        acpServices.AddSingleton(new AcpSessionStore(config, acp, backends: backendRegistry));
         var lockFileWriter = new AcpLockFileWriter(acp, lockWorkspaceMount);
         acpServices.AddSingleton(lockFileWriter);
         acpServices.AddSingleton(playbookRegistry);
         acpServices.AddSingleton(memoryStore);
+        acpServices.AddSingleton(clientPool);
         acpServices.AddSingleton(sp => new ConversationLoopFactory(
-            sp.GetRequiredService<ILlmClient>(),
             sp.GetRequiredService<ToolRegistry>(),
             sp.GetRequiredService<AppConfig>(),
             sp.GetRequiredService<IOutputSink>(),
@@ -322,7 +508,9 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
             sp.GetRequiredService<ConversationLoopFactory>(),
             sp.GetRequiredService<AcpServerSettings>(),
             sp.GetRequiredService<PlaybookRegistry>(),
-            sp.GetRequiredService<MemoryStore>()));
+            sp.GetRequiredService<MemoryStore>(),
+            sp.GetRequiredService<BackendRegistry>(),
+            sp.GetRequiredService<LlmClientPool>()));
 
         acpCts = new CancellationTokenSource();
         acpHost = new AcpHostedService(acp, acpServices, lockFileWriter);
@@ -373,7 +561,7 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
         return;
     }
 
-    var checkpointer = new Checkpointer(llm, config.Llm.ContextSize);
+    var checkpointer = new Checkpointer(routingLlm, config.Llm.ContextSize);
 
     var commands = new CommandRegistry();
     commands.Register(new HelpCommand());
@@ -391,10 +579,12 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
     commands.Register(new HostCommand());
     commands.Register(new PromptCommand());
     commands.Register(new ModelCommand());
+    commands.Register(new GitCommand());
+    commands.Register(new ModelsCommand());
     commands.Register(new BtwCommand());
 
-    var compactor = new Compactor(llm, config.Llm.ContextSize);
-    var loop = new ConversationLoop(llm, tools, permissions, renderer, renderer, renderer, config, session, compactor, memoryStore,
+    var compactor = new Compactor(routingLlm, config.Llm.ContextSize);
+    var loop = new ConversationLoop(routingLlm, tools, permissions, renderer, renderer, renderer, config, session, compactor, memoryStore,
         checkpointer: checkpointer,
         dequeuePendingUserInput: () => ansiTui?.DequeueMessage(),
         onPendingUserInputInjected: text => ansiTui?.AddUserMessage(text));
@@ -403,6 +593,7 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
     commands.Register(new CompactCommand(loop));
     commands.Register(new PlanCommand(loop));
     commands.Register(new PlaybookCommand(loop, playbookRegistry));
+    commands.Register(new PlansCommand());
 
     renderer.EnableCommandSuggestions(commands);
 
@@ -431,6 +622,8 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
                     Renderer = renderer,
                     WorkingDirectory = config.WorkingDirectory,
                     Llm = llm,
+                    BackendRegistry = backendRegistry,
+                    LlmClientPool = clientPool,
                 };
                 await cmd.ExecuteAsync(cmdArgs, ctx, CancellationToken.None);
             }
@@ -569,6 +762,8 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
                     Renderer = renderer,
                     WorkingDirectory = config.WorkingDirectory,
                     Llm = llm,
+                    BackendRegistry = backendRegistry,
+                    LlmClientPool = clientPool,
                 };
                 try
                 {
@@ -654,9 +849,14 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
             warmupTask = null;
         }
 
+        // Drain any images stashed by a binary-clipboard paste (Ctrl+V with an
+        // image in the clipboard). Drained per turn so a pasted image is sent
+        // with the next message.
+        IReadOnlyList<ImagePart>? imageParts = ansiTui?.PendingImageParts;
+
         try
         {
-            await loop.RunTurnAsync(transformedInput, imageParts: null, turnCts.Token);
+            await loop.RunTurnAsync(transformedInput, imageParts, turnCts.Token);
         }
         catch (OperationCanceledException)
         {
@@ -734,7 +934,7 @@ static async Task<bool> IsServerWarmAsync(string endpoint, string? apiKey)
         if (!string.IsNullOrWhiteSpace(apiKey))
             http.DefaultRequestHeaders.Authorization =
                 new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey);
-        var metrics = await http.GetStringAsync($"{endpoint.TrimEnd('/')}/metrics");
+        var metrics = await http.GetStringAsync($"{LoopbackAlias.Apply(endpoint)}/metrics");
         var line = metrics.Split('\n')
             .FirstOrDefault(l => l.StartsWith("llamacpp:prompt_tokens_total"));
         if (line is not null && double.TryParse(line.Split(' ').LastOrDefault(), out var tokens) && tokens > 0)
@@ -749,7 +949,7 @@ static async Task<bool> IsServerWarmAsync(string endpoint, string? apiKey)
 
 static async Task SendWarmupAsync(string endpoint, string systemPrompt, System.Text.Json.JsonElement toolDefs, string model)
 {
-    var baseUrl = endpoint.TrimEnd('/');
+    var baseUrl = LoopbackAlias.Apply(endpoint);
     var apiKey = Environment.GetEnvironmentVariable("OPENMONO_API_KEY")
                ?? Environment.GetEnvironmentVariable("LLAMA_API_KEY")
                ?? "";
@@ -874,7 +1074,7 @@ static async Task PollHealthAsync(IRenderer renderer, string healthUrl, string? 
         bool ready, isHttpResponse;
         try
         {
-            var resp = await http.GetAsync(healthUrl);
+            var resp = await http.GetAsync(LoopbackAlias.Apply(healthUrl));
             var body = (await resp.Content.ReadAsStringAsync()).Trim();
             var snippet = body.Length > 120 ? body[..120] + "…" : body;
             status = $"HTTP {(int)resp.StatusCode} — {snippet}";
@@ -942,10 +1142,12 @@ static async Task TryDetectActualModelAsync(AppConfig config)
     if (!string.IsNullOrWhiteSpace(config.Llm.ApiKey))
         http.DefaultRequestHeaders.Authorization =
             new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", config.Llm.ApiKey);
+    // Cache key stays canonical (host localhost); only outbound requests are aliased.
     var baseUrl = config.Llm.Endpoint.TrimEnd('/');
+    var probeUrl = LoopbackAlias.Apply(config.Llm.Endpoint);
     try
     {
-        var url = $"{baseUrl}/props";
+        var url = $"{probeUrl}/props";
         var json = await http.GetStringAsync(url);
         using var doc = System.Text.Json.JsonDocument.Parse(json);
         var root = doc.RootElement;
@@ -1017,6 +1219,9 @@ static async Task TryDetectActualModelAsync(AppConfig config)
             EffortLevels = effortLevels,
             EffortDefaultLevel = effortDefault,
         };
+        // Share the probe result across processes (TUI ↔ ACP server) and with
+        // /model switches, keyed by what the server actually loaded.
+        config.Capabilities.Set(baseUrl, config.Llm.Model, config.Llm.ServerReasoning);
         Log.Debug($"Detected reasoning from /props: format={reasoningFormat ?? "n/a"} in_content={reasoningInContent} template_thinking={config.Llm.ServerReasoning.HasThinkingTemplate}");
 
         // Vision is auto-detected from what the server actually loaded, via the
@@ -1043,7 +1248,7 @@ static async Task TryDetectActualModelAsync(AppConfig config)
         var userConfiguredCtx = config.Llm.ContextSize;
         if (serverCtx is null or <= 0)
         {
-            var slotsCtx = await TryDetectCtxFromSlotsAsync(http, baseUrl);
+            var slotsCtx = await TryDetectCtxFromSlotsAsync(http, probeUrl);
             if (slotsCtx is > 0)
                 serverCtx = slotsCtx;
         }
@@ -1068,7 +1273,7 @@ static async Task TryDetectActualModelAsync(AppConfig config)
 
     try
     {
-        var json = await http.GetStringAsync($"{baseUrl}/v1/models");
+        var json = await http.GetStringAsync($"{probeUrl}/v1/models");
         using var doc = System.Text.Json.JsonDocument.Parse(json);
         if (doc.RootElement.TryGetProperty("data", out var data)
             && data.ValueKind == System.Text.Json.JsonValueKind.Array)

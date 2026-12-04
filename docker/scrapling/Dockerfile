@@ -19,7 +19,11 @@ RUN pip install -r requirements.txt
 # Download browsers + OS deps used by StealthyFetcher (Camoufox) and the
 # Playwright-based fetchers. Kept in a separate layer so app edits don't
 # re-trigger the (slow) browser download.
-RUN python -m playwright install --with-deps chromium \
+# libatomic1 first: Playwright's bundled node links against libatomic.so.1 and
+# dies at startup on slim images, and its --with-deps list does not cover it.
+RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && python -m playwright install --with-deps chromium \
     && scrapling install
 
 COPY app.py .

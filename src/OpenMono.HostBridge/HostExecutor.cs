@@ -6,6 +6,11 @@ namespace OpenMono.HostBridge;
 
 public enum HostPolicyDecision { Allow, Deny, Ask }
 
+/// <summary>Outcome of a password-only sudo verification (no payload run).</summary>
+public enum SudoVerifyOutcome { Success, AuthFailure, Unavailable }
+
+public sealed record SudoVerifyResult(SudoVerifyOutcome Outcome, string Reason = "");
+
 /// <summary>
 /// Executes approved commands on bare metal: the bridge's half of the deal.
 /// The model loop stays in the container; this is the only piece that touches
@@ -62,7 +67,16 @@ public sealed class HostExecutor
         };
     }
 
-    public async Task<string> ExecuteAsync(HostExecRequest request, int defaultTimeoutMs, CancellationToken ct, IHostExecPrompter? prompter = null)
+    /// <summary>
+    /// Run one approved command. <paramref name="oneShotPassword"> is a per-exec
+    /// sudo secret owned by the CALLER (the daemon's consent-card path): it is
+    /// NEVER stored on the shared identity, so concurrent elevated requests from
+    /// different sessions cannot read or wipe each other's password. It is wiped
+    /// in this call's finally. The caller may wipe it again — clearing is
+    /// idempotent.
+    /// </summary>
+    public async Task<string> ExecuteAsync(HostExecRequest request, int defaultTimeoutMs, CancellationToken ct,
+        IHostExecPrompter? prompter = null, char[]? oneShotPassword = null)
     {
         var stopwatch = Stopwatch.StartNew();
         var command = request.Command;
@@ -99,25 +113,61 @@ public sealed class HostExecutor
         }
 
         string result;
-        if (!needsSudo)
+        try
         {
-            result = request.Background
-                ? RunBackgroundDirect(command)
-                : await RunForegroundDirectAsync(command, defaultTimeoutMs, request.TimeoutMs, prompter, ct);
+            if (!needsSudo)
+            {
+                result = request.Background
+                    ? RunBackgroundDirect(command)
+                    : await RunForegroundDirectAsync(command, defaultTimeoutMs, request.TimeoutMs, prompter, ct);
+            }
+            else if (explicitEscalation && !request.AsRoot && targetUser.Equals(HostIdentity.CurrentUser, StringComparison.Ordinal))
+            {
+                // Operator's own sudo, passed through unwrapped. The prompt loop
+                // still applies (fails fast with guidance when no prompter).
+                try
+                {
+                    result = request.Background
+                        ? RunBackgroundDirect(command)
+                        : await RunForegroundDirectAsync(command, defaultTimeoutMs, request.TimeoutMs, prompter, ct);
+                }
+                finally
+                {
+                    // The passed-through sudo authenticated as the daemon user
+                    // and left the SAME warm timestamp the wrapped path wipes
+                    // (#5) — skipping it here kept the hidden-escalation window.
+                    WipeSudoTimestamp(targetUser);
+                }
+            }
+            else
+            {
+                try
+                {
+                    result = request.Background
+                        ? RunBackgroundSudo(command, targetUser, ct, oneShotPassword)
+                        : await RunForegroundSudoAsync(command, targetUser, defaultTimeoutMs, request.TimeoutMs, prompter, ct, oneShotPassword);
+                }
+                finally
+                {
+                    // #5: never leave sudo's timestamp cache warm after an elevated
+                    // exec. A warm 5–15 min window lets a LATER non-root HostExec
+                    // whose escalation is hidden inside an interpreter string
+                    // (python subprocess.run(["sudo", "-n", "id"])) ride the cache
+                    // to root with no card and no password. Plain -K wipes the
+                    // daemon user's timestamp (the key sudo -u writes; -K with -u
+                    // is a usage error that wipes nothing) and the probe cache is
+                    // dropped so the next elevated run re-supplies the password
+                    // instead of falsely taking the passwordless fast path.
+                    WipeSudoTimestamp(targetUser);
+                }
+            }
         }
-        else if (explicitEscalation && !request.AsRoot && targetUser.Equals(HostIdentity.CurrentUser, StringComparison.Ordinal))
+        finally
         {
-            // Operator's own sudo, passed through unwrapped. The prompt loop
-            // still applies (fails fast with guidance when no prompter).
-            result = request.Background
-                ? RunBackgroundDirect(command)
-                : await RunForegroundDirectAsync(command, defaultTimeoutMs, request.TimeoutMs, prompter, ct);
-        }
-        else
-        {
-            result = request.Background
-                ? RunBackgroundSudo(command, targetUser, ct)
-                : await RunForegroundSudoAsync(command, targetUser, defaultTimeoutMs, request.TimeoutMs, prompter, ct);
+            // Zero the one-shot password even when the exec throws (e.g. a
+            // cancelled turn) — otherwise it lingers in memory.
+            if (oneShotPassword is not null)
+                Array.Clear(oneShotPassword, 0, oneShotPassword.Length);
         }
 
         var exit = result.StartsWith("ERROR:", StringComparison.Ordinal) ? -1 : ParseExit(result);
@@ -184,13 +234,20 @@ public sealed class HostExecutor
     }
 
     private async Task<string> RunForegroundSudoAsync(
-        string command, string targetUser, int defaultTimeoutMs, int? requestTimeoutMs, IHostExecPrompter? prompter, CancellationToken ct)
+        string command, string targetUser, int defaultTimeoutMs, int? requestTimeoutMs, IHostExecPrompter? prompter,
+        CancellationToken ct, char[]? oneShotPassword = null)
     {
         if (!SudoPresent())
             return "ERROR: sudo is not installed on this host.";
         if (!HostIdentity.IsValidUsername(targetUser))
             return $"ERROR: refusing to run as invalid username '{targetUser}'.";
         var timeoutMs = requestTimeoutMs is > 0 ? Math.Min(requestTimeoutMs.Value, 600_000) : defaultTimeoutMs;
+
+        // A per-exec password is always used directly (sudo -S): the probe fast
+        // path would silently skip it, so a wrong one could never fail and the
+        // client's retry loop would never engage.
+        if (oneShotPassword is not null)
+            return await RunSudoAttemptAsync(command, targetUser, usePassword: true, timeoutMs, prompter, ct, oneShotPassword);
 
         // Fast path: cached timestamp / NOPASSWD — no password touches stdin.
         if (SudoProbe(targetUser))
@@ -209,11 +266,12 @@ public sealed class HostExecutor
     }
 
     private async Task<string> RunSudoAttemptAsync(
-        string command, string targetUser, bool usePassword, int timeoutMs, IHostExecPrompter? prompter, CancellationToken ct)
+        string command, string targetUser, bool usePassword, int timeoutMs, IHostExecPrompter? prompter, CancellationToken ct,
+        char[]? oneShotPassword = null)
     {
         if (!HostIdentity.IsValidUsername(targetUser))
             return $"ERROR: refusing to run as invalid username '{targetUser}'.";
-        var inner = $"sudo {(usePassword ? "-S " : "")}-u {targetUser} -- /bin/bash -c {Escape(command)}";
+        var inner = SudoRunCommand(targetUser, usePassword, command);
         var psi = new ProcessStartInfo
         {
             FileName = "/bin/bash",
@@ -237,22 +295,53 @@ public sealed class HostExecutor
         }
 
         // Sudo password first (when needed), then the prompt loop for any
-        // further input the command itself requests. Stdin stays open.
+        // further input the command itself requests. Stdin stays open ONLY
+        // when a prompter can actually answer sudo's second prompt.
         if (usePassword)
         {
             try
             {
-                _identity.UsePasswordBytes(bytes =>
+                if (oneShotPassword is not null)
                 {
-                    process.StandardInput.BaseStream.Write(bytes, 0, bytes.Length);
-                    process.StandardInput.BaseStream.WriteByte((byte)'\n');
-                    process.StandardInput.BaseStream.Flush();
-                    return 0;
-                });
+                    var bytes = System.Text.Encoding.UTF8.GetBytes(oneShotPassword);
+                    try
+                    {
+                        process.StandardInput.BaseStream.Write(bytes, 0, bytes.Length);
+                        process.StandardInput.BaseStream.WriteByte((byte)'\n');
+                        process.StandardInput.BaseStream.Flush();
+                    }
+                    finally
+                    {
+                        System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes);
+                    }
+                }
+                else
+                {
+                    _identity.UsePasswordBytes(bytes =>
+                    {
+                        process.StandardInput.BaseStream.Write(bytes, 0, bytes.Length);
+                        process.StandardInput.BaseStream.WriteByte((byte)'\n');
+                        process.StandardInput.BaseStream.Flush();
+                        return 0;
+                    });
+                }
             }
             catch (IOException)
             {
                 return "ERROR: failed to provide sudo password (process exited early).";
+            }
+            // No prompter (daemon per-exec password path): close stdin right
+            // after the password. Left open, sudo re-prompts on a wrong
+            // password and blocks until the interactive-input watchdog kills
+            // it with "needs interactive input ('Password:')" — text that is
+            // NOT classifiable as a password failure, so the client's retry
+            // loop never engages. Closed, sudo hits EOF on the retry read and
+            // exits fast with "Sorry, try again" / "incorrect password
+            // attempt" — the exact text IsPasswordFailure matches.
+            if (prompter is null || !prompter.CanPrompt)
+            {
+                try { process.StandardInput.Close(); }
+                catch (IOException) { /* process already gone */ }
             }
         }
 
@@ -267,6 +356,105 @@ public sealed class HostExecutor
         return FormatResult(process.ExitCode, read.Stdout, read.Stderr);
     }
 
+    /// <summary>
+    /// Verify a client-typed sudo password WITHOUT running any payload:
+    /// <c>sudo -k -S -v -u target</c> validates/refreshes the credential only.
+    /// The <c>-k</c> is the security spine: it drops any cached timestamp for
+    /// this invocation, so the piped password MUST authenticate — otherwise a
+    /// warm cache would let any password "verify" inside sudo's timeout window.
+    /// The password is used for this one probe (never stored on the identity,
+    /// never logged) and its byte copy is wiped on every return path. An
+    /// empty password short-circuits to AuthFailure so a sudo/PAM attempt is
+    /// never burned on it. A success refreshes sudo's timestamp, so the real
+    /// exec that follows takes the passwordless fast path.
+    /// </summary>
+    public async Task<SudoVerifyResult> VerifySudoPasswordAsync(string targetUser, string? password, CancellationToken ct)
+    {
+        if (!HostIdentity.IsValidUsername(targetUser))
+            return new SudoVerifyResult(SudoVerifyOutcome.Unavailable, $"refusing to verify as invalid username '{targetUser}'.");
+        if (!SudoPresent())
+            return new SudoVerifyResult(SudoVerifyOutcome.Unavailable, "sudo is not installed on this host.");
+        if (string.IsNullOrEmpty(password))
+            return new SudoVerifyResult(SudoVerifyOutcome.AuthFailure, "empty password submitted (no sudo attempt was made).");
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = "/bin/bash",
+            // -k: discard any cached sudo timestamp for THIS invocation before
+            // verifying. Without it, sudo -v succeeds off a warm cache and
+            // NEVER reads the piped password — inside the 5-min window any
+            // wrong (or empty) password would "verify" and grant root.
+            ArgumentList = { "-c", $"sudo -k -S -v -u {targetUser}" },
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            RedirectStandardInput = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WorkingDirectory = _workDir,
+        };
+        using var process = new Process { StartInfo = psi };
+        try
+        {
+            if (!process.Start())
+                return new SudoVerifyResult(SudoVerifyOutcome.Unavailable, "failed to start sudo.");
+        }
+        catch (Exception ex)
+        {
+            return new SudoVerifyResult(SudoVerifyOutcome.Unavailable, $"failed to start sudo: {ex.Message}");
+        }
+
+        var bytes = System.Text.Encoding.UTF8.GetBytes(password);
+        try
+        {
+            try
+            {
+                process.StandardInput.BaseStream.Write(bytes, 0, bytes.Length);
+                process.StandardInput.BaseStream.WriteByte((byte)'\n');
+                process.StandardInput.BaseStream.Flush();
+            }
+            catch (IOException)
+            {
+                return new SudoVerifyResult(SudoVerifyOutcome.AuthFailure, "sudo exited before reading the password.");
+            }
+            // Close stdin so a wrong password hits EOF instead of re-prompting
+            // (same rule as the exec path — "Sorry, try again" then exit).
+            try { process.StandardInput.Close(); } catch (IOException) { /* process already gone */ }
+
+            // Read both streams with a generous but bounded wait: -v is a
+            // tiny operation, anything past this is a hung sudo/PAM module.
+            var stdoutTask = process.StandardOutput.ReadToEndAsync(ct);
+            var stderrTask = process.StandardError.ReadToEndAsync(ct);
+            if (!process.WaitForExit(30_000))
+            {
+                try { process.Kill(entireProcessTree: true); } catch (Exception) { }
+                return new SudoVerifyResult(SudoVerifyOutcome.Unavailable, "sudo credential verification timed out.");
+            }
+            var stdout = await stdoutTask;
+            var stderr = await stderrTask;
+            if (process.ExitCode == 0)
+            {
+                // `sudo -v` deliberately refreshes sudo's timestamp cache, so
+                // the verify itself leaves a warm window. The consent-card flow
+                // follows with a real exec that carries its own -S password, so
+                // wipe the cache here rather than letting the (up to 15 min)
+                // window survive for a later as_root:false command.
+                WipeSudoTimestamp(targetUser);
+                return new SudoVerifyResult(SudoVerifyOutcome.Success);
+            }
+            var text = stdout + "\n" + stderr;
+            if (IsPasswordFailure(text))
+                return new SudoVerifyResult(SudoVerifyOutcome.AuthFailure, "sudo rejected the password.");
+            // Not an auth failure: user cannot sudo at all, target missing,
+            // sudo policy refuse. Never a client retry — surface the reason.
+            var reason = stderr.Trim().Length > 0 ? stderr.Trim() : $"sudo exited with code {process.ExitCode}.";
+            return new SudoVerifyResult(SudoVerifyOutcome.Unavailable, reason);
+        }
+        finally
+        {
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes);
+        }
+    }
+
     private string RunBackgroundDirect(string command)
     {
         var dir = ResolveBgLogDir();
@@ -277,7 +465,7 @@ public sealed class HostExecutor
         return SpawnDetached(wrapped, stdinPassword: false, command, logPath);
     }
 
-    private string RunBackgroundSudo(string command, string targetUser, CancellationToken ct)
+    private string RunBackgroundSudo(string command, string targetUser, CancellationToken ct, char[]? oneShotPassword = null)
     {
         if (!SudoPresent())
             return "ERROR: sudo is not installed on this host.";
@@ -285,14 +473,15 @@ public sealed class HostExecutor
         if (dir is null)
             return "ERROR: no writable log directory for background commands (host-bridge/logs, ~/.openmono/logs and temp are all unwritable).";
         var logPath = NewBgLogPath(dir);
-        var needsPassword = !SudoProbe(targetUser);
-        if (needsPassword && !_identity.HasPassword)
+        var needsPassword = oneShotPassword is null && !SudoProbe(targetUser);
+        if (oneShotPassword is null && needsPassword && !_identity.HasPassword)
             return $"ERROR: elevation to '{targetUser}' needs a sudo password and none is in memory.";
-        var wrapped = $"exec >>'{logPath}' 2>&1; sudo {(needsPassword ? "-S " : "")}-u {targetUser} -- /bin/bash -c {Escape(command)}";
-        return SpawnDetached(wrapped, needsPassword, command, logPath);
+        var usePassword = oneShotPassword is not null || needsPassword;
+        var wrapped = BackgroundSudoCommand(logPath, targetUser, usePassword, command);
+        return SpawnDetached(wrapped, usePassword, command, logPath, oneShotPassword);
     }
 
-    private string SpawnDetached(string wrapped, bool stdinPassword, string command, string logPath)
+    private string SpawnDetached(string wrapped, bool stdinPassword, string command, string logPath, char[]? oneShotPassword = null)
     {
         var psi = new ProcessStartInfo
         {
@@ -310,13 +499,30 @@ public sealed class HostExecutor
                 return "ERROR: failed to start background process.";
             if (stdinPassword)
             {
-                _identity.UsePasswordBytes(bytes =>
+                if (oneShotPassword is not null)
                 {
-                    process.StandardInput.BaseStream.Write(bytes, 0, bytes.Length);
-                    process.StandardInput.BaseStream.WriteByte((byte)'\n');
-                    process.StandardInput.BaseStream.Flush();
-                    return 0;
-                });
+                    var bytes = System.Text.Encoding.UTF8.GetBytes(oneShotPassword);
+                    try
+                    {
+                        process.StandardInput.BaseStream.Write(bytes, 0, bytes.Length);
+                        process.StandardInput.BaseStream.WriteByte((byte)'\n');
+                        process.StandardInput.BaseStream.Flush();
+                    }
+                    finally
+                    {
+                        System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes);
+                    }
+                }
+                else
+                {
+                    _identity.UsePasswordBytes(bytes =>
+                    {
+                        process.StandardInput.BaseStream.Write(bytes, 0, bytes.Length);
+                        process.StandardInput.BaseStream.WriteByte((byte)'\n');
+                        process.StandardInput.BaseStream.Flush();
+                        return 0;
+                    });
+                }
                 process.StandardInput.Close();
             }
             return $"Started in background — PID {process.Id} as {EffectiveUserHint()}\nLog: {logPath}\n" +
@@ -391,6 +597,26 @@ public sealed class HostExecutor
 
     private static string Escape(string command) => "'" + command.Replace("'", "'\\''") + "'";
 
+    /// <summary>
+    /// The sudo invocation for an elevated exec. -k with -S: a piped password
+    /// must actually authenticate — without -k a warm timestamp ignores stdin
+    /// entirely and a wrong password silently "succeeds". On the -S-less fast
+    /// path riding the cached timestamp / NOPASSWD is the whole point, so no
+    /// -k there.
+    /// </summary>
+    internal static string SudoRunCommand(string targetUser, bool usePassword, string command) =>
+        $"sudo {(usePassword ? "-k -S " : "")}-u {targetUser} -- /bin/bash -c {Escape(command)}";
+
+    /// <summary>
+    /// Detached elevated command. The wrapper wipes the timestamp its own
+    /// sudo wrote via an EXIT trap: SpawnDetached returns before the detached
+    /// sudo finishes PAM auth, so ExecuteAsync's finally-block wipe races (and
+    /// loses to) the child re-warming the cache. The trap (not a trailing
+    /// command) also fires when the child is killed instead of exiting clean.
+    /// </summary>
+    internal static string BackgroundSudoCommand(string logPath, string targetUser, bool usePassword, string command) =>
+        $"trap 'sudo -K' EXIT; exec >>'{logPath}' 2>&1; {SudoRunCommand(targetUser, usePassword, command)}";
+
     private static string FormatResult(int exitCode, string stdout, string stderr)
     {
         var parts = new List<string>();
@@ -423,6 +649,7 @@ public sealed class HostExecutor
     internal static bool IsPasswordFailure(string result) =>
         result.Contains("a password is required", StringComparison.OrdinalIgnoreCase) ||
         result.Contains("no tty present", StringComparison.OrdinalIgnoreCase) ||
+        result.Contains("no password was provided", StringComparison.OrdinalIgnoreCase) ||
         result.Contains("incorrect password", StringComparison.OrdinalIgnoreCase) ||
         result.Contains("sorry, try again", StringComparison.OrdinalIgnoreCase) ||
         result.Contains("authentication failure", StringComparison.OrdinalIgnoreCase) ||
@@ -480,6 +707,62 @@ public sealed class HostExecutor
         lock (SudoProbeLock)
         {
             SudoProbeCache.Remove(targetUser);
+        }
+    }
+
+    /// <summary>
+    /// sudo -K on its own: -K is a standalone mode — <c>sudo -K -u user</c>
+    /// prints a usage error, exits 1 and wipes nothing.
+    /// </summary>
+    internal static ProcessStartInfo WipeSudoPsi() => new("sudo")
+    {
+        ArgumentList = { "-K" },
+        RedirectStandardOutput = true,
+        RedirectStandardError = true,
+        RedirectStandardInput = true,
+        UseShellExecute = false,
+        CreateNoWindow = true,
+    };
+
+    /// <summary>
+    /// Wipe sudo's timestamp cache (<c>sudo -K</c>) so no later command can
+    /// ride a warm cache into root without re-authenticating. The key -K
+    /// clears is the daemon user's own — the one <c>sudo -u target</c>
+    /// writes. The in-process probe cache is dropped in the same breath:
+    /// after -K the timestamp is genuinely cold, so the next elevated run must
+    /// supply the password again instead of trusting a stale "warm" entry.
+    /// Best-effort — a failing -K never changes the command's own result, but
+    /// it is logged: a silent failure is how the warm window survived.
+    /// </summary>
+    private static void WipeSudoTimestamp(string targetUser)
+    {
+        // sudo -K clears the daemon user's timestamp for EVERY target, so all
+        // cached passwordless probes are stale, not just this target's.
+        lock (SudoProbeLock) SudoProbeCache.Clear();
+        if (!HostIdentity.IsValidUsername(targetUser) || !SudoPresent())
+            return;
+        try
+        {
+            using var process = Process.Start(WipeSudoPsi());
+            if (process is null)
+                return;
+            process.StandardInput.Close();
+            process.WaitForExit(5_000);
+            if (!process.HasExited)
+            {
+                AuditLog.WriteNote("sudo -K timed out after 5s — killed; timestamp may still be warm");
+                try { process.Kill(entireProcessTree: true); } catch (Exception) { }
+            }
+            else if (process.ExitCode != 0)
+            {
+                var err = string.Empty;
+                try { err = process.StandardError.ReadToEnd().Trim(); } catch (Exception) { }
+                AuditLog.WriteNote($"sudo -K wiped nothing (exit {process.ExitCode}): {(err.Length > 0 ? err : "no stderr")}");
+            }
+        }
+        catch (Exception)
+        {
+            // -K is best-effort hygiene, never fatal.
         }
     }
 

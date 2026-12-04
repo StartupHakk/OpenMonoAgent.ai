@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Linq;
 using System.Text.Json;
 using OpenMono.Acp;
 using OpenMono.Config;
@@ -102,7 +103,7 @@ public sealed class LocalToolExecutor : IToolExecutor
         if (_sink is not null)
         {
             Log.Info($"[OMA_TOOLSTART] Sending tool_start: {call.Name}");
-            await _sink.OnToolStartAsync(call.Id, call.Name, SummarizeToolArgs(call.Arguments), call.Arguments);
+            await _sink.OnToolStartAsync(call.Id, call.Name, SummarizeToolCallForUi(call.Name, call.Arguments), call.Arguments);
             await EmitLiveContextUsageAsync(force: true);
         }
 
@@ -191,7 +192,7 @@ public sealed class LocalToolExecutor : IToolExecutor
         {
             // Write tools with required capabilities - ask for permission
             Log.Debug($"[EXEC_PERM] {tool.Name}: checking {capabilities.Count} capabilities");
-            var capDecision = await _permissions.CheckCapabilitiesAsync(tool.Name, capabilities, ct);
+            var capDecision = await _permissions.CheckCapabilitiesAsync(tool.Name, capabilities, ct, input);
             allowed = capDecision.Allowed;
             reason = capDecision.Reason;
             Log.Debug($"[EXEC_PERM] {tool.Name}: capability check result: allowed={allowed}");
@@ -228,7 +229,7 @@ public sealed class LocalToolExecutor : IToolExecutor
         {
             _journal.RecordToolStarted(call.Id);
             _journal.RecordToolCompleted(call.Id, cachedResult.Class, cachedResult.Artifacts.Select(a => a.Id).ToList());
-            _output.WriteToolStart(call.Name, call.Arguments);
+            _output.WriteToolStart(call.Name, DisplayCommandFor(call.Name, call.Arguments));
             _output.WriteToolSuccess(call.Name);
             Log.Debug($"Tool cache hit: {call.Name}");
             if (_sink is not null)
@@ -239,7 +240,7 @@ public sealed class LocalToolExecutor : IToolExecutor
             return cachedResult with { ModelPreview = $"[cached] {cachedResult.ModelPreview}" };
         }
 
-        _output.WriteToolStart(call.Name, call.Arguments);
+        _output.WriteToolStart(call.Name, DisplayCommandFor(call.Name, call.Arguments));
         _session.Meta.TokenTracker?.RecordToolUse(call.Name);
         _journal.RecordToolStarted(call.Id);
 
@@ -448,7 +449,7 @@ public sealed class LocalToolExecutor : IToolExecutor
             tracker.TotalCompletionTokens,
             tracker.TotalTokens,
             contextTokens,
-            _config.Llm.ContextSize,
+            _session.Meta.ContextWindow ?? _config.Llm.ContextSize,
             tracker.LastGenTokensPerSecond,
             tracker.AvgGenTokensPerSecond);
     }
@@ -488,5 +489,92 @@ public sealed class LocalToolExecutor : IToolExecutor
         var snippet = trimmed.Length <= 120 ? trimmed.ToString() : trimmed[..120].ToString() + "...";
 
         return string.Join(" ", snippet.Split(new[] { '\n', '\r', '\t' }, StringSplitOptions.RemoveEmptyEntries));
+    }
+
+    // What the terminal transcript shows when a tool starts: the full command
+    // for exec tools, otherwise the human-readable summary (file path, etc.).
+    static string DisplayCommandFor(string name, string? arguments)
+        => ExtractExecCommand(name, arguments) ?? SummarizeToolCallForUi(name, arguments);
+
+    /// <summary>
+    /// Full command text for exec-style tools (Bash/HostExec), exactly as the
+    /// agent is about to run it — no truncation, no host tag. The UI decides how
+    /// much to show; the summary path truncates for the one-line transcript.
+    /// Returns null when the tool is not command-style.
+    /// </summary>
+    public static string? ExtractExecCommand(string name, string? arguments)
+    {
+        if (string.IsNullOrWhiteSpace(arguments)) return null;
+        if (!(string.Equals(name, "Bash", StringComparison.OrdinalIgnoreCase)
+              || string.Equals(name, "HostExec", StringComparison.OrdinalIgnoreCase)))
+            return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(arguments);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("command", out var cmdEl)
+                && cmdEl.ValueKind == JsonValueKind.String)
+                return cmdEl.GetString();
+        }
+        catch (JsonException) { /* not command-style */ }
+        return null;
+    }
+
+    /// <summary>
+    /// Tool-call summary for the transcript: normally the raw args snippet, but
+    /// CreatePlan carries a whole markdown document as JSON — show its first
+    /// meaningful heading instead of a wall of escaped JSON.
+    /// </summary>
+    internal static string SummarizeToolCallForUi(string name, string? arguments)
+    {
+        if (string.Equals(name, "CreatePlan", StringComparison.Ordinal)
+            && !string.IsNullOrWhiteSpace(arguments))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(arguments);
+                if (doc.RootElement.TryGetProperty("plan", out var planEl)
+                    && planEl.ValueKind == JsonValueKind.String)
+                {
+                    var first = planEl
+                        .GetString()!
+                        .Split('\n')
+                        .Select(l => l.Trim().TrimStart('#', ' '))
+                        .FirstOrDefault(l => l.Length > 0);
+                    if (!string.IsNullOrEmpty(first))
+                        return first.Length <= 120 ? first : first[..120] + "…";
+                }
+            }
+            catch (JsonException) { /* fall through to the generic summary */ }
+        }
+
+        // Exec tools: show the command the agent is about to run — a raw JSON
+        // blob is unreadable and forces the user to parse escapes just to
+        // decide whether to allow. File tools: show the path.
+        if (!string.IsNullOrWhiteSpace(arguments))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(arguments);
+                var root = doc.RootElement;
+                if (root.ValueKind == JsonValueKind.Object)
+                {
+                    var execCmd = ExtractExecCommand(name, arguments);
+                    if (execCmd is not null)
+                    {
+                        var tag = string.Equals(name, "HostExec", StringComparison.OrdinalIgnoreCase) ? "[host] " : "";
+                        var cmd = execCmd.Trim();
+                        cmd = cmd.Length <= 300 ? cmd : cmd[..300] + "…";
+                        return $"{tag}{cmd}";
+                    }
+                    if (root.TryGetProperty("file_path", out var pathEl)
+                        && pathEl.ValueKind == JsonValueKind.String)
+                        return pathEl.GetString() ?? "";
+                }
+            }
+            catch (JsonException) { /* fall through to the generic summary */ }
+        }
+
+        return SummarizeToolArgs(arguments ?? "");
     }
 }

@@ -22,7 +22,7 @@ public class SessionManagerTests : IDisposable
     {
         var session = SessionManager.CreateSession();
         session.Should().NotBeNull();
-        session.Id.Should().HaveLength(12);
+        session.Id.Should().StartWith("sess_");
         session.Messages.Should().BeEmpty();
     }
 
@@ -210,6 +210,48 @@ public class SessionManagerTests : IDisposable
     }
 
     [Fact]
+    public async Task SaveAndLoad_RestoresGitProfileSelection()
+    {
+        var session = SessionManager.CreateSession();
+        session.AddMessage(new Message { Role = MessageRole.User, Content = "hi" });
+        session.Meta.GitProfileName = "work";
+        session.Meta.GitProfileTouched = true;
+        await _manager.SaveAsync(session, CancellationToken.None);
+
+        var loaded = await _manager.LoadAsync(session.Id, CancellationToken.None);
+        loaded!.Meta.GitProfileName.Should().Be("work");
+        loaded.Meta.GitProfileTouched.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task SaveAndLoad_RestoresExplicitGitProfileOff()
+    {
+        // A null name + touched=true ("explicitly off") must survive the round
+        // trip — that is what keeps /git off from silently re-enabling git.default
+        // on resume.
+        var session = SessionManager.CreateSession();
+        session.AddMessage(new Message { Role = MessageRole.User, Content = "hi" });
+        session.Meta.GitProfileTouched = true; // GitProfileName stays null
+        await _manager.SaveAsync(session, CancellationToken.None);
+
+        var loaded = await _manager.LoadAsync(session.Id, CancellationToken.None);
+        loaded!.Meta.GitProfileName.Should().BeNull();
+        loaded.Meta.GitProfileTouched.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task SaveAndLoad_UnsetGitProfile_StaysUnset()
+    {
+        var session = SessionManager.CreateSession();
+        session.AddMessage(new Message { Role = MessageRole.User, Content = "hi" });
+        await _manager.SaveAsync(session, CancellationToken.None);
+
+        var loaded = await _manager.LoadAsync(session.Id, CancellationToken.None);
+        loaded!.Meta.GitProfileName.Should().BeNull();
+        loaded.Meta.GitProfileTouched.Should().BeFalse();
+    }
+
+    [Fact]
     public async Task DeleteAsync_RemovesSessionFilesAndIndexEntry()
     {
         var session = SessionManager.CreateSession();
@@ -297,6 +339,46 @@ public class SessionManagerTests : IDisposable
         var list = await _manager.ListSessionsAsync(10, CancellationToken.None);
 
         list.Select(s => s.Id).Should().Contain(a.Id).And.NotContain(b.Id);
+    }
+
+    [Fact]
+    public async Task SaveAndLoad_RoundTrips_AllMutableSettings()
+    {
+        var session = SessionManager.CreateSession();
+        session.AddMessage(new Message { Role = MessageRole.User, Content = "hi" });
+        session.Meta.ThinkingEnabled = true;
+        session.Meta.ThinkingLevel = "medium";
+        session.Meta.HostEnabled = true;
+        session.Meta.AutoApproveWrites = true;
+        session.Meta.Revision = 7;
+        session.Meta.LastWriter = "acp";
+
+        await _manager.SaveAsync(session, CancellationToken.None);
+
+        var loaded = await _manager.LoadAsync(session.Id, CancellationToken.None);
+        loaded.Should().NotBeNull();
+        loaded!.Meta.ThinkingEnabled.Should().BeTrue();
+        loaded.Meta.ThinkingLevel.Should().Be("medium");
+        loaded.Meta.HostEnabled.Should().BeTrue();
+        loaded.Meta.AutoApproveWrites.Should().BeTrue();
+        loaded.Meta.Revision.Should().Be(7);
+        loaded.Meta.LastWriter.Should().Be("acp");
+    }
+
+    [Fact]
+    public async Task Load_LegacyFileWithoutNewFields_DefaultsSafely()
+    {
+        // A pre-revision session file must load with defaults (null thinking =
+        // profile default, revision 0), not throw.
+        var session = SessionManager.CreateSession();
+        session.AddMessage(new Message { Role = MessageRole.User, Content = "old" });
+        await _manager.SaveAsync(session, CancellationToken.None);
+
+        var loaded = await _manager.LoadAsync(session.Id, CancellationToken.None);
+
+        loaded.Should().NotBeNull();
+        loaded!.Meta.Revision.Should().Be(0);
+        loaded.Meta.LastWriter.Should().BeNull();
     }
 
     public void Dispose()

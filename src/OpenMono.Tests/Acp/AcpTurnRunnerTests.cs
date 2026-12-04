@@ -4,10 +4,12 @@ using System.Text.Json;
 using FluentAssertions;
 using OpenMono.Acp;
 using OpenMono.Config;
+using OpenMono.HostBridge;
 using OpenMono.Llm;
 using OpenMono.Permissions;
 using OpenMono.Rendering;
 using OpenMono.Session;
+using OpenMono.Tests.HostBridge;
 using OpenMono.Tools;
 using Xunit;
 
@@ -34,6 +36,74 @@ public sealed class AcpTurnRunnerTests
         var events = ParseSseEvents(body);
         events.Should().Contain(e => e.name == "text_delta");
         events.Should().Contain(e => e.name == "done");
+    }
+
+    [Fact]
+    public async Task RunUserMessageAsync_with_image_parts_and_vision_disabled_emits_warning_and_blocks_turn()
+    {
+        var (runner, session, body) = BuildHarness(
+            tools: new ToolRegistry(),
+            llmRounds: new List<List<StreamChunk>>
+            {
+                new() { new() { TextDelta = "Hello", IsComplete = false }, new() { IsComplete = true } },
+            },
+            visionEnabled: false);
+
+        var imageParts = new List<ContentPart>
+        {
+            new ImagePart("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="),
+        };
+
+        await runner.RunUserMessageAsync("describe this", imageParts, CancellationToken.None);
+
+        // Vision gate: the turn must NOT run (no LLM text_delta from the model),
+        // instead a warning text_delta + done is emitted.
+        var events = ParseSseEvents(body);
+        events.Should().Contain(e => e.name == "text_delta");
+        events.Should().Contain(e => e.name == "done");
+        // The last text_delta should be the vision warning, not the scripted model reply.
+        var lastDelta = events.Last(e => e.name == "text_delta");
+        lastDelta.data.GetProperty("content").GetString().Should().Contain("vision");
+
+        // Turn must not have advanced (blocked before DriveLoopAsync).
+        session.TurnCount.Should().Be(0, "vision disabled blocks the turn; no turn counted");
+
+        // The user message is still recorded with a placeholder and the image parts.
+        var userMsg = session.Messages.Last(m => m.Role == MessageRole.User);
+        userMsg.Content.Should().Contain("[1 image(s)]");
+        userMsg.ContentParts.Should().HaveCount(2);
+        userMsg.ContentParts.Should().ContainSingle(p => p is ImagePart);
+    }
+
+    [Fact]
+    public async Task RunUserMessageAsync_with_image_parts_and_vision_enabled_runs_the_turn()
+    {
+        var (runner, session, body) = BuildHarness(
+            tools: new ToolRegistry(),
+            llmRounds: new List<List<StreamChunk>>
+            {
+                new() { new() { TextDelta = "Hello", IsComplete = false }, new() { IsComplete = true, Usage = new UsageInfo { PromptTokens = 1, CompletionTokens = 1 } } },
+            },
+            visionEnabled: true);
+
+        var imageParts = new List<ContentPart>
+        {
+            new ImagePart("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="),
+        };
+
+        await runner.RunUserMessageAsync("describe this", imageParts, CancellationToken.None);
+
+        var events = ParseSseEvents(body);
+        events.Should().Contain(e => e.name == "text_delta");
+        events.Should().Contain(e => e.name == "done");
+
+        // Vision enabled: the actual model turn ran.
+        session.TurnCount.Should().BeGreaterThanOrEqualTo(1, "vision enabled allows the turn to run");
+
+        var userMsg = session.Messages.Last(m => m.Role == MessageRole.User);
+        userMsg.ContentParts.Should().HaveCount(2);
+        userMsg.ContentParts.Should().ContainSingle(p => p is TextPart);
+        userMsg.ContentParts.Should().ContainSingle(p => p is ImagePart);
     }
 
     [Fact]
@@ -241,7 +311,7 @@ public sealed class AcpTurnRunnerTests
             });
         session.PlanMode = true;
 
-        await runner.ResumeWithPlanDecisionAsync("auto", CancellationToken.None);
+        await runner.ResumeWithPlanDecisionAsync("auto", null, CancellationToken.None);
 
         session.PlanMode.Should().BeFalse("Auto implement flips Plan → Build");
         session.AutoApproveWrites.Should().BeTrue("Auto implement pre-approves writes");
@@ -261,10 +331,114 @@ public sealed class AcpTurnRunnerTests
             });
         session.PlanMode = true;
 
-        await runner.ResumeWithPlanDecisionAsync("gated", CancellationToken.None);
+        await runner.ResumeWithPlanDecisionAsync("gated", null, CancellationToken.None);
 
         session.PlanMode.Should().BeFalse();
         session.AutoApproveWrites.Should().BeFalse("Ask-before-edits leaves writes going through normal prompts");
+    }
+
+    [Fact]
+    public async Task ResumeWithPlanDecisionAsync_stamps_matching_plan_status_and_time()
+    {
+        var (runner, session, _) = BuildHarness(
+            tools: new ToolRegistry(),
+            llmRounds: new List<List<StreamChunk>>
+            {
+                new() { new() { TextDelta = "All steps are done and verified.", IsComplete = false }, new() { IsComplete = true, Usage = new UsageInfo() } },
+            });
+        session.PlanMode = true;
+        session.State.Meta.Plans.Add(new PlanRecord { Id = "plan_abc123", Content = "do it", CreatedAtUtc = DateTime.UtcNow });
+        session.State.Meta.LastPlanId = "plan_abc123";
+
+        await runner.ResumeWithPlanDecisionAsync("auto", "plan_abc123", CancellationToken.None);
+
+        var plan = session.State.Meta.Plans.Single();
+        plan.Status.Should().Be(PlanStatus.Completed, "a clean implementing turn ends Implementing → Completed");
+        plan.DecidedAtUtc.Should().NotBeNull();
+        plan.ImplementationSummary.Should().Be("All steps are done and verified.", "the final assistant message becomes the plan's implementation summary");
+    }
+
+    [Fact]
+    public async Task ResumeWithPlanDecisionAsync_appends_implementation_result_to_plan_file_once()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "openmono-planfile-" + Guid.NewGuid().ToString("N")[..8]);
+        var planDir = Path.Combine(tempDir, ".openmono", "plans");
+        Directory.CreateDirectory(planDir);
+        var planPath = Path.Combine(planDir, "20260101-000000-plan.md");
+        try
+        {
+            await File.WriteAllTextAsync(planPath, "# My plan\n\n1. do it\n");
+
+            var (runner, session, _) = BuildHarness(
+                tools: new ToolRegistry(),
+                llmRounds: new List<List<StreamChunk>>
+                {
+                    new() { new() { TextDelta = "Implemented and tested.", IsComplete = false }, new() { IsComplete = true, Usage = new UsageInfo() } },
+                },
+                workingDirectory: tempDir);
+            session.PlanMode = true;
+            session.State.Meta.Plans.Add(new PlanRecord { Id = "plan_abc123", Content = "do it", Path = ".openmono/plans/20260101-000000-plan.md", CreatedAtUtc = DateTime.UtcNow });
+            session.State.Meta.LastPlanId = "plan_abc123";
+
+            await runner.ResumeWithPlanDecisionAsync("auto", "plan_abc123", CancellationToken.None);
+
+            var saved = await File.ReadAllTextAsync(planPath);
+            saved.Should().Contain("## Implementation result");
+            saved.Should().Contain("Implemented and tested.");
+
+            // A second completing turn must not duplicate the section.
+            session.State.Meta.Plans[^1].Status = PlanStatus.Implementing;
+            await runner.ResumeWithPlanDecisionAsync("auto", "plan_abc123", CancellationToken.None);
+            saved = await File.ReadAllTextAsync(planPath);
+            saved.Split("## Implementation result").Length.Should().Be(2, "the result section is appended at most once");
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task ResumeWithPlanDecisionAsync_leaves_plan_open_when_turn_pauses()
+    {
+        // The LLM asks for a permission during the implementing turn: the plan
+        // must stay Implementing so a later clean turn can complete it.
+        var tools = new ToolRegistry();
+        tools.Register(new AskingTool());
+        var (runner, session, body) = BuildHarness(
+            tools: tools,
+            llmRounds: new List<List<StreamChunk>>
+            {
+                new()
+                {
+                    new() { ToolCallDelta = new ToolCall { Id = "call_p", Name = "AskingTool", Arguments = "{}" }, IsComplete = false },
+                    new() { IsComplete = true, Usage = new UsageInfo() },
+                },
+            });
+        session.PlanMode = true;
+        session.State.Meta.Plans.Add(new PlanRecord { Id = "plan_p", Content = "do it", CreatedAtUtc = DateTime.UtcNow });
+        session.State.Meta.LastPlanId = "plan_p";
+
+        await runner.ResumeWithPlanDecisionAsync("gated", "plan_p", CancellationToken.None);
+
+        session.State.Meta.Plans.Single().Status.Should().Be(PlanStatus.Implementing, "the implementing turn paused on a permission — not finished");
+        ParseSseEvents(body).Should().Contain(e => e.name == "permission_request");
+    }
+
+    [Fact]
+    public async Task ResumeWithPlanDecisionAsync_rejects_stale_plan_id()
+    {
+        var (runner, session, body) = BuildHarness(new ToolRegistry(), new());
+        session.PlanMode = true;
+        session.State.Meta.Plans.Add(new PlanRecord { Id = "plan_old", Content = "old", Status = PlanStatus.Superseded, CreatedAtUtc = DateTime.UtcNow });
+        session.State.Meta.Plans.Add(new PlanRecord { Id = "plan_new", Content = "new", CreatedAtUtc = DateTime.UtcNow });
+        session.State.Meta.LastPlanId = "plan_new";
+
+        await runner.ResumeWithPlanDecisionAsync("auto", "plan_old", CancellationToken.None);
+
+        session.PlanMode.Should().BeTrue("a decision for a superseded plan must not switch modes");
+        session.State.Meta.Plans.Single(p => p.Id == "plan_new").Status.Should().Be(PlanStatus.Pending);
+        ParseSseEvents(body).Should().Contain(e => e.name == "done");
     }
 
     [Fact]
@@ -273,7 +447,7 @@ public sealed class AcpTurnRunnerTests
         var (runner, session, body) = BuildHarness(new ToolRegistry(), new());
         session.PlanMode = true;
 
-        await runner.ResumeWithPlanDecisionAsync("keep", CancellationToken.None);
+        await runner.ResumeWithPlanDecisionAsync("keep", null, CancellationToken.None);
 
         session.PlanMode.Should().BeTrue("Keep planning must not switch modes");
         ParseSseEvents(body).Should().Contain(e => e.name == "done");
@@ -359,27 +533,266 @@ public sealed class AcpTurnRunnerTests
 
 
 
+    // ── Sudo elevation: ELEVATED permission pause ──────────────────────
+    //
+    // A root HostExec permission pause carries the password channel: an allow
+    // response includes the user's sudo password, which the resume branch
+    // verifies against the host daemon BEFORE the pause resolves. A wrong
+    // password re-enters the SAME pause (permission_attempt event, pause stays
+    // pending, conversation loop stays suspended); only success, the 3rd
+    // failure, or a denial resolves it. The daemon is a fake HTTP server: real
+    // sudo+password is not deterministically testable in CI.
+
+    private const string ElevatedHostExecArgs = "{\"command\":\"echo as-root-ok\",\"as_root\":true}";
+
+    private static ToolRegistry HostExecTools()
+    {
+        var tools = new ToolRegistry();
+        tools.Register(new OpenMono.Tools.HostExecTool());
+        return tools;
+    }
+
+    private static void SeedElevatedHostExecCall(AcpSession session)
+    {
+        // The HostExec tool is only offered while the session is paired with a
+        // host daemon — same gate the real /host on flow sets.
+        session.State.Meta.HostEnabled = true;
+        session.Messages.Add(new Message { Role = MessageRole.User, Content = "run it as root" });
+        session.Messages.Add(new Message
+        {
+            Role = MessageRole.Assistant,
+            ToolCalls = new() { new ToolCall { Id = "call_host", Name = "HostExec", Arguments = ElevatedHostExecArgs } },
+        });
+    }
+
+    private static void RegisterElevatedPause(AcpSession session, string id)
+    {
+        // Mirrors AcpUserInteractionForwarder: an elevated pause carries the
+        // ":elevated" grant key so its one-shot seed can't collide with the
+        // plain HostExec session grant.
+        session.RegisterPause(id, PendingResponseKind.Permission, "HostExec:elevated");
+        session.MarkPauseElevated(id);
+    }
+
+    private static JsonDocument PermissionPayload(
+        string id, string decision, string? password = null, string scope = "once")
+        => JsonDocument.Parse(JsonSerializer.Serialize(new { id, decision, scope, password }));
+
+    [Fact]
+    public async Task Resume_elevated_correctPassword_verifies_then_runs_the_real_command()
+    {
+        using var daemon = new FakeHostDaemon("correct-horse");
+        var (runner, session, body) = BuildHarnessWithGateway("sess_sudo_1", daemon, HostExecTools());
+        SeedElevatedHostExecCall(session);
+        RegisterElevatedPause(session, "perm_sudo");
+
+        using var payload = PermissionPayload("perm_sudo", "allow", "correct-horse");
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        try { await runner.ResumeWithPermissionAsync(payload.RootElement, cts.Token); }
+        catch (OperationCanceledException) { throw new Exception("HANG-REPRO: " + System.Environment.StackTrace); }
+
+        session.PendingIds.Should().BeEmpty();
+        daemon.VerifyPasswords.Should().Equal(new[] { "correct-horse" },
+            "the password is verified with the benign sudo probe BEFORE the real exec");
+        daemon.ExecCount.Should().Be(1, "the real command runs once, with the verified password");
+        daemon.LastExecPassword.Should().Be("correct-horse");
+        var toolMsg = session.Messages.Last(m => m.Role == MessageRole.Tool);
+        toolMsg.Content.Should().Contain("root-output");
+        var events = ParseSseEvents(body);
+        var ok = events.Single(e => e.name == "permission_attempt");
+        ok.data.GetProperty("ok").GetBoolean().Should().BeTrue(
+            "a verified password emits an ok:true attempt event so the webview can show success");
+        ok.data.GetProperty("id").GetString().Should().Be("perm_sudo");
+        events.Last().name.Should().Be("done");
+    }
+
+    [Fact]
+    public async Task Resume_elevated_wrongPassword_keepsPausePending_and_emits_attempt()
+    {
+        using var daemon = new FakeHostDaemon("correct-horse");
+        var (runner, session, body) = BuildHarnessWithGateway("sess_sudo_2", daemon, HostExecTools());
+        SeedElevatedHostExecCall(session);
+        RegisterElevatedPause(session, "perm_sudo");
+
+        var activityBefore = session.LastActivityAt;
+        using var payload = PermissionPayload("perm_sudo", "allow", "wrong-one");
+        await runner.ResumeWithPermissionAsync(payload.RootElement, CancellationToken.None);
+
+        // Pause stays pending: the modal/card stays up, no card churn, and the
+        // conversation loop was never resumed.
+        session.PendingIds.Should().ContainSingle().Which.Should().Be("perm_sudo");
+        session.LookupSudoAttemptState("perm_sudo")!.Value.SudoAttempt.Should().Be(1);
+        daemon.VerifyPasswords.Should().Equal(new[] { "wrong-one" });
+        daemon.ExecCount.Should().Be(0, "a wrong password must never run the command");
+
+        var events = ParseSseEvents(body);
+        var attempt = events.Single(e => e.name == "permission_attempt");
+        attempt.data.GetProperty("id").GetString().Should().Be("perm_sudo");
+        attempt.data.GetProperty("ok").GetBoolean().Should().BeFalse();
+        attempt.data.GetProperty("attempt").GetInt32().Should().Be(1);
+        attempt.data.GetProperty("max").GetInt32().Should().Be(3);
+        events.Should().NotContain(e => e.name == "done");
+
+        // The in-flight attempt refreshed the pending-timeout clock so an
+        // actively-typed modal is never GC-swept.
+        session.LastActivityAt.Should().BeAfter(activityBefore);
+    }
+
+    [Fact]
+    public async Task Resume_elevated_emptyPassword_countsAsAttempt()
+    {
+        using var daemon = new FakeHostDaemon("correct-horse");
+        var (runner, session, body) = BuildHarnessWithGateway("sess_sudo_3", daemon, HostExecTools());
+        SeedElevatedHostExecCall(session);
+        RegisterElevatedPause(session, "perm_sudo");
+
+        using var payload = PermissionPayload("perm_sudo", "allow", password: "");
+        await runner.ResumeWithPermissionAsync(payload.RootElement, CancellationToken.None);
+
+        session.PendingIds.Should().ContainSingle().Which.Should().Be("perm_sudo");
+        session.LookupSudoAttemptState("perm_sudo")!.Value.SudoAttempt.Should().Be(1,
+            "an empty submit still consumes an attempt");
+        daemon.VerifyPasswords.Should().Equal(new[] { "" });
+        daemon.ExecCount.Should().Be(0);
+        ParseSseEvents(body).Single(e => e.name == "permission_attempt")
+            .data.GetProperty("attempt").GetInt32().Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Resume_elevated_thirdWrongPassword_resolves_with_failure_outcome()
+    {
+        using var daemon = new FakeHostDaemon("correct-horse");
+        var (runner, session, body) = BuildHarnessWithGateway("sess_sudo_4", daemon, HostExecTools());
+        SeedElevatedHostExecCall(session);
+        RegisterElevatedPause(session, "perm_sudo");
+
+        using (var p1 = PermissionPayload("perm_sudo", "allow", "wrong-one"))
+            await runner.ResumeWithPermissionAsync(p1.RootElement, CancellationToken.None);
+        session.PendingIds.Should().ContainSingle().Which.Should().Be("perm_sudo");
+
+        using (var p2 = PermissionPayload("perm_sudo", "allow", "wrong-two"))
+            await runner.ResumeWithPermissionAsync(p2.RootElement, CancellationToken.None);
+        session.PendingIds.Should().ContainSingle().Which.Should().Be("perm_sudo");
+
+        using (var p3 = PermissionPayload("perm_sudo", "allow", "wrong-three"))
+            await runner.ResumeWithPermissionAsync(p3.RootElement, CancellationToken.None);
+
+        session.PendingIds.Should().BeEmpty("the 3rd failed attempt is terminal");
+        var toolMsg = session.Messages.Last(m => m.Role == MessageRole.Tool);
+        toolMsg.Content.Should().Contain("3 attempts", "the model sees the failure so it can handle it");
+        toolMsg.Content.Should().Contain("NOT run");
+        daemon.ExecCount.Should().Be(0, "the command never runs without a verified password");
+        daemon.VerifyPasswords.Should().HaveCount(3);
+        // The terminal failure must also close the client modal: a final
+        // permission_attempt with terminal:true rides the last failure.
+        var attempts = ParseSseEvents(body).Where(e => e.name == "permission_attempt").ToList();
+        attempts.Should().HaveCount(3);
+        var lastAttempt = attempts.Last().data;
+        lastAttempt.GetProperty("ok").GetBoolean().Should().BeFalse();
+        lastAttempt.GetProperty("terminal").GetBoolean().Should().BeTrue(
+            "the last failure carries terminal:true so the webview closes the modal");
+        lastAttempt.GetProperty("attempt").GetInt32().Should().Be(3);
+        ParseSseEvents(body).Last().name.Should().Be("done");
+    }
+
+    [Fact]
+    public async Task Resume_elevated_sessionScope_is_forced_to_once()
+    {
+        // AUDIT #17: only a one-shot (GrantScope.Once) grant may cover an
+        // elevated call (PermissionEngine). A client sending scope:"session"
+        // on a sudo card stored a Session grant that never matches — the
+        // resumed exec re-prompted forever and the command never ran. An
+        // elevated decision must always collapse to "once".
+        using var daemon = new FakeHostDaemon("correct-horse");
+        var (runner, session, _) = BuildHarnessWithGateway("sess_sudo_scope", daemon, HostExecTools());
+        SeedElevatedHostExecCall(session);
+        RegisterElevatedPause(session, "perm_sudo");
+
+        using var payload = PermissionPayload("perm_sudo", "allow", "correct-horse", scope: "session");
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        try { await runner.ResumeWithPermissionAsync(payload.RootElement, cts.Token); }
+        catch (OperationCanceledException)
+        {
+            throw new Exception("RE-PROMPT-LOOP: the session-scope elevated grant never satisfied the Once check");
+        }
+
+        daemon.ExecCount.Should().Be(1, "the verified password still runs the command once");
+        session.Store.TryResolve("HostExec:elevated").Should().BeNull(
+            "an elevated grant must never be cached for the session");
+    }
+
+    [Fact]
+    public async Task Resume_elevated_denial_resolves_immediately_without_password()
+    {
+        using var daemon = new FakeHostDaemon("correct-horse");
+        var (runner, session, body) = BuildHarnessWithGateway("sess_sudo_5", daemon, HostExecTools());
+        SeedElevatedHostExecCall(session);
+        RegisterElevatedPause(session, "perm_sudo");
+
+        using var payload = PermissionPayload("perm_sudo", "deny");
+        await runner.ResumeWithPermissionAsync(payload.RootElement, CancellationToken.None);
+
+        session.PendingIds.Should().BeEmpty("a denial is one-shot, never retried with a password");
+        session.Messages.Last(m => m.Role == MessageRole.Tool).Content.Should().Contain("DENIED");
+        daemon.VerifyCount.Should().Be(0, "a denial never verifies a password");
+        daemon.ExecCount.Should().Be(0);
+        ParseSseEvents(body).Last().name.Should().Be("done");
+    }
+
+    private static (AcpTurnRunner runner, AcpSession session, MemoryStream body) BuildHarnessWithGateway(
+        string sessionId, FakeHostDaemon daemon, ToolRegistry? tools = null)
+    {
+        var session = NewSession();
+        session.State.Id = sessionId;
+        var gw = new HostGateway(daemon.BaseUrl, sessionId, "/tmp", daemon.Secret);
+        HostGatewayRegistry.Register(sessionId, gw);
+        gw.PairAsync().GetAwaiter().GetResult().Should().BeNull("pairing with the fake daemon must succeed");
+        gw.Sudo.Should().Be(SudoPolicy.Ask, "the fake daemon advertises allow_sudo=ask");
+        var (runner, s, body) = BuildHarness(session, tools ?? new ToolRegistry(),
+            new List<List<StreamChunk>>
+            {
+                new() { new() { TextDelta = "ok.", IsComplete = false }, new() { IsComplete = true } },
+            });
+        return (runner, s, body);
+    }
+
     private static (AcpTurnRunner runner, AcpSession session, MemoryStream body) BuildHarness(
         ToolRegistry tools,
-        List<List<StreamChunk>> llmRounds)
+        List<List<StreamChunk>> llmRounds,
+        bool visionEnabled = false,
+        string? workingDirectory = null)
     {
-        return BuildHarness(NewSession(), tools, llmRounds);
+        return BuildHarness(NewSession(), tools, llmRounds, visionEnabled, workingDirectory);
     }
 
     private static (AcpTurnRunner runner, AcpSession session, MemoryStream body) BuildHarness(
         AcpSession session,
         ToolRegistry tools,
-        List<List<StreamChunk>> llmRounds)
+        List<List<StreamChunk>> llmRounds,
+        bool visionEnabled = false,
+        string? workingDirectory = null)
     {
         var body = new MemoryStream();
         var writer = new SseWriter(body, CancellationToken.None);
         var config = new AppConfig { DataDirectory = Path.Combine(Path.GetTempPath(), "openmono-runner-" + Guid.NewGuid().ToString("N")[..8]) };
+        if (workingDirectory is not null) config.WorkingDirectory = workingDirectory;
+        config.VisionEnabled = visionEnabled;
         Directory.CreateDirectory(config.DataDirectory);
         var renderer = new TerminalRenderer();
         var llm = new ScriptedLlm(llmRounds);
-        var factory = new ConversationLoopFactory(llm, tools, config, renderer, renderer, renderer);
+        var factory = new ConversationLoopFactory(tools, config, renderer, renderer, renderer);
         var settings = new AcpServerSettings { PendingUserResponseTimeoutMinutes = 1 };
-        var runner = new AcpTurnRunner(session, writer, factory, settings);
+        var registry = new OpenMono.Llm.BackendRegistry();
+        registry.Add(new OpenMono.Llm.BackendDefinition
+        {
+            Name = OpenMono.Llm.BackendRegistry.DefaultBackendName,
+            Endpoint = config.Llm.Endpoint,
+            DefaultModel = config.Llm.Model,
+            IsLocal = true,
+        });
+        var pool = new OpenMono.Llm.LlmClientPool();
+        pool.Set(OpenMono.Llm.BackendRegistry.DefaultBackendName, llm);
+        var runner = new AcpTurnRunner(session, writer, factory, settings, registry, pool);
         return (runner, session, body);
     }
 
@@ -487,9 +900,11 @@ public sealed class AcpTurnRunnerTests
             llmRounds: new List<List<StreamChunk>>
             {
                 // Fake LLM rounds are consumed in call order, not matched to message content —
-                // the tool-call round must be third to line up with the "delete it" turn below.
+                // the tool-call round must be last of the pre-pause rounds to line up with the
+                // "delete it" turn below.
                 TextRound("chat reply 1"),
                 TextRound("chat reply 2"),
+                TextRound("meanwhile 0"), TextRound("meanwhile 1"), TextRound("meanwhile 2"), TextRound("meanwhile 3"), TextRound("meanwhile 4"),
                 new()
                 {
                     new() { ToolCallDelta = new ToolCall { Id = "call_p", Name = "AskingTool", Arguments = "{}" }, IsComplete = false },
@@ -498,16 +913,16 @@ public sealed class AcpTurnRunnerTests
                 TextRound("ok 1"), TextRound("ok 2"), TextRound("ok 3"), TextRound("ok 4"), TextRound("ok 5"),
             });
 
-        // Two ordinary turns of chat, then the risky call that pauses for a permission decision.
+        // Several turns of chat first, then the risky call that pauses for a permission decision.
+        // The chat turns come BEFORE the pause on purpose: a fresh user message abandons any
+        // outstanding consent modal (see Missed_permission_prompt_does_not_brick_* tests), so an
+        // unresolved permission must never be interleaved with later user messages.
         await runner.RunUserMessageAsync("chat 1", CancellationToken.None);
         await runner.RunUserMessageAsync("chat 2", CancellationToken.None);
-        await runner.RunUserMessageAsync("delete it", CancellationToken.None);
-        var pauseId = session.PendingIds.Single();
-
-        // Five more turns pass before the user gets back to that permission prompt — the ACP
-        // layer explicitly supports outstanding/queued permissions, so this is a real scenario.
         for (var i = 0; i < 5; i++)
             await runner.RunUserMessageAsync($"meanwhile {i}", CancellationToken.None);
+        await runner.RunUserMessageAsync("delete it", CancellationToken.None);
+        var pauseId = session.PendingIds.Single();
 
         // A long-running session eventually compacts. Simulate that happening while the
         // permission is still outstanding, using the exact same Compactor the real loop
@@ -613,6 +1028,87 @@ public sealed class AcpTurnRunnerTests
         session2.DequeueNextPermission().Should().BeNull();
     }
 
+    [Fact]
+    public async Task Missed_permission_prompt_does_not_brick_later_same_tool_prompt()
+    {
+        var tools = new ToolRegistry();
+        tools.Register(new AskingTool());
+
+        var (runner, session, body) = BuildHarness(
+            tools: tools,
+            llmRounds: new List<List<StreamChunk>>
+            {
+                // Turn 1: prompts and pauses; the user never answers — they close.
+                new()
+                {
+                    new() { ToolCallDelta = new ToolCall { Id = "call_first", Name = "AskingTool", Arguments = "{}" }, IsComplete = false },
+                    new() { IsComplete = true },
+                },
+                // Turn 2 after "close & resume": same tool must get a fresh card.
+                new()
+                {
+                    new() { ToolCallDelta = new ToolCall { Id = "call_second", Name = "AskingTool", Arguments = "{}" }, IsComplete = false },
+                    new() { IsComplete = true },
+                },
+            });
+
+        await runner.RunUserMessageAsync("first", CancellationToken.None);
+        var staleId = session.PendingIds.Single();
+
+        // Simulate close & resume on a live process: the client reconnects against the
+        // SAME cached AcpSession (live cache hands it back untouched) and sends a new
+        // message instead of ever answering the outstanding card.
+        body.SetLength(0);
+        await runner.RunUserMessageAsync("second", CancellationToken.None);
+
+        var events = ParseSseEvents(body);
+        events.Should().Contain(e => e.name == "permission_request",
+            "a new user message abandons the missed prompt; the re-prompted tool must get a " +
+            "fresh card instead of the old pause silently swallowing the turn");
+        events.Last(e => e.name == "permission_request").data.GetProperty("id")
+            .GetString().Should().NotBe(staleId, "the reused stale pause id would resolve nothing client-side");
+        events.Should().NotContain(e => e.name == "done", "the new pause must close the stream without `done`");
+    }
+
+    [Fact]
+    public async Task Missed_permission_prompt_does_not_brick_later_different_tool_prompt()
+    {
+        var tools = new ToolRegistry();
+        tools.Register(new AskingTool());
+        tools.Register(new OtherAskingTool());
+
+        var (runner, session, body) = BuildHarness(
+            tools: tools,
+            llmRounds: new List<List<StreamChunk>>
+            {
+                new()
+                {
+                    new() { ToolCallDelta = new ToolCall { Id = "call_first", Name = "AskingTool", Arguments = "{}" }, IsComplete = false },
+                    new() { IsComplete = true },
+                },
+                new()
+                {
+                    new() { ToolCallDelta = new ToolCall { Id = "call_second", Name = "OtherAskingTool", Arguments = "{}" }, IsComplete = false },
+                    new() { IsComplete = true },
+                },
+            });
+
+        await runner.RunUserMessageAsync("first", CancellationToken.None);
+
+        // Same close & resume, but the retried tool is different — this exercises the
+        // queue-stuck path: _currentPermissionId still points at the abandoned pause,
+        // so the new request is silently queued behind a card that can never resolve.
+        body.SetLength(0);
+        await runner.RunUserMessageAsync("second", CancellationToken.None);
+
+        var events = ParseSseEvents(body);
+        events.Should().Contain(e => e.name == "permission_request",
+            "the abandoned pause must not leave _currentPermissionId set forever, which " +
+            "silently queues every later permission behind a dead card");
+        events.Last(e => e.name == "permission_request").data.GetProperty("tool")
+            .GetString().Should().Be("OtherAskingTool");
+    }
+
     private static List<(string name, JsonElement data)> ParseSseEvents(MemoryStream body)
     {
         var text = Encoding.UTF8.GetString(body.ToArray());
@@ -652,6 +1148,18 @@ public sealed class AcpTurnRunnerTests
 
 
 
+
+    private sealed class OtherAskingTool : ITool
+    {
+        public string Name => "OtherAskingTool";
+        public string Description => "Always asks for permission, then succeeds";
+        public bool IsConcurrencySafe => false;
+        public bool IsReadOnly => false;
+        public JsonElement InputSchema { get; } = JsonDocument.Parse("""{"type":"object"}""").RootElement.Clone();
+        public PermissionLevel RequiredPermission(JsonElement input) => PermissionLevel.Ask;
+        public Task<ToolResult> ExecuteAsync(JsonElement input, ToolContext ctx, CancellationToken ct)
+            => Task.FromResult(ToolResult.Success("done"));
+    }
 
     private sealed class ScriptedLlm : ILlmClient
     {

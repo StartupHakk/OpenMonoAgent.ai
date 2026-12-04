@@ -34,6 +34,10 @@ public sealed class PermissionEngine
     private int _consecutiveDenials;
     private int _totalDenials;
 
+    /// <summary>Grant-store key for the one-shot elevated (sudo) HostExec seed.
+    /// Separate from the plain tool key on purpose — see RequestPermissionAsync.</summary>
+    public static string ElevatedGrantKey(string toolName) => toolName + ":elevated";
+
     // Capability type grants live in the store (TryResolveCapability);
     // pattern rules below stay engine-local.
     private readonly List<(string CapType, string Pattern, bool Allow)> _sessionCapRules = [];
@@ -76,7 +80,8 @@ public sealed class PermissionEngine
         _playbookScopes.Any(scope => scope.Tools.Contains(toolName) || scope.Tools.Contains("*"));
 
     public async Task<CapabilityDecision> CheckCapabilitiesAsync(
-        string toolName, IReadOnlyList<Capability> capabilities, CancellationToken ct)
+        string toolName, IReadOnlyList<Capability> capabilities, CancellationToken ct,
+        JsonElement? toolInput = null)
     {
 
         if (capabilities.Count == 0)
@@ -128,7 +133,7 @@ public sealed class PermissionEngine
         if (uncoveredCaps.Count == 0)
             return new(true, null, capabilities);
 
-        return await PromptUserForCapabilitiesAsync(toolName, uncoveredCaps, capabilities, ct);
+        return await PromptUserForCapabilitiesAsync(toolName, uncoveredCaps, capabilities, toolInput, ct);
     }
 
     public async Task<PermissionDecision> CheckAsync(
@@ -147,6 +152,28 @@ public sealed class PermissionEngine
         {
             TrackAllow();
             return new(true);
+        }
+
+        // "allow-all never covers sudo": an elevated HostExec (as_root) skips
+        // every remembered/AutoAllow/rules shortcut. The user must see the
+        // ELEVATED card for THIS command every time; the password attempt
+        // loop then runs inside the tool body (TUI) or the permission-resume
+        // branch (ACP), never as a second card or pause.
+        if (IsElevatedHostExec(toolName, input))
+        {
+            // The only grant that may cover an elevated call is the ONE-SHOT
+            // grant the permission-resume path seeds right after the sudo
+            // password was verified for this very execution. Session/allow-all
+            // grants never cover sudo. The one-shot lives under its OWN key so
+            // seeding/forgetting it can never clobber a plain (non-root)
+            // session grant for the same tool, and a plain session grant can
+            // never be mistaken for sudo consent.
+            if (_store.TryResolve(ElevatedGrantKey(toolName)) is { Allow: true, Scope: GrantScope.Once })
+                return new(true);
+
+            var promptedElevated = await PromptUserAsync(toolName, input, ct);
+            if (promptedElevated.Allowed) TrackAllow(); else TrackDenial();
+            return promptedElevated;
         }
 
         if (_store.TryResolve(toolName) is { Allow: true })
@@ -313,7 +340,8 @@ public sealed class PermissionEngine
     }
 
     private async Task<CapabilityDecision> PromptUserForCapabilitiesAsync(
-        string toolName, List<Capability> uncoveredCaps, IReadOnlyList<Capability> allCaps, CancellationToken ct)
+        string toolName, List<Capability> uncoveredCaps, IReadOnlyList<Capability> allCaps,
+        JsonElement? toolInput, CancellationToken ct)
     {
         if (_nonInteractive)
             return new(false,
@@ -328,10 +356,25 @@ public sealed class PermissionEngine
             return approved ? new(true, null, allCaps) : new(false, PermissionDeniedOnce, allCaps);
         }
 
-        var summary = uncoveredCaps.Count == 1
+        // For exec-style tools the capability list alone is not enough to
+        // decide — the user needs to see the exact command. Show it above the
+        // capability bullets.
+        var commandLine = toolInput is { } ti ? BuildToolSummary(toolName, ti) : null;
+        var showCommand = commandLine is not null &&
+                          (toolName.Equals("Bash", StringComparison.OrdinalIgnoreCase) ||
+                           toolName.Equals("HostExec", StringComparison.OrdinalIgnoreCase));
+
+        var capLines = uncoveredCaps.Count == 1
             ? uncoveredCaps[0].Summary
-            : $"{toolName} requires:\n" +
-              string.Join("\n", uncoveredCaps.Select(c => $"  - {c.Summary}"));
+            : "requires:\n" + string.Join("\n", uncoveredCaps.Select(c => $"  - {c.Summary}"));
+
+        var summary = showCommand
+            ? (uncoveredCaps.Count == 1
+                ? $"$ {commandLine}\n{capLines}"
+                : $"$ {commandLine}\n{toolName} {capLines}")
+            : (uncoveredCaps.Count == 1
+                ? capLines
+                : $"{toolName} {capLines}");
 
         var response = await _input.AskPermissionAsync(toolName, summary, ct);
 
@@ -370,7 +413,18 @@ public sealed class PermissionEngine
                 "Allow this tool in the main session first, then re-run the sub-agent.");
 
         var summary = BuildToolSummary(toolName, input);
-        var response = await _input.AskPermissionAsync(toolName, summary, ct);
+        PermissionResponse response;
+        if (IsElevatedHostExec(toolName, input))
+        {
+            var command = input.TryGetProperty("command", out var cmdEl)
+                ? cmdEl.GetString() ?? summary
+                : summary;
+            response = await _input.AskElevatedPermissionAsync(toolName, summary, command, ct);
+        }
+        else
+        {
+            response = await _input.AskPermissionAsync(toolName, summary, ct);
+        }
 
         return response switch
         {
@@ -413,6 +467,17 @@ public sealed class PermissionEngine
     }
 
     private void TrackAllow() => _consecutiveDenials = 0;
+
+    /// <summary>
+    /// A HostExec call that asks for root (sudo). The elevated consent flow
+    /// (distinct card + verified password) applies to these regardless of any
+    /// remembered session grant — "allow-all never covers sudo".
+    /// </summary>
+    private static bool IsElevatedHostExec(string toolName, JsonElement input) =>
+        string.Equals(toolName, "HostExec", StringComparison.OrdinalIgnoreCase) &&
+        input.ValueKind == JsonValueKind.Object &&
+        input.TryGetProperty("as_root", out var ar) &&
+        ar.ValueKind == JsonValueKind.True;
 
     private static string BuildToolSummary(string toolName, JsonElement input)
     {

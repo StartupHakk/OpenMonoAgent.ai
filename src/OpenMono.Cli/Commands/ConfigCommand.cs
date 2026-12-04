@@ -1,0 +1,612 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace OpenMono.Commands;
+
+/// <summary>
+/// Top-level <c>openmono config ...</c> subcommand — non-interactive, exits after running.
+///
+/// <para>Two surfaces:</para>
+/// <list type="bullet">
+/// <item><c>openmono config get [key]</c> / <c>openmono config set &lt;key&gt; &lt;value&gt;</c>
+/// read/write <c>~/.openmono/settings.json</c> by dotted path (e.g. <c>llm.endpoint</c>,
+/// <c>llm.api_key</c>). The file is edited in place with <see cref="JsonNode"/>, so keys
+/// that are not modeled in <see cref="OpenMono.Config.AppConfig"/> are preserved untouched.</item>
+/// <item><c>openmono config backends list|add|remove|set-key</c> manage
+/// <c>~/.openmono/backends.json</c> — the persisted inference backends the ACP server and
+/// TUI load at startup. Keys may be persisted here (file is 0600) so a named backend
+/// survives restarts without re-entering the key.</item>
+/// </list>
+/// </summary>
+public static class ConfigCommand
+{
+    private static readonly string[] SecretKeyFragments = ["api_key", "apikey", "key", "token", "secret"];
+    private const string DefaultBackendName = "default";
+
+    private static readonly JsonSerializerOptions Indented = new() { WriteIndented = true };
+
+    public static (string Output, int Code) Run(string[] args)
+    {
+        var cmd = args.Length > 0 ? args[0].ToLowerInvariant() : "";
+        var rest = args.Length > 1 ? args[1..] : [];
+
+        return cmd switch
+        {
+            "get" => Get(rest),
+            "set" => Set(rest),
+            "backends" => Backends(rest),
+            "" or "help" or "--help" or "-h" => (Usage(), 0),
+            _ => (Usage(), 2),
+        };
+    }
+
+    // ── settings.json get / set ─────────────────────────────────────────────────
+
+    private static (string Output, int Code) Get(string[] rest)
+    {
+        var (path, root, err) = LoadSettings();
+        if (err is not null) return (err, 1);
+
+        if (rest.Length == 0)
+        {
+            // Whole-file print must never dump secrets to the terminal (and by
+            // extension to logs) — redact secret-keyed leaves recursively on a
+            // clone, mirroring what `config get <key>` already masks.
+            return (RedactedClone(root).ToJsonString(Indented), 0);
+        }
+
+        if (rest.Length > 1) return ("usage: openmono config get [key]", 2);
+
+        var key = rest[0];
+        if (TryResolve(root, key, out var node))
+        {
+            if (IsSecretPath(key)) return ($"{key} = (masked)", 0);
+            // A parent query (llm, git, web) prints the whole subtree: mask
+            // nested secrets on a clone so the live tree is untouched.
+            if (node is JsonObject or JsonArray) node = RedactedClone(node);
+            return (NodeToText(node), 0);
+        }
+        return ($"{key} = (not set)", 1);
+    }
+
+    private static (string Output, int Code) Set(string[] rest)
+    {
+        if (rest.Length < 2)
+            return ("usage: openmono config set <key> <value>\nExample: openmono config set llm.endpoint http://localhost:7474", 2);
+
+        var (path, root, err) = LoadSettings();
+        if (err is not null) return (err, 1);
+
+        var key = rest[0];
+        var value = rest.Length == 2 ? rest[1] : string.Join(' ', rest[1..]);
+
+        if (!TrySet(root, key, ParseValue(value), out var target))
+            return ($"error: could not set '{key}' in {path}", 1);
+
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path) ?? ".");
+            // settings.json holds API keys and Git PATs: write atomically and
+            // owner-only (0600) so a pasted secret is never world-readable.
+            OpenMono.Config.ConfigStore.WriteAtomicPrivate(path, root.ToJsonString(Indented));
+        }
+        catch (Exception ex)
+        {
+            return ($"error: could not write {path}: {ex.Message}", 1);
+        }
+
+        // llm.endpoint / llm.api_key / llm.model seed the 'default' backend. Mirror
+        // the change into backends.json when that file already exists (or when
+        // 'default' is explicitly flagged), so the registry never re-reads a stale
+        // entry and shadows the new settings.json value.
+        var mirrored = key.ToLowerInvariant() switch
+        {
+            "llm.endpoint" => MirrorDefaultBackend(AppConfigDataDirectory(), e => e["endpoint"] = value),
+            "llm.api_key" => MirrorDefaultBackend(AppConfigDataDirectory(), e => e["api_key"] = value),
+            "llm.model" => MirrorDefaultBackend(AppConfigDataDirectory(), e => e["default_model"] = value),
+            _ => null,
+        };
+
+        var isSecret = IsSecretPath(key);
+        // A JSON-object/array value (config set llm '{"api_key":...}') can
+        // carry nested secrets: mask the echo, keep the file value real.
+        var echo = isSecret ? "(masked)"
+            : target is JsonObject or JsonArray ? NodeToText(RedactedClone(target))
+            : NodeToText(target);
+        var msg = $"set {key} = {echo}  [{path}]";
+        if (mirrored is not null) msg += $"\nmirrored to the 'default' backend  [{mirrored}]";
+        return (msg, 0);
+    }
+
+    /// <summary>
+    /// Applies <paramref name="mutate"/> to the <c>default</c> entry of backends.json,
+    /// creating the entry/file only when the default pointer still aims at 'default'.
+    /// Returns the file path on success, null when nothing was mirrored.
+    /// </summary>
+    private static string? MirrorDefaultBackend(string dataDir, Action<JsonObject> mutate)
+    {
+        var backendsFile = Path.Combine(dataDir, "backends.json");
+        try
+        {
+            JsonNode doc = File.Exists(backendsFile)
+                ? JsonNode.Parse(File.ReadAllText(backendsFile)) ?? new JsonObject()
+                : new JsonObject();
+            if (doc is not JsonObject root) root = new JsonObject();
+
+            // The user deliberately moved the default to another backend — the
+            // 'default' entry (if any) is inert, so don't keep mirroring into it.
+            var defaultMoved = !DefaultBackendMarker(backendsFile).Equals(DefaultBackendName, StringComparison.OrdinalIgnoreCase);
+            if (defaultMoved) return null;
+
+            var entry = root["default"] as JsonObject;
+
+            if (entry is null)
+            {
+                entry = new JsonObject { ["name"] = "default" };
+                root["default"] = entry;
+            }
+            mutate(entry);
+
+            Directory.CreateDirectory(dataDir);
+            WriteBackendsAtomic(backendsFile, root.ToJsonString(Indented));
+            return backendsFile;
+        }
+        catch (Exception)
+        {
+            // Best-effort mirror — settings.json remains the source of truth.
+            return null;
+        }
+    }
+
+    /// <summary>Name of the backend marked as registry default in backends.json
+    /// (per-entry "default": true flag, else legacy "_default_backend", else 'default').</summary>
+    private static string DefaultBackendMarker(string backendsFile)
+    {
+        try
+        {
+            if (!File.Exists(backendsFile)) return DefaultBackendName;
+            var doc = JsonNode.Parse(File.ReadAllText(backendsFile));
+            if (doc is not JsonObject root) return DefaultBackendName;
+            foreach (var kv in root)
+            {
+                if (kv.Value is JsonObject o
+                    && o.TryGetPropertyValue("default", out var f)
+                    && f is JsonValue fv && fv.TryGetValue(out bool fb) && fb)
+                    return kv.Key;
+            }
+            if (root.TryGetPropertyValue("_default_backend", out var dEl)
+                && dEl is JsonValue dv && dv.TryGetValue(out string? ds)
+                && !string.IsNullOrWhiteSpace(ds))
+                return ds;
+        }
+        catch { /* malformed — treat as no explicit default */ }
+        return DefaultBackendName;
+    }
+
+    // ── backends ─────────────────────────────────────────────────────────────────
+
+    private static (string Output, int Code) Backends(string[] args)
+    {
+        var sub = args.Length > 0 ? args[0].ToLowerInvariant() : "";
+        var rest = args.Length > 1 ? args[1..] : [];
+
+        var (_, root, _) = LoadSettings();
+        var dataDir = AppConfigDataDirectory();
+        var backendsFile = Path.Combine(dataDir, "backends.json");
+
+        switch (sub)
+        {
+            case "":
+            case "help":
+            case "--help":
+                return (BackendsUsage(), 2);
+
+            case "list":
+            {
+                var entries = LoadBackendEntries(backendsFile);
+                // The "default" backend always exists at runtime (from llm.endpoint);
+                // show it even if it is not in the file.
+                if (!entries.ContainsKey(DefaultBackendName))
+                {
+                    var endpoint = Resolve(root, "llm.endpoint")?.GetValue<string>() ?? "";
+                    var model = Resolve(root, "llm.model")?.GetValue<string>() ?? "";
+                    var hasKey = HasValue(root, "llm.api_key");
+                    entries[DefaultBackendName] = (endpoint, model, "openai-compat",
+                        string.IsNullOrEmpty(endpoint) ? false : true, hasKey, null);
+                }
+
+                var activeDefault = DefaultBackendMarker(backendsFile);
+                var lines = new List<string> { "Backend (inference endpoint):" };
+                foreach (var (name, e) in entries.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+                {
+                    var isDefault = name.Equals(activeDefault, StringComparison.OrdinalIgnoreCase);
+                    var label = string.IsNullOrEmpty(e.Nickname) ? name : $"{name} \"{e.Nickname}\"";
+                    lines.Add($"  {(isDefault ? "*" : " ")} {label,-27} endpoint={e.Endpoint,-40} model={OrDash(e.Model)}" +
+                               (e.HasKey ? "  key=set" : (e.IsLocal ? "  (local)" : "  key=NONE")));
+                }
+                lines.Add($"\nfile: {backendsFile}");
+                return (string.Join("\n", lines), 0);
+            }
+
+            case "add":
+            {
+                var name = rest.Length > 0 ? rest[0] : "";
+                string? endpoint = null;
+                string? model = null;
+                string? key = null;
+                string? nickname = null;
+                var providerType = "openai-compat";
+                var isLocal = false;
+
+                for (var i = 1; i < rest.Length; i++)
+                {
+                    var a = rest[i];
+                    if (a.StartsWith("--", StringComparison.Ordinal) && i + 1 < rest.Length)
+                    {
+                        var next = rest[++i];
+                        switch (a.ToLowerInvariant())
+                        {
+                            case "--endpoint": endpoint = next; break;
+                            case "--model": model = next; break;
+                            case "--key": key = next; break;
+                            case "--provider-type": providerType = next; break;
+                            case "--nickname": nickname = next; break;
+                            case "--local": isLocal = next.ToLowerInvariant() is "1" or "true" or "yes"; break;
+                            default: return ($"unknown flag '{a}' — see: openmono config backends", 2);
+                        }
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(endpoint))
+                    return ("usage: openmono config backends add <name> --endpoint <url> [--model <m>] [--nickname <n>] [--key <k>] [--provider-type <t>] [--local true]", 2);
+
+                SaveBackendEntry(backendsFile, name, endpoint, model, nickname, providerType, isLocal, key);
+                return ($"added backend '{name}' -> {endpoint}{(key is null ? "" : " (key persisted)")}  [{backendsFile}]", 0);
+            }
+
+            case "set-default":
+            {
+                var name = rest.Length > 0 ? rest[0] : "";
+                if (name.Length == 0) return ("usage: openmono config backends set-default <name>", 2);
+
+                JsonNode doc = File.Exists(backendsFile)
+                    ? JsonNode.Parse(File.ReadAllText(backendsFile)) ?? new JsonObject()
+                    : new JsonObject();
+                if (doc is not JsonObject broot) broot = new JsonObject();
+                if (!broot.TryGetPropertyValue(name, out var target) || target is not JsonObject tObj)
+                    return ($"backend '{name}' not found in {backendsFile} — add it first: openmono config backends add {name} --endpoint <url>", 1);
+
+                var flagged = broot
+                    .Where(kv => kv.Value is JsonObject o && o.TryGetPropertyValue("default", out _))
+                    .Select(kv => kv.Key)
+                    .ToList();
+                foreach (var k in flagged)
+                    ((JsonObject)broot[k]!)["default"] = false;
+                tObj["default"] = true;
+                broot["_default_backend"] = name;
+
+                Directory.CreateDirectory(dataDir);
+                WriteBackendsAtomic(backendsFile, broot.ToJsonString(Indented));
+                return ($"default backend is now '{name}'  [{backendsFile}]", 0);
+            }
+
+            case "remove":
+            {
+                var name = rest.Length > 0 ? rest[0] : "";
+                if (name.Length == 0) return ("usage: openmono config backends remove <name>", 2);
+                // The seeded 'default' entry reappears on next startup while it is
+                // still the active default — removing it is pointless until the
+                // default has moved to a named backend.
+                if (name.Equals(DefaultBackendName, StringComparison.OrdinalIgnoreCase)
+                    && DefaultBackendMarker(backendsFile).Equals(DefaultBackendName, StringComparison.OrdinalIgnoreCase))
+                    return ("the 'default' backend (from llm.endpoint) cannot be removed while it is the default; " +
+                            "move the default first: openmono config backends set-default <name>", 1);
+
+                var fileDoc = File.Exists(backendsFile) ? JsonNode.Parse(File.ReadAllText(backendsFile)) : null;
+                if (fileDoc is JsonObject o && o.TryGetPropertyValue(name, out _))
+                {
+                    o.Remove(name);
+                    File.WriteAllText(backendsFile, o.ToJsonString(Indented));
+                    return ($"removed backend '{name}'  [{backendsFile}]", 0);
+                }
+                return ($"backend '{name}' not found.", 1);
+            }
+
+            case "set-key":
+            {
+                if (rest.Length < 2) return ("usage: openmono config backends set-key <name> <key>", 2);
+                var name = rest[0];
+                var key = string.Join(' ', rest[1..]);
+
+                var fileDoc = File.Exists(backendsFile) ? JsonNode.Parse(File.ReadAllText(backendsFile)) : null;
+                if (fileDoc is not JsonObject o)
+                    o = new JsonObject();
+                if (!o.TryGetPropertyValue(name, out var entry) || entry is not JsonObject e)
+                    return ($"backend '{name}' not found — add it first: openmono config backends add {name} --endpoint <url>", 1);
+
+                if (key.Length == 0) e.Remove("api_key");
+                else e["api_key"] = key;
+                WriteBackendsAtomic(backendsFile, o.ToJsonString(Indented));
+                return (key.Length == 0
+                    ? $"cleared key for '{name}'  [{backendsFile}]"
+                    : $"set key for '{name}' (persisted, 0600)  [{backendsFile}]", 0);
+            }
+
+            default:
+                return ($"unknown backend subcommand '{sub}' — see: openmono config backends", 2);
+        }
+    }
+
+    // ── settings.json helpers ─────────────────────────────────────────────────────
+
+    private static string AppConfigDataDirectory()
+    {
+        var override_ = Environment.GetEnvironmentVariable("OPENMONO_DATA_DIR");
+        if (!string.IsNullOrEmpty(override_)) return override_;
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".openmono");
+    }
+
+    private static (string Path, JsonNode Root, string? Error) LoadSettings()
+    {
+        var path = Path.Combine(AppConfigDataDirectory(), "settings.json");
+        if (!File.Exists(path))
+            return (path, new JsonObject(), null);
+        try
+        {
+            var root = JsonNode.Parse(File.ReadAllText(path));
+            if (root is not JsonObject obj)
+                return (path, new JsonObject(), $"error: {path} is not a JSON object");
+            return (path, obj, null);
+        }
+        catch (Exception ex)
+        {
+            return (path, new JsonObject(), $"error: could not parse {path}: {ex.Message}");
+        }
+    }
+
+    private static bool TryResolve(JsonNode root, string keyPath, out JsonNode? node)
+    {
+        node = null;
+        var current = (JsonNode?)root;
+        foreach (var part in keyPath.Split('.', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (current is not JsonObject obj) return false;
+            if (!obj.TryGetPropertyValue(part, out current) || current is null) return false;
+        }
+        node = current;
+        return true;
+    }
+
+    private static JsonNode? Resolve(JsonNode root, string keyPath)
+        => TryResolve(root, keyPath, out var n) ? n : null;
+
+    private static bool HasValue(JsonNode root, string keyPath)
+        => TryResolve(root, keyPath, out var n)
+           && n is not null
+           && !(n is JsonValue jv && jv.TryGetValue<string>(out var s) && s.Length == 0);
+
+    private static bool TrySet(JsonNode root, string keyPath, JsonNode? value, out JsonNode? target)
+    {
+        target = null;
+        var parts = keyPath.Split('.', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0) return false;
+
+        JsonNode current = root;
+        for (var i = 0; i < parts.Length - 1; i++)
+        {
+            if (current is not JsonObject obj) return false;
+            if (!obj.TryGetPropertyValue(parts[i], out var child) || child is null)
+            {
+                child = new JsonObject();
+                obj[parts[i]] = child;
+            }
+            if (child is not JsonObject) return false;
+            current = child;
+        }
+
+        if (current is JsonObject dest)
+        {
+            dest[parts[^1]] = value;
+            target = value;
+            return true;
+        }
+        return false;
+    }
+
+    private static JsonNode? ParseValue(string value)
+    {
+        if (value.Length > 0 && (value[0] == '{' || value[0] == '['))
+        {
+            try { return JsonNode.Parse(value); }
+            catch { /* not a JSON literal — treat as string */ }
+        }
+        var v = value.ToLowerInvariant();
+        if (v is "true" or "false") return v == "true" ? true : false;
+        if (v is "null") return null;
+        if (long.TryParse(value, out var l)) return l;
+        if (double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var d)) return d;
+        return value;
+    }
+
+    private static string NodeToText(JsonNode? node)
+    {
+        if (node is null) return "(unset)";
+        if (node is JsonValue jv && jv.TryGetValue<string>(out var s)) return s;
+        return node.ToJsonString();
+    }
+
+    // RemoveEmptyEntries matches TryResolve/TrySet key parsing: 'llm.api_key.'
+    // resolves llm.api_key, so it must be treated as a secret path too.
+    private static bool IsSecretPath(string keyPath)
+    {
+        var parts = keyPath.Split('.', StringSplitOptions.RemoveEmptyEntries);
+        return parts.Length > 0 && IsSecretName(parts[^1]);
+    }
+
+    /// <summary>
+    /// Word-aware secret detection for a single JSON property name: a name is
+    /// secret-ish when any of its '_'/'-'-separated words equals a known
+    /// fragment (api_key, brave_api_key, access-token → hit; endpoint, monkey →
+    /// miss).
+    /// </summary>
+    private static bool IsSecretName(string name)
+    {
+        var lower = name.ToLowerInvariant();
+        // "key" is itself a fragment, so bare "key"/"keys" must not trip the
+        // word check — that would mask llm.keys or an object named keys.
+        if (lower is "key" or "keys")
+            return false;
+        foreach (var word in lower.Split('_', '-'))
+            if (SecretKeyFragments.Contains(word))
+                return true;
+        return SecretKeyFragments.Contains(lower);
+    }
+
+    /// <summary>Deep clone with secret-keyed leaves masked; the live tree is untouched.</summary>
+    private static JsonNode RedactedClone(JsonNode node)
+    {
+        var clone = JsonNode.Parse(node.ToJsonString())!;
+        RedactSecrets(clone);
+        return clone;
+    }
+
+    private static void RedactSecrets(JsonNode node)
+    {
+        if (node is JsonObject obj)
+        {
+            // ToList(): obj[name] = "(masked)" invalidates a live JsonObject
+            // enumeration on some runtimes (OrderedDictionary-backed since
+            // .NET 9) — snapshot the pairs before mutating.
+            foreach (var (name, child) in obj.ToList())
+            {
+                if (child is null) continue;
+                if (IsSecretName(name) && child is not JsonObject && child is not JsonArray)
+                {
+                    obj[name] = "(masked)";
+                    continue;
+                }
+                RedactSecrets(child);
+            }
+        }
+        else if (node is JsonArray arr)
+        {
+            foreach (var item in arr)
+                if (item is not null)
+                    RedactSecrets(item);
+        }
+    }
+
+    private static string OrDash(string? s) => string.IsNullOrWhiteSpace(s) ? "-" : s;
+
+    // ── backends.json helpers ─────────────────────────────────────────────────────
+
+    private static Dictionary<string, (string Endpoint, string? Model, string ProviderType, bool IsLocal, bool HasKey, string? Nickname)>
+        LoadBackendEntries(string path)
+    {
+        var result = new Dictionary<string, (string, string?, string, bool, bool, string?)>(StringComparer.OrdinalIgnoreCase);
+        if (!File.Exists(path)) return result;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            foreach (var prop in doc.RootElement.EnumerateObject())
+            {
+                if (prop.Value.ValueKind != JsonValueKind.Object) continue;
+                var endpoint = prop.Value.TryGetProperty("endpoint", out var e) ? e.GetString() ?? "" : "";
+                var model = prop.Value.TryGetProperty("default_model", out var m) ? m.GetString() : null;
+                var ptype = prop.Value.TryGetProperty("provider_type", out var pt) ? pt.GetString() ?? "openai-compat" : "openai-compat";
+                var isLocal = prop.Value.TryGetProperty("is_local", out var il) && il.ValueKind == JsonValueKind.True;
+                var hasKey = prop.Value.TryGetProperty("api_key", out var k)
+                             && k.ValueKind == JsonValueKind.String
+                             && !string.IsNullOrEmpty(k.GetString());
+                var nickname = prop.Value.TryGetProperty("nickname", out var nk) ? nk.GetString() : null;
+                result[prop.Name] = (endpoint, model, ptype, isLocal, hasKey, nickname);
+            }
+        }
+        catch (Exception) { /* malformed file — return what we have */ }
+        return result;
+    }
+
+    private static void SaveBackendEntry(string path, string name, string endpoint, string? model,
+        string? nickname, string providerType, bool isLocal, string? key)
+    {
+        JsonNode doc = File.Exists(path)
+            ? JsonNode.Parse(File.ReadAllText(path))!
+            : new JsonObject();
+        if (doc is not JsonObject root)
+            root = new JsonObject();
+
+        var entry = root[name] as JsonObject ?? new JsonObject();
+        root[name] = entry; // attach freshly-created entries (indexer set is a no-op for existing)
+        entry["name"] = name;
+        entry["endpoint"] = endpoint;
+        if (model is not null && model.Length > 0) entry["default_model"] = model;
+        if (nickname is not null && nickname.Length > 0) entry["nickname"] = nickname;
+        entry["provider_type"] = providerType;
+        entry["is_local"] = isLocal;
+        if (key is not null && key.Length > 0) entry["api_key"] = key;
+
+        Directory.CreateDirectory(Path.GetDirectoryName(path) ?? ".");
+        WriteBackendsAtomic(path, root.ToJsonString(Indented));
+    }
+
+    /// <summary>backends.json holds API keys: create the temp file 0600 BEFORE the
+    /// secret is on disk, then rename atomically — a plain WriteAllText leaves the
+    /// key readable (umask) and a crash mid-write truncates the file.</summary>
+    private static void WriteBackendsAtomic(string path, string json)
+    {
+        var tmp = path + ".tmp";
+        if (!OperatingSystem.IsWindows())
+        {
+            using (new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None,
+                       4096, FileOptions.None)) { }
+            File.SetUnixFileMode(tmp, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+        File.WriteAllText(tmp, json);
+        File.Move(tmp, path, overwrite: true);
+    }
+
+    // ── usage ─────────────────────────────────────────────────────────────────────
+
+    private static string Usage() =>
+"""
+openmono config — read and write ~/.openmono settings without starting the agent.
+
+Usage:
+  openmono config get [key]                    print settings.json (or a dotted key, e.g. llm.endpoint)
+  openmono config set <key> <value>            set a dotted key in settings.json (e.g. llm.api_key)
+  openmono config backends                     show backends help
+  openmono config backends list                list configured inference backends
+  openmono config backends add <name> --endpoint <url> [--model <m>] [--key <k>] [--provider-type <t>] [--local true]
+  openmono config backends remove <name>       remove a backend
+  openmono config backends set-key <name> <key>   persist (or clear, with empty key) a backend's API key
+
+Notes:
+  - settings.json is edited in place; unknown keys are preserved.
+  - 'default' backend = llm.endpoint / llm.api_key from settings.json (auto-seeded at startup).
+  - backends.json is the persisted backend list the ACP server loads; keys are 0600.
+  - the agent picks up backends.json on next start (restart the agent to apply).
+""";
+
+    private static string BackendsUsage() =>
+"""
+openmono config backends <list|add|remove|set-default|set-key>
+
+  list                                  list backends; '*' marks the default
+  add <name> --endpoint <url>           add a backend
+      [--model <m>]                     default model for the backend
+      [--nickname <n>]                  display label shown in menus
+      [--key <k>]                       persist the API key (0600)
+      [--provider-type <t>]             openai-compat (default) | anthropic
+      [--local true]                    mark as a local server (a key is still
+                                        required whenever the server enforces one)
+  remove <name>                         remove a backend (not 'default')
+  set-default <name>                    make <name> the default for new sessions
+  set-key <name> <key>                  persist (or clear) a backend's API key
+
+Examples:
+  openmono config backends add local --endpoint http://localhost:7474 --model Ternary-Bonsai-2-27B-PQ2_0 --local true
+  openmono config backends add relay --endpoint http://relay.openmonoagent.ai:10422 --key <key>
+""";
+}

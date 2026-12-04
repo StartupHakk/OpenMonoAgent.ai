@@ -78,6 +78,55 @@ public class BashToolTests : IDisposable
             .Should().Contain(c => c.Binary == binary);
     }
 
+    [Theory]
+    [InlineData("ls -la /workspace/foo 2>/dev/null; ls /workspace", "Create file: /dev/null")]
+    public void NullSinkRedirection_ProducesNoFileCapabilities(string command, string forbiddenSummary)
+    {
+        var input = JsonSerializer.SerializeToElement(new { command });
+
+        var caps = _tool.RequiredCapabilities(input);
+        caps.OfType<FileWriteCap>().Should().BeEmpty(
+            "a discarded stream (2>/dev/null) grants no file access and must not surface as a write capability");
+        caps.Select(c => c.Summary).Should().NotContain(s => s.Contains(forbiddenSummary));
+    }
+
+    [Fact]
+    public void SummarizeToolCallForUi_Bash_ShowsCommandNotJson()
+    {
+        var summary = LocalToolExecutor.SummarizeToolCallForUi(
+            "Bash", """{"command": "ls -la /workspace 2>/dev/null; ls /workspace", "timeout_ms": 5000}""");
+
+        summary.Should().Be("ls -la /workspace 2>/dev/null; ls /workspace");
+    }
+
+    [Fact]
+    public void SummarizeToolCallForUi_HostExec_ShowsTaggedCommand()
+    {
+        var summary = LocalToolExecutor.SummarizeToolCallForUi(
+            "HostExec", """{"command": "echo host"}""");
+
+        summary.Should().Be("[host] echo host");
+    }
+
+    [Fact]
+    public void ExtractExecCommand_ReturnsFullCommand_NotTruncated()
+    {
+        var longCmd = "echo " + string.Join(" ", Enumerable.Range(0, 80).Select(i => $"arg{i}"));
+        var cmd = LocalToolExecutor.ExtractExecCommand(
+            "Bash", $$"""{"command": "{{longCmd}}", "timeout_ms": 5000}""");
+
+        cmd.Should().Be(longCmd);
+    }
+
+    [Fact]
+    public void ExtractExecCommand_NonExecTool_ReturnsNull()
+    {
+        var cmd = LocalToolExecutor.ExtractExecCommand(
+            "FileRead", """{"file_path": "src/x.cs"}""");
+
+        cmd.Should().BeNull();
+    }
+
     [Fact]
     public void IsNotReadOnly()
     {

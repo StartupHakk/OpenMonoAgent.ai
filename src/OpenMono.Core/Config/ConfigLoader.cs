@@ -44,13 +44,17 @@ public static class ConfigLoader
         if (!string.IsNullOrEmpty(dataDirOverride))
             config.DataDirectory = dataDirOverride;
         userConfigPath = Path.Combine(config.DataDirectory, "settings.json");
-        MergeFromFile(config, userConfigPath, warn);
+        MergeFromFile(config, userConfigPath, warn, trustGitSection: true);
 
         var projectConfigPath = Path.Combine(cwd, ".openmono", "settings.json");
-        MergeFromFile(config, projectConfigPath, warn);
+        // The project-level file lives inside a cloned (possibly untrusted) repo: it
+        // may NOT define git auth profiles — a repo could otherwise plant a profile
+        // pointing at an attacker-controlled key path and have an agent authenticate
+        // with it. Profiles come only from user settings.json (or the ACP git API).
+        MergeFromFile(config, projectConfigPath, warn, trustGitSection: false);
 
         if (configPath is not null)
-            MergeFromFile(config, configPath, warn);
+            MergeFromFile(config, configPath, warn, trustGitSection: true);
 
         ApplyEnvironmentOverrides(config);
         config.ResolveVision();
@@ -159,7 +163,7 @@ public static class ConfigLoader
         File.Delete(probe);
     }
 
-    private static void MergeFromFile(AppConfig config, string path, Action<string>? warn)
+    private static void MergeFromFile(AppConfig config, string path, Action<string>? warn, bool trustGitSection)
     {
         if (!File.Exists(path)) return;
 
@@ -173,6 +177,8 @@ public static class ConfigLoader
             config.Agents.MergeFrom(overrides.Agents);
             config.Web.MergeFrom(overrides.Web);
             config.Inference.MergeFrom(overrides.Inference);
+            if (trustGitSection)
+                config.Git.MergeFrom(overrides.Git);
 
             foreach (var (tool, rules) in overrides.Permissions.Tools)
             {
@@ -247,6 +253,14 @@ public static class ConfigLoader
         if (!string.IsNullOrEmpty(webScrape))
             config.Web.Scrape = webScrape;
 
+        var webWikiAnchor = Environment.GetEnvironmentVariable("OPENMONO_WEB_WIKI_ANCHOR");
+        if (!string.IsNullOrEmpty(webWikiAnchor))
+            config.Web.WikipediaAnchor = webWikiAnchor;
+
+        var braveApiKey = Environment.GetEnvironmentVariable("OPENMONO_BRAVE_API_KEY");
+        if (!string.IsNullOrEmpty(braveApiKey))
+            config.Web.BraveApiKey = braveApiKey;
+
         var workspace = Environment.GetEnvironmentVariable("OPENMONO_WORKSPACE");
         if (!string.IsNullOrEmpty(workspace))
             config.WorkingDirectory = workspace;
@@ -290,6 +304,10 @@ public static class ConfigLoader
         if (!string.IsNullOrEmpty(repetitionPenalty) && double.TryParse(repetitionPenalty, out var rpVal) && rpVal > 0)
             config.Llm.RepetitionPenalty = rpVal;
 
+        var reasoningEffort = Environment.GetEnvironmentVariable("OPENMONO_REASONING_EFFORT");
+        if (!string.IsNullOrWhiteSpace(reasoningEffort))
+            config.Llm.ReasoningEffort = reasoningEffort.Trim();
+
         var modelPreset = Environment.GetEnvironmentVariable("OPENMONO_MODEL_PRESET");
         if (!string.IsNullOrEmpty(modelPreset) && config.ModelPresets.TryGetValue(modelPreset, out var mp))
         {
@@ -304,5 +322,11 @@ public static class ConfigLoader
             foreach (var p in config.Providers.Values) p.Active = false;
             ps.Active = true;
         }
+
+        // Per-session git auth profile selection (openmono agent --git-profile).
+        // Transient: never written back to settings.json.
+        var gitProfile = Environment.GetEnvironmentVariable("OPENMONO_GIT_PROFILE");
+        if (!string.IsNullOrEmpty(gitProfile))
+            config.Git.SessionProfile = gitProfile;
     }
 }

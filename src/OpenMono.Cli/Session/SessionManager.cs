@@ -74,7 +74,7 @@ public sealed class SessionManager
             ? JsonSerializer.Deserialize<SessionHeader>(headerLine, JsonOptions.Default)
             : null;
         var session = header is not null
-            ? new SessionState { Id = header.SessionId, StartedAt = header.StartedAt, Model = header.Model }
+            ? new SessionState { Id = header.SessionId, StartedAt = header.StartedAt, Model = header.Model, ActiveBackend = header.ActiveBackend }
             : new SessionState { Id = sessionId };
 
         if (header is not null)
@@ -82,7 +82,27 @@ public sealed class SessionManager
             session.TurnCount = header.TurnCount;
             session.TotalTokensUsed = header.TotalTokens;
             session.Meta.PlanMode = header.PlanMode;
+            session.Meta.GitProfileName = header.GitProfileName;
+            session.Meta.GitProfileTouched = header.GitProfileTouched;
+            session.Meta.ThinkingEnabled = header.ThinkingEnabled;
+            session.Meta.ThinkingLevel = header.ThinkingLevel;
+            session.Meta.HostEnabled = header.HostEnabled;
+            session.Meta.AutoApproveWrites = header.AutoApproveWrites;
+            session.Meta.Revision = header.Revision;
+            session.Meta.LastWriter = header.LastWriter;
             if (header.Todos.Count > 0) session.Todos.AddRange(header.Todos);
+            if (header.Plans.Count > 0)
+            {
+                session.Meta.Plans.Clear();
+                session.Meta.Plans.AddRange(header.Plans);
+                var lastPending = session.Meta.Plans.LastOrDefault(p => p.Status == PlanStatus.Pending);
+                if (lastPending is not null)
+                {
+                    session.Meta.LastPlanId = lastPending.Id;
+                    session.Meta.LastPlanContent = lastPending.Content;
+                    session.Meta.LastPlanPath = lastPending.Path;
+                }
+            }
 
             // Restore the token tracker so compaction/checkpoint thresholds work
             // correctly after an ACP session reload, and mirror restored totals back into the
@@ -232,15 +252,25 @@ public sealed class SessionManager
             StartedAt = session.StartedAt,
             WorkingDirectory = _workingDirectory,
             Model = session.Model,
+            ActiveBackend = session.ActiveBackend,
             TurnCount = session.TurnCount,
             TotalTokens = session.TotalTokensUsed,
             PlanMode = session.Meta.PlanMode,
+            GitProfileName = session.Meta.GitProfileName,
+            GitProfileTouched = session.Meta.GitProfileTouched,
             Todos = session.Todos,
             LastPromptTokens = tracker?.LastPromptTokens ?? 0,
             TotalPromptTokens = tracker?.TotalPromptTokens ?? 0,
             TotalCompletionTokens = tracker?.TotalCompletionTokens ?? 0,
             MaxPromptTokens = tracker?.MaxPromptTokens ?? 0,
             ApiCalls = tracker?.ApiCalls ?? 0,
+            Plans = session.Meta.Plans.Count > 0 ? session.Meta.Plans.ToList() : new(),
+            ThinkingEnabled = session.Meta.ThinkingEnabled,
+            ThinkingLevel = session.Meta.ThinkingLevel,
+            HostEnabled = session.Meta.HostEnabled,
+            AutoApproveWrites = session.Meta.AutoApproveWrites,
+            Revision = session.Meta.Revision,
+            LastWriter = session.Meta.LastWriter,
         };
     }
 
@@ -273,9 +303,16 @@ public sealed record SessionHeader
     public required DateTime StartedAt { get; init; }
     public required string WorkingDirectory { get; init; }
     public string? Model { get; init; }
+
+    /// <summary>Name of the inference backend the session points at (see
+    /// <c>BackendRegistry</c>). Null → the "default" backend.</summary>
+    public string? ActiveBackend { get; init; }
+
     public int TurnCount { get; init; }
     public int TotalTokens { get; init; }
     public bool PlanMode { get; init; }
+    public string? GitProfileName { get; init; }
+    public bool GitProfileTouched { get; init; }
     public List<TodoItem> Todos { get; init; } = new();
 
     // TokenTracker persistence — restored on load so compaction/checkpoint
@@ -285,4 +322,20 @@ public sealed record SessionHeader
     public int TotalCompletionTokens { get; init; }
     public int MaxPromptTokens { get; init; }
     public int ApiCalls { get; init; }
+
+    /// <summary>Plan history (see <see cref="PlanRecord"/>). Empty for sessions
+    /// saved before plan persistence existed.</summary>
+    public List<PlanRecord> Plans { get; init; } = new();
+
+    public bool ThinkingEnabled { get; init; }
+    public string? ThinkingLevel { get; init; }
+    public bool HostEnabled { get; init; }
+    public bool AutoApproveWrites { get; init; }
+
+    /// <summary>Monotonic revision counter for cross-process conflict detection.
+    /// Bumped by SessionSettings on every mutation; higher revision wins on merge.</summary>
+    public int Revision { get; init; }
+
+    /// <summary>Which writer last bumped <see cref="Revision"> ("tui" or "acp"). Informational.</summary>
+    public string? LastWriter { get; init; }
 }

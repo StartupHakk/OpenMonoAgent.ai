@@ -42,6 +42,8 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
 
         var cfg = new AppConfig { DataDirectory = _tempDir };
         cfg.Llm.Model = "test-model";
+        cfg.Git.Profiles["work"] = new GitProfile { Type = "ssh", SshKey = "~/.ssh/id_ed25519" };
+        cfg.Git.Profiles["personal"] = new GitProfile { Type = "https", Token = "ghp_test" };
         var settings = new AcpServerSettings
         {
             Port = _port,
@@ -59,11 +61,23 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
         services.AddSingleton<IOutputSink>(renderer);
         services.AddSingleton<IInputReader>(renderer);
         services.AddSingleton<ILiveFeedback>(renderer);
+        services.AddSingleton(new OpenMono.Llm.BackendRegistry(new BackendDefinition
+        {
+            Name = OpenMono.Llm.BackendRegistry.DefaultBackendName,
+            Endpoint = "http://127.0.0.1:1",
+            ProviderType = "openai-compat",
+            DefaultModel = "test-model",
+        }));
+        var pool = new OpenMono.Llm.LlmClientPool();
+        // Inject the fake LLM into the pool under "default" — the pool trusts
+        // entries with no signature, so a message turn streams through the
+        // HangingLlm gate instead of trying real HTTP to the seeded endpoint.
+        pool.Set(OpenMono.Llm.BackendRegistry.DefaultBackendName, _llm);
+        services.AddSingleton(pool);
 
         services.AddSingleton(sp => new AcpSessionStore(sp.GetRequiredService<AppConfig>(), sp.GetRequiredService<AcpServerSettings>(), startReaper: false));
         services.AddSingleton(sp => new AcpLockFileWriter(sp.GetRequiredService<AcpServerSettings>(), "/workspace"));
         services.AddSingleton(sp => new ConversationLoopFactory(
-            sp.GetRequiredService<ILlmClient>(),
             sp.GetRequiredService<ToolRegistry>(),
             sp.GetRequiredService<AppConfig>(),
             sp.GetRequiredService<IOutputSink>(),
@@ -209,6 +223,133 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task PostGit_returns_404_for_unknown_session()
+    {
+        var res = await _client.PostAsJsonAsync("/api/v1/sessions/sess_missing/git", new { profile = "work" });
+        res.StatusCode.Should().Be(HttpStatusCode.NotFound);
+    }
+
+    [Fact]
+    public async Task PostGit_sets_profile_and_reflects_in_session()
+    {
+        var sid = await CreateSessionAsync();
+
+        var res = await _client.PostAsJsonAsync($"/api/v1/sessions/{sid}/git", new { profile = "work" });
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+        doc.RootElement.GetProperty("git_profile").GetString().Should().Be("work");
+
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        store.TryGet(sid)!.State.Meta.GitProfileName.Should().Be("work");
+    }
+
+    [Fact]
+    public async Task PostGit_null_profile_clears_to_host_passthrough()
+    {
+        var sid = await CreateSessionAsync();
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        store.TryGet(sid)!.State.Meta.GitProfileName = "work";
+
+        var res = await _client.PostAsJsonAsync($"/api/v1/sessions/{sid}/git", new { profile = (string?)null });
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+        doc.RootElement.GetProperty("git_profile").ValueKind.Should().Be(JsonValueKind.Null);
+
+        store.TryGet(sid)!.State.Meta.GitProfileName.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task PostGit_profile_persists_and_survives_store_recreation()
+    {
+        var sid = await CreateSessionAsync();
+        var res = await _client.PostAsJsonAsync($"/api/v1/sessions/{sid}/git", new { profile = "personal" });
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+
+        // Simulate a restart: a brand-new store with an empty live cache must
+        // re-resolve the session (and its git profile choice) from disk.
+        var cfg = _app.Services.GetRequiredService<AppConfig>();
+        var settings = _app.Services.GetRequiredService<AcpServerSettings>();
+        var freshStore = new AcpSessionStore(cfg, settings, startReaper: false);
+        try
+        {
+            var reloaded = freshStore.TryGet(sid);
+            reloaded!.State.Meta.GitProfileName.Should().Be("personal");
+            reloaded.State.Meta.GitProfileTouched.Should().BeTrue();
+        }
+        finally
+        {
+            freshStore.Dispose();
+        }
+    }
+
+    [Fact]
+    public void CreateSession_inheritsResolvedGitProfile()
+    {
+        var cfg = _app.Services.GetRequiredService<AppConfig>();
+        var settings = _app.Services.GetRequiredService<AcpServerSettings>();
+
+        try
+        {
+            var store = new AcpSessionStore(cfg, settings, startReaper: false);
+
+            // OPENMONO_GIT_PROFILE (SessionProfile) wins over git.default and marks
+            // the session touched.
+            cfg.Git.SessionProfile = "personal";
+            cfg.Git.Default = "work";
+            var s1 = store.Create(null, cfg);
+            s1.State.Meta.GitProfileName.Should().Be("personal");
+            s1.State.Meta.GitProfileTouched.Should().BeTrue();
+
+            // No env var → git.default, but not touched (still overridable on next launch).
+            cfg.Git.SessionProfile = null;
+            var s2 = store.Create(null, cfg);
+            s2.State.Meta.GitProfileName.Should().Be("work");
+            s2.State.Meta.GitProfileTouched.Should().BeFalse();
+
+            // Nothing configured → host pass-through.
+            cfg.Git.Default = null;
+            var s3 = store.Create(null, cfg);
+            s3.State.Meta.GitProfileName.Should().BeNull();
+            s3.State.Meta.GitProfileTouched.Should().BeFalse();
+        }
+        finally
+        {
+            cfg.Git.SessionProfile = null;
+            cfg.Git.Default = null;
+        }
+    }
+
+    [Fact]
+    public async Task PostGit_unknown_profile_returns_ok_false_with_error_not_4xx()
+    {
+        var sid = await CreateSessionAsync();
+
+        var res = await _client.PostAsJsonAsync($"/api/v1/sessions/{sid}/git", new { profile = "nope" });
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("ok").GetBoolean().Should().BeFalse();
+        doc.RootElement.GetProperty("error").GetString().Should().Contain("nope");
+
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        store.TryGet(sid)!.State.Meta.GitProfileName.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task PostGit_rejects_bad_json_with_400()
+    {
+        var sid = await CreateSessionAsync();
+
+        var res = await _client.PostAsync($"/api/v1/sessions/{sid}/git",
+            new StringContent("not json", System.Text.Encoding.UTF8, "application/json"));
+        res.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+    }
+
+
+
+    [Fact]
     public async Task PostHost_off_is_idempotent_for_unpaired_session()
     {
         var sid = await CreateSessionAsync();
@@ -304,6 +445,78 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
 
 
     [Fact]
+    public async Task GetMessages_limit_returns_last_window_with_hasMore_and_start()
+    {
+        var sid = await CreateSessionAsync();
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var session = store.TryGet(sid)!;
+        for (var i = 0; i < 10; i++)
+            session.Messages.Add(new Message { Role = MessageRole.User, Content = $"m{i}" });
+        store.Save(session);
+
+        var res = await _client.GetAsync($"/api/v1/sessions/{sid}/messages?limit=4");
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        var msgs = doc.RootElement.GetProperty("messages").EnumerateArray().ToArray();
+        msgs.Should().HaveCount(4);
+        msgs[0].GetProperty("content").GetString().Should().Be("m6");
+        msgs[^1].GetProperty("content").GetString().Should().Be("m9");
+        doc.RootElement.GetProperty("hasMore").GetBoolean().Should().BeTrue();
+        doc.RootElement.GetProperty("start").GetInt32().Should().Be(6);
+    }
+
+
+
+    [Fact]
+    public async Task GetMessages_before_returns_earlier_page_with_hasMore_false_at_start()
+    {
+        var sid = await CreateSessionAsync();
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var session = store.TryGet(sid)!;
+        for (var i = 0; i < 10; i++)
+            session.Messages.Add(new Message { Role = MessageRole.User, Content = $"m{i}" });
+        store.Save(session);
+
+        var res = await _client.GetAsync($"/api/v1/sessions/{sid}/messages?limit=4&before=6");
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        var msgs = doc.RootElement.GetProperty("messages").EnumerateArray().ToArray();
+        msgs.Should().HaveCount(4);
+        msgs[0].GetProperty("content").GetString().Should().Be("m2");
+        msgs[^1].GetProperty("content").GetString().Should().Be("m5");
+        doc.RootElement.GetProperty("hasMore").GetBoolean().Should().BeTrue("m0-m1 still sit before this page");
+        doc.RootElement.GetProperty("start").GetInt32().Should().Be(2);
+
+        var tail = await _client.GetAsync($"/api/v1/sessions/{sid}/messages?limit=4&before=2");
+        using var tailDoc = JsonDocument.Parse(await tail.Content.ReadAsStringAsync());
+        var tailMsgs = tailDoc.RootElement.GetProperty("messages").EnumerateArray().ToArray();
+        tailMsgs.Should().HaveCount(2, "only m0-m1 precede index 2");
+        tailDoc.RootElement.GetProperty("hasMore").GetBoolean().Should().BeFalse();
+        tailDoc.RootElement.GetProperty("start").GetInt32().Should().Be(0);
+    }
+
+
+
+    [Fact]
+    public async Task GetMessages_without_params_returns_full_history_without_hasMore()
+    {
+        var sid = await CreateSessionAsync();
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var session = store.TryGet(sid)!;
+        for (var i = 0; i < 5; i++)
+            session.Messages.Add(new Message { Role = MessageRole.User, Content = $"m{i}" });
+        store.Save(session);
+
+        var res = await _client.GetAsync($"/api/v1/sessions/{sid}/messages");
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("messages").EnumerateArray().ToArray().Should().HaveCount(5);
+        doc.RootElement.GetProperty("hasMore").GetBoolean().Should().BeFalse("legacy full return never pages");
+    }
+
+
+
+    [Fact]
     public async Task PostTurn_returns_409_when_session_lock_held()
     {
         var sid = await CreateSessionAsync();
@@ -323,6 +536,173 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
         {
             session.TurnLock.Release();
         }
+    }
+
+    [Fact]
+    public async Task PostTurn_mode_midturn_is_queued_and_applied_at_turn_end()
+    {
+        var sid = await CreateSessionAsync();
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var session = store.TryGet(sid)!;
+        session.PlanMode.Should().BeTrue("new sessions default to plan mode");
+
+        // A real streaming turn: the LLM is the HangingLlm gate, so the turn
+        // holds TurnLock until Release(). This is the exact race the mode
+        // toggle used to hit — it must now park instead of 409'ing.
+        var turnTask = Task.Run(async () =>
+        {
+            var res = await _client.PostAsJsonAsync($"/api/v1/sessions/{sid}/turn", new { message = "go" }, _cts.Token);
+            return res;
+        });
+
+        await WaitUntilTurnStreamingAsync(sid);
+
+        var res = await _client.PostAsJsonAsync($"/api/v1/sessions/{sid}/turn", new { mode = "build" });
+        res.StatusCode.Should().Be(HttpStatusCode.OK, "a mid-turn mode toggle is parked, not refused with 409");
+        using (var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync()))
+        {
+            doc.RootElement.GetProperty("mode").GetString().Should().Be("plan",
+                "the parked answer reports the CURRENT unchanged mode, not the requested one");
+            doc.RootElement.GetProperty("queued").GetBoolean().Should().BeTrue();
+        }
+        session.PendingModeAction.Should().Be("build", "the request parked on the session");
+        session.PlanMode.Should().BeTrue("parking must not flip the mode mid-turn");
+
+        _llm.Release();
+        var turnRes = await turnTask;
+        turnRes.StatusCode.Should().Be(HttpStatusCode.OK);
+        // The turn handler pushes mode_changed on the STILL-OPEN stream the
+        // instant it applies the parked toggle in its finally, so the client
+        // clears its pending pill live instead of waiting on a post-done poll.
+        var sseBody = await turnRes.Content.ReadAsStringAsync();
+        sseBody.Should().Contain("event: mode_changed", "the applied mode is pushed live on the turn stream");
+        sseBody.Should().Contain("\"mode\":\"build\"");
+
+        // The turn's finally applied the parked toggle before saving.
+        var got = await session.TurnLock.WaitAsync(TimeSpan.FromSeconds(5));
+        got.Should().BeTrue("the completed turn must release TurnLock");
+        if (got) session.TurnLock.Release();
+        session.PlanMode.Should().BeFalse("the queued toggle applied at end of turn");
+        session.Messages.Should().Contain(m =>
+            m.Role == MessageRole.User && m.Content == ModeInstructions.SwitchedToBuild);
+
+        // GET reports the truth the extension re-pulls after done.
+        var got2 = await _client.GetAsync($"/api/v1/sessions/{sid}");
+        using (var doc = JsonDocument.Parse(await got2.Content.ReadAsStringAsync()))
+            doc.RootElement.GetProperty("plan_mode").GetBoolean().Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task PostTurn_mode_when_idle_applies_immediately()
+    {
+        var sid = await CreateSessionAsync();
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var session = store.TryGet(sid)!;
+
+        var res = await _client.PostAsJsonAsync($"/api/v1/sessions/{sid}/turn", new { mode = "build" });
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        using (var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync()))
+        {
+            doc.RootElement.GetProperty("mode").GetString().Should().Be("build");
+            doc.RootElement.TryGetProperty("queued", out _).Should().BeFalse(
+                "an idle toggle answers immediately — queued only exists for parked requests");
+        }
+        session.PlanMode.Should().BeFalse();
+        session.PendingModeAction.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task PostTurn_mode_midturn_with_tool_call_applies_at_tool_seam_before_done()
+    {
+        // A multi-tool turn (round 1 emits a tool call → a tool-call seam exists,
+        // round 2 closes with text). The parked toggle must apply at the seam —
+        // mid-turn — so mode_changed lands BEFORE done on the live stream, not
+        // only in the end-of-turn finally fallback. This is the wiring test for
+        // AcpTurnRunner passing session.PopPendingModeAction into the loop.
+        var sid = await CreateSessionAsync();
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var session = store.TryGet(sid)!;
+        session.PlanMode.Should().BeTrue("new sessions default to plan mode");
+
+        // Swap the pool's "default" client (per-test fixture instance) so this
+        // turn streams the two-round fake instead of the HangingLlm gate.
+        var pool = _app.Services.GetRequiredService<OpenMono.Llm.LlmClientPool>();
+        pool.Set(OpenMono.Llm.BackendRegistry.DefaultBackendName, new TwoRoundToolLlm());
+
+        // Park the toggle the way a mid-turn request would (the seam — and only
+        // the seam — gets a chance to consume it before this turn's finally).
+        session.PendingModeAction = "build";
+
+        var res = await _client.PostAsJsonAsync($"/api/v1/sessions/{sid}/turn", new { message = "go" }, _cts.Token);
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        var sseBody = await res.Content.ReadAsStringAsync();
+
+        // The seam applied the toggle while the turn was still streaming:
+        // mode_changed was pushed before the runner wrote `done`. (With the seam
+        // unwired, the end-of-turn fallback pushes it only AFTER done — the
+        // ordering below is what pins mid-turn application.)
+        sseBody.Should().Contain("event: mode_changed", "the seam applies the parked toggle mid-turn");
+        sseBody.IndexOf("event: mode_changed", StringComparison.Ordinal)
+            .Should().BeLessThan(sseBody.IndexOf("event: done", StringComparison.Ordinal),
+                "the mode flip is pushed at the tool-call seam, not in the end-of-turn fallback after done");
+        sseBody.Should().Contain("\"mode\":\"build\"");
+        session.PlanMode.Should().BeFalse("the parked toggle applied at the tool-call seam mid-turn");
+        session.Messages.Should().Contain(m =>
+            m.Role == MessageRole.User && m.Content == ModeInstructions.SwitchedToBuild);
+        session.Messages.Should().Contain(m => m.Role == MessageRole.Tool, "the turn actually made a tool call (a seam existed)");
+        session.PendingModeAction.Should().BeNull("the seam consumed the parked toggle");
+    }
+
+    private async Task WaitUntilTurnStreamingAsync(string sid)
+    {
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var session = store.TryGet(sid)!;
+        // Poll until the turnTask has taken TurnLock (the streaming turn is live).
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        while (DateTime.UtcNow < deadline)
+        {
+            var acquired = await session.TurnLock.WaitAsync(0);
+            if (!acquired) return; // lock held by the streaming turn
+            session.TurnLock.Release();
+            await Task.Delay(50);
+        }
+        throw new TimeoutException("streaming turn never took TurnLock");
+    }
+
+    [Fact]
+    public async Task PostTurn_releases_lock_when_host_heal_save_throws()
+    {
+        var sid = await CreateSessionAsync();
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var session = store.TryGet(sid)!;
+
+        // A session resumed with HostEnabled but no live pairing runs the
+        // re-pair heal right after TurnLock is taken. If anything there throws
+        // (here: store.Save on a read-only sessions dir), the lock must still
+        // be released — otherwise the session is 409 session_busy forever.
+        // Point the daemon URL at a closed port so any pairing attempt fails
+        // instantly instead of touching a real local daemon.
+        var origUrl = Environment.GetEnvironmentVariable(HostGatewayBootstrap.UrlEnv);
+        Environment.SetEnvironmentVariable(HostGatewayBootstrap.UrlEnv, "http://127.0.0.1:1");
+        session.State.Meta.HostEnabled = true;
+        var dir = new DirectoryInfo(store.Directory);
+        dir.Attributes |= FileAttributes.ReadOnly;
+        try
+        {
+            var res = await _client.PostAsJsonAsync($"/api/v1/sessions/{sid}/turn", new { mode = "build" });
+            // 500 proves the heal path actually threw (a silent 200 would
+            // mean Save never failed and the test verified nothing).
+            res.StatusCode.Should().Be(HttpStatusCode.InternalServerError);
+        }
+        finally
+        {
+            dir.Attributes &= ~FileAttributes.ReadOnly;
+            Environment.SetEnvironmentVariable(HostGatewayBootstrap.UrlEnv, origUrl);
+        }
+
+        var got = await session.TurnLock.WaitAsync(TimeSpan.FromSeconds(2));
+        got.Should().BeTrue("the failed turn must release TurnLock");
+        if (got) session.TurnLock.Release();
     }
 
     [Fact]
@@ -373,6 +753,117 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
         res.StatusCode.Should().Be(HttpStatusCode.NoContent);
     }
 
+    [Fact]
+    public async Task GetModels_returns_flat_menu_with_expected_shape()
+    {
+        var sid = await CreateSessionAsync();
+        var registry = _app.Services.GetRequiredService<OpenMono.Llm.BackendRegistry>();
+        registry.Add(new OpenMono.Llm.BackendDefinition
+        {
+            Name = "default",
+            Endpoint = "http://127.0.0.1:1",
+            DefaultModel = "gpt-4o",
+            IsLocal = true,
+        });
+        registry.SetKey("default", "sk-test");
+
+        // Make the session's model match the backend default so the active row is well-defined.
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var sess = store.TryGet(sid)!;
+        sess.State.Model = "gpt-4o";
+        store.Save(sess);
+
+        var res = await _client.GetAsync($"/api/v1/models?session={sid}");
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        var root = doc.RootElement;
+        root.GetProperty("session_id").GetString().Should().Be(sid);
+        root.GetProperty("default_backend").GetString().Should().Be("default");
+        root.GetProperty("default_model").GetString().Should().Be("gpt-4o");
+
+        var rows = root.GetProperty("models").EnumerateArray().ToList();
+        rows.Should().NotBeEmpty();
+        var defRow = rows.First(r => r.GetProperty("backend").GetString() == "default");
+        defRow.GetProperty("has_key").GetBoolean().Should().BeTrue();
+        defRow.GetProperty("is_default").GetBoolean().Should().BeTrue();
+        defRow.GetProperty("is_active").GetBoolean().Should().BeTrue();
+        defRow.GetProperty("rendered").GetString().Should().Contain("gpt-4o");
+    }
+
+    [Fact]
+    public async Task GetModels_works_without_a_session_for_the_standalone_tab()
+    {
+        // The Models tab is unified: with no active session it still returns the full
+        // flat menu (one row per backend/model) with the registry default marked active,
+        // so managing/adding/default-setting works identically in and out of a session.
+        var registry = _app.Services.GetRequiredService<OpenMono.Llm.BackendRegistry>();
+        registry.Add(new OpenMono.Llm.BackendDefinition
+        {
+            Name = "default",
+            Endpoint = "http://127.0.0.1:1",
+            DefaultModel = "gpt-4o",
+            IsLocal = true,
+        });
+
+        var res = await _client.GetAsync("/api/v1/models");
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        var root = doc.RootElement;
+        // No session → empty session id, but the registry default is reported active.
+        root.GetProperty("session_id").GetString().Should().BeEmpty();
+        root.GetProperty("active_backend").GetString().Should().Be("default");
+        root.GetProperty("active_model").GetString().Should().Be("gpt-4o");
+
+        var rows = root.GetProperty("models").EnumerateArray().ToList();
+        rows.Should().NotBeEmpty();
+        var defRow = rows.First(r => r.GetProperty("backend").GetString() == "default");
+        defRow.GetProperty("is_active").GetBoolean().Should().BeTrue();
+        defRow.GetProperty("is_default").GetBoolean().Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task GetModels_normalizes_active_backend_and_model_for_fresh_session()
+    {
+        // A brand-new session has no explicit backend and adopts the config default model;
+        // the menu must still report the EFFECTIVE pair so the extension's model chip renders.
+        var sid = await CreateSessionAsync();
+
+        var res = await _client.GetAsync($"/api/v1/models?session={sid}");
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        var root = doc.RootElement;
+        root.GetProperty("active_backend").GetString().Should().Be(OpenMono.Llm.BackendRegistry.DefaultBackendName);
+        root.GetProperty("active_model").GetString().Should().Be("test-model");
+    }
+
+    [Fact]
+    public async Task SetSessionBackend_honors_explicit_model_in_body()
+    {
+        var sid = await CreateSessionAsync();
+        var registry = _app.Services.GetRequiredService<OpenMono.Llm.BackendRegistry>();
+        registry.Add(new OpenMono.Llm.BackendDefinition
+        {
+            Name = "testhub",
+            Endpoint = "http://127.0.0.1:1",
+            DefaultModel = "gpt-4o-mini",
+            IsLocal = true,
+        });
+
+        var res = await _client.PostAsJsonAsync($"/api/v1/sessions/{sid}/backend",
+            new { backend = "testhub", model = "gpt-4o-turbo" });
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("model").GetString().Should().Be("gpt-4o-turbo");
+
+        var session = _app.Services.GetRequiredService<AcpSessionStore>().TryGet(sid);
+        session!.State.ActiveBackend.Should().Be("testhub");
+        session.State.Model.Should().Be("gpt-4o-turbo");
+    }
+
 
 
     [Fact]
@@ -401,6 +892,565 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
         first.GetProperty("message_count").GetInt32().Should().BeGreaterThanOrEqualTo(1);
         first.GetProperty("started_at").GetString().Should().NotBeNullOrEmpty();
         first.GetProperty("last_activity_at").GetString().Should().NotBeNullOrEmpty();
+    }
+
+    [Fact]
+    public async Task GetPlans_returns_newest_first_with_expected_shape()
+    {
+        var sid = await CreateSessionAsync();
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var session = store.TryGet(sid)!;
+        session.State.Meta.Plans.Add(new PlanRecord { Id = "plan_a", Content = "first plan", CreatedAtUtc = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc) });
+        session.State.Meta.Plans.Add(new PlanRecord { Id = "plan_b", Content = "second plan", CreatedAtUtc = new DateTime(2026, 1, 2, 0, 0, 0, DateTimeKind.Utc), Status = PlanStatus.Completed, DecidedAtUtc = new DateTime(2026, 1, 2, 1, 0, 0, DateTimeKind.Utc), ImplementationSummary = "Done: all steps shipped." });
+
+        var res = await _client.GetAsync($"/api/v1/sessions/{sid}/plans");
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        var plans = doc.RootElement.EnumerateArray().ToList();
+        plans.Should().HaveCount(2);
+        plans[0].GetProperty("id").GetString().Should().Be("plan_b", "newest first");
+        plans[0].GetProperty("status").GetString().Should().Be("Completed");
+        plans[0].GetProperty("content").GetString().Should().Be("second plan");
+        plans[0].GetProperty("implementation_summary").GetString().Should().Be("Done: all steps shipped.");
+        plans[0].GetProperty("decided_at").GetDateTime().Should().Be(new DateTime(2026, 1, 2, 1, 0, 0, DateTimeKind.Utc));
+        plans[1].GetProperty("id").GetString().Should().Be("plan_a");
+        plans[1].GetProperty("status").GetString().Should().Be("Pending");
+        plans[1].GetProperty("implementation_summary").ValueKind.Should().Be(JsonValueKind.Null, "a plan without a summary serializes the field as null");
+    }
+
+    [Fact]
+    public async Task GetPlans_unknown_session_returns_404()
+    {
+        var res = await _client.GetAsync("/api/v1/sessions/sess_missing/plans");
+        res.StatusCode.Should().Be(HttpStatusCode.NotFound);
+    }
+
+    [Fact]
+    public async Task PostThinking_sets_level_and_persists()
+    {
+        // test-model has no advertised reasoning by default; make the store's
+        // resolved profile effort-based so /thinking has real levels to set.
+        var cfg = _app.Services.GetRequiredService<AppConfig>();
+        cfg.Llm.ServerReasoning = new OpenMono.Utils.ServerReasoningInfo
+        {
+            EffortLevels = ["low", "medium", "xhigh"],
+            EffortDefaultLevel = "low",
+        };
+
+        var sid = await CreateSessionAsync();
+
+        var res = await _client.PostAsJsonAsync($"/api/v1/sessions/{sid}/thinking", new { level = "medium" });
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+        doc.RootElement.GetProperty("level").GetString().Should().Be("medium");
+        doc.RootElement.GetProperty("enabled").GetBoolean().Should().BeTrue();
+
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var after = store.TryGet(sid)!;
+        after.State.Meta.ThinkingLevel.Should().Be("medium");
+        after.State.Meta.ThinkingEnabled.Should().BeTrue();
+        // The pipeline bumped the revision (cross-process sync marker).
+        after.State.Meta.Revision.Should().BeGreaterThan(0);
+    }
+
+    [Fact]
+    public async Task PostThinking_cycles_when_no_level_given()
+    {
+        var cfg = _app.Services.GetRequiredService<AppConfig>();
+        cfg.Llm.ServerReasoning = new OpenMono.Utils.ServerReasoningInfo
+        {
+            EffortLevels = ["low", "medium", "xhigh"],
+            EffortDefaultLevel = "low",
+        };
+        var sid = await CreateSessionAsync();
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        store.TryGet(sid)!.State.Meta.ThinkingLevel = "low";
+
+        var res = await _client.PostAsJsonAsync($"/api/v1/sessions/{sid}/thinking", new { });
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("level").GetString().Should().Be("medium");
+    }
+
+    [Fact]
+    public async Task PostThinking_survives_store_recreation()
+    {
+        // The whole point of the change: thinking now persists across process restarts.
+        var cfg = _app.Services.GetRequiredService<AppConfig>();
+        cfg.Llm.ServerReasoning = new OpenMono.Utils.ServerReasoningInfo
+        {
+            EffortLevels = ["low", "medium", "xhigh"],
+            EffortDefaultLevel = "low",
+        };
+        var sid = await CreateSessionAsync();
+        await _client.PostAsJsonAsync($"/api/v1/sessions/{sid}/thinking", new { level = "xhigh" });
+
+        var settings = _app.Services.GetRequiredService<AcpServerSettings>();
+        var freshStore = new AcpSessionStore(cfg, settings, startReaper: false);
+        try
+        {
+            var reloaded = freshStore.TryGet(sid)!;
+            reloaded.State.Meta.ThinkingLevel.Should().Be("xhigh");
+            reloaded.State.Meta.ThinkingEnabled.Should().BeTrue();
+        }
+        finally
+        {
+            freshStore.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task PostThinking_unknown_session_returns_404()
+    {
+        var res = await _client.PostAsJsonAsync("/api/v1/sessions/sess_missing/thinking", new { level = "low" });
+        res.StatusCode.Should().Be(HttpStatusCode.NotFound);
+    }
+
+    [Fact]
+    public async Task PostThinking_returns_level_description_for_tooltips()
+    {
+        var cfg = _app.Services.GetRequiredService<AppConfig>();
+        cfg.Llm.ServerReasoning = new OpenMono.Utils.ServerReasoningInfo
+        {
+            EffortLevels = ["low", "medium", "xhigh"],
+            EffortDefaultLevel = "low",
+        };
+        var sid = await CreateSessionAsync();
+
+        var res = await _client.PostAsJsonAsync($"/api/v1/sessions/{sid}/thinking", new { level = "medium" });
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        // The extension renders the tooltip straight from this — without it the
+        // badge loses its description after a user-initiated cycle.
+        doc.RootElement.GetProperty("description").GetString().Should().NotBeNullOrEmpty();
+    }
+
+    [Fact]
+    public async Task StateChanged_fires_snake_case_wire_shape_with_string_kind()
+    {
+        // Settings mutations during a live stream broadcast state_changed so the
+        // extension can re-pull truth (e.g. thinking silently clamped by a model
+        // switch). The wire shape must be stable JSON — kind as a snake_case
+        // string, payload passthrough — not the raw C# record (PascalCase +
+        // int enum) the sink used to receive.
+        var sid = await CreateSessionAsync();
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var session = store.TryGet(sid)!;
+
+        var events = new List<(string Name, string Json)>();
+        session.CurrentEventSink = (evt, payload) =>
+        {
+            events.Add((evt, JsonSerializer.Serialize(payload)));
+            return Task.CompletedTask;
+        };
+        try
+        {
+            await session.Settings!.SetPlanModeAsync(false);
+        }
+        finally
+        {
+            session.CurrentEventSink = null;
+        }
+
+        events.Should().ContainSingle(e => e.Name == "state_changed");
+        using var doc = JsonDocument.Parse(events.Single(e => e.Name == "state_changed").Json);
+        doc.RootElement.GetProperty("kind").GetString().Should().Be("mode");
+        doc.RootElement.GetProperty("payload").GetProperty("mode").GetString().Should().Be("build");
+        // Guard against the old raw-record shape reappearing.
+        doc.RootElement.TryGetProperty("Kind", out _).Should().BeFalse();
+    }
+
+    // --- POST /api/v1/git/profiles (create a profile from the extension) ---
+
+    private string SettingsPath() =>
+        ConfigStore.UserSettingsPath(_app.Services.GetRequiredService<AppConfig>());
+
+    /// <summary>Run <paramref name="body"/> against a temp HOME containing an existing
+    /// <c>~/.ssh/id_test</c> key so the server-side SSH path check passes.</summary>
+    private async Task<(HttpStatusCode, JsonDocument)> PostProfileAsync(
+        object body, string? sshKeyName = "id_test")
+    {
+        var (home, _) = await CreateHomeAsync(_tempDir, sshKeyName);
+        OpenMono.Cli.Git.GitProfileValidator.HomeOverrideForTests = home;
+        try
+        {
+            var res = await _client.PostAsJsonAsync("/api/v1/git/profiles", body);
+            return (res.StatusCode, JsonDocument.Parse(await res.Content.ReadAsStringAsync()));
+        }
+        finally
+        {
+            OpenMono.Cli.Git.GitProfileValidator.HomeOverrideForTests = null;
+        }
+    }
+
+    /// <summary>Same as <see cref="PostProfileAsync"/> but pins the profile to an
+    /// <paramref name="existingHome"/> the caller already created, so several profiles
+    /// can be written into one settings.json file.</summary>
+    private async Task<JsonDocument> PostProfileInHomeAsync(string existingHome, object body)
+    {
+        OpenMono.Cli.Git.GitProfileValidator.HomeOverrideForTests = existingHome;
+        try
+        {
+            var res = await _client.PostAsJsonAsync("/api/v1/git/profiles", body);
+            return JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        }
+        finally
+        {
+            OpenMono.Cli.Git.GitProfileValidator.HomeOverrideForTests = null;
+        }
+    }
+
+    private static Task<(string home, string sshDir)> CreateHomeAsync(
+        string tempDir, string? sshKeyName = "id_test")
+    {
+        var home = Path.Combine(tempDir, $"home-{Guid.NewGuid():N}");
+        var ssh = Path.Combine(home, ".ssh");
+        Directory.CreateDirectory(ssh);
+        if (sshKeyName is not null)
+            File.WriteAllText(Path.Combine(ssh, sshKeyName), "fake-key");
+        return Task.FromResult((home, ssh));
+    }
+
+    [Fact]
+    public async Task CreateGitProfile_ssh_persists_normalized_key_and_never_a_token()
+    {
+        var cfg = _app.Services.GetRequiredService<AppConfig>();
+        var path = SettingsPath();
+        var existedBefore = File.Exists(path);
+
+        var (status, doc) = await PostProfileAsync(new
+        {
+            name = "corp", type = "ssh", ssh_key = "~/.ssh/id_test",
+            user = "Jane", email = "j@e.com",
+        });
+
+        status.Should().Be(HttpStatusCode.OK);
+        doc.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+        doc.RootElement.GetProperty("name").GetString().Should().Be("corp");
+
+        using var saved = JsonDocument.Parse(File.ReadAllText(path));
+        var p = saved.RootElement.GetProperty("git").GetProperty("profiles").GetProperty("corp");
+        p.GetProperty("type").GetString().Should().Be("ssh");
+        p.GetProperty("ssh_key").GetString().Should().Be("~/.ssh/id_test");
+        p.TryGetProperty("token", out _).Should().BeFalse();
+        p.TryGetProperty("token_env", out _).Should().BeFalse();
+
+        // New settings file (this fixture's dir starts without one) is locked to 0600.
+        if (!existedBefore && !OperatingSystem.IsWindows())
+        {
+            var mode = File.GetUnixFileMode(path);
+            mode.HasFlag(UnixFileMode.GroupRead).Should().BeFalse();
+            mode.HasFlag(UnixFileMode.OtherRead).Should().BeFalse();
+        }
+    }
+
+    [Fact]
+    public async Task CreateGitProfile_https_stores_host_only_no_secret()
+    {
+        var (_, doc) = await PostProfileAsync(new
+        {
+            name = "gh", type = "https", host = "gitlab.example.com", email = "j@e.com",
+        });
+        doc.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+
+        using var saved = JsonDocument.Parse(File.ReadAllText(SettingsPath()));
+        var p = saved.RootElement.GetProperty("git").GetProperty("profiles").GetProperty("gh");
+        p.GetProperty("host").GetString().Should().Be("gitlab.example.com");
+        p.TryGetProperty("token", out _).Should().BeFalse();
+        p.TryGetProperty("token_env", out _).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task CreateGitProfile_rejects_ssh_key_outside_dot_ssh()
+    {
+        var (status, doc) = await PostProfileAsync(
+            new { name = "bad", type = "ssh", ssh_key = "/etc/passwd" },
+            sshKeyName: null);
+
+        status.Should().Be(HttpStatusCode.OK); // guidance style, not 4xx
+        doc.RootElement.GetProperty("ok").GetBoolean().Should().BeFalse();
+        doc.RootElement.GetProperty("error").GetString().Should().Contain("~/.ssh");
+    }
+
+    [Fact]
+    public async Task CreateGitProfile_set_default_updates_git_default()
+    {
+        var cfg = _app.Services.GetRequiredService<AppConfig>();
+
+        var (_, doc) = await PostProfileAsync(new
+        {
+            name = "dflt", type = "https", host = "github.com", set_default = true,
+        });
+        doc.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+
+        using var saved = JsonDocument.Parse(File.ReadAllText(SettingsPath()));
+        saved.RootElement.GetProperty("git").GetProperty("default").GetString().Should().Be("dflt");
+        cfg.Git.Default.Should().Be("dflt");
+    }
+
+    [Fact]
+    public async Task CreateGitProfile_rejects_invalid_label_and_type()
+    {
+        // A friendly label is now allowed to contain spaces; a label with no letters/
+        // numbers (cannot derive an id) is the invalid case.
+        var (_, badName) = await PostProfileAsync(new { name = "???", type = "ssh", ssh_key = "id_test" });
+        badName.RootElement.GetProperty("ok").GetBoolean().Should().BeFalse();
+
+        var (_, badType) = await PostProfileAsync(new { name = "ok", type = "ftp", ssh_key = "id_test" });
+        badType.RootElement.GetProperty("ok").GetBoolean().Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task CreateGitProfile_accepts_friendly_label_and_derives_id()
+    {
+        var (status, doc) = await PostProfileAsync(new
+        {
+            name = "Work key", type = "https", host = "github.com",
+        });
+
+        status.Should().Be(HttpStatusCode.OK);
+        doc.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+        // The id (storage key) is the slug; the response also echoes the friendly label.
+        doc.RootElement.GetProperty("name").GetString().Should().Be("work-key");
+        doc.RootElement.GetProperty("label").GetString().Should().Be("Work key");
+
+        using var saved = JsonDocument.Parse(File.ReadAllText(SettingsPath()));
+        var p = saved.RootElement.GetProperty("git").GetProperty("profiles").GetProperty("work-key");
+        p.GetProperty("label").GetString().Should().Be("Work key");
+
+        // GET /git exposes the label so the UI never has to show the slug.
+        var list = await _client.GetAsync("/api/v1/git");
+        using var listDoc = JsonDocument.Parse(await list.Content.ReadAsStringAsync());
+        var row = listDoc.RootElement.GetProperty("profiles")
+            .EnumerateArray().First(e => e.GetProperty("name").GetString() == "work-key");
+        row.GetProperty("label").GetString().Should().Be("Work key");
+    }
+
+    [Fact]
+    public async Task CreateGitProfile_rejects_duplicate_labels_that_slug_to_one_id()
+    {
+        var first = await PostProfileAsync(new { name = "Work key", type = "https", host = "github.com" });
+        first.Item2.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+
+        // "work-key" slugs to the same id as "Work key" — treated as a duplicate, not
+        // silently overwriting the first profile.
+        var dup = await PostProfileAsync(new { name = "work-key", type = "https", host = "github.com" });
+        dup.Item2.RootElement.GetProperty("ok").GetBoolean().Should().BeFalse();
+        dup.Item2.RootElement.GetProperty("error").GetString().Should().Contain("already exists");
+    }
+
+    // --- Edit an existing profile (POST /api/v1/git/profiles with an explicit id) ---
+
+    [Fact]
+    public async Task EditGitProfile_updates_label_and_keeps_existing_ssh_key_when_no_new_key_picked()
+    {
+        var created = await PostProfileAsync(new
+        {
+            name = "Corp key", type = "ssh", ssh_key = "~/.ssh/id_test", email = "old@e.com",
+        });
+        created.Item2.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+        created.Item2.RootElement.GetProperty("name").GetString().Should().Be("corp-key");
+
+        // The UI never receives key paths, so an edit resends nothing for ssh_key and
+        // the stored path must survive; label + email move.
+        var edited = await PostProfileAsync(new { name = "Corp key (new)", id = "corp-key", type = "ssh" });
+        edited.Item2.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+        edited.Item2.RootElement.GetProperty("name").GetString().Should().Be("corp-key");
+        edited.Item2.RootElement.GetProperty("label").GetString().Should().Be("Corp key (new)");
+
+        using var saved = JsonDocument.Parse(File.ReadAllText(SettingsPath()));
+        var p = saved.RootElement.GetProperty("git").GetProperty("profiles").GetProperty("corp-key");
+        p.GetProperty("label").GetString().Should().Be("Corp key (new)");
+        p.GetProperty("ssh_key").GetString().Should().Be("~/.ssh/id_test");
+        p.TryGetProperty("email", out _).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task EditGitProfile_renames_label_without_changing_id()
+    {
+        var created = await PostProfileAsync(new { name = "Typo key", type = "https", host = "github.com" });
+        created.Item2.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+        created.Item2.RootElement.GetProperty("name").GetString().Should().Be("typo-key");
+
+        var edited = await PostProfileAsync(new { name = "Work key", id = "typo-key", type = "https", host = "gitlab.com" });
+        edited.Item2.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+        // The id is fixed on edit — it keys the container mount and the key dir.
+        edited.Item2.RootElement.GetProperty("name").GetString().Should().Be("typo-key");
+        edited.Item2.RootElement.GetProperty("label").GetString().Should().Be("Work key");
+
+        using var saved = JsonDocument.Parse(File.ReadAllText(SettingsPath()));
+        var profiles = saved.RootElement.GetProperty("git").GetProperty("profiles");
+        profiles.TryGetProperty("work-key", out _).Should().BeFalse();
+        profiles.GetProperty("typo-key").GetProperty("host").GetString().Should().Be("gitlab.com");
+    }
+
+    [Fact]
+    public async Task EditGitProfile_rejects_unknown_id()
+    {
+        var res = await PostProfileAsync(new { name = "Nope", id = "ghost", type = "https", host = "github.com" });
+        res.Item2.RootElement.GetProperty("ok").GetBoolean().Should().BeFalse();
+        res.Item2.RootElement.GetProperty("error").GetString().Should().Contain("to edit");
+    }
+
+    [Fact]
+    public async Task EditGitProfile_rejects_rename_that_collides_with_existing_profile()
+    {
+        // "work" already exists in the fixture config.
+        var created = await PostProfileAsync(new { name = "Mine", type = "https", host = "github.com" });
+        created.Item2.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+        created.Item2.RootElement.GetProperty("name").GetString().Should().Be("mine");
+
+        var res = await PostProfileAsync(new { name = "Work", id = "mine", type = "https", host = "github.com" });
+        res.Item2.RootElement.GetProperty("ok").GetBoolean().Should().BeFalse();
+        res.Item2.RootElement.GetProperty("error").GetString().Should().Contain("already exists");
+
+        // The collided-with profile is untouched.
+        var list = await _client.GetAsync("/api/v1/git");
+        using var listDoc = JsonDocument.Parse(await list.Content.ReadAsStringAsync());
+        listDoc.RootElement.GetProperty("profiles")
+            .EnumerateArray().Count(e => e.GetProperty("name").GetString() == "work").Should().Be(1);
+    }
+
+    // --- PUT /api/v1/git/profiles/{name}/default + DELETE /api/v1/git/profiles/{name} ---
+
+    [Fact]
+    public async Task SetDefaultGitProfile_updates_git_default()
+    {
+        var cfg = _app.Services.GetRequiredService<AppConfig>();
+        // Dedicated profile so the shared fixture profiles are never mutated.
+        var created = await PostProfileAsync(new { name = "Set Def", type = "https", host = "github.com" });
+        created.Item2.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+
+        var res = await _client.PutAsync("/api/v1/git/profiles/set-def/default", null);
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+        doc.RootElement.GetProperty("default").GetString().Should().Be("set-def");
+
+        cfg.Git.Default.Should().Be("set-def");
+        using var saved = JsonDocument.Parse(File.ReadAllText(SettingsPath()));
+        saved.RootElement.GetProperty("git").GetProperty("default").GetString().Should().Be("set-def");
+        // The profile itself is untouched by a default change.
+        saved.RootElement.GetProperty("git").GetProperty("profiles").GetProperty("set-def")
+            .GetProperty("host").GetString().Should().Be("github.com");
+    }
+
+    [Fact]
+    public async Task SetDefaultGitProfile_rejects_unknown_name()
+    {
+        var res = await _client.PutAsync("/api/v1/git/profiles/ghost/default", null);
+        res.StatusCode.Should().Be(HttpStatusCode.OK); // guidance style, not 4xx
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("ok").GetBoolean().Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task DeleteGitProfile_removes_profile_and_clears_dangling_default()
+    {
+        var cfg = _app.Services.GetRequiredService<AppConfig>();
+        // Same-home helper so both profiles land in one settings.json file.
+        var (home, _) = await CreateHomeAsync(_tempDir);
+        await PostProfileInHomeAsync(home, new
+        {
+            name = "Del Me", type = "https", host = "github.com", set_default = true,
+        });
+        var kept = await PostProfileInHomeAsync(home, new { name = "Keep Key", type = "https", host = "github.com" });
+        kept.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+        cfg.Git.Default.Should().Be("del-me");
+
+        var res = await _client.DeleteAsync("/api/v1/git/profiles/del-me");
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+
+        cfg.Git.Profiles.ContainsKey("del-me").Should().BeFalse();
+        cfg.Git.Default.Should().BeNull();
+
+        using var saved = JsonDocument.Parse(File.ReadAllText(SettingsPath()));
+        var git = saved.RootElement.GetProperty("git");
+        git.GetProperty("profiles").TryGetProperty("del-me", out _).Should().BeFalse();
+        git.TryGetProperty("default", out _).Should().BeFalse();
+        // Everything else survives.
+        git.GetProperty("profiles").TryGetProperty("keep-key", out _).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task DeleteGitProfile_rejects_unknown_name()
+    {
+        var res = await _client.DeleteAsync("/api/v1/git/profiles/ghost");
+        res.StatusCode.Should().Be(HttpStatusCode.OK); // guidance style, not 4xx
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("ok").GetBoolean().Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task DeleteGitProfile_refused_while_session_uses_profile()
+    {
+        var cfg = _app.Services.GetRequiredService<AppConfig>();
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+
+        var created = await PostProfileAsync(new { name = "Busy Key", type = "https", host = "github.com" });
+        created.Item2.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+
+        var sid = await CreateSessionAsync();
+        store.TryGet(sid)!.State.Meta.GitProfileName = "busy-key";
+
+        var res = await _client.DeleteAsync("/api/v1/git/profiles/busy-key");
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("ok").GetBoolean().Should().BeFalse();
+        doc.RootElement.GetProperty("error").GetString().Should().Contain("session");
+
+        cfg.Git.Profiles.ContainsKey("busy-key").Should().BeTrue();
+    }
+
+    // --- GET /api/v1/git/ssh-keys (dropdown source for the extension form) ---
+
+    [Fact]
+    public async Task ListGitSshKeys_returns_only_private_keys_tilde_prefixed()
+    {
+        var home = Path.Combine(_tempDir, $"home-{Guid.NewGuid():N}");
+        var ssh = Path.Combine(home, ".ssh");
+        Directory.CreateDirectory(ssh);
+        File.WriteAllText(Path.Combine(ssh, "id_ed25519"), "fake");
+        File.WriteAllText(Path.Combine(ssh, "id_ed25519.pub"), "pub");
+        File.WriteAllText(Path.Combine(ssh, "known_hosts"), "hosts");
+        File.WriteAllText(Path.Combine(ssh, ".keep"), "dot");
+        File.WriteAllText(Path.Combine(ssh, "deploy.key"), "fake");
+
+        OpenMono.Cli.Git.GitProfileValidator.HomeOverrideForTests = home;
+        try
+        {
+            var res = await _client.GetAsync("/api/v1/git/ssh-keys");
+            res.StatusCode.Should().Be(HttpStatusCode.OK);
+            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+            var keys = doc.RootElement.GetProperty("keys").EnumerateArray()
+                .Select(e => e.GetString()).ToList();
+            keys.Should().BeEquivalentTo(["~/.ssh/deploy.key", "~/.ssh/id_ed25519"]);
+        }
+        finally
+        {
+            OpenMono.Cli.Git.GitProfileValidator.HomeOverrideForTests = null;
+        }
+    }
+
+    [Fact]
+    public async Task ListGitSshKeys_missing_dot_ssh_returns_empty_list()
+    {
+        OpenMono.Cli.Git.GitProfileValidator.HomeOverrideForTests =
+            Path.Combine(_tempDir, $"none-{Guid.NewGuid():N}");
+        try
+        {
+            var res = await _client.GetAsync("/api/v1/git/ssh-keys");
+            res.StatusCode.Should().Be(HttpStatusCode.OK);
+            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+            doc.RootElement.GetProperty("keys").GetArrayLength().Should().Be(0);
+        }
+        finally
+        {
+            OpenMono.Cli.Git.GitProfileValidator.HomeOverrideForTests = null;
+        }
     }
 
     private async Task<string> CreateSessionAsync()
@@ -439,5 +1489,30 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
         }
 
         public void Dispose() => _gate.TrySetResult();
+    }
+
+    /// <summary>
+    /// Round 1: a tool call (creates a tool-call seam). Round 2: closing text.
+    /// The tool name is not registered, so the loop feeds "Unknown tool" back and
+    /// re-enters — the seam check runs at the top of that next iteration.
+    /// </summary>
+    private sealed class TwoRoundToolLlm : ILlmClient
+    {
+        public async IAsyncEnumerable<StreamChunk> StreamChatAsync(
+            IReadOnlyList<Message> messages, JsonElement? toolDefs, LlmOptions options,
+            [EnumeratorCancellation] CancellationToken ct)
+        {
+            var round = messages.Any(m => m.Role == MessageRole.Tool);
+            var chunks = round
+                ? new[] { new StreamChunk { TextDelta = "Done!", IsComplete = false }, new StreamChunk { IsComplete = true } }
+                : [new StreamChunk { ToolCallDelta = new ToolCall { Id = "t1", Name = "TestTool", Arguments = "{}" }, IsComplete = false }, new StreamChunk { IsComplete = true }];
+            foreach (var chunk in chunks)
+            {
+                yield return chunk;
+                await Task.Yield();
+            }
+        }
+
+        public void Dispose() { }
     }
 }

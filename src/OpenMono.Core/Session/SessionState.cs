@@ -2,9 +2,17 @@ namespace OpenMono.Session;
 
 public sealed class SessionState
 {
-    public string Id { get; set; } = Guid.NewGuid().ToString("N")[..12];
+    public string Id { get; set; } = "sess_" + Guid.NewGuid().ToString("N")[..16];
     public DateTime StartedAt { get; set; } = DateTime.UtcNow;
     public string? Model { get; set; }
+
+    /// <summary>
+    /// Name of the inference backend this session is pointing at (see
+    /// <c>BackendRegistry</c>). When null, the session falls back to the
+    /// "default" backend. Persisted in the session header so a reloaded
+    /// session keeps its backend choice.
+    /// </summary>
+    public string? ActiveBackend { get; set; }
     public List<Message> Messages { get; } = [];
     public SessionMetadata Meta { get; } = new();
     public List<TodoItem> Todos { get; } = [];
@@ -37,6 +45,16 @@ public sealed class SessionState
     public List<CheckpointEntry> Checkpoints { get; } = [];
 
     public int CheckpointCutoffIndex { get; set; }
+
+    /// <summary>
+    /// The single mutation-pipeline owner for this session's mutable settings
+    /// (see <see cref="SessionSettings"/>). Null until a frontend attaches one
+    /// at startup/reattach; frontends must mutate settings through it so
+    /// validation, revision bumping, write-through persistence and change
+    /// broadcasting happen in one place.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public SessionSettings? Settings { get; set; }
 
     public void AddMessage(Message message) => Messages.Add(message);
 }

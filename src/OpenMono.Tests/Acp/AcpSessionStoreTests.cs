@@ -1,7 +1,9 @@
 using FluentAssertions;
 using OpenMono.Acp;
 using OpenMono.Config;
+using OpenMono.Llm;
 using OpenMono.Session;
+using OpenMono.Utils;
 using Xunit;
 
 namespace OpenMono.Tests.Acp;
@@ -104,6 +106,33 @@ public sealed class AcpSessionStoreTests : IDisposable
         store.TryGet("sess_doesnotexist").Should().BeNull();
         store.TryGet("not-a-valid-id").Should().BeNull();
         store.TryGet("").Should().BeNull();
+    }
+
+    [Fact]
+    public void Default_session_id_uses_sess_prefix_format()
+    {
+        var state = new SessionState();
+        state.Id.Should().StartWith("sess_");
+    }
+
+    [Fact]
+    public void TryGet_accepts_legacy_bare_hex_session_id()
+    {
+        // Pre-standardization TUI sessions used a bare 12-hex id; the extension
+        // must still be able to join them ("That session is no longer available" bug).
+        using var store = new AcpSessionStore(_cfg, _settings, startReaper: false);
+
+        var legacyId = Guid.NewGuid().ToString("N")[..12];
+        var session = new AcpSession
+        {
+            State = new SessionState { Id = legacyId, StartedAt = DateTime.UtcNow, Model = "gpt-4o" },
+            LastActivityAt = DateTime.UtcNow,
+        };
+        store.Save(session);
+
+        var got = store.TryGet(legacyId);
+        got.Should().NotBeNull();
+        got!.Model.Should().Be("gpt-4o");
     }
 
     [Fact]
@@ -415,6 +444,54 @@ public sealed class AcpSessionStoreTests : IDisposable
         session.Store.TryResolve("which algorithm?").Should().BeNull();
     }
 
+    [Fact]
+    public void TryGet_DiskNewerThanLive_MergesNewerSettingsIntoCache()
+    {
+        // Simulates the cross-process divergence defect: a long-lived ACP store
+        // holds a live session, while a *second* process (here, a second store
+        // over the same data dir) mutates + saves newer settings. The next
+        // TryGet on the first store must reload the newer on-disk state, not
+        // hand back the stale cached copy.
+        using var acp = new AcpSessionStore(_cfg, _settings, startReaper: false);
+        var session = acp.Create(model: "test-model", _cfg);
+        var id = session.Id;
+
+        // Second "process": load the same session, change thinking, bump revision, save.
+        var sessionFile = Directory.GetFiles(_sessionsDir, $"*_{id}.jsonl")[0];
+        using (var other = new AcpSessionStore(_cfg, _settings, startReaper: false))
+        {
+            var reloaded = other.TryGet(id)!;
+            reloaded.State.Meta.ThinkingLevel = "medium";
+            reloaded.State.Meta.ThinkingEnabled = true;
+            reloaded.State.Meta.BumpRevision("tui");
+            other.Save(reloaded);
+        }
+
+        // Filesystem mtimes have 1s granularity on some platforms — force a
+        // strictly-newer stamp so the freshness probe fires deterministically.
+        File.SetLastWriteTimeUtc(sessionFile, DateTime.UtcNow.AddSeconds(2));
+
+        var after = acp.TryGet(id)!;
+
+        after.State.Meta.ThinkingLevel.Should().Be("medium");
+        after.State.Meta.ThinkingEnabled.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task TryGet_CacheFresherThanDisk_ReturnsCachedUnchanged()
+    {
+        using var acp = new AcpSessionStore(_cfg, _settings, startReaper: false);
+        var session = acp.Create(model: "test-model", _cfg);
+        await session.Settings!.SetPlanModeAsync(false);
+        var id = session.Id;
+
+        // Even if an old file lingers, a live copy with a fresh stamp is returned
+        // without a spurious reload overwriting the newer in-memory value.
+        var after = acp.TryGet(id)!;
+        ReferenceEquals(after, session).Should().BeTrue();
+        after.PlanMode.Should().BeFalse();
+    }
+
     private static AcpSession NewBareSession() => new()
     {
         State = new SessionState
@@ -424,4 +501,76 @@ public sealed class AcpSessionStoreTests : IDisposable
             Model = "test-model",
         },
     };
+
+    // #10: a session bound to a non-default backend must resolve its reasoning
+    // profile from THAT backend's advertised capability, not the default endpoint.
+    // Seed a capability cache keyed to the 'active' backend's endpoint only, so a
+    // wrong (default) lookup yields the generic test-model profile instead.
+    private (AppConfig cfg, BackendRegistry backends) ReasoningBackendFixture()
+    {
+        const string activeEndpoint = "http://active-backend:8080/v1";
+        const string defaultEndpoint = "http://default-backend:11434/v1";
+        var backends = new BackendRegistry(new BackendDefinition { Name = "default", Endpoint = defaultEndpoint });
+        backends.Add(new BackendDefinition { Name = "active", Endpoint = activeEndpoint });
+        // Only the active backend advertises levels; the default resolves to none.
+        _cfg.Capabilities.Set(activeEndpoint, "test-model", new ServerReasoningInfo
+        {
+            EffortLevels = ["low", "medium", "high"],
+            EffortDefaultLevel = "medium",
+        });
+        _cfg.Llm.ReasoningEffort = null; // force the profile default, not an override
+        return (_cfg, backends);
+    }
+
+    [Fact]
+    public void Create_seeds_thinking_from_active_backend_profile()
+    {
+        var (cfg, backends) = ReasoningBackendFixture();
+        using var store = new AcpSessionStore(cfg, _settings, startReaper: false, backends);
+
+        var session = store.Create(model: "test-model", cfg, backendName: "active");
+
+        // Active backend advertises default "medium"; the default backend has none.
+        session.State.Meta.ThinkingLevel.Should().Be("medium");
+        session.State.Meta.ThinkingEnabled.Should().BeTrue();
+    }
+
+    [Fact]
+    public void TryGet_seeds_legacy_thinking_from_active_backend_profile()
+    {
+        // Save() caches in _live, so the load-path seed only runs after a
+        // store restart — same pattern as the round-trip persistence test.
+        var (cfg, backends) = ReasoningBackendFixture();
+        string id;
+        using (var store = new AcpSessionStore(cfg, _settings, startReaper: false, backends))
+        {
+            id = Guid.NewGuid().ToString("N")[..12];
+            // A persisted session with no ThinkingLevel (legacy) bound to 'active'.
+            store.Save(new AcpSession
+            {
+                State = new SessionState { Id = id, StartedAt = DateTime.UtcNow, Model = "test-model", ActiveBackend = "active" },
+                LastActivityAt = DateTime.UtcNow,
+            });
+        }
+
+        var (_, backends2) = ReasoningBackendFixture();
+        using var reloaded = new AcpSessionStore(cfg, _settings, startReaper: false, backends2);
+        var got = reloaded.TryGet(id);
+
+        got.Should().NotBeNull();
+        got!.State.Meta.ThinkingLevel.Should().Be("medium");
+        got!.State.Meta.ThinkingEnabled.Should().BeTrue();
+    }
+
+    [Fact]
+    public void AttachSettings_reasoning_profile_follows_active_backend()
+    {
+        var (cfg, backends) = ReasoningBackendFixture();
+        using var store = new AcpSessionStore(cfg, _settings, startReaper: false, backends);
+        var session = store.Create(model: "test-model", cfg, backendName: "active");
+
+        // The live settings profile must carry the active backend's advertised
+        // levels; a default-endpoint lookup yields none for test-model.
+        session.Settings!.ReasoningProfile.Levels.Should().Contain("medium");
+    }
 }

@@ -31,7 +31,7 @@ public static class SessionReattach
         foreach (var todo in loaded.Todos)
             live.Todos.Add(todo);
 
-        live.Meta.PlanMode = loaded.Meta.PlanMode;
+        SessionMetaMerger.Merge(live, loaded);
 
         SessionConsistency.Repair(live);
     }

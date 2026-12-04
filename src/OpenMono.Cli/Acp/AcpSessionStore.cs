@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
+using OpenMono.Cli.Git;
 using OpenMono.Config;
 using OpenMono.Session;
 using OpenMono.Utils;
@@ -15,11 +16,14 @@ public sealed class AcpSessionStore : IDisposable
     private readonly TimeSpan _ttl;
     private readonly Timer? _reaper;
     private readonly object _ioLock = new();
+    private readonly OpenMono.Llm.BackendRegistry? _backends;
     private bool _disposed;
 
-    public AcpSessionStore(AppConfig cfg, AcpServerSettings settings, bool startReaper = true)
+    public AcpSessionStore(AppConfig cfg, AcpServerSettings settings, bool startReaper = true,
+        OpenMono.Llm.BackendRegistry? backends = null)
     {
         _config = cfg;
+        _backends = backends;
         _sessions = new SessionManager(cfg);
         _dir = Path.Combine(cfg.DataDirectory, "sessions");
         System.IO.Directory.CreateDirectory(_dir);
@@ -38,16 +42,29 @@ public sealed class AcpSessionStore : IDisposable
 
     public string Directory => _dir;
 
-    internal ModelReasoningProfile ResolveReasoning(string? modelName)
-        => ModelReasoningProfile.Resolve(modelName, _config.Llm.ServerReasoning);
+    internal ModelReasoningProfile ResolveReasoning(string? modelName, string? activeBackend = null)
+        => ModelReasoningProfile.Resolve(modelName, ResolvedServerReasoning(modelName, activeBackend));
 
-    public AcpSession Create(string? model, AppConfig cfg)
+    /// <summary>Server-advertised reasoning for a model: capability cache first
+    /// (shared across processes + refreshed on /model switches), falling back to
+    /// the startup probe result on config.Llm. The capability lookup keys off the
+    /// SESSION's active backend endpoint — a non-default backend's capabilities
+    /// would otherwise never be found.</summary>
+    internal ServerReasoningInfo? ResolvedServerReasoning(string? modelName, string? activeBackend = null)
+    {
+        var endpoint = _backends?.ResolveEndpoint(activeBackend);
+        if (string.IsNullOrWhiteSpace(endpoint)) endpoint = _config.Llm.Endpoint;
+        return _config.Capabilities.Get(endpoint, modelName) ?? _config.Llm.ServerReasoning;
+    }
+
+    public AcpSession Create(string? model, AppConfig cfg, string? backendName = null)
     {
         var now = DateTime.UtcNow;
         var state = new SessionState
         {
             Id = NewSessionId(),
             Model = model ?? cfg.Llm.Model,
+            ActiveBackend = backendName,
         };
         state.Meta.TokenTracker ??= new TokenTracker();
         // Default to plan mode (read-only). The extension UI also defaults to "plan", but it
@@ -55,11 +72,25 @@ public sealed class AcpSessionStore : IDisposable
         // session would silently run in build mode (writes allowed) while the UI showed "plan".
         state.Meta.PlanMode = true;
 
-        var reasoningProfile = ResolveReasoning(state.Model);
-        state.Meta.ThinkingLevel = reasoningProfile.DefaultLevel;
-        state.Meta.ThinkingEnabled = reasoningProfile.DefaultEnabled && reasoningProfile.DefaultLevel != "off";
+        // Inherit the git auth profile resolved at startup
+        // (OPENMONO_GIT_PROFILE / git.default) so every ACP session authenticates
+        // as the same profile. The POST /sessions/{id}/git endpoint hot-swaps
+        // this per session afterwards; a resumed session keeps its own persisted
+        // choice (AcpSession.TryGet → LoadAsync restores GitProfileName).
+        var (gitProfileName, _) = GitProfileSelection.Resolve(cfg.Git, null);
+        if (gitProfileName is not null)
+        {
+            state.Meta.GitProfileName = gitProfileName;
+            state.Meta.GitProfileTouched = cfg.Git.SessionProfile is not null;
+        }
+
+        var reasoningProfile = ResolveReasoning(state.Model, state.ActiveBackend);
+        var seeded = ModelReasoningProfile.SessionThinking(reasoningProfile, _config.Llm.ReasoningEffort);
+        state.Meta.ThinkingLevel = seeded.Level;
+        state.Meta.ThinkingEnabled = seeded.Enabled;
 
         var session = new AcpSession { State = state, LastActivityAt = now };
+        AttachSettings(session);
         _live[session.Id] = session;
         Save(session);
         return session;
@@ -70,7 +101,11 @@ public sealed class AcpSessionStore : IDisposable
         if (!IsValidId(id)) return null;
 
         if (_live.TryGetValue(id, out var live))
-            return IsExpired(live) ? null : live;
+        {
+            if (IsExpired(live)) return null;
+            RefreshIfDiskNewer(live);
+            return live;
+        }
 
         SessionState? state;
         lock (_ioLock)
@@ -81,18 +116,21 @@ public sealed class AcpSessionStore : IDisposable
 
         if (state.Meta.ThinkingLevel is null)
         {
-            var legacyProfile = ResolveReasoning(state.Model);
-            state.Meta.ThinkingLevel = legacyProfile.DefaultLevel;
-            state.Meta.ThinkingEnabled = legacyProfile.DefaultEnabled && legacyProfile.DefaultLevel != "off";
+            var legacyProfile = ResolveReasoning(state.Model, state.ActiveBackend);
+            var seeded = ModelReasoningProfile.SessionThinking(legacyProfile, _config.Llm.ReasoningEffort);
+            state.Meta.ThinkingLevel = seeded.Level;
+            state.Meta.ThinkingEnabled = seeded.Enabled;
         }
 
         var session = new AcpSession
         {
             State = state,
             LastActivityAt = state.Messages.Count > 0 ? state.Messages[^1].Timestamp : state.StartedAt,
+            DiskStamp = DiskStampFor(state.Id),
         };
         if (IsExpired(session)) return null;
 
+        AttachSettings(session);
         _live[id] = session;
         return session;
     }
@@ -103,19 +141,60 @@ public sealed class AcpSessionStore : IDisposable
             return _sessions.ListSessionsAsync(limit, CancellationToken.None).GetAwaiter().GetResult();
     }
 
+    /// <summary>
+    /// Git profile names referenced by sessions currently loaded in this process.
+    /// The git-profile delete endpoint refuses to remove a profile a live session is
+    /// using; sessions that only exist on disk do not block deletion — on resume they
+    /// already degrade gracefully to host git credentials (see GitProfileSelection).
+    /// </summary>
+    public IReadOnlyList<string> LiveGitProfileNames()
+    {
+        var names = new List<string>();
+        foreach (var session in _live.Values)
+            if (!string.IsNullOrEmpty(session.State.Meta.GitProfileName))
+                names.Add(session.State.Meta.GitProfileName!);
+        return names;
+    }
+
     public void Save(AcpSession session)
     {
         _live[session.Id] = session;
         lock (_ioLock)
             _sessions.SaveAsync(session.State, CancellationToken.None).GetAwaiter().GetResult();
+        session.DiskStamp = DiskStampFor(session.Id);
     }
 
     public void Delete(string id)
     {
-        _live.TryRemove(id, out _);
+        if (_live.TryRemove(id, out var session))
+        {
+            session?.CancelTurn();
+            // Session end is a hard wipe boundary regardless of who deletes it
+            // (HTTP DELETE or the TTL reaper): in-memory SSH passphrases,
+            // elevation grants, and host pairings (heartbeat timers + sockets)
+            // must not outlive the session.
+            OpenMono.Cli.Git.SessionSecretRegistry.ClearSession(id);
+            OpenMono.Session.HostElevationRegistry.Clear(id);
+            CleanupHostPairing(id);
+        }
         if (!IsValidId(id)) return;
         lock (_ioLock)
             _sessions.DeleteAsync(id, CancellationToken.None).GetAwaiter().GetResult();
+    }
+
+    /// <summary>Unpair + dispose the session's host gateway (token revoked on the
+    /// daemon, heartbeat stopped, socket freed). Best-effort: the reaper runs this
+    /// without a request context, so a dead daemon is tolerated.</summary>
+    private static void CleanupHostPairing(string id)
+    {
+        var gw = OpenMono.Session.HostGatewayRegistry.Get(id);
+        OpenMono.Session.HostGatewayRegistry.Unregister(id);
+        if (gw is null) return;
+        _ = Task.Run(async () =>
+        {
+            try { await gw.UnpairAsync().ConfigureAwait(false); } catch { }
+            gw.Dispose();
+        });
     }
 
     /// <summary>
@@ -155,6 +234,129 @@ public sealed class AcpSessionStore : IDisposable
         if (DateTime.UtcNow - session.LastActivityAt <= _ttl) return false;
         Delete(session.Id);
         return true;
+    }
+
+    /// <summary>
+    /// Cross-process freshness: if the session file on disk was written after our
+    /// last write (e.g. a TUI resumed the same session and saved), reload it and
+    /// merge into the live in-memory copy before handing the session out.
+    /// Messages union by content so interleaved writes from both processes are
+    /// preserved; settings resolve by revision via <see cref="SessionMetaMerger"/>.
+    /// </summary>
+    private void RefreshIfDiskNewer(AcpSession live)
+    {
+        var current = DiskStampFor(live.Id);
+        if (current is null) return;
+        if (live.DiskStamp is null) { live.DiskStamp = current; return; }
+        if (current <= live.DiskStamp) return;
+
+        SessionState? loaded;
+        lock (_ioLock)
+            loaded = _sessions.LoadAsync(live.Id, CancellationToken.None).GetAwaiter().GetResult();
+        if (loaded is null) return;
+
+        live.DiskStamp = current;
+
+        var changed = SessionMetaMerger.Merge(live.State, loaded);
+        changed |= UnionMessages(live.State, loaded);
+        if (loaded.Checkpoints.Count > live.State.Checkpoints.Count)
+        {
+            live.State.Checkpoints.Clear();
+            live.State.Checkpoints.AddRange(loaded.Checkpoints);
+            live.State.CheckpointCutoffIndex = loaded.CheckpointCutoffIndex;
+            changed = true;
+        }
+
+        if (changed)
+        {
+            Log.Info($"[ACP] session {live.Id}: merged newer on-disk state (rev {loaded.Meta.Revision} vs live)");
+            live.Settings?.Commit();
+            Save(live);
+        }
+    }
+
+    /// <summary>
+    /// Append messages the live copy is missing. Exact-duplicate detection uses
+    /// role+timestamp+content so messages each process wrote independently are
+    /// not duplicated when both copies are merged.
+    /// </summary>
+    private static bool UnionMessages(SessionState live, SessionState loaded)
+    {
+        static string Key(Message m) =>
+            $"{m.Role}|{m.Timestamp.Ticks}|{m.Content}|{m.ToolCallId}";
+
+        var liveKeys = new HashSet<string>(live.Messages.Select(Key));
+        var added = 0;
+        foreach (var msg in loaded.Messages)
+        {
+            if (liveKeys.Add(Key(msg)))
+            {
+                live.Messages.Add(msg);
+                added++;
+            }
+        }
+        if (added > 0)
+            live.Messages.Sort((a, b) => a.Timestamp.CompareTo(b.Timestamp));
+        return added > 0;
+    }
+
+    /// <summary>mtime of the session file, or null when it doesn't exist.</summary>
+    private DateTime? DiskStampFor(string sessionId)
+    {
+        try
+        {
+            var files = System.IO.Directory.GetFiles(_dir, $"*_{sessionId}.jsonl");
+            if (files.Length == 0) return null;
+            return File.GetLastWriteTimeUtc(files[0]);
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Wire the single settings pipeline for a session: every mutation clamps to
+    /// server-advertised capabilities, bumps the revision, write-throughs to disk
+    /// (via this store, so DiskStamp stays accurate), and broadcasts a
+    /// state_changed event to the session's current SSE sink.
+    /// </summary>
+    private void AttachSettings(AcpSession session)
+    {
+        if (session.Settings is not null) return;
+        session.Settings = SessionSettings.Attach(
+            session.State,
+            "acp",
+            persist: state => Task.Run(() => Save(session)),
+            reasoningProfile: () => ResolveReasoning(session.State.Model, session.State.ActiveBackend),
+            onChanged: args => RaiseStateChanged(session, args));
+    }
+
+    /// <summary>
+    /// Translate a settings mutation into the SSE wire shape. The sink only
+    /// exists while a turn streams, so this fires exactly when implicit changes
+    /// happen (e.g. thinking clamped by a model switch mid-turn) — a client
+    /// that missed it re-pulls truth via GET /sessions/{id} when the turn ends.
+    /// Serializing the raw C# record would put PascalCase keys and an int enum
+    /// on the wire, so the kind becomes a snake_case string here.
+    /// </summary>
+    private static void RaiseStateChanged(AcpSession session, StateChangedEventArgs args)
+    {
+        var sink = session.CurrentEventSink;
+        if (sink is null) return;
+        var kind = args.Kind switch
+        {
+            StateChangeKind.Thinking => "thinking",
+            StateChangeKind.Mode => "mode",
+            StateChangeKind.Host => "host",
+            StateChangeKind.AutoApprove => "auto_approve",
+            StateChangeKind.Git => "git",
+            StateChangeKind.Backend => "backend",
+            StateChangeKind.Model => "model",
+            StateChangeKind.Todos => "todos",
+            _ => args.Kind.ToString().ToLowerInvariant(),
+        };
+        _ = sink("state_changed", new { kind, payload = args.Payload });
     }
 
     private void MigrateLegacyBlobs(AppConfig cfg, AcpServerSettings settings)
@@ -241,12 +443,29 @@ public sealed class AcpSessionStore : IDisposable
 
     private static bool IsValidId(string id)
     {
-        if (string.IsNullOrEmpty(id) || !id.StartsWith("sess_", StringComparison.Ordinal)) return false;
-        for (var i = 5; i < id.Length; i++)
+        if (string.IsNullOrEmpty(id)) return false;
+        if (id.StartsWith("sess_", StringComparison.Ordinal))
         {
-            var c = id[i];
-            if (!(c is >= '0' and <= '9' or >= 'a' and <= 'f' or >= 'A' and <= 'F')) return false;
+            if (id.Length <= 5) return false;
+            for (var i = 5; i < id.Length; i++)
+            {
+                var c = id[i];
+                if (!(c is >= '0' and <= '9' or >= 'a' and <= 'f' or >= 'A' and <= 'F')) return false;
+            }
+            return true;
         }
-        return id.Length > 5;
+
+        // Legacy TUI sessions used a bare 12-hex id (pre-sess_ standardization);
+        // accept them so the extension can join sessions created by the TUI.
+        if (id.Length is >= 8 and <= 32)
+        {
+            for (var i = 0; i < id.Length; i++)
+            {
+                var c = id[i];
+                if (!(c is >= '0' and <= '9' or >= 'a' and <= 'f' or >= 'A' and <= 'F')) return false;
+            }
+            return true;
+        }
+        return false;
     }
 }

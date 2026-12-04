@@ -21,6 +21,7 @@ public sealed class AppConfig
     public Dictionary<string, McpServerSettings> McpServers { get; set; } = [];
     public AcpServerSettings? AcpServer { get; set; }
     public InferenceConfig Inference { get; set; } = new();
+    public GitConfig Git { get; set; } = new();
     public bool AutoDetectCodeGraph { get; set; } = true;
     public bool Verbose { get; set; } = false;
     public bool ShowDetail { get; set; } = false;
@@ -56,6 +57,14 @@ public sealed class AppConfig
     public string? HostWorkingDirectory { get; set; }
     public string DataDirectory { get; set; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".openmono");
+
+    private ReasoningCapabilityCache? _capabilities;
+
+    /// <summary>Shared (endpoint, model) → advertised reasoning capabilities cache.
+    /// Fed by the startup /props probe; consulted by profile resolution, /model
+    /// switches and session loads so both processes share one probe per model.</summary>
+    public ReasoningCapabilityCache Capabilities
+        => _capabilities ??= new ReasoningCapabilityCache(DataDirectory);
 }
 
 public sealed class ProviderSettings
@@ -95,6 +104,14 @@ public class LlmConfig
     public double MinP { get; set; } = 0.0;
     public double RepetitionPenalty { get; set; } = 1.0;
 
+    /// <summary>
+    /// When set, this effort is sent on every chat request and overrides the
+    /// session or playbook level. The RTX 3060 profile sets it to "low"
+    /// because Inkling's template rejects "high". Leave it unset for the
+    /// model profile's own default.
+    /// </summary>
+    public string? ReasoningEffort { get; set; }
+
     [JsonIgnore]
     public bool ContextSizeExplicit { get; set; }
 
@@ -114,6 +131,7 @@ public class LlmConfig
         if (source.PresencePenalty != 0) PresencePenalty = source.PresencePenalty;
         if (source.MinP > 0) MinP = source.MinP;
         if (source.RepetitionPenalty > 0) RepetitionPenalty = source.RepetitionPenalty;
+        if (!string.IsNullOrWhiteSpace(source.ReasoningEffort)) ReasoningEffort = source.ReasoningEffort;
     }
 }
 
@@ -130,14 +148,29 @@ public sealed class WebConfig
     [JsonConverter(typeof(FlexibleBoolToStringConverter))]
     public string? Scrape { get; set; }
 
+    // Optional Wikipedia anchor tier: WebSearch merges a few Wikipedia REST
+    // results into its output when the web-search path yields nothing useful.
+    // On by default; set false to disable (e.g. tests without network).
+    [JsonConverter(typeof(FlexibleBoolToStringConverter))]
+    public string? WikipediaAnchor { get; set; }
+
+    // Optional Brave Search API key. When set, Brave is tried as a keyed tertiary
+    // engine after the DuckDuckGo chain fails (ahead of the keyless Mojeek tier).
+    public string? BraveApiKey { get; set; }
+
     public bool? SearchEnabled => Truthy(Search);
     public bool? ScrapeEnabled => Truthy(Scrape);
+
+    // Null (unset) means default-on; only an explicit truthy-false disables it.
+    public bool WikipediaAnchorEnabled => Truthy(WikipediaAnchor) ?? true;
 
     public void MergeFrom(WebConfig source)
     {
         if (!string.IsNullOrEmpty(source.Gateway)) Gateway = source.Gateway;
         if (!string.IsNullOrEmpty(source.Search)) Search = source.Search;
         if (!string.IsNullOrEmpty(source.Scrape)) Scrape = source.Scrape;
+        if (!string.IsNullOrEmpty(source.WikipediaAnchor)) WikipediaAnchor = source.WikipediaAnchor;
+        if (!string.IsNullOrEmpty(source.BraveApiKey)) BraveApiKey = source.BraveApiKey;
     }
 
     private static bool? Truthy(string? value) =>

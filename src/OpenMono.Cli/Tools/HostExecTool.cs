@@ -56,6 +56,47 @@ public sealed class HostExecTool : ToolBase
 
         var request = FromInput(input);
 
+        // Root escalation when the host policy is not "allow": consent alone
+        // is not enough — the user must also prove they hold the sudo
+        // credential. The password loop runs INSIDE this tool call (after
+        // the permission card above), so the conversation loop cannot resume
+        // between attempts; it resumes only with the terminal outcome. Each
+        // submit is verified on the host with `sudo -k -S -v` (no payload runs,
+        // -k forces a real auth even when sudo's timestamp is warm);
+        // wrong/empty passwords re-prompt in place up to MaxAttempts total;
+        // a cancel ends the flow immediately. On success the VERIFIED
+        // password rides the single following real exec, one-shot.
+        string? verifiedPassword = null;
+        if (request.AsRoot && gateway.Sudo != SudoPolicy.Allow)
+        {
+            if (context.Interaction is not null)
+            {
+                // ACP surface (VS Code / extension): the permission pause
+                // carried the password channel — the resume loop already
+                // verified each attempt against the daemon (/sudo/verify) and
+                // attached the terminal outcome here before re-driving us.
+                var grant = HostElevationRegistry.Take(context.Session.Id);
+                if (grant is null)
+                    return ToolResult.PermissionDenied(
+                        "Host escalation (sudo) needs the user's password, and the client supplied none on the " +
+                        "permission response. The command did NOT run. Do NOT retry this call unchanged — re-send " +
+                        "it so the user can approve the elevated card and enter the password, or ask them.");
+                if (grant.Failure is not null)
+                    return ToolResult.PermissionDenied(grant.Failure);
+                verifiedPassword = grant.Password;
+            }
+            else
+            {
+                // TUI / operator bridge: card consent already happened; run the
+                // attempt loop in place against the same gateway.
+                var flow = await SudoAttemptFlow.RunAsync(context.AskSecret, gateway, ct);
+                if (!flow.Verified)
+                    return ToolResult.PermissionDenied(flow.ModelMessage!);
+                context.Output?.WriteInfo("\u2713 sudo password verified \u2014 running this command as root (one-shot).");
+                verifiedPassword = flow.Password;
+            }
+        }
+
         // Command consent was already captured by this tool's permission gate:
         // the card shows the command (and a "sudo" tag + dangerous styling when
         // as_root is set), so the gateway must not re-prompt on top of that
@@ -69,7 +110,7 @@ public sealed class HostExecTool : ToolBase
             if (isRoot && gateway.SessionAllowsAll)
                 return Task.FromResult(HostConsentDecision.DenyOnce);
             return Task.FromResult(HostConsentDecision.AllowOnce);
-        }, ct);
+        }, ct, verifiedPassword);
 
         if (request.AsRoot && gateway.SessionAllowsAll && outcome.ErrorCode == HostExecOutcome.ErrUserDenied)
             return ToolResult.PermissionDenied(
@@ -81,6 +122,13 @@ public sealed class HostExecTool : ToolBase
         {
             null => ToolResult.Success(outcome.Answer),
             HostExecOutcome.ErrUserDenied => ToolResult.PermissionDenied(outcome.Answer),
+            // Defensive: this surface has no password modal; a password
+            // failure here means the escalation ran without the client's
+            // consent card. Tell the model to route the user back to the
+            // host-execution consent flow rather than retrying.
+            HostExecOutcome.ErrPasswordFailure => ToolResult.Failure(
+                outcome.Answer, HostExecOutcome.ErrPasswordFailure,
+                "The sudo password was not accepted. Do NOT retry this call — ask the user to approve the command again via the host-execution consent card so they can enter their sudo password."),
             HostExecOutcome.ErrStale => ToolResult.Failure(
                 outcome.Answer, HostExecOutcome.ErrStale,
                 "Do NOT retry. Ask the user to re-pair (the Host toggle, or /host on), then call HostExec again."),
