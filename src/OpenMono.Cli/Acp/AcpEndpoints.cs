@@ -395,7 +395,6 @@ public static class AcpEndpoints
             }
 
             session.State.Meta.HostEnabled = true;
-            InjectHostStandingOrders(session, gateway);
             store.Save(session);
             return (true, true, gateway.RunAs, gateway.Sudo.ToString(), null);
         }
@@ -409,39 +408,9 @@ public static class AcpEndpoints
             existing.Dispose();
         }
         session.State.Meta.HostEnabled = false;
-        StripHostStandingOrders(session);
         store.Save(session);
         return (true, false, null, null, null);
     }
-
-    private static void InjectHostStandingOrders(AcpSession session, HostGateway gateway)
-    {
-        var orders = gateway.BuildStandingOrders();
-        if (orders is null) return;
-        // Same marker guard as the first-turn path in AcpTurnRunner: when no
-        // system message exists yet, the next turn injects the orders itself.
-        var index = session.Messages.FindIndex(m => m.Role == MessageRole.System);
-        if (index < 0) return;
-        var system = session.Messages[index];
-        if (system.Content is not null && system.Content.Contains(HostStandingOrders.Marker)) return;
-        session.Messages[index] = system with { Content = system.Content + "\n\n" + orders };
-    }
-
-    private static void StripHostStandingOrders(AcpSession session)
-    {
-        // The standing orders are always appended as the last block of the
-        // system message, so cutting at the marker removes exactly them.
-        for (var i = 0; i < session.Messages.Count; i++)
-        {
-            var m = session.Messages[i];
-            if (m.Role != MessageRole.System || m.Content is null) continue;
-            var cut = m.Content.IndexOf(HostStandingOrders.Marker, StringComparison.Ordinal);
-            if (cut < 0) continue;
-            session.Messages[i] = m with { Content = m.Content[..cut].TrimEnd() };
-        }
-    }
-
-
 
     /// <summary>
     /// Hot-swaps the git auth profile for a sandbox session (<c>{"profile":"&lt;name&gt;" | null}</c>).
@@ -843,10 +812,10 @@ public static class AcpEndpoints
                 // Host-state heal across restarts: Meta.HostEnabled persists in the
                 // session file but the live pairing lives only in this process's
                 // registry. A session resumed in a fresh agent process claims host ON
-                // while nothing is paired, so HostExec would be offered yet fail every
+                // while nothing is paired, so HostExec calls would pass the host gate yet fail every
                 // exec. Re-pair it now (only with a credential — never enter the
                 // interactive approval request mode unattended); if that's impossible,
-                // flip the flag OFF and strip the standing orders so the UI never
+                // flip the flag OFF so neither the UI nor the next session-state notice
                 // advertises a host mode the agent cannot actually execute.
                 if (session.State.Meta.HostEnabled && HostGatewayRegistry.Get(session.Id) is not { IsPaired: true })
                 {
@@ -856,13 +825,11 @@ public static class AcpEndpoints
                     if (healGateway is not null)
                     {
                         Log.Info($"[HOSTGATEWAY] resumed session {session.Id}: re-paired host gateway at {healGateway.BaseUrl} run_as={healGateway.RunAs}");
-                        InjectHostStandingOrders(session, healGateway);
                     }
                     else
                     {
                         Log.Warn($"[HOSTGATEWAY] resumed session {session.Id}: cannot re-pair host daemon (no credential or daemon down) — host mode turned OFF");
                         session.State.Meta.HostEnabled = false;
-                        StripHostStandingOrders(session);
                     }
                     store.Save(session);
                 }
@@ -1691,6 +1658,9 @@ public static class AcpEndpoints
             if (m.Role == MessageRole.User
                 && m.Content is { Length: > 0 }
                 && m.Content.StartsWith(ModeInstructions.PlanPresented, StringComparison.Ordinal))
+                continue;
+            // Session-state notices are harness-internal model context, not chat.
+            if (m.Role == MessageRole.User && ModeInstructions.IsStateNotice(m.Content))
                 continue;
 
             var role = m.Role switch

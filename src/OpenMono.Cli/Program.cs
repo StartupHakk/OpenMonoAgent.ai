@@ -407,14 +407,13 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
     var systemPrompt = await SystemPrompt.BuildAsync(config, memoryStore, playbookRegistry);
 
     // Host mode: when the launcher injected the host-daemon env (openmono
-    // agent --host), pair now so HOST:ON + standing orders are live from the
-    // first turn. No env → stays sandboxed, HOST_EXEC falls through as a
+    // agent --host), pair now so HOST:ON is live from the first turn; the
+    // standing orders reach the model through the session-state notice. No env → stays sandboxed, HOST_EXEC falls through as a
     // normal question and /host on can pair manually.
     var hostGateway = await HostGatewayBootstrap.GetOrCreateAsync(session);
     if (hostGateway is not null)
     {
         session.Meta.HostEnabled = true;
-        systemPrompt += "\n\n" + hostGateway.BuildStandingOrders();
         renderer.WriteInfo($"HOST:ON — paired to {hostGateway.BaseUrl} (run as {hostGateway.RunAs}, sudo={hostGateway.Sudo}). Host actions ask a HOST EXECUTION card first.");
     }
 

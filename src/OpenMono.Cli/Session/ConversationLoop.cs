@@ -161,6 +161,23 @@ public sealed class ConversationLoop : IDisposable
         _artifactStore.Dispose();
     }
 
+    // Appends a session-state notice when the latest one in the context window does not match
+    // the current mode and Host state. Earlier messages are never edited, so the prompt prefix
+    // stays the same across mode and Host switches.
+    private void AppendStateNoticeIfChanged(IReadOnlyList<string> planModeToolNames)
+    {
+        var hostOrders = _session.Meta.HostEnabled
+            ? HostGatewayRegistry.Get(_session.Id)?.BuildStandingOrders()
+            : null;
+        var notice = ModeInstructions.StateNotice(
+            _session.Meta.PlanMode, planModeToolNames, _session.Meta.HostEnabled, hostOrders);
+        var latest = _checkpointer.BuildContextWindow(_session)
+            .LastOrDefault(m => m.Role == MessageRole.User && ModeInstructions.IsStateNotice(m.Content));
+        if (latest?.Content == notice) return;
+        _session.AddMessage(new Message { Role = MessageRole.User, Content = notice });
+        Log.Info($"[OMA_MODE] session-state notice appended: PlanMode={_session.Meta.PlanMode}; HostEnabled={_session.Meta.HostEnabled}");
+    }
+
     public async Task RunTurnAsync(string userInput, IReadOnlyList<ContentPart>? imageParts, CancellationToken ct)
     {
         _doomLoop.Reset();
@@ -539,63 +556,25 @@ public sealed class ConversationLoop : IDisposable
             if (i > 0)
                 _output.WriteDebug($"[Turn] Iteration {i + 1}/{maxIterations}");
 
-            // A copy: BuildContextWindow can return session.Messages itself, and the
-            // per-request banner below must not be written into the session.
-            var contextWindow = new List<Message>(_checkpointer.BuildContextWindow(_session));
-
-            // Recompute the tool set EACH iteration so a mid-turn mode flip (e.g. ImplementPlan
-            // switching Plan→Build) immediately changes which tools the model is offered — the
-            // banner below and these defs always reflect the same, current mode.
-            // HostExec is only offered while the session is paired with a host daemon
-            // (HostEnabled); when Host is off the tool is not in the model's tool set at all,
-            // so it cannot be called (enforced again by a hard gate in LocalToolExecutor).
-            var allowedToolNames = (_toolSubset?.Select(t => t.Name) ?? _tools.All.Select(t => t.Name))
-                .Where(n => _session.Meta.HostEnabled || !string.Equals(n, "HostExec", StringComparison.OrdinalIgnoreCase))
-                .ToArray();
-            // Plan mode = read-only tools, PLUS HostExec when paired: planning requires
-            // inspecting host state (the container cannot see host paths), but the
-            // executor gate (PlanModePolicy.HostCommandAllowedInPlanMode) only lets
-            // read-only inspection commands through while planning.
+            // One constant, sorted tool list in every mode and Host state, so the tool block at the
+            // head of the prompt does not change. Plan mode and Host off are enforced when a call
+            // runs (LocalToolExecutor); the session-state notice tells the model what is allowed.
+            var allowedToolNames = (_toolSubset?.Select(t => t.Name) ?? _tools.All.Select(t => t.Name)).ToArray();
+            // Plan mode allows read-only tools, plus HostExec while Host is on: the executor gate
+            // (PlanModePolicy.HostCommandAllowedInPlanMode) lets only read-only host inspection through.
             var planModeToolNames = allowedToolNames
                 .Where(n => _tools.Resolve(n)?.IsReadOnly == true ||
                             (_session.Meta.HostEnabled && string.Equals(n, "HostExec", StringComparison.OrdinalIgnoreCase)))
+                .OrderBy(n => n, StringComparer.Ordinal)
                 .ToArray();
-            var toolDefs = _session.Meta.PlanMode
-                ? _tools.BuildToolDefinitionsFor(planModeToolNames)
-                : _tools.BuildToolDefinitionsFor(allowedToolNames);
+            var toolDefs = _tools.BuildToolDefinitionsFor(allowedToolNames);
 
-            // PREPEND the authoritative current-mode banner to the system message every turn
-            // (ephemeral, not persisted) so it is the first thing the model reads. This is the
-            // SINGLE source of mode-state truth in the prompt — the static system prompt says
-            // nothing about the current mode. Both Plan and Build get a banner so the model
-            // never infers its mode or parrots a stale "I'm in plan mode" from history.
-            {
-                var sysIdx = contextWindow.FindIndex(m => m.Role == MessageRole.System);
-                if (sysIdx >= 0)
-                {
-                    var banner = ModeInstructions.CurrentModeBanner(_session.Meta.PlanMode, planModeToolNames);
-                    // Authoritative host-state banner: tells the model, fresh every
-                    // turn, whether Host mode is on and that host actions go through
-                    // the HostExec tool (never AskUser, never faked with Bash). When
-                    // Host is off it states the tool is unavailable so the model does
-                    // not smuggle a HOST_EXEC envelope or beg the user to run commands.
-                    // Host banner is MODE-AGNOSTIC: host mode only gates host ACCESS.
-                    // Whether a host command may actually run (read-only vs state-changing)
-                    // is the plan/build command-type gate's job — stated in the mode banner
-                    // and enforced in the executor — and it applies on the host exactly as
-                    // it does in the container. Keep these two banners independent.
-                    var hostBanner = _session.Meta.HostEnabled
-                        ? "[HOST MODE: ON — host actions go through the HostExec tool (a real tool call the user approves in their UI), never through AskUser and never faked with Bash.]"
-                        : "[HOST MODE: OFF — you have NO HostExec tool and CANNOT run anything on the host. Do not emit HOST_EXEC envelopes, do not ask the user to run host commands for you, and do not fake host actions with Bash. Your Bash/FileRead/Grep/Glob tools see only the container workspace. If a host action is truly needed, tell the user to turn Host on.]";
-                    contextWindow[sysIdx] = contextWindow[sysIdx] with
-                    {
-                        Content = banner + hostBanner + "\n\n" + (contextWindow[sysIdx].Content ?? ""),
-                    };
-                }
-                Log.Info($"[OMA_MODE] turn {_session.TurnCount}: PlanMode={_session.Meta.PlanMode}; " +
-                         $"tools offered={(_session.Meta.PlanMode ? planModeToolNames.Length : allowedToolNames.Length)} " +
-                         $"({(_session.Meta.PlanMode ? "read-only" : "all")})");
-            }
+            AppendStateNoticeIfChanged(planModeToolNames);
+
+            // A copy: BuildContextWindow can return session.Messages itself.
+            var contextWindow = new List<Message>(_checkpointer.BuildContextWindow(_session));
+            Log.Info($"[OMA_MODE] turn {_session.TurnCount}: PlanMode={_session.Meta.PlanMode}; " +
+                     $"HostEnabled={_session.Meta.HostEnabled}; tools offered={allowedToolNames.Length}");
 
             // Log context window composition for debugging
             var systemMsgs = contextWindow.Count(m => m.Role == MessageRole.System);

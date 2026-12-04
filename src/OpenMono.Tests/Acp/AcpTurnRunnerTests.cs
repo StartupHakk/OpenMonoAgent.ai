@@ -100,7 +100,7 @@ public sealed class AcpTurnRunnerTests
         // Vision enabled: the actual model turn ran.
         session.TurnCount.Should().BeGreaterThanOrEqualTo(1, "vision enabled allows the turn to run");
 
-        var userMsg = session.Messages.Last(m => m.Role == MessageRole.User);
+        var userMsg = session.Messages.Last(m => m.Role == MessageRole.User && !ModeInstructions.IsStateNotice(m.Content));
         userMsg.ContentParts.Should().HaveCount(2);
         userMsg.ContentParts.Should().ContainSingle(p => p is TextPart);
         userMsg.ContentParts.Should().ContainSingle(p => p is ImagePart);

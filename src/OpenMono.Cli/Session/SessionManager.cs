@@ -130,9 +130,10 @@ public sealed class SessionManager
                 var msg = JsonSerializer.Deserialize<Message>(line, JsonOptions.Default);
                 if (msg is not null)
                 {
-                    // The mode banner is added per request; system messages are kept without it.
+                    // Mode, Host state and host standing orders are carried by session-state
+                    // notices in the conversation; system messages are kept without them.
                     if (msg.Role == MessageRole.System && msg.Content is not null)
-                        msg = msg with { Content = ModeInstructions.StripLeadingBanners(msg.Content) };
+                        msg = msg with { Content = HostStandingOrders.StripFrom(ModeInstructions.StripLeadingBanners(msg.Content)) };
                     session.AddMessage(msg);
                 }
             }

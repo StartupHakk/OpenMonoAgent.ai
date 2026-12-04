@@ -159,9 +159,11 @@ static class SystemPrompt
 
         # Plan Mode vs Build Mode
 
-        You operate in one of two modes — Plan (read-only) or Build (full access). Your CURRENT
-        mode and the exact tools available are stated authoritatively at the very top of this
-        prompt each turn; follow that banner. Do not assume a mode from this section.
+        You operate in one of two modes — Plan (read-only) or Build (full access). Every tool is
+        always listed; the current mode decides which calls are allowed, and a call the mode does
+        not allow is rejected without running. The current mode and Host state are given in the
+        latest [SESSION STATE] message in the conversation; follow the latest one. Do not assume a
+        mode from this section.
 
         # Sub-Agent Delegation
 
@@ -179,42 +181,10 @@ static class SystemPrompt
     {
         var parts = new List<string>();
 
+        // Static content first and per-session content last, so prompts from different
+        // sessions share the longest possible prefix: base prompt, playbooks, project
+        // context (stack, OPENMONO.md, memory), then git and environment.
         parts.Add(Config.PromptOverrides.LoadSystemPrompt(config) ?? Base);
-
-        var detectedStacks = StackDetector.Detect(config.WorkingDirectory);
-        parts.Add(StackDetector.BuildPromptSection(detectedStacks));
-
-        var projectInstructions = Config.ProjectConfig.Load(config.WorkingDirectory);
-        if (projectInstructions is not null)
-            parts.Add($"# Project Instructions\n\nContents of OPENMONO.md (project instructions, checked into the codebase):\n\n{projectInstructions}");
-
-        if (memoryStore is not null)
-        {
-            var memoryIndex = memoryStore.LoadIndex();
-            if (memoryIndex is not null)
-                parts.Add($"# Memory\n\n{memoryIndex}");
-        }
-
-        var gitContext = await Utils.GitHelper.GetContextAsync(config.WorkingDirectory);
-        if (gitContext is not null)
-            parts.Add($"""
-                # Git
-
-                {gitContext}
-
-                You can create commits and push using the Bash tool. The user's git identity
-                and credentials (SSH keys / tokens) are already available, so `git commit` and
-                `git push` work against their remote. Always confirm with the user before
-                pushing, and never force-push without explicit approval.
-                """);
-
-        parts.Add($"""
-            # Environment
-            - Working directory: {config.WorkingDirectory}
-            - Platform: {Environment.OSVersion.Platform}
-            - Date: {DateTime.UtcNow:yyyy-MM-dd}
-            - Model: {config.Llm.Model}
-            """);
 
         if (playbookRegistry is not null)
         {
@@ -252,6 +222,41 @@ static class SystemPrompt
                 parts.Add($"# Available Playbooks\n\n{playbookSection.ToString().Trim()}");
             }
         }
+
+        var detectedStacks = StackDetector.Detect(config.WorkingDirectory);
+        parts.Add(StackDetector.BuildPromptSection(detectedStacks));
+
+        var projectInstructions = Config.ProjectConfig.Load(config.WorkingDirectory);
+        if (projectInstructions is not null)
+            parts.Add($"# Project Instructions\n\nContents of OPENMONO.md (project instructions, checked into the codebase):\n\n{projectInstructions}");
+
+        if (memoryStore is not null)
+        {
+            var memoryIndex = memoryStore.LoadIndex();
+            if (memoryIndex is not null)
+                parts.Add($"# Memory\n\n{memoryIndex}");
+        }
+
+        var gitContext = await Utils.GitHelper.GetContextAsync(config.WorkingDirectory);
+        if (gitContext is not null)
+            parts.Add($"""
+                # Git
+
+                {gitContext}
+
+                You can create commits and push using the Bash tool. The user's git identity
+                and credentials (SSH keys / tokens) are already available, so `git commit` and
+                `git push` work against their remote. Always confirm with the user before
+                pushing, and never force-push without explicit approval.
+                """);
+
+        parts.Add($"""
+            # Environment
+            - Working directory: {config.WorkingDirectory}
+            - Platform: {Environment.OSVersion.Platform}
+            - Date: {DateTime.UtcNow:yyyy-MM-dd}
+            - Model: {config.Llm.Model}
+            """);
 
         return string.Join("\n\n", parts);
     }

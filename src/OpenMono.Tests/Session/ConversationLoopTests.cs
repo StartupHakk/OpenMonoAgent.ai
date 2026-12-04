@@ -32,12 +32,13 @@ public class ConversationLoopTests
 
         await loop.RunTurnAsync("Hi there", null, CancellationToken.None);
 
-        session.Messages.Should().HaveCount(3);
+        session.Messages.Should().HaveCount(4);
         session.Messages[0].Role.Should().Be(MessageRole.System);
         session.Messages[1].Role.Should().Be(MessageRole.User);
         session.Messages[1].Content.Should().Be("Hi there");
-        session.Messages[2].Role.Should().Be(MessageRole.Assistant);
-        session.Messages[2].Content.Should().Be("Hello!");
+        ModeInstructions.IsStateNotice(session.Messages[2].Content).Should().BeTrue();
+        session.Messages[3].Role.Should().Be(MessageRole.Assistant);
+        session.Messages[3].Content.Should().Be("Hello!");
     }
 
     [Fact]
