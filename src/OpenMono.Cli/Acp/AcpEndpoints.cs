@@ -276,11 +276,25 @@ public static class AcpEndpoints
 
 
 
-    private static IResult GetMessages(string id, AcpSessionStore store)
+    private static IResult GetMessages(string id, AcpSessionStore store, int? limit = null, int? before = null)
     {
         var session = store.TryGet(id);
         if (session is null) return Results.NotFound();
-        return Results.Ok(new MessagesEnvelope { Messages = ProjectMessages(session.Messages) });
+        var projected = ProjectMessages(session.Messages);
+        // Windowed history (paged "load earlier"): `before` is an exclusive upper
+        // bound on PROJECTED indexes, `limit` the page size. No params = full
+        // history, exactly the legacy contract older clients expect.
+        var hasPaging = limit is > 0 || before is not null;
+        if (!hasPaging)
+            return Results.Ok(new MessagesEnvelope { Messages = projected });
+        var end = before is >= 0 && before <= projected.Count ? before.Value : projected.Count;
+        var start = limit is > 0 ? Math.Max(0, end - limit.Value) : 0;
+        return Results.Ok(new MessagesEnvelope
+        {
+            Messages = projected.GetRange(start, end - start),
+            HasMore = start > 0,
+            Start = start,
+        });
     }
 
 
@@ -1778,6 +1792,10 @@ public static class AcpEndpoints
     {
         [JsonPropertyName("messages")]
         public List<HistoryMessageDto> Messages { get; set; } = new();
+        [JsonPropertyName("hasMore")]
+        public bool HasMore { get; set; }
+        [JsonPropertyName("start")]
+        public int Start { get; set; }
     }
 
     private sealed class SessionsEnvelope

@@ -445,6 +445,78 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
 
 
     [Fact]
+    public async Task GetMessages_limit_returns_last_window_with_hasMore_and_start()
+    {
+        var sid = await CreateSessionAsync();
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var session = store.TryGet(sid)!;
+        for (var i = 0; i < 10; i++)
+            session.Messages.Add(new Message { Role = MessageRole.User, Content = $"m{i}" });
+        store.Save(session);
+
+        var res = await _client.GetAsync($"/api/v1/sessions/{sid}/messages?limit=4");
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        var msgs = doc.RootElement.GetProperty("messages").EnumerateArray().ToArray();
+        msgs.Should().HaveCount(4);
+        msgs[0].GetProperty("content").GetString().Should().Be("m6");
+        msgs[^1].GetProperty("content").GetString().Should().Be("m9");
+        doc.RootElement.GetProperty("hasMore").GetBoolean().Should().BeTrue();
+        doc.RootElement.GetProperty("start").GetInt32().Should().Be(6);
+    }
+
+
+
+    [Fact]
+    public async Task GetMessages_before_returns_earlier_page_with_hasMore_false_at_start()
+    {
+        var sid = await CreateSessionAsync();
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var session = store.TryGet(sid)!;
+        for (var i = 0; i < 10; i++)
+            session.Messages.Add(new Message { Role = MessageRole.User, Content = $"m{i}" });
+        store.Save(session);
+
+        var res = await _client.GetAsync($"/api/v1/sessions/{sid}/messages?limit=4&before=6");
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        var msgs = doc.RootElement.GetProperty("messages").EnumerateArray().ToArray();
+        msgs.Should().HaveCount(4);
+        msgs[0].GetProperty("content").GetString().Should().Be("m2");
+        msgs[^1].GetProperty("content").GetString().Should().Be("m5");
+        doc.RootElement.GetProperty("hasMore").GetBoolean().Should().BeTrue("m0-m1 still sit before this page");
+        doc.RootElement.GetProperty("start").GetInt32().Should().Be(2);
+
+        var tail = await _client.GetAsync($"/api/v1/sessions/{sid}/messages?limit=4&before=2");
+        using var tailDoc = JsonDocument.Parse(await tail.Content.ReadAsStringAsync());
+        var tailMsgs = tailDoc.RootElement.GetProperty("messages").EnumerateArray().ToArray();
+        tailMsgs.Should().HaveCount(2, "only m0-m1 precede index 2");
+        tailDoc.RootElement.GetProperty("hasMore").GetBoolean().Should().BeFalse();
+        tailDoc.RootElement.GetProperty("start").GetInt32().Should().Be(0);
+    }
+
+
+
+    [Fact]
+    public async Task GetMessages_without_params_returns_full_history_without_hasMore()
+    {
+        var sid = await CreateSessionAsync();
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var session = store.TryGet(sid)!;
+        for (var i = 0; i < 5; i++)
+            session.Messages.Add(new Message { Role = MessageRole.User, Content = $"m{i}" });
+        store.Save(session);
+
+        var res = await _client.GetAsync($"/api/v1/sessions/{sid}/messages");
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("messages").EnumerateArray().ToArray().Should().HaveCount(5);
+        doc.RootElement.GetProperty("hasMore").GetBoolean().Should().BeFalse("legacy full return never pages");
+    }
+
+
+
+    [Fact]
     public async Task PostTurn_returns_409_when_session_lock_held()
     {
         var sid = await CreateSessionAsync();
