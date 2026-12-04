@@ -36,6 +36,15 @@ public sealed class AcpSession
     /// </summary>
     public bool BackendSynced { get; set; }
 
+    /// <summary>
+    /// Set once the host-state heal has run for this session in this process
+    /// (see <c>AcpEndpoints.EnsureHostRestoredAsync</c>). In-memory only —
+    /// never persisted — so a resumed session re-checks its pairing after a
+    /// restart. The heal still re-runs when the flag says ON but the live
+    /// pairing is gone (e.g. the daemon restarted).
+    /// </summary>
+    public bool HostResumeChecked { get; set; }
+
     public string Id => State.Id;
     public DateTime StartedAt => State.StartedAt;
     public string Model => State.Model ?? "";

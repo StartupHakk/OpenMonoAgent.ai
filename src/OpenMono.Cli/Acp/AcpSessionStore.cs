@@ -353,6 +353,15 @@ public sealed class AcpSessionStore : IDisposable
     }
 
     /// <summary>
+    /// Broadcast a host state_changed event for a flag change made outside the
+    /// settings pipeline (e.g. the resume host heal), so a connected client is
+    /// told the same way an explicit toggle would tell it.
+    /// </summary>
+    internal void RaiseHostStateChanged(AcpSession session, bool enabled) =>
+        RaiseStateChanged(session, new StateChangedEventArgs(
+            StateChangeKind.Host, new { host_enabled = enabled }));
+
+    /// <summary>
     /// Translate a settings mutation into the SSE wire shape. The sink only
     /// exists while a turn streams, so this fires exactly when implicit changes
     /// happen (e.g. thinking clamped by a model switch mid-turn) — a client
