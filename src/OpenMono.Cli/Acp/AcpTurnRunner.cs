@@ -303,14 +303,12 @@ public sealed class AcpTurnRunner : IAcpEventSink
             }
 
             // Host mode: pair with the host daemon when the launcher injected
-            // the host env, and append the standing orders once so the model
-            // knows its own tools see only the container workspace.
+            // the host env. The standing orders reach the model through the
+            // session-state notice, not the system prompt.
             var gateway = await HostGatewayBootstrap.GetOrCreateAsync(_acpSession.State, ct);
             if (gateway is not null)
             {
                 _acpSession.State.Meta.HostEnabled = true;
-                if (!_cachedSystemPrompt.Contains(HostStandingOrders.Marker))
-                    _cachedSystemPrompt += "\n\n" + gateway.BuildStandingOrders();
                 Log.Info($"[OMA_SYSTEMPROMPT] Host mode ON for ACP session {_acpSession.Id} at {gateway.BaseUrl}");
             }
 

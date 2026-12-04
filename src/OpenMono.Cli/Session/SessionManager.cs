@@ -128,7 +128,14 @@ public sealed class SessionManager
             try
             {
                 var msg = JsonSerializer.Deserialize<Message>(line, JsonOptions.Default);
-                if (msg is not null) session.AddMessage(msg);
+                if (msg is not null)
+                {
+                    // Mode, Host state and host standing orders are carried by session-state
+                    // notices in the conversation; system messages are kept without them.
+                    if (msg.Role == MessageRole.System && msg.Content is not null)
+                        msg = msg with { Content = HostStandingOrders.StripFrom(ModeInstructions.StripLeadingBanners(msg.Content)) };
+                    session.AddMessage(msg);
+                }
             }
             catch (JsonException ex)
             {

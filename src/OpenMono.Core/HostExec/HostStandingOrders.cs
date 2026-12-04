@@ -19,6 +19,13 @@ public static class HostStandingOrders
     /// <summary>Marker used to detect a preamble already present in a system prompt.</summary>
     public const string Marker = "[HOST MODE —";
 
+    /// <summary>Returns <paramref name="content"/> without a standing-orders block and anything after it.</summary>
+    public static string StripFrom(string content)
+    {
+        var cut = content.IndexOf(Marker, StringComparison.Ordinal);
+        return cut < 0 ? content : content[..cut].TrimEnd();
+    }
+
     public static string Build(
         string workDir,
         string runAsUser,
