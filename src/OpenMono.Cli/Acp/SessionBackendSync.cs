@@ -38,12 +38,14 @@ public static class SessionBackendSync
             endpoint = config.Llm.Endpoint;
 
         var changed = false;
+        ServerReasoningInfo? probed = null;
 
         try
         {
             var props = await probeProps(endpoint, key, ct);
             if (props is not null)
             {
+                probed = props;
                 if (props.ContextWindow is > 0)
                 {
                     if (config.Llm.ContextSizeExplicit)
@@ -105,6 +107,11 @@ public static class SessionBackendSync
         {
             Log.Debug($"[SESSION] {state.Id}: model probe failed ({ex.GetType().Name}) — keeping persisted state");
         }
+
+        // The probe was stored under the model name at probe time; if the models
+        // block adopted a different model, re-key the entry so it is found.
+        if (probed is not null)
+            config.Capabilities.Set(endpoint, state.Model, probed);
 
         return changed;
     }

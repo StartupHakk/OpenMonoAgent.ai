@@ -171,12 +171,31 @@ public sealed class AcpSessionStore : IDisposable
         session.BackendSynced = true;
 
         var oldModel = session.State.Model;
-        if (await SessionBackendSync.SyncAsync(session.State, _config, _backends, ct))
+        var before = ResolveReasoning(session.State.Model, session.State.ActiveBackend);
+        var synced = await SessionBackendSync.SyncAsync(session.State, _config, _backends, ct);
+        if (synced)
         {
             Save(session);
             if (!string.Equals(oldModel, session.State.Model, StringComparison.Ordinal))
                 RaiseStateChanged(session, new StateChangedEventArgs(
                     StateChangeKind.Model, new { model = session.State.Model }));
+        }
+
+        // The sync probe may have learned the server's reasoning capabilities
+        // after the session was seeded (e.g. Create seeded "off" from an
+        // unprobed profile). Re-seed a zero-turn session so thinking levels
+        // reflect what the backend actually advertises.
+        var after = ResolveReasoning(session.State.Model, session.State.ActiveBackend);
+        if (!before.Probed && after.Probed && session.State.TurnCount == 0)
+        {
+            var seeded = ModelReasoningProfile.SessionThinking(after, _config.Llm.ReasoningEffort);
+            session.State.Meta.ThinkingLevel = seeded.Level;
+            session.State.Meta.ThinkingEnabled = seeded.Enabled;
+            Save(session);
+        }
+        else if (after.Probed && session.Settings is not null)
+        {
+            await session.Settings.ClampThinkingToCapabilitiesAsync(ct);
         }
     }
 

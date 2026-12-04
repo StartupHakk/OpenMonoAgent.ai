@@ -85,6 +85,23 @@ public sealed class SessionBackendSyncTests
     }
 
     [Fact]
+    public async Task Sync_rekeys_probed_capabilities_when_model_adopted()
+    {
+        var cfg = MakeConfig();
+        cfg.Llm.Endpoint = "http://test-backend";
+        var state = MakeState(model: "Old-Model-Q4");
+        var probed = new ServerReasoningInfo { EffortLevels = ["low", "high"] };
+
+        await SessionBackendSync.SyncAsync(
+            state, cfg, backends: null, CancellationToken.None,
+            probeProps: (_, _, _) => Task.FromResult<ServerReasoningInfo?>(probed),
+            probeModels: (_, _, _) => Task.FromResult<IReadOnlyList<string>>(["Live-Model-Q2"]));
+
+        state.Model.Should().Be("Live-Model-Q2");
+        cfg.Capabilities.Get("http://test-backend", "Live-Model-Q2").Should().Be(probed);
+    }
+
+    [Fact]
     public async Task Sync_keeps_model_when_advertised_case_insensitively()
     {
         var cfg = MakeConfig();
