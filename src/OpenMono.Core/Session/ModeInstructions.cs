@@ -1,7 +1,22 @@
+using System.Text.RegularExpressions;
+
 namespace OpenMono.Session;
 
 public static class ModeInstructions
 {
+    // One or more leading "mode banner + host banner + blank line" blocks.
+    private static readonly Regex LeadingBanners = new(
+        @"^(?:(?:⚠ ACTIVE MODE: PLAN|✅ ACTIVE MODE: BUILD)[\s\S]*?─{10,}\n\n\[HOST MODE: (?:ON|OFF)[^\]]*\]\n\n)+",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>Returns <paramref name="content"/> without any leading mode/host banner blocks.</summary>
+    public static string StripLeadingBanners(string? content)
+    {
+        if (string.IsNullOrEmpty(content)) return content ?? "";
+        var m = LeadingBanners.Match(content);
+        return m.Success ? content[m.Length..] : content;
+    }
+
     public static string CurrentModeBanner(bool planMode, IReadOnlyList<string> readOnlyTools)
         => planMode ? PlanBanner(readOnlyTools) : BuildBanner;
 

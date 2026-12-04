@@ -539,7 +539,9 @@ public sealed class ConversationLoop : IDisposable
             if (i > 0)
                 _output.WriteDebug($"[Turn] Iteration {i + 1}/{maxIterations}");
 
-            var contextWindow = _checkpointer.BuildContextWindow(_session);
+            // A copy: BuildContextWindow can return session.Messages itself, and the
+            // per-request banner below must not be written into the session.
+            var contextWindow = new List<Message>(_checkpointer.BuildContextWindow(_session));
 
             // Recompute the tool set EACH iteration so a mid-turn mode flip (e.g. ImplementPlan
             // switching Plan→Build) immediately changes which tools the model is offered — the
