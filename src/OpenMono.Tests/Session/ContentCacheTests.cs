@@ -71,7 +71,7 @@ public class ContentCacheTests : IDisposable
 
         var gone = CacheDir("sess_gone");
         Directory.CreateDirectory(gone);
-        var goneFile = Path.Combine(gone, "old.txt");
+        var goneFile = Path.Combine(gone, "user-input_old.txt");
         File.WriteAllText(goneFile, new string('y', 200));
         AgeFile(goneFile, TimeSpan.FromDays(3), now);
         AgeDir(gone, TimeSpan.FromDays(3), now);
@@ -96,9 +96,9 @@ public class ContentCacheTests : IDisposable
         var root = ContentCache.Root(_dataDir);
         Directory.CreateDirectory(root);
 
-        var a = Path.Combine(root, "a.txt");
-        var b = Path.Combine(root, "b.txt");
-        var c = Path.Combine(root, "c.txt");
+        var a = Path.Combine(root, "user-input_a.txt");
+        var b = Path.Combine(root, "user-input_b.txt");
+        var c = Path.Combine(root, "user-input_c.txt");
         File.WriteAllText(a, "a");
         File.WriteAllText(b, "b");
         File.WriteAllText(c, "c");
@@ -106,7 +106,7 @@ public class ContentCacheTests : IDisposable
         AgeFile(b, TimeSpan.FromDays(30), now);
         AgeFile(c, TimeSpan.FromDays(1), now);
 
-        WriteSessionFile("sess_1", $"path: /home/u/.openmono/content-cache/a.txt");
+        WriteSessionFile("sess_1", $"path: /home/u/.openmono/content-cache/user-input_a.txt");
 
         var report = ContentCache.Prune(_dataDir, now);
 
@@ -123,9 +123,9 @@ public class ContentCacheTests : IDisposable
         var root = ContentCache.Root(_dataDir);
         Directory.CreateDirectory(root);
 
-        var oldest = Path.Combine(root, "old.txt");
-        var middle = Path.Combine(root, "mid.txt");
-        var newest = Path.Combine(root, "new.txt");
+        var oldest = Path.Combine(root, "user-input_old.txt");
+        var middle = Path.Combine(root, "user-input_mid.txt");
+        var newest = Path.Combine(root, "user-input_new.txt");
         File.WriteAllText(oldest, new string('a', 400));
         File.WriteAllText(middle, new string('b', 400));
         File.WriteAllText(newest, new string('c', 400));
@@ -139,5 +139,89 @@ public class ContentCacheTests : IDisposable
         File.Exists(middle).Should().BeTrue();
         File.Exists(newest).Should().BeTrue();
         report.LooseFilesDeleted.Should().Be(1);
+    }
+
+    [Fact]
+    public void Prune_NeverDeletesLooseFilesOtherThanUserInput()
+    {
+        var now = DateTime.UtcNow;
+        var root = ContentCache.Root(_dataDir);
+        Directory.CreateDirectory(root);
+
+        var fileRead = Path.Combine(root, "FileRead_20261001_000000_abcd1234.txt");
+        var png = Path.Combine(root, "shot.png");
+        var json = Path.Combine(root, "notes.json");
+        var userInput = Path.Combine(root, "user-input_20261001_000000_abcd1234.txt");
+        File.WriteAllText(fileRead, new string('f', 100));
+        File.WriteAllText(png, new string('p', 100));
+        File.WriteAllText(json, new string('j', 100));
+        File.WriteAllText(userInput, new string('u', 100));
+        foreach (var f in new[] { fileRead, png, json, userInput })
+            AgeFile(f, TimeSpan.FromDays(60), now);
+
+        var report = ContentCache.Prune(_dataDir, now, maxLooseBytes: 1);
+
+        File.Exists(fileRead).Should().BeTrue();
+        File.Exists(png).Should().BeTrue();
+        File.Exists(json).Should().BeTrue();
+        File.Exists(userInput).Should().BeFalse();
+        report.LooseFilesDeleted.Should().Be(1);
+        report.BytesFreed.Should().Be(100);
+    }
+
+    [Fact]
+    public void Prune_OrphanSessionDir_RemovesOnlyUserInputFiles()
+    {
+        var now = DateTime.UtcNow;
+
+        var mixed = CacheDir("sess_mixed");
+        Directory.CreateDirectory(mixed);
+        var mixedUserInput = Path.Combine(mixed, "user-input_x.txt");
+        var mixedFileRead = Path.Combine(mixed, "FileRead_y.txt");
+        var mixedPng = Path.Combine(mixed, "img.png");
+        File.WriteAllText(mixedUserInput, new string('u', 50));
+        File.WriteAllText(mixedFileRead, new string('f', 50));
+        File.WriteAllText(mixedPng, new string('p', 50));
+        foreach (var f in new[] { mixedUserInput, mixedFileRead, mixedPng })
+            AgeFile(f, TimeSpan.FromDays(3), now);
+        AgeDir(mixed, TimeSpan.FromDays(3), now);
+
+        var onlyUserInput = CacheDir("sess_onlyui");
+        Directory.CreateDirectory(onlyUserInput);
+        var onlyFile = Path.Combine(onlyUserInput, "user-input_z.txt");
+        File.WriteAllText(onlyFile, new string('u', 70));
+        AgeFile(onlyFile, TimeSpan.FromDays(3), now);
+        AgeDir(onlyUserInput, TimeSpan.FromDays(3), now);
+
+        var report = ContentCache.Prune(_dataDir, now);
+
+        File.Exists(mixedUserInput).Should().BeFalse();
+        File.Exists(mixedFileRead).Should().BeTrue();
+        File.Exists(mixedPng).Should().BeTrue();
+        Directory.Exists(mixed).Should().BeTrue();
+        Directory.Exists(onlyUserInput).Should().BeFalse();
+        report.OrphanDirsDeleted.Should().Be(1);
+        report.BytesFreed.Should().Be(120);
+    }
+
+    [Fact]
+    public void Prune_LiveSessionDir_IsUntouched()
+    {
+        var now = DateTime.UtcNow;
+        WriteSessionFile("sess_live", "{}");
+
+        var live = CacheDir("sess_live");
+        Directory.CreateDirectory(live);
+        var liveUserInput = Path.Combine(live, "user-input_old.txt");
+        File.WriteAllText(liveUserInput, new string('u', 100));
+        AgeFile(liveUserInput, TimeSpan.FromDays(60), now);
+        AgeDir(live, TimeSpan.FromDays(60), now);
+
+        var report = ContentCache.Prune(_dataDir, now);
+
+        File.Exists(liveUserInput).Should().BeTrue();
+        Directory.Exists(live).Should().BeTrue();
+        report.OrphanDirsDeleted.Should().Be(0);
+        report.LooseFilesDeleted.Should().Be(0);
     }
 }

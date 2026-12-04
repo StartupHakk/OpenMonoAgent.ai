@@ -5,9 +5,9 @@ namespace OpenMono.Session;
 
 /// <summary>
 /// Owns the content-cache directory under the data directory: per-session
-/// subdirectories for spilled tool results and oversized user input, plus
-/// pruning of directories and loose files that no longer belong to a live
-/// session.
+/// subdirectories for spilled tool results and oversized user input. Pruning
+/// only ever removes OMA's own spilled user-input paste files (user-input_*.txt);
+/// any other content in the cache is never deleted.
 /// </summary>
 public static class ContentCache
 {
@@ -17,6 +17,12 @@ public static class ContentCache
 
     public static string SessionDir(string dataDirectory, string? sessionId) =>
         Path.Combine(Root(dataDirectory), IsSafeId(sessionId) ? sessionId! : "unscoped");
+
+    private static readonly Regex SpilledUserInputPattern =
+        new("^user-input_[A-Za-z0-9_.-]+\\.txt$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static bool IsSpilledUserInput(string fileName) =>
+        SpilledUserInputPattern.IsMatch(fileName);
 
     private static bool IsSafeId(string? id) =>
         !string.IsNullOrEmpty(id) && id.All(c => char.IsAsciiLetterOrDigit(c) || c == '_' || c == '-');
@@ -73,8 +79,21 @@ public static class ContentCache
 
             try
             {
-                bytesFreed += DirectorySizeBytes(dir);
-                Directory.Delete(dir, recursive: true);
+                foreach (var file in Directory.EnumerateFiles(dir))
+                {
+                    if (!IsSpilledUserInput(Path.GetFileName(file))) continue;
+                    try
+                    {
+                        var length = new FileInfo(file).Length;
+                        File.Delete(file);
+                        bytesFreed += length;
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        Log.Debug($"[OMA_CACHE] content-cache orphan file delete failed '{file}': {ex.Message}");
+                    }
+                }
+                Directory.Delete(dir, recursive: false);
                 orphanDirsDeleted++;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -86,11 +105,17 @@ public static class ContentCache
         var looseFiles = CollectLooseFiles(root);
         var referenced = new HashSet<string>(StringComparer.Ordinal);
         var referencedBuilt = false;
-        var looseBytes = looseFiles.Sum(f => f.Length);
+        var looseBytes = looseFiles.Where(f => IsSpilledUserInput(Path.GetFileName(f.Path))).Sum(f => f.Length);
         var looseCutoff = nowUtc - looseMaxAge.Value;
 
         foreach (var file in looseFiles)
         {
+            if (!IsSpilledUserInput(Path.GetFileName(file.Path)))
+            {
+                filesKept++;
+                continue;
+            }
+
             var age = nowUtc - file.LastWriteTimeUtc;
             var tooOld = age > looseMaxAge.Value;
             var overCap = looseBytes > maxLooseBytes;
@@ -129,7 +154,8 @@ public static class ContentCache
         if (referencedBuilt && looseBytes > maxLooseBytes)
         {
             var remaining = looseFiles
-                .Where(f => File.Exists(f.Path) && !referenced.Contains(Path.GetFileName(f.Path)))
+                .Where(f => IsSpilledUserInput(Path.GetFileName(f.Path))
+                    && File.Exists(f.Path) && !referenced.Contains(Path.GetFileName(f.Path)))
                 .OrderBy(f => f.LastWriteTimeUtc)
                 .ToList();
             foreach (var file in remaining)
