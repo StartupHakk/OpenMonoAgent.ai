@@ -148,11 +148,12 @@ public sealed class Compactor
         string? customInstructions,
         CancellationToken ct)
     {
-        var conversationText = BuildConversationText(messages);
+        var systemPrompt = SummaryPrompt.BuildPrompt(customInstructions);
+        var conversationText = SummarySafety.FitConversationText(BuildConversationText(messages), systemPrompt, _contextSize());
 
         var summaryMessages = new List<Message>
         {
-            new() { Role = MessageRole.System, Content = SummaryPrompt.BuildPrompt(customInstructions) },
+            new() { Role = MessageRole.System, Content = systemPrompt },
             new() { Role = MessageRole.User, Content = conversationText },
         };
 

@@ -34,6 +34,29 @@ public static class SummarySafety
         return (result, evictedCount, evictedBytes);
     }
 
+    /// <summary>
+    /// Trims the conversation text so the summary request fits the context window.
+    /// The most recent part of the range is kept in full because it matters most
+    /// for continuing.
+    /// </summary>
+    public static string FitConversationText(string conversationText, string systemPrompt, int contextSize)
+    {
+        var budgetChars = (int)(contextSize * 0.70) * 4 - systemPrompt.Length - 200;
+        if (budgetChars < 2000)
+            budgetChars = 2000;
+
+        if (conversationText.Length <= budgetChars)
+            return conversationText;
+
+        var headLength = budgetChars * 30 / 100;
+        var tailLength = budgetChars - headLength;
+        var head = conversationText[..headLength];
+        var tail = conversationText[^tailLength..];
+        var omitted = conversationText.Length - head.Length - tail.Length;
+
+        return head + $"\n\n[… {omitted} characters of older conversation omitted so the summary request fits the context window …]\n\n" + tail;
+    }
+
     public static void EnsureSummaryFits(IReadOnlyList<Message> summaryMessages, int contextSize)
     {
         var tokens = TokenEstimate.EstimatePayload(summaryMessages);

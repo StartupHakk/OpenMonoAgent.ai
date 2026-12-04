@@ -133,11 +133,12 @@ public sealed class Checkpointer
 
     private async Task<string> GenerateSummaryAsync(List<Message> messages, CancellationToken ct)
     {
-        var conversationText = BuildConversationText(messages);
+        var systemPrompt = SummaryPrompt.BuildPrompt();
+        var conversationText = SummarySafety.FitConversationText(BuildConversationText(messages), systemPrompt, _contextSize());
 
         var summaryMessages = new List<Message>
         {
-            new() { Role = MessageRole.System, Content = SummaryPrompt.BuildPrompt() },
+            new() { Role = MessageRole.System, Content = systemPrompt },
             new() { Role = MessageRole.User,   Content = conversationText },
         };
 
