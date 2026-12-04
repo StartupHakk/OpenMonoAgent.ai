@@ -381,6 +381,30 @@ public class SessionManagerTests : IDisposable
         loaded.Meta.LastWriter.Should().BeNull();
     }
 
+    [Fact]
+    public async Task SaveAndLoad_RoundTripsContextWindow()
+    {
+        var session = SessionManager.CreateSession();
+        session.AddMessage(new Message { Role = MessageRole.User, Content = "hi" });
+        session.Meta.ContextWindow = 65536;
+        await _manager.SaveAsync(session, CancellationToken.None);
+
+        var loaded = await _manager.LoadAsync(session.Id, CancellationToken.None);
+        loaded!.Meta.ContextWindow.Should().Be(65536);
+    }
+
+    [Fact]
+    public async Task SaveAndLoad_NullContextWindow_RoundTripsAsNull()
+    {
+        var session = SessionManager.CreateSession();
+        session.AddMessage(new Message { Role = MessageRole.User, Content = "hi" });
+        session.Meta.ContextWindow = null;
+        await _manager.SaveAsync(session, CancellationToken.None);
+
+        var loaded = await _manager.LoadAsync(session.Id, CancellationToken.None);
+        loaded!.Meta.ContextWindow.Should().BeNull();
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_tempDir))

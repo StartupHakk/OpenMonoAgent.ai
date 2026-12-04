@@ -17,6 +17,6 @@ public sealed class ContextOverflowException : Exception
     private static readonly Regex OverflowPatterns = new(
         @"(context\s+length|maximum\s+context|context\s+window|exceeds?[^.\n]{0,40}(context|token|length)" +
         @"|prompt\s+(is\s+)?too\s+long|too\s+many\s+tokens|out\s+of\s+context|kv\s+cache\s+(full|overflow|exceed)" +
-        @"|does\s+not\s+fit|insufficient\s+(context|space)|context\s+overflow)",
+        @"|does\s+not\s+fit|insufficient\s+(context|space)|context\s+overflow|exceed_context_size)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 }

@@ -114,6 +114,7 @@ public static class AcpEndpoints
         }
 
         var session = store.Create(body?.Model, config, backendName: body?.Backend);
+        await store.EnsureBackendSyncedAsync(session, ctx.RequestAborted);
 
         // A new session with no explicit backend follows the registry default, so
         // "set default" in the extension actually changes what new sessions use.
@@ -241,20 +242,22 @@ public static class AcpEndpoints
         return Convert.ToHexString(hash.AsSpan(0, 6)).ToLowerInvariant();
     }
 
-    private static IResult GetSession(string id, AcpSessionStore store, AppConfig config)
+    private static async Task<IResult> GetSession(string id, AcpSessionStore store, AppConfig config, CancellationToken ct)
     {
         var session = store.TryGet(id);
         if (session is null) return Results.NotFound();
+        await store.EnsureBackendSyncedAsync(session, ct);
         Log.Info($"[OMA_MODE] GET session={id}: plan_mode={session.PlanMode} (frontend is pulling current mode)");
         var thinkingProfile = store.ResolveReasoning(session.Model, session.State.ActiveBackend);
         var thinkingLevel = session.State.Meta.ThinkingLevel ?? thinkingProfile.DefaultLevel;
         var thinkingEnabled = session.State.Meta.ThinkingLevel is null
             ? thinkingProfile.DefaultEnabled && thinkingProfile.DefaultLevel != "off"
             : session.State.Meta.ThinkingEnabled;
-        // Report the LIVE truth: after an agent restart the persisted flag can
-        // say ON while nothing is paired in this process. The heal (re-pair or
-        // flip off) happens at turn start; a read must never advertise a host
-        // mode the agent cannot execute right now.
+        // Heal the host pairing first (once per session per process) so the
+        // first GET after a restart already reports the true state.
+        await EnsureHostRestoredAsync(session, store, ct);
+        // Report the LIVE truth: a read must never advertise a host mode the
+        // agent cannot execute right now.
         var hostLive = session.State.Meta.HostEnabled
             && HostGatewayRegistry.Get(session.Id) is { IsPaired: true };
         return Results.Ok(new
@@ -262,6 +265,7 @@ public static class AcpEndpoints
             session_id = session.Id,
             model = session.Model,
             active_backend = session.State.ActiveBackend,
+            context_window = session.State.Meta.ContextWindow ?? config.Llm.ContextSize,
             git_profile = GitProfileSelection.Resolve(config.Git, session.State).ProfileName,
             started_at = session.StartedAt.ToString("o"),
             turn_count = session.TurnCount,
@@ -411,6 +415,79 @@ public static class AcpEndpoints
         store.Save(session);
         return (true, false, null, null, null);
     }
+
+    /// <summary>
+    /// Host-state heal across restarts: Meta.HostEnabled persists in the session
+    /// file but the live pairing lives only in this process's registry. A session
+    /// resumed in a fresh agent process claims host ON while nothing is paired,
+    /// so HostExec would be offered yet fail every exec. Re-pair it (only with a
+    /// credential — never enter the interactive approval request mode unattended);
+    /// if that's impossible, flip the flag OFF so the UI never advertises a host
+    /// mode the agent cannot actually execute.
+    /// Runs once per session per process, and again whenever the flag says ON
+    /// but the pairing is gone (daemon restarted). Every flag change is
+    /// broadcast as a host state_changed event, the same notification an
+    /// explicit toggle raises.
+    /// Returns the live host state. The caller must hold the session's TurnLock
+    /// (or pass lockHeld:true); otherwise the lock is taken non-blockingly and a
+    /// turn in flight makes the heal a no-op.
+    /// </summary>
+    internal static async Task<bool> EnsureHostRestoredAsync(
+        AcpSession session,
+        AcpSessionStore store,
+        CancellationToken ct,
+        Func<SessionState, CancellationToken, Task<HostGateway?>>? pair = null,
+        bool lockHeld = false)
+    {
+        bool tookLock = false;
+        if (!lockHeld)
+        {
+            tookLock = session.TurnLock.Wait(0);
+            if (!tookLock)
+                return session.State.Meta.HostEnabled
+                    && HostGatewayRegistry.Get(session.Id) is { IsPaired: true };
+        }
+        try
+        {
+            var paired = HostGatewayRegistry.Get(session.Id) is { IsPaired: true };
+            if (!session.State.Meta.HostEnabled)
+                return paired;
+            if (paired)
+            {
+                session.HostResumeChecked = true;
+                return true;
+            }
+            if (session.HostResumeChecked)
+                return false;
+            session.HostResumeChecked = true;
+
+            var gateway = await (pair ?? DefaultPairAsync)(session.State, ct);
+            if (gateway is not null)
+            {
+                Log.Info($"[HOSTGATEWAY] resumed session {session.Id}: re-paired host gateway at {gateway.BaseUrl} run_as={gateway.RunAs}");
+                session.State.Meta.HostEnabled = true;
+                store.Save(session);
+                store.RaiseHostStateChanged(session, true);
+                return true;
+            }
+
+            Log.Warn($"[HOSTGATEWAY] resumed session {session.Id}: cannot re-pair host daemon (no credential or daemon down) — host mode turned OFF");
+            session.State.Meta.HostEnabled = false;
+            store.Save(session);
+            store.RaiseHostStateChanged(session, false);
+            return false;
+        }
+        finally
+        {
+            if (tookLock)
+                session.TurnLock.Release();
+        }
+    }
+
+    private static async Task<HostGateway?> DefaultPairAsync(SessionState state, CancellationToken ct) =>
+        HostGatewayBootstrap.HasCredential()
+            ? (await HostGatewayBootstrap.TryPairAsync(state, ct)).Gateway
+            : null;
 
     /// <summary>
     /// Hot-swaps the git auth profile for a sandbox session (<c>{"profile":"&lt;name&gt;" | null}</c>).
@@ -729,6 +806,10 @@ public static class AcpEndpoints
             return;
         }
 
+        // Align context window + model with the backend the session runs on
+        // before the conversation loop is built.
+        await store.EnsureBackendSyncedAsync(session, ctx.RequestAborted);
+
         // Parse the body before taking the turn lock: an abort must cancel the
         // in-flight turn without needing the lock (the lock is held by the turn
         // it is trying to stop, so requiring it would deadlock into 409).
@@ -809,30 +890,9 @@ public static class AcpEndpoints
                 session.RegisterTurn(turnCts);
                 var ct = turnCts.Token;
 
-                // Host-state heal across restarts: Meta.HostEnabled persists in the
-                // session file but the live pairing lives only in this process's
-                // registry. A session resumed in a fresh agent process claims host ON
-                // while nothing is paired, so HostExec calls would pass the host gate yet fail every
-                // exec. Re-pair it now (only with a credential — never enter the
-                // interactive approval request mode unattended); if that's impossible,
-                // flip the flag OFF so neither the UI nor the next session-state notice
-                // advertises a host mode the agent cannot actually execute.
-                if (session.State.Meta.HostEnabled && HostGatewayRegistry.Get(session.Id) is not { IsPaired: true })
-                {
-                    var healGateway = HostGatewayBootstrap.HasCredential()
-                        ? (await HostGatewayBootstrap.TryPairAsync(session.State, ct)).Gateway
-                        : null;
-                    if (healGateway is not null)
-                    {
-                        Log.Info($"[HOSTGATEWAY] resumed session {session.Id}: re-paired host gateway at {healGateway.BaseUrl} run_as={healGateway.RunAs}");
-                    }
-                    else
-                    {
-                        Log.Warn($"[HOSTGATEWAY] resumed session {session.Id}: cannot re-pair host daemon (no credential or daemon down) — host mode turned OFF");
-                        session.State.Meta.HostEnabled = false;
-                    }
-                    store.Save(session);
-                }
+                // Host-state heal across restarts (see EnsureHostRestoredAsync).
+                // PostTurn holds TurnLock here, so the heal runs without re-taking it.
+                await EnsureHostRestoredAsync(session, store, ct, lockHeld: true);
 
                 if (root.TryGetProperty("message", out var msgEl))
                 {
@@ -1513,6 +1573,9 @@ public static class AcpEndpoints
         // An explicit llm.context_size always wins.
         if (info?.ContextWindow is > 0 && !config.Llm.ContextSizeExplicit)
             session.State.Meta.ContextWindow = OpenMono.Utils.ContextSizeResolver.ResolveContextSize(info.ContextWindow, config.Llm.ContextSize);
+        // The backend switch already aligned the session with its backend; the
+        // create/resume sync must not re-run against it.
+        session.BackendSynced = true;
         var effectiveCtx = session.State.Meta.ContextWindow ?? config.Llm.ContextSize;
         // Refresh the live gauge now — otherwise the new window only appears on the
         // next turn's usage event.
