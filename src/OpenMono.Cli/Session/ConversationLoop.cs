@@ -758,10 +758,11 @@ public sealed class ConversationLoop : IDisposable
                 Log.Warn($"[OMA_OVERFLOW] context overflow (attempt {overflowAttempts}): {overflow.Message}");
                 if (overflowAttempts == 1)
                 {
-                    // The server counts tokens differently from the local estimate, so use a tighter
-                    // single-message cap, then compact the conversation and retry.
+                    // The server can count more tokens than the local estimate, so the
+                    // single-message cap is scaled by the ratio it reported, then the
+                    // conversation is compacted and retried.
                     _output.WriteWarning("Context overflow — making room and retrying…");
-                    await SpillOversizedUserMessagesAsync(ct, maxTokensOverride: Math.Max(256, ContextSize / 4));
+                    await SpillOversizedUserMessagesAsync(ct, maxTokensOverride: InputBudget.CalibratedCap(ContextSize, preSendEstimate, InputBudget.ServerPromptTokens(overflow.Message)));
                     await TryCompactForOverflowAsync(TokenEstimate.EstimatePayload(contextWindow, toolDefs, ActiveModel), ct);
                     _doomLoop.Reset();
                     i = -1;

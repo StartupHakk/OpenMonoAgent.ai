@@ -50,6 +50,7 @@ public class OversizedInputTests : IDisposable
         public int SummaryCalls { get; private set; }
         public int Rejected { get; private set; }
         public int ForceOverflowOnMainCalls { get; set; }
+        public string OverflowMessage { get; set; } = "request (70000 tokens) exceeds the available context size";
         public string Reply { get; set; } = "ok";
 
         public void Dispose() { }
@@ -70,7 +71,7 @@ public class OversizedInputTests : IDisposable
             {
                 ForceOverflowOnMainCalls--;
                 Rejected++;
-                throw new ContextOverflowException("request (70000 tokens) exceeds the available context size");
+                throw new ContextOverflowException(OverflowMessage);
             }
 
             if (TokenEstimate.EstimatePayload(messages, tools) > _nCtx)
@@ -205,12 +206,61 @@ public class OversizedInputTests : IDisposable
         session.Messages[^1].Content.Should().Be("ok");
     }
 
+    [Theory]
+    [InlineData("{\"error\":{\"code\":400,\"message\":\"request (98811 tokens) exceeds the available context size (65536 tokens), try increasing it\",\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":98811,\"n_ctx\":65536}}", 98811)]
+    [InlineData("request (70000 tokens) exceeds the available context size", 70000)]
+    public void ServerPromptTokens_ParsesTheReportedCount(string message, int expected)
+    {
+        InputBudget.ServerPromptTokens(message).Should().Be(expected);
+    }
+
+    [Fact]
+    public void ServerPromptTokens_ReturnsNull_WhenNoCountIsReported()
+    {
+        InputBudget.ServerPromptTokens("context length exceeded").Should().BeNull();
+        InputBudget.ServerPromptTokens(null).Should().BeNull();
+    }
+
+    [Fact]
+    public void CalibratedCap_ScalesByTheServerRatio()
+    {
+        InputBudget.CalibratedCap(65536, 30420, 98811).Should().BeInRange(5000, 5100);
+        InputBudget.CalibratedCap(65536, 30000, null).Should().Be(16384);
+        InputBudget.CalibratedCap(65536, 30000, 20000).Should().Be(16384);
+    }
+
+    [Fact]
+    public async Task DenseContent_OverflowAtTheServer_IsSpilledWithACalibratedCap()
+    {
+        const int ctx = 65536;
+        var session = NewSession();
+        var server = new SimulatedServer(ctx)
+        {
+            ForceOverflowOnMainCalls = 1,
+            OverflowMessage = "request (98811 tokens) exceeds the available context size (65536 tokens)",
+        };
+        var loop = MakeLoop(server, session, ctx);
+
+        await loop.RunTurnAsync(new string('k', 24_000), null, default);
+
+        var userMessage = session.Messages.First(m => m.Role == MessageRole.User);
+        InputBudget.IsSpilled(userMessage.Content).Should().BeTrue();
+        server.MainCalls.Should().HaveCount(2);
+        session.Messages[^1].Role.Should().Be(MessageRole.Assistant);
+        session.Messages[^1].Content.Should().Be("ok");
+    }
+
     [Fact]
     public async Task OverflowTwice_SpillsTheMessageAndRetries()
     {
         const int ctx = 65536;
         var session = NewSession();
-        var server = new SimulatedServer(ctx) { ForceOverflowOnMainCalls = 2 };
+        var server = new SimulatedServer(ctx)
+        {
+            ForceOverflowOnMainCalls = 2,
+            // No token count in the message, so the first recovery cannot calibrate a cap.
+            OverflowMessage = "context length exceeded",
+        };
         var loop = MakeLoop(server, session, ctx);
 
         await loop.RunTurnAsync(new string('z', 5000), null, default);

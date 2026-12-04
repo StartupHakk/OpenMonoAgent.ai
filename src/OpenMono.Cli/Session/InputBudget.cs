@@ -1,3 +1,6 @@
+using System.Globalization;
+using System.Text.RegularExpressions;
+
 namespace OpenMono.Session;
 
 /// <summary>
@@ -6,6 +9,37 @@ namespace OpenMono.Session;
 public static class InputBudget
 {
     public const string SpillPrefix = "[Large input saved to file";
+
+    private static readonly Regex PromptTokensRegex = new(@"""n_prompt_tokens""\s*:\s*(\d+)", RegexOptions.Compiled);
+    private static readonly Regex RequestTokensRegex = new(@"request \((\d+) tokens\)", RegexOptions.Compiled);
+
+    /// <summary>
+    /// Returns the token count the server reported in an error message, or null
+    /// when the message does not carry one.
+    /// </summary>
+    public static int? ServerPromptTokens(string? message)
+    {
+        if (message is null)
+            return null;
+        var match = PromptTokensRegex.Match(message);
+        if (!match.Success)
+            match = RequestTokensRegex.Match(message);
+        return match.Success ? int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture) : null;
+    }
+
+    /// <summary>
+    /// Sizes the single-message cap in local-estimate units so that a spilled
+    /// message costs about a quarter of the window on the server.
+    /// </summary>
+    public static int CalibratedCap(int contextSize, int localEstimate, int? serverTokens)
+    {
+        if (serverTokens is > 0 && localEstimate > 0 && serverTokens.Value > localEstimate)
+        {
+            var ratio = (double)serverTokens.Value / localEstimate;
+            return Math.Max(256, (int)(contextSize / 4 / ratio));
+        }
+        return Math.Max(256, contextSize / 4);
+    }
 
     public static bool IsSpilled(string? content) => content is not null && content.StartsWith(SpillPrefix, StringComparison.Ordinal);
 
@@ -39,7 +73,7 @@ public static class InputBudget
             $"(limit ~{maxTokens} tokens for a single message). " +
             $"The full text is at: {path} ({lineCount} lines, longest line {longestLine} characters). " +
             "Read it in parts with FileRead using offset/limit (for example 300 lines at a time), " +
-            "or search it with Grep or Bash (grep -n, sed -n); never read the whole file at once. " +
+            "never read the whole file at once (the file is outside the workspace, so use FileRead rather than Grep). " +
             "Its beginning and end are below.]";
 
         text += "\n--- beginning ---\n" + head;
