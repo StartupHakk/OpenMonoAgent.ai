@@ -25,7 +25,7 @@ RELAY_PUBLIC_HOST="relay.openmonoagent.ai"
 # backend directly — the single remote port then reaches inference + search +
 # scrape via path routing.
 GATEWAY_PORT="$(grep '^GATEWAY_PORT=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- | tr -d '[:space:]' || true)"
-GATEWAY_PORT="${GATEWAY_PORT:-47480}"
+GATEWAY_PORT="${GATEWAY_PORT:-7480}"
 # Backend-aware direct port: Strata serves host-native :7474/v1 (Linux
 # default, see docs/STRATA.md); the legacy llama.cpp path also serves :7474.
 # settings.json inference.port is desired state and wins when present.

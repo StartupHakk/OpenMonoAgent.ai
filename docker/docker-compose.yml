@@ -64,7 +64,7 @@ services:
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
     ports:
-      - "${GATEWAY_PORT:-47480}:8080"
+      - "${GATEWAY_PORT:-7480}:8080"
     environment:
       - LLAMA_API_KEY=${LLAMA_API_KEY:-}
       - LLAMA_UPSTREAM=${LLAMA_UPSTREAM:-llama-server:7474}
@@ -91,7 +91,7 @@ services:
       - ./searxng:/etc/searxng:rw
     environment:
       - SEARXNG_SECRET=${SEARXNG_SECRET:-}
-      - SEARXNG_BASE_URL=http://localhost:47480
+      - SEARXNG_BASE_URL=http://localhost:${GATEWAY_PORT:-7480}
     restart: always
 
   scrapling:

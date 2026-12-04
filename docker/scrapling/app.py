@@ -39,15 +39,45 @@ def _extract(page, fmt: str) -> str:
     if fmt == "text":
         return page.get_all_text() or ""
     # Default markdown; fall back to plain text on versions without `.markdown`.
+    # `.markdown` is a method on current Scrapling releases (older ones exposed
+    # it as a property), so handle both shapes.
     md = getattr(page, "markdown", None)
+    if callable(md):
+        md = md()
     return md if md else (page.get_all_text() or "")
 
 
 def _stealth_fetch(url: str, headless: bool = True):
     # Camoufox-backed real browser; solves Cloudflare Turnstile / interstitials.
+    # humanize adds realistic mouse/scroll behavior; locale + viewport keep the
+    # fingerprint coherent with a normal desktop Chrome session.
     return StealthyFetcher.fetch(
-        url, headless=headless, solve_cloudflare=True, network_idle=True
+        url,
+        headless=headless,
+        solve_cloudflare=True,
+        network_idle=True,
+        humanize=True,
+        locale="en-US",
+        viewport={"width": 1920, "height": 1080},
     )
+
+
+# Markers of bot-challenge interstitials that arrive with HTTP 200.
+_CHALLENGE_MARKERS = (
+    "just a moment", "cf-challenge", "cf_chl", "attention required",
+    "are you a robot", "unusual traffic", "enable javascript and cookies",
+    "verify you are human", "access denied", "captcha",
+)
+
+
+def _is_challenge(page) -> bool:
+    status = getattr(page, "status", 0)
+    if status in (403, 429, 503):
+        return True
+    if status != 200:
+        return False
+    text = (page.get_all_text() or "")[:2000].lower()
+    return any(m in text for m in _CHALLENGE_MARKERS)
 
 
 @app.get("/health")
@@ -62,13 +92,15 @@ async def scrape(req: ScrapeRequest):
     error = None
 
     if not req.render:
-        # Fast path: plain HTTP, no browser.
+        # Fast path: plain HTTP, no browser. AsyncFetcher already impersonates
+        # a real Chrome TLS/HTTP2 fingerprint via curl-impersonate.
         try:
             page = await AsyncFetcher.get(req.url)
         except Exception as exc:  # noqa: BLE001
             error = str(exc)
-        # Auto-escalate to the stealth browser on block/challenge responses.
-        if page is None or getattr(page, "status", 0) in (403, 429, 503):
+        # Auto-escalate to the stealth browser on block/challenge responses,
+        # including 200-status interstitials that look like a challenge page.
+        if page is None or _is_challenge(page):
             engine = "stealthy"
             page = None
 

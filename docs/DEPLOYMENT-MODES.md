@@ -415,7 +415,7 @@ sudo ufw allow from <AGENT_BOX_IP> to any port 7474 proto tcp
 ```
 
 If you also installed the Caddy gateway (`openmono setup gateway|search|scraper`),
-open that port instead (default `47480`) - the gateway fronts llama plus any
+open that port instead (default `7480`) - the gateway fronts llama plus any
 web services, and the agent auto-detects them via `/services`.
 
 **On the agent box:**
