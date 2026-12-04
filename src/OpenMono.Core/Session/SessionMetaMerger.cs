@@ -49,6 +49,7 @@ public static class SessionMetaMerger
         changed |= Assign(live.Meta.ThinkingLevel, winner.ThinkingLevel, v => live.Meta.ThinkingLevel = v);
         changed |= Assign(live.Meta.HostEnabled, winner.HostEnabled, v => live.Meta.HostEnabled = v);
         changed |= Assign(live.Meta.AutoApproveWrites, winner.AutoApproveWrites, v => live.Meta.AutoApproveWrites = v);
+        changed |= Assign(live.Meta.ContextWindow, winner.ContextWindow, v => live.Meta.ContextWindow = v);
         changed |= Assign(live.Meta.GitProfileName, winner.GitProfileName, v => live.Meta.GitProfileName = v);
         changed |= Assign(live.Meta.GitProfileTouched, winner.GitProfileTouched, v => live.Meta.GitProfileTouched = v);
 

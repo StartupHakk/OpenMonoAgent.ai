@@ -87,6 +87,7 @@ public sealed class SessionManager
             session.Meta.ThinkingEnabled = header.ThinkingEnabled;
             session.Meta.ThinkingLevel = header.ThinkingLevel;
             session.Meta.HostEnabled = header.HostEnabled;
+            session.Meta.ContextWindow = header.ContextWindow;
             session.Meta.AutoApproveWrites = header.AutoApproveWrites;
             session.Meta.Revision = header.Revision;
             session.Meta.LastWriter = header.LastWriter;
@@ -268,6 +269,7 @@ public sealed class SessionManager
             ThinkingEnabled = session.Meta.ThinkingEnabled,
             ThinkingLevel = session.Meta.ThinkingLevel,
             HostEnabled = session.Meta.HostEnabled,
+            ContextWindow = session.Meta.ContextWindow,
             AutoApproveWrites = session.Meta.AutoApproveWrites,
             Revision = session.Meta.Revision,
             LastWriter = session.Meta.LastWriter,
@@ -331,6 +333,10 @@ public sealed record SessionHeader
     public string? ThinkingLevel { get; init; }
     public bool HostEnabled { get; init; }
     public bool AutoApproveWrites { get; init; }
+
+    /// <summary>Per-session context window override. Null for sessions saved
+    /// before this field existed or when no override is set.</summary>
+    public int? ContextWindow { get; init; }
 
     /// <summary>Monotonic revision counter for cross-process conflict detection.
     /// Bumped by SessionSettings on every mutation; higher revision wins on merge.</summary>

@@ -561,7 +561,7 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
         return;
     }
 
-    var checkpointer = new Checkpointer(routingLlm, config.Llm.ContextSize);
+    var checkpointer = new Checkpointer(routingLlm, () => session.Meta.ContextWindow ?? config.Llm.ContextSize);
 
     var commands = new CommandRegistry();
     commands.Register(new HelpCommand());
@@ -583,7 +583,7 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
     commands.Register(new ModelsCommand());
     commands.Register(new BtwCommand());
 
-    var compactor = new Compactor(routingLlm, config.Llm.ContextSize);
+    var compactor = new Compactor(routingLlm, () => session.Meta.ContextWindow ?? config.Llm.ContextSize);
     var loop = new ConversationLoop(routingLlm, tools, permissions, renderer, renderer, renderer, config, session, compactor, memoryStore,
         checkpointer: checkpointer,
         dequeuePendingUserInput: () => ansiTui?.DequeueMessage(),

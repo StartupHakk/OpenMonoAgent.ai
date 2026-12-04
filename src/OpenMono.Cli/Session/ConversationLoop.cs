@@ -136,8 +136,8 @@ public sealed class ConversationLoop : IDisposable
         _liveFeedback = liveFeedback;
         _config = config;
         _session = session;
-        _compactor = compactor ?? new Compactor(llm, ContextSize);
-        _checkpointer = checkpointer ?? new Checkpointer(llm, ContextSize);
+        _compactor = compactor ?? new Compactor(llm, () => ContextSize);
+        _checkpointer = checkpointer ?? new Checkpointer(llm, () => ContextSize);
         _memoryStore = memoryStore;
         _hookRunner = hookRunner ?? new HookRunner(config, msg => _output.WriteWarning(msg));
         _journal = journal ?? TurnJournal.ForSession(session, config);

@@ -48,6 +48,34 @@ public class CompactorTests
             "resolving it later needs to find this exact message still in history");
     }
 
+    [Fact]
+    public void NeedsCompaction_ReadsContextSizeLazily()
+    {
+        var contextSize = 131_072;
+        var compactor = new Compactor(new SummaryLlm(), () => contextSize);
+
+        var messages = new List<Message>
+        {
+            new() { Role = MessageRole.System, Content = "sys" },
+        };
+        // Enough non-system, non-recent messages that HasCompactableContent is true:
+        // the recent-turns window keeps only the last 4 user turns, so 8 turns leave 8
+        // older non-system messages eligible for compaction.
+        for (var i = 0; i < 8; i++)
+        {
+            messages.Add(new Message { Role = MessageRole.User, Content = $"older turn {i}" });
+            messages.Add(new Message { Role = MessageRole.Assistant, Content = $"older reply {i}" });
+        }
+
+        compactor.NeedsCompaction(messages, lastPromptTokens: 60_000)
+            .Should().BeFalse("60k tokens is under 80% of a 131072 window");
+
+        contextSize = 65_536;
+
+        compactor.NeedsCompaction(messages, lastPromptTokens: 60_000)
+            .Should().BeTrue("60k tokens is over 80% of a 65536 window");
+    }
+
     private sealed class SummaryLlm : ILlmClient
     {
         public async IAsyncEnumerable<StreamChunk> StreamChatAsync(

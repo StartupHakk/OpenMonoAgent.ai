@@ -9,7 +9,7 @@ namespace OpenMono.Session;
 public sealed class Compactor
 {
     private readonly ILlmClient _llm;
-    private readonly int _contextSize;
+    private readonly Func<int> _contextSize;
 
     private static readonly HashSet<string> FileToolNames = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -17,6 +17,11 @@ public sealed class Compactor
     };
 
     public Compactor(ILlmClient llm, int contextSize)
+        : this(llm, () => contextSize)
+    {
+    }
+
+    public Compactor(ILlmClient llm, Func<int> contextSize)
     {
         _llm = llm;
         _contextSize = contextSize;
@@ -31,7 +36,7 @@ public sealed class Compactor
             return false;
 
         var tokens = lastPromptTokens > 0 ? lastPromptTokens : TokenEstimator.EstimateMessages(effectiveMessages);
-        var threshold = (int)(_contextSize * 0.80);
+        var threshold = (int)(_contextSize() * 0.80);
         return tokens > threshold;
     }
 
@@ -131,7 +136,7 @@ public sealed class Compactor
             ToolOutputsEvicted = evictedCount,
             EvictedBytes = evictedBytes,
             Duration = sw.Elapsed,
-            ContextWindowSize = _contextSize,
+            ContextWindowSize = _contextSize(),
             SummaryText = formatted,
         };
 
@@ -151,7 +156,7 @@ public sealed class Compactor
             new() { Role = MessageRole.User, Content = conversationText },
         };
 
-        SummarySafety.EnsureSummaryFits(summaryMessages, _contextSize);
+        SummarySafety.EnsureSummaryFits(summaryMessages, _contextSize());
 
         var sb = new StringBuilder();
         var options = new LlmOptions { MaxTokens = 4096, Temperature = 0.1, EnableThinking = false };
@@ -252,6 +257,6 @@ public sealed class Compactor
             ToolOutputsEvicted = 0,
             EvictedBytes = 0,
             Duration = duration,
-            ContextWindowSize = _contextSize,
+            ContextWindowSize = _contextSize(),
         };
 }
