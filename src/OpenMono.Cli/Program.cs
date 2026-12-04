@@ -1252,13 +1252,14 @@ static async Task TryDetectActualModelAsync(AppConfig config)
                 serverCtx = slotsCtx;
         }
 
-        var resolvedCtx = OpenMono.Utils.ContextSizeResolver.ResolveContextSize(serverCtx, userConfiguredCtx);
+        var resolvedCtx = OpenMono.Utils.ContextSizeResolver.ResolveStartupContextSize(
+            serverCtx, userConfiguredCtx, config.Llm.ContextSizeExplicit);
         if (resolvedCtx != userConfiguredCtx)
         {
             config.Llm.ContextSize = resolvedCtx;
             Log.Info($"Context size from server: {resolvedCtx} (configured value {userConfiguredCtx} kept as fallback)");
         }
-        else if (serverCtx is > 0 && serverCtx != userConfiguredCtx)
+        else if (!config.Llm.ContextSizeExplicit && serverCtx is > 0 && serverCtx != userConfiguredCtx)
         {
             Log.Warn($"Ignoring implausible server n_ctx={serverCtx}; keeping configured ContextSize={userConfiguredCtx}");
         }
