@@ -544,7 +544,7 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
             return;
         }
 
-        renderer.WriteInfo("Running in --acp-only mode. Send SIGINT (Ctrl+C) to stop.");
+        renderer.WriteInfo("Running in --acp-only mode. Send SIGINT (Ctrl+C) or SIGTERM to stop.");
 
         var shutdown = new TaskCompletionSource();
         Console.CancelKeyPress += (_, e) =>
@@ -553,10 +553,39 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
             shutdown.TrySetResult();
         };
 
+        static System.Runtime.InteropServices.PosixSignalRegistration? TryRegisterPosixSignal(
+            System.Runtime.InteropServices.PosixSignal signal,
+            TaskCompletionSource shutdownSignal)
+        {
+            try
+            {
+                return System.Runtime.InteropServices.PosixSignalRegistration.Create(signal, ctx =>
+                {
+                    ctx.Cancel = true;
+                    shutdownSignal.TrySetResult();
+                });
+            }
+            catch (PlatformNotSupportedException)
+            {
+                return null;
+            }
+        }
+
+        using var sigTerm = TryRegisterPosixSignal(System.Runtime.InteropServices.PosixSignal.SIGTERM, shutdown);
+        using var sigQuit = TryRegisterPosixSignal(System.Runtime.InteropServices.PosixSignal.SIGQUIT, shutdown);
+
         await shutdown.Task;
         renderer.WriteInfo("Stopping ACP server…");
-        await acpHost.StopAsync(CancellationToken.None);
-        await acpHost.DisposeAsync();
+        try
+        {
+            using var stopCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await acpHost.StopAsync(stopCts.Token);
+            await acpHost.DisposeAsync();
+        }
+        catch (Exception ex)
+        {
+            renderer.WriteWarning($"ACP shutdown: {ex.Message}");
+        }
         return;
     }
 
