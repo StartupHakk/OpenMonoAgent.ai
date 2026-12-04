@@ -37,6 +37,8 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
     public Action<string>? OnModelReported { get; set; }
     private string? _reportedModel;
 
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _rejectedEffortModels = new(StringComparer.OrdinalIgnoreCase);
+
     private readonly string _model;
 
     public OpenAiCompatClient(LlmConfig config)
@@ -88,7 +90,9 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
         // text-only fallback beats a dead turn.
         IReadOnlyList<Message> requestMessages = messages;
         var visionStripped = false;
+        var reasoningEffortStripped = false;
         var visionStripRequested = false;
+        var reasoningStripRequested = false;
 
         for (var attempt = 0; attempt <= MaxRetries; attempt++)
         {
@@ -103,14 +107,24 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
                 await Task.Delay(retryDelay, ct);
             }
 
-            var requestBody = BuildRequestBody(requestMessages, tools, options, _model);
+            var resolvedModel = string.IsNullOrEmpty(options.Model) ? _model : options.Model;
+            var omitEffort = reasoningEffortStripped;
+            var requestBody = BuildRequestBody(requestMessages, tools, options, _model, omitEffort);
             var requestJson = JsonSerializer.Serialize(requestBody, JsonOptions.Default);
+            if (!omitEffort)
+            {
+                var sentEffort = SentEffort(requestJson);
+                if (_rejectedEffortModels.ContainsKey($"{resolvedModel}|{sentEffort}"))
+                {
+                    requestBody = BuildRequestBody(requestMessages, tools, options, _model, true);
+                    requestJson = JsonSerializer.Serialize(requestBody, JsonOptions.Default);
+                }
+            }
 
             if (attempt == 0)
             {
                 var toolCount = tools?.ValueKind == JsonValueKind.Array ? tools.Value.GetArrayLength() : 0;
                 OnDebug?.Invoke($"[LLM] POST {_endpoint}/v1/chat/completions");
-                var resolvedModel = string.IsNullOrEmpty(options.Model) ? _model : options.Model;
                 OnDebug?.Invoke($"[LLM] Model: {resolvedModel} | Messages: {messages.Count} | Tools: {toolCount} | MaxTokens: {options.MaxTokens}");
                 Log.Debug($"LLM request: model={resolvedModel} messages={messages.Count} tools={toolCount} endpoint={_endpoint}");
 
@@ -177,6 +191,24 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
                         continue;
                     }
                     response.Content = new StringContent(body400, Encoding.UTF8, "application/json");
+                }
+
+                if (response.StatusCode == System.Net.HttpStatusCode.BadRequest && !reasoningEffortStripped
+                    && requestJson.Contains("\"reasoning_effort\"", StringComparison.Ordinal))
+                {
+                    var body400r = await response.Content.ReadAsStringAsync(ct);
+                    if (IsReasoningEffortRejected(body400r))
+                    {
+                        reasoningEffortStripped = true;
+                        _rejectedEffortModels[$"{resolvedModel}|{SentEffort(requestJson)}"] = 0;
+                        Log.Warn($"[OMA_REASONING] Server rejected reasoning_effort (HTTP 400): {Truncate(body400r, 200)} — retrying without it");
+                        OnDebug?.Invoke("[LLM] \u26a0 The server rejected the reasoning level \u2014 retrying without reasoning_effort");
+                        response.Dispose();
+                        response = null;
+                        attempt--; // recovery, not a retry
+                        continue;
+                    }
+                    response.Content = new StringContent(body400r, Encoding.UTF8, "application/json");
                 }
 
                 response.EnsureSuccessStatusCode();
@@ -328,6 +360,16 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
                             break;
                         }
 
+                        if (!yieldedToCaller && !reasoningEffortStripped && IsReasoningEffortRejected(errorMsg))
+                        {
+                            reasoningEffortStripped = true;
+                            reasoningStripRequested = true;
+                            _rejectedEffortModels[$"{resolvedModel}|{SentEffort(requestJson)}"] = 0;
+                            Log.Warn($"[OMA_REASONING] Server rejected reasoning_effort mid-stream: {Truncate(errorMsg, 200)} — retrying without it");
+                            OnDebug?.Invoke("[LLM] \u26a0 The server rejected the reasoning level \u2014 retrying without reasoning_effort");
+                            break;
+                        }
+
                         if (!yieldedToCaller && attempt < MaxRetries)
                         {
                             retryableStreamError = errorMsg;
@@ -471,6 +513,13 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
                 continue;
             }
 
+            if (reasoningStripRequested)
+            {
+                reasoningStripRequested = false;
+                attempt--; // recovery, not a retry — does not burn a retry slot
+                continue;
+            }
+
             if (retryableStreamError is not null)
             {
                 lastException = new HttpRequestException($"LLM API error: {retryableStreamError}");
@@ -512,6 +561,19 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
                 m.Contains("does not") || m.Contains("without"));
     }
 
+    /// <summary>
+    /// Heuristic: does this provider error text indicate the server rejected the
+    /// reasoning_effort value?
+    /// </summary>
+    internal static bool IsReasoningEffortRejected(string? body)
+    {
+        if (string.IsNullOrWhiteSpace(body)) return false;
+        var m = body.ToLowerInvariant();
+        if (!m.Contains("reasoning_effort") && !m.Contains("reasoning effort")) return false;
+        return m.Contains("not supported") || m.Contains("unsupported") || m.Contains("unexpected") ||
+               m.Contains("supported levels") || m.Contains("supported efforts") || m.Contains("invalid");
+    }
+
     private static bool ContainsImageParts(IReadOnlyList<Message> msgs) =>
         msgs.Any(m => m.ContentParts is { Count: > 0 } parts && parts.Any(p => p is ImagePart));
 
@@ -525,11 +587,30 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
             ? m with { ContentParts = parts.Where(p => p is not ImagePart).ToList() }
             : m).ToList();
 
-    private static object BuildRequestBody(
+    private static string? SentEffort(string requestJson)
+    {
+        using var doc = JsonDocument.Parse(requestJson);
+        var root = doc.RootElement;
+        if (root.ValueKind == JsonValueKind.Object)
+        {
+            if (root.TryGetProperty("reasoning_effort", out var effort)
+                && effort.ValueKind == JsonValueKind.String)
+                return effort.GetString();
+            if (root.TryGetProperty("chat_template_kwargs", out var kwargs)
+                && kwargs.ValueKind == JsonValueKind.Object
+                && kwargs.TryGetProperty("reasoning_effort", out var kwEffort)
+                && kwEffort.ValueKind == JsonValueKind.String)
+                return kwEffort.GetString();
+        }
+        return null;
+    }
+
+    internal static object BuildRequestBody(
         IReadOnlyList<Message> messages,
         JsonElement? tools,
         LlmOptions options,
-        string configModel)
+        string configModel,
+        bool omitReasoningEffort = false)
     {
         var model = string.IsNullOrEmpty(options.Model) ? configModel : options.Model;
 
@@ -595,8 +676,10 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
             {
                 ["enable_thinking"] = options.EnableThinking.Value,
             };
-            if (options.ReasoningEffort is { Length: > 0 })
-                kwargs["reasoning_effort"] = ModelReasoningProfile.NormalizeTemplateEffort(model, options.ReasoningEffort);
+            if (!omitReasoningEffort && options.ReasoningEffort is { Length: > 0 })
+                kwargs["reasoning_effort"] = options.ReasoningEffortVerified
+                    ? options.ReasoningEffort
+                    : ModelReasoningProfile.NormalizeTemplateEffort(model, options.ReasoningEffort);
             if (options.PreserveThinking.HasValue)
                 kwargs["preserve_thinking"] = options.PreserveThinking.Value;
             body["chat_template_kwargs"] = kwargs;
@@ -605,15 +688,18 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
         // Strata (Qwen3.8-Flash-Next, see docs/STRATA.md) honors a top-level
         // "reasoning_effort" (none|low|medium|high) instead of
         // chat_template_kwargs. llama.cpp ignores unknown top-level fields, so
-        // sending both keeps one client working on either backend.
-        // Inkling templates reject "high"; that clamp is model-specific and
-        // does not change the Qwen xhigh→high rule.
-        if (options.EnableThinking.HasValue || options.ReasoningEffort is { Length: > 0 })
+        // sending both keeps one client working on either backend. Never guess a
+        // value: only send what the user chose (normalized when unverified), or
+        // "none" when thinking is explicitly off.
+        if (!omitReasoningEffort)
         {
-            var effort = !string.IsNullOrEmpty(options.ReasoningEffort)
-                ? options.ReasoningEffort
-                : options.EnableThinking == true ? "medium" : "none";
-            body["reasoning_effort"] = ModelReasoningProfile.NormalizeTopLevelEffort(model, effort);
+            string? effort = null;
+            if (!string.IsNullOrEmpty(options.ReasoningEffort))
+                effort = options.ReasoningEffortVerified ? options.ReasoningEffort : ModelReasoningProfile.NormalizeTopLevelEffort(model, options.ReasoningEffort);
+            else if (options.EnableThinking == false)
+                effort = "none";
+            // Thinking on with no chosen level: send nothing and let the template use its own default. Never guess a value.
+            if (effort is not null) body["reasoning_effort"] = effort;
         }
 
         if (tools.HasValue && tools.Value.ValueKind == JsonValueKind.Array &&

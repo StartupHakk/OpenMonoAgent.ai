@@ -43,6 +43,7 @@ public sealed class ConversationLoop : IDisposable
     // model runs the REST of this turn under the new mode instead of finishing
     // the old one. Null on the TUI path (its /mode command flips directly).
     private readonly Func<string?>? _popPendingModeAction;
+    private readonly Func<Utils.ModelReasoningProfile>? _reasoningProfile;
 
     private readonly DoomLoopDetector _doomLoop = new();
 
@@ -109,9 +110,11 @@ public sealed class ConversationLoop : IDisposable
         Func<string?>? dequeuePendingUserInput = null,
         Action<string>? onPendingUserInputInjected = null,
         Func<string?>? popPendingModeAction = null,
-        PermissionStore? store = null)
+        PermissionStore? store = null,
+        Func<Utils.ModelReasoningProfile>? reasoningProfile = null)
     {
         _llm = llm;
+        _reasoningProfile = reasoningProfile;
         _tools = tools;
         _output = output;
         if (interaction is null)
@@ -448,9 +451,9 @@ public sealed class ConversationLoop : IDisposable
 
         var thinking = _session.Meta.ThinkingEnabled;
         var thinkingLevel = _session.Meta.ThinkingLevel ?? "off";
-        var profile = Utils.ModelReasoningProfile.Resolve(ActiveModel, _config.Llm.ServerReasoning);
-        var requestEffort = Utils.ModelReasoningProfile.SelectRequestEffort(
-            _config.Llm.ReasoningEffort, thinkingLevel, thinking, profile.Kind);
+        var profile = _reasoningProfile?.Invoke() ?? Llm.ReasoningResolver.Profile(_config, _config.Llm.Endpoint, ActiveModel);
+        var effort = Utils.ModelReasoningProfile.SelectRequestEffort(profile, _config.Llm.ReasoningEffort, thinkingLevel, thinking);
+        var requestEffort = effort.Effort;
         // llm.reasoning_effort is sent even when the session thinking flag is off,
         // so the 3060 profile can force "low" without the effort proxy. Sampler
         // overrides stay tied to the session flag.
@@ -467,8 +470,9 @@ public sealed class ConversationLoop : IDisposable
 
             Temperature = thinking && profile.ThinkingTemperature is { } tt ? tt : _config.Llm.Temperature,
             PresencePenalty = thinking ? 0.0 : _config.Llm.PresencePenalty,
-            EnableThinking = enableThinking,
+            EnableThinking = profile.Kind == Utils.ReasoningKind.None && requestEffort is null ? null : enableThinking,
             ReasoningEffort = requestEffort,
+            ReasoningEffortVerified = effort.Verified,
             PreserveThinking = profile.PreserveThinking && thinking,
         };
 

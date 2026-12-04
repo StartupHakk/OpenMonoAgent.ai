@@ -15,6 +15,7 @@ public sealed record LlmOptions
     public double RepetitionPenalty { get; init; } = 1.0;
     public bool? EnableThinking { get; init; }
     public string? ReasoningEffort { get; init; }
+    public bool ReasoningEffortVerified { get; init; }
     public bool? PreserveThinking { get; init; }
 
     /// <summary>When set, constrains decoding to this JSON Schema (grammar-based on llama.cpp) so the

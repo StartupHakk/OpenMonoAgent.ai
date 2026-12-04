@@ -91,14 +91,8 @@ public sealed class SessionSettings
 
         var idx = Utils.ThinkingLevels.Resolve(level, profile.Levels);
         if (idx < 0)
-        {
-            // Clamp: keep the session's level only if the model still offers it,
-            // otherwise fall back to the profile default.
-            var current = _session.Meta.ThinkingLevel;
-            if (current is not null && Array.IndexOf(profile.Levels, current) >= 0)
-                return new ThinkingResult(false, current, $"Unknown level '{level}'.", profile.Levels);
-            return await ApplyThinkingAsync(profile.DefaultLevel, ct);
-        }
+            return new ThinkingResult(false, null,
+                $"Unknown level '{level}'. Supported: {string.Join(", ", profile.Levels)}", profile.Levels);
 
         return await ApplyThinkingAsync(profile.Levels[idx], ct);
     }
@@ -154,13 +148,20 @@ public sealed class SessionSettings
         var profile = ReasoningProfile;
         var level = _session.Meta.ThinkingLevel;
 
+        // Without a probe we don't know the server's levels — never rewrite a
+        // saved level based on name heuristics.
+        if (!profile.Probed)
+            return false;
+
         string? fixedLevel = profile.Kind switch
         {
             Utils.ReasoningKind.None => "off",
             Utils.ReasoningKind.BinaryToggle => level is "on" or "off" or null ? level : (_session.Meta.ThinkingEnabled ? "on" : "off"),
-            _ => level is not null && Array.IndexOf(profile.Levels, level) >= 0
-                ? level
-                : profile.DefaultLevel,
+            _ => level is null
+                ? null
+                : Array.IndexOf(profile.Levels, level) >= 0
+                    ? level
+                    : Utils.ModelReasoningProfile.NearestLevel(level, profile.Levels, profile.DefaultLevel),
         };
 
         if (fixedLevel == level && _session.Meta.ThinkingEnabled == (fixedLevel != "off"))

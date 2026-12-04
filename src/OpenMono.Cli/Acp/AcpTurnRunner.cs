@@ -55,11 +55,10 @@ public sealed class AcpTurnRunner : IAcpEventSink
     private OpenMono.Session.SessionSettings Settings => _acpSession.Settings
         ??= OpenMono.Session.SessionSettings.Attach(
             _acpSession.State, "acp",
-            reasoningProfile: () => ModelReasoningProfile.Resolve(
-                _acpSession.State.Model,
-                _backendRegistry.ResolveEndpoint(_acpSession.State.ActiveBackend) is { } ep
-                    ? _loopFactory.Config.Capabilities.Get(ep, _acpSession.State.Model) ?? _loopFactory.Config.Llm.ServerReasoning
-                    : _loopFactory.Config.Llm.ServerReasoning));
+            reasoningProfile: () => ReasoningResolver.Profile(
+                _loopFactory.Config,
+                _backendRegistry.ResolveEndpoint(_acpSession.State.ActiveBackend),
+                _acpSession.State.Model));
 
     public AcpTurnRunner(
         AcpSession session,
@@ -220,7 +219,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
             {
                 var llm = ResolveLlmClient();
                 var loop = _loopFactory.Create(llm, _acpSession.State, this, _interaction, _acpSession.Store,
-                    popPendingModeAction: _acpSession.PopPendingModeAction);
+                    popPendingModeAction: _acpSession.PopPendingModeAction,
+            reasoningProfile: () => Settings.ReasoningProfile);
                 var before = _acpSession.State.Messages.Count;
                 await loop.RunManualCompactionAsync(string.IsNullOrWhiteSpace(args) ? null : args, ct);
                 var after = _acpSession.State.Messages.Count;
@@ -407,7 +407,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
         var sessionState = _acpSession.State;
         sessionState.Meta.TokenTracker ??= new TokenTracker();
         using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store,
-            popPendingModeAction: _acpSession.PopPendingModeAction);
+            popPendingModeAction: _acpSession.PopPendingModeAction,
+            reasoningProfile: () => Settings.ReasoningProfile);
         try
         {
             var result = await loop.ExecutePlaybookDirectAsync(name, playbookArgs, resume, ct);
@@ -601,7 +602,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
         var sessionState = _acpSession.State;
         sessionState.Meta.TokenTracker ??= new TokenTracker();
         using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store,
-            popPendingModeAction: _acpSession.PopPendingModeAction);
+            popPendingModeAction: _acpSession.PopPendingModeAction,
+            reasoningProfile: () => Settings.ReasoningProfile);
         try
         {
             try
@@ -800,7 +802,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
         _acpSession.PreservedGrant = null;
 
         using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store,
-            popPendingModeAction: _acpSession.PopPendingModeAction);
+            popPendingModeAction: _acpSession.PopPendingModeAction,
+            reasoningProfile: () => Settings.ReasoningProfile);
         try
         {
             // Re-drive the suspended Bash call. Its permission grant was deliberately
@@ -937,7 +940,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
         var sessionState = _acpSession.State;
         sessionState.Meta.TokenTracker ??= new TokenTracker();
         using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store,
-            popPendingModeAction: _acpSession.PopPendingModeAction);
+            popPendingModeAction: _acpSession.PopPendingModeAction,
+            reasoningProfile: () => Settings.ReasoningProfile);
         try
         {
             await loop.ResolvePendingToolCallsAsync(true, ct);
@@ -997,7 +1001,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
         var sessionState = _acpSession.State;
         sessionState.Meta.TokenTracker ??= new TokenTracker();
         using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store,
-            popPendingModeAction: _acpSession.PopPendingModeAction);
+            popPendingModeAction: _acpSession.PopPendingModeAction,
+            reasoningProfile: () => Settings.ReasoningProfile);
         try
         {
             try
@@ -1040,7 +1045,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
         sessionState.Meta.TokenTracker ??= new TokenTracker();
 
         using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store,
-            popPendingModeAction: _acpSession.PopPendingModeAction);
+            popPendingModeAction: _acpSession.PopPendingModeAction,
+            reasoningProfile: () => Settings.ReasoningProfile);
 
         try
         {
@@ -1221,13 +1227,13 @@ public sealed class AcpTurnRunner : IAcpEventSink
 
     private Task EmitThinkingChangedAsync()
     {
-        var profile = ModelReasoningProfile.Resolve(_loopFactory.Config.Llm.Model, _loopFactory.Config.Llm.ServerReasoning);
+        var profile = Settings.ReasoningProfile;
         var level = _acpSession.State.Meta.ThinkingLevel ?? profile.DefaultLevel;
         var enabled = _acpSession.State.Meta.ThinkingLevel is null
             ? profile.DefaultEnabled && profile.DefaultLevel != "off"
             : _acpSession.State.Meta.ThinkingEnabled;
-        var levels = profile.Kind == ReasoningKind.EffortLevels ? profile.Levels : ["off", "on"];
-        var description = profile.Kind == ReasoningKind.EffortLevels ? ThinkingLevels.Describe(level) : "";
+        var levels = profile.Levels;
+        var description = profile.Kind != ReasoningKind.None ? ThinkingLevels.Describe(level) : "";
         return OnThinkingChangedAsync(level, enabled, levels, description);
     }
 

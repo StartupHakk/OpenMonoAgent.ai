@@ -273,8 +273,9 @@ public static class AcpEndpoints
             host_enabled = hostLive,
             thinking_level = thinkingLevel,
             thinking_enabled = thinkingEnabled,
-            thinking_levels = thinkingProfile.Kind == ReasoningKind.EffortLevels ? thinkingProfile.Levels : ["off", "on"],
-            thinking_description = thinkingProfile.Kind == ReasoningKind.EffortLevels ? ThinkingLevels.Describe(thinkingLevel) : "",
+            thinking_levels = thinkingProfile.Levels,
+            thinking_description = thinkingProfile.Kind != ReasoningKind.None ? ThinkingLevels.Describe(thinkingLevel) : "",
+            thinking_source = store.ResolvedServerReasoning(session.Model, session.State.ActiveBackend)?.EffortSource ?? (thinkingProfile.Probed ? "probe" : "unprobed"),
         });
     }
 
@@ -1651,7 +1652,7 @@ public static class AcpEndpoints
                 level = session.State.Meta.ThinkingLevel,
                 enabled = session.State.Meta.ThinkingEnabled,
                 levels = result.Levels,
-                description = profile.Kind == ReasoningKind.EffortLevels
+                description = profile.Kind != ReasoningKind.None
                     ? ThinkingLevels.Describe(session.State.Meta.ThinkingLevel ?? "off")
                     : "",
                 error = result.Error,
@@ -1662,8 +1663,8 @@ public static class AcpEndpoints
             status = "changed",
             level = session.State.Meta.ThinkingLevel,
             enabled = session.State.Meta.ThinkingEnabled,
-            levels = profile.Kind == ReasoningKind.EffortLevels ? profile.Levels : new[] { "off", "on" },
-            description = profile.Kind == ReasoningKind.EffortLevels
+            levels = profile.Levels,
+            description = profile.Kind != ReasoningKind.None
                 ? ThinkingLevels.Describe(session.State.Meta.ThinkingLevel ?? "off")
                 : "",
         });
@@ -1674,7 +1675,7 @@ public static class AcpEndpoints
             level = session.State.Meta.ThinkingLevel,
             enabled = session.State.Meta.ThinkingEnabled,
             levels = result.Levels,
-            description = profile.Kind == ReasoningKind.EffortLevels
+            description = profile.Kind != ReasoningKind.None
                 ? ThinkingLevels.Describe(session.State.Meta.ThinkingLevel ?? "off")
                 : "",
         });

@@ -497,7 +497,7 @@ public sealed class PlaybookExecutor : IDisposable
         // reasoning models so llama.cpp never falls back to the chat template's own default,
         // and the thinking sampler overrides (ThinkingTemperature/TopP) apply exactly when
         // thinking is on — thinking models degenerate at low temperature.
-        var profile = ModelReasoningProfile.Resolve(_config.Llm.Model);
+        var profile = OpenMono.Llm.ReasoningResolver.Profile(_config, _config.Llm.Endpoint, _config.Llm.Model);
         var thinkLevel = playbook.Thinking;
         if (thinkLevel is not null && thinkLevel != "off")
         {
@@ -509,13 +509,14 @@ public sealed class PlaybookExecutor : IDisposable
             else if (profile.Kind == ReasoningKind.EffortLevels
                      && !profile.Levels.Contains(thinkLevel, StringComparer.OrdinalIgnoreCase))
             {
-                _renderer.WriteWarning($"Playbook '{playbook.Name}' declares unknown 'thinking: {thinkLevel}' for model '{_config.Llm.Model}' (expected: {string.Join(", ", profile.Levels)}) — falling back to '{profile.DefaultLevel}'.");
-                thinkLevel = profile.DefaultLevel;
+                var levels = string.Join(", ", profile.Levels);
+                thinkLevel = ModelReasoningProfile.NearestLevel(thinkLevel, profile.Levels, profile.DefaultLevel);
+                _renderer.WriteWarning($"Playbook '{playbook.Name}' declares unknown 'thinking: {thinkLevel}' for model '{_config.Llm.Model}' (server reports: {levels}) — using '{thinkLevel}'.");
             }
         }
         var thinkingEnabled = profile.Kind != ReasoningKind.None && thinkLevel is not null && thinkLevel != "off";
-        var requestEffort = ModelReasoningProfile.SelectRequestEffort(
-            _config.Llm.ReasoningEffort, thinkLevel, thinkingEnabled, profile.Kind);
+        var effort = ModelReasoningProfile.SelectRequestEffort(profile, _config.Llm.ReasoningEffort, thinkLevel, thinkingEnabled);
+        var requestEffort = effort.Effort;
         var enableThinking = thinkingEnabled || ModelReasoningProfile.IsActiveEffort(requestEffort);
         var options = new LlmOptions
         {
@@ -527,6 +528,7 @@ public sealed class PlaybookExecutor : IDisposable
                 ? null
                 : enableThinking,
             ReasoningEffort = requestEffort,
+            ReasoningEffortVerified = effort.Verified,
             PreserveThinking = profile.PreserveThinking && thinkingEnabled,
         };
 

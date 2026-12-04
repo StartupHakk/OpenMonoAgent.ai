@@ -153,9 +153,7 @@ public sealed class ModelCommand : ICommand
         var settings = context.Session.Settings
             ??= OpenMono.Session.SessionSettings.Attach(
                 context.Session, "tui",
-                reasoningProfile: () => OpenMono.Utils.ModelReasoningProfile.Resolve(
-                    context.Session.Model,
-                    context.Config.Capabilities.Get(endpoint, context.Session.Model) ?? context.Config.Llm.ServerReasoning));
+                reasoningProfile: () => OpenMono.Llm.ReasoningResolver.Profile(context.Config, endpoint, context.Session.Model));
 
         if (await settings.ClampThinkingToCapabilitiesAsync(ct))
             context.Renderer.WriteInfo(

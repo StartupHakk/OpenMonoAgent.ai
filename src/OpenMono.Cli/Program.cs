@@ -178,7 +178,7 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
         renderer.WriteWarning($"git auth setup failed: {ex.Message} — continuing with host git credentials");
     }
 
-    var reasoningProfile = OpenMono.Utils.ModelReasoningProfile.Resolve(config.Llm.Model, config.Llm.ServerReasoning);
+    var reasoningProfile = OpenMono.Llm.ReasoningResolver.Profile(config, config.Llm.Endpoint, config.Llm.Model);
     var seeded = OpenMono.Utils.ModelReasoningProfile.SessionThinking(reasoningProfile, config.Llm.ReasoningEffort);
     session.Meta.ThinkingLevel = seeded.Level;
     session.Meta.ThinkingEnabled = seeded.Enabled;
@@ -190,9 +190,7 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
         session,
         "tui",
         persist: s => sessionManager.SaveAsync(s, CancellationToken.None),
-        reasoningProfile: () => ModelReasoningProfile.Resolve(
-            session.Model ?? config.Llm.Model,
-            config.Capabilities.Get(config.Llm.Endpoint, session.Model) ?? config.Llm.ServerReasoning));
+        reasoningProfile: () => OpenMono.Llm.ReasoningResolver.Profile(config, config.Llm.Endpoint, session.Model ?? config.Llm.Model));
     var enableTui = !acpOnly && (useTui ?? (!Console.IsInputRedirected && !Console.IsOutputRedirected));
     AnsiTuiRenderer? ansiTui = null;
     AppDomain.CurrentDomain.UnhandledException += (_, _) => ansiTui?.SafeExit();
@@ -616,7 +614,8 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
     var loop = new ConversationLoop(routingLlm, tools, permissions, renderer, renderer, renderer, config, session, compactor, memoryStore,
         checkpointer: checkpointer,
         dequeuePendingUserInput: () => ansiTui?.DequeueMessage(),
-        onPendingUserInputInjected: text => ansiTui?.AddUserMessage(text));
+        onPendingUserInputInjected: text => ansiTui?.AddUserMessage(text),
+        reasoningProfile: () => session.Settings?.ReasoningProfile ?? OpenMono.Llm.ReasoningResolver.Profile(config, config.Llm.Endpoint, session.Model ?? config.Llm.Model));
 
     commands.Register(new RetryCommand(loop));
     commands.Register(new CompactCommand(loop));
@@ -1222,36 +1221,11 @@ static async Task TryDetectActualModelAsync(AppConfig config)
             serverCtx = ctx;
         }
 
-        string? reasoningFormat = null;
-        var reasoningInContent = false;
-        string? chatTemplate = null;
-        if (root.TryGetProperty("default_generation_settings", out var rdgs)
-            && rdgs.TryGetProperty("params", out var rparams)
-            && rparams.ValueKind == System.Text.Json.JsonValueKind.Object)
-        {
-            if (rparams.TryGetProperty("reasoning_format", out var rf)
-                && rf.ValueKind == System.Text.Json.JsonValueKind.String)
-                reasoningFormat = rf.GetString();
-            if (rparams.TryGetProperty("reasoning_in_content", out var ric)
-                && (ric.ValueKind == System.Text.Json.JsonValueKind.True || ric.ValueKind == System.Text.Json.JsonValueKind.False))
-                reasoningInContent = ric.GetBoolean();
-        }
-        if (root.TryGetProperty("chat_template", out var ctEl)
-            && ctEl.ValueKind == System.Text.Json.JsonValueKind.String)
-            chatTemplate = ctEl.GetString();
-        var (effortLevels, effortDefault) = OpenMono.Utils.ServerReasoningInfo.ParseEffortLevels(chatTemplate);
-        config.Llm.ServerReasoning = new OpenMono.Utils.ServerReasoningInfo
-        {
-            ReasoningFormat = reasoningFormat,
-            ReasoningInContent = reasoningInContent,
-            HasThinkingTemplate = OpenMono.Utils.ServerReasoningInfo.TemplateShowsThinking(chatTemplate),
-            EffortLevels = effortLevels,
-            EffortDefaultLevel = effortDefault,
-        };
+        config.Llm.ServerReasoning = OpenMono.Utils.ServerReasoningInfo.FromProps(root);
         // Share the probe result across processes (TUI ↔ ACP server) and with
         // /model switches, keyed by what the server actually loaded.
         config.Capabilities.Set(baseUrl, config.Llm.Model, config.Llm.ServerReasoning);
-        Log.Debug($"Detected reasoning from /props: format={reasoningFormat ?? "n/a"} in_content={reasoningInContent} template_thinking={config.Llm.ServerReasoning.HasThinkingTemplate}");
+        Log.Debug($"Detected reasoning from /props: format={config.Llm.ServerReasoning.ReasoningFormat ?? "n/a"} in_content={config.Llm.ServerReasoning.ReasoningInContent} template_thinking={config.Llm.ServerReasoning.HasThinkingTemplate} effort_levels=[{string.Join(",", config.Llm.ServerReasoning.EffortLevels ?? [])}] source={config.Llm.ServerReasoning.EffortSource ?? "none"}");
 
         // Vision is auto-detected from what the server actually loaded, via the
         // "modalities.vision" capability llama.cpp reports in /props — no

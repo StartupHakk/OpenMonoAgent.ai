@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Text.Json;
 using OpenMono.Cli.Git;
 using OpenMono.Config;
+using OpenMono.Llm;
 using OpenMono.Session;
 using OpenMono.Utils;
 
@@ -50,14 +51,14 @@ public sealed class AcpSessionStore : IDisposable
 
     /// <summary>Server-advertised reasoning for a model: capability cache first
     /// (shared across processes + refreshed on /model switches), falling back to
-    /// the startup probe result on config.Llm. The capability lookup keys off the
-    /// SESSION's active backend endpoint — a non-default backend's capabilities
-    /// would otherwise never be found.</summary>
+    /// the startup probe result on config.Llm — but only when the session's
+    /// endpoint IS the default endpoint (see <see cref="ReasoningResolver"/>).
+    /// The capability lookup keys off the SESSION's active backend endpoint — a
+    /// non-default backend's capabilities would otherwise never be found.</summary>
     internal ServerReasoningInfo? ResolvedServerReasoning(string? modelName, string? activeBackend = null)
     {
         var endpoint = _backends?.ResolveEndpoint(activeBackend);
-        if (string.IsNullOrWhiteSpace(endpoint)) endpoint = _config.Llm.Endpoint;
-        return _config.Capabilities.Get(endpoint, modelName) ?? _config.Llm.ServerReasoning;
+        return ReasoningResolver.Info(_config, endpoint, modelName);
     }
 
     public AcpSession Create(string? model, AppConfig cfg, string? backendName = null)

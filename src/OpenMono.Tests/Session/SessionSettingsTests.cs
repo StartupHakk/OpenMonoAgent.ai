@@ -13,6 +13,7 @@ public class SessionSettingsTests
             DefaultEnabled = false,
             DefaultLevel = "off",
             Levels = levels,
+            Probed = true,
         };
 
     private static readonly ModelReasoningProfile BinaryProfile = new()
@@ -63,12 +64,13 @@ public class SessionSettingsTests
         var settings = new SessionSettings(
             session, "tui", reasoningProfile: () => EffortProfile("off", "low", "medium", "xhigh"));
 
-        // "ultra" isn't a real level and the current "medium" IS advertised,
-        // so the session keeps medium and reports the bad input.
+        // "ultra" isn't a real level — report it with the supported list and
+        // never silently change the session's level.
         var result = await settings.SetThinkingAsync("ultra");
 
         result.Applied.Should().BeFalse();
         result.Error.Should().Contain("Unknown level");
+        result.Error.Should().Contain("off, low, medium, xhigh");
         session.Meta.ThinkingLevel.Should().Be("medium");
     }
 
@@ -99,9 +101,44 @@ public class SessionSettingsTests
         var clamped = await settings.ClampThinkingToCapabilitiesAsync();
 
         clamped.Should().BeTrue();
-        session.Meta.ThinkingLevel.Should().Be("off");
-        session.Meta.ThinkingEnabled.Should().BeFalse();
+        // Only off/low remain, so xhigh clamps to the nearest offered level.
+        session.Meta.ThinkingLevel.Should().Be("low");
+        session.Meta.ThinkingEnabled.Should().BeTrue();
         saves.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task ClampThinking_UnprobedProfile_LeavesLevelUntouched()
+    {
+        var session = new SessionState { Meta = { ThinkingLevel = "medium", ThinkingEnabled = true } };
+        var saves = 0;
+        var settings = new SessionSettings(
+            session, "tui",
+            persist: _ => { saves++; return Task.CompletedTask; },
+            // Name-heuristic profile: we don't know the server's levels.
+            reasoningProfile: () => EffortProfile("off", "low", "medium", "xhigh") with { Probed = false });
+
+        var clamped = await settings.ClampThinkingToCapabilitiesAsync();
+
+        clamped.Should().BeFalse();
+        session.Meta.ThinkingLevel.Should().Be("medium");
+        saves.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task ClampThinking_MapsSavedLevelToNearestProbedLevel()
+    {
+        var session = new SessionState { Meta = { ThinkingLevel = "medium", ThinkingEnabled = true } };
+        var settings = new SessionSettings(
+            session, "tui",
+            // Server advertises low/high/xhigh only — "medium" must clamp to low.
+            reasoningProfile: () => EffortProfile("off", "low", "high", "xhigh"));
+
+        var clamped = await settings.ClampThinkingToCapabilitiesAsync();
+
+        clamped.Should().BeTrue();
+        session.Meta.ThinkingLevel.Should().Be("low");
+        session.Meta.ThinkingEnabled.Should().BeTrue();
     }
 
     [Fact]

@@ -1453,6 +1453,33 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
         }
     }
 
+    [Fact]
+    public async Task GetSession_caps_probe_in_cache_reports_levels_and_server_caps_source()
+    {
+        var cfg = _app.Services.GetRequiredService<AppConfig>();
+        var sid = await CreateSessionAsync();
+
+        // The create-time SessionBackendSync probe can't reach a real server, so
+        // the cache is empty; seed it for the session's endpoint+model.
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var session = store.TryGet(sid)!;
+        var endpoint = cfg.Llm.Endpoint;
+        cfg.Capabilities.Set(endpoint, session.Model, new OpenMono.Utils.ServerReasoningInfo
+        {
+            EffortLevels = ["low", "high", "xhigh"],
+            EffortSource = "server_caps",
+            HasThinkingTemplate = true,
+        });
+
+        var res = await _client.GetAsync($"/api/v1/sessions/{sid}");
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        var levels = doc.RootElement.GetProperty("thinking_levels").EnumerateArray()
+            .Select(e => e.GetString()).ToArray();
+        levels.Should().Equal("off", "low", "high", "xhigh");
+        doc.RootElement.GetProperty("thinking_source").GetString().Should().Be("server_caps");
+    }
+
     private async Task<string> CreateSessionAsync()
     {
         var res = await _client.PostAsJsonAsync("/api/v1/sessions", new { });

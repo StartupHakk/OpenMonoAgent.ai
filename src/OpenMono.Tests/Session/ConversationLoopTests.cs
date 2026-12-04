@@ -336,6 +336,40 @@ public class ConversationLoopTests
         pops.Should().Be(1);
     }
 
+    [Fact]
+    public async Task RunTurn_WithProbedProfile_SendsVerifiedSessionEffort()
+    {
+        var llm = new FakeLlmClient([
+            new StreamChunk { TextDelta = "ok", IsComplete = false },
+            new StreamChunk { IsComplete = true },
+        ]);
+
+        var tools = new ToolRegistry();
+        var session = new SessionState();
+        session.Meta.ThinkingEnabled = true;
+        session.Meta.ThinkingLevel = "medium";
+
+        var renderer = new TerminalRenderer();
+        var config = new AppConfig();
+        var permissions = new PermissionEngine(config, renderer, renderer);
+        var profile = OpenMono.Utils.ModelReasoningProfile.Resolve("test-model",
+            new OpenMono.Utils.ServerReasoningInfo
+            {
+                EffortLevels = ["low", "high", "xhigh"],
+                EffortSource = "server_caps",
+                HasThinkingTemplate = true,
+            });
+        var loop = new ConversationLoop(llm, tools, permissions, renderer, renderer, renderer, config, session,
+            reasoningProfile: () => profile);
+
+        await loop.RunTurnAsync("Hi", null, CancellationToken.None);
+
+        llm.LastOptions.Should().NotBeNull();
+        llm.LastOptions!.ReasoningEffort.Should().Be("low");
+        llm.LastOptions.ReasoningEffortVerified.Should().BeTrue();
+        llm.LastOptions.EnableThinking.Should().BeTrue();
+    }
+
     private sealed class FakeLlmClient : ILlmClient
     {
         private readonly List<List<StreamChunk>> _rounds;
@@ -346,12 +380,15 @@ public class ConversationLoopTests
             _rounds = [.. rounds];
         }
 
+        public LlmOptions? LastOptions { get; private set; }
+
         public async IAsyncEnumerable<StreamChunk> StreamChatAsync(
             IReadOnlyList<Message> messages,
             JsonElement? tools,
             LlmOptions options,
             [EnumeratorCancellation] CancellationToken ct)
         {
+            LastOptions = options;
             var chunks = _roundIndex < _rounds.Count ? _rounds[_roundIndex] : [new StreamChunk { TextDelta = "", IsComplete = true }];
             _roundIndex++;
 
