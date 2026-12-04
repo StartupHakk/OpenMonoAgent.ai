@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
@@ -231,7 +232,14 @@ public sealed class ConversationLoop : IDisposable
 
     public Task ContinueTurnAsync(CancellationToken ct) => RunTurnInternalAsync(ct);
 
-    private int _lastImageNoticeCount;
+    // ACP builds a fresh loop per turn, so the "images dropped" watermark lives with the session.
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<SessionState, StrongBox<int>> ImageNoticeMarks = new();
+    private StrongBox<int> ImageNoticeMark => ImageNoticeMarks.GetValue(_session, _ => new StrongBox<int>(0));
+    private int _lastImageNoticeCount
+    {
+        get => ImageNoticeMark.Value;
+        set => ImageNoticeMark.Value = value;
+    }
 
     /// <summary>
     /// The client replaced <paramref name="count"/> image(s) with a text note because the
