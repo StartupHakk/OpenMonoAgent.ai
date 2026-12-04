@@ -71,6 +71,19 @@ public sealed class ConversationLoop : IDisposable
     /// </summary>
     private int ContextSize => _session.Meta.ContextWindow ?? _config.Llm.ContextSize;
 
+    /// <summary>
+    /// True when the tokens consumed by the request so far (prompt + completion)
+    /// fill the context window, leaving no room for further generation. A
+    /// truncated response under these conditions is a context overflow, not an
+    /// output-token limit hit.
+    /// </summary>
+    internal static bool IsContextExhausted(int promptTokens, int completionTokens, int contextSize, int margin = 16)
+    {
+        if (contextSize <= 0 || promptTokens <= 0)
+            return false;
+        return promptTokens + completionTokens >= contextSize - margin;
+    }
+
     public ConversationLoop(
         ILlmClient llm,
         ToolRegistry tools,
@@ -791,6 +804,20 @@ public sealed class ConversationLoop : IDisposable
                 ThinkingContent = thinkingBuffer.Length > 0 ? thinkingBuffer.ToString() : null,
                 ToolCalls = toolCalls.Count > 0 ? toolCalls : null,
             };
+
+            if (outputTruncated && hasUsage && !overflowRecoveredThisTurn
+                && IsContextExhausted(accumPromptTokens, accumCompletionTokens, ContextSize))
+            {
+                // The context filled up mid-generation: treat it as a context
+                // overflow and compact rather than retrying with smaller output.
+                overflowRecoveredThisTurn = true;
+                Log.Warn("[OMA_OVERFLOW] context filled during generation — compacting and retrying once");
+                _output.WriteWarning("Context overflow — compacting and retrying...");
+                await RunCompactionAsync(accumPromptTokens, customInstructions: null, ct, reason: "auto");
+                _doomLoop.Reset();
+                i = -1;
+                continue;
+            }
 
             if (outputTruncated)
             {

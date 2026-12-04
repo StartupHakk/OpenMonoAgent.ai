@@ -40,10 +40,15 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
     private readonly string _model;
 
     public OpenAiCompatClient(LlmConfig config)
+        : this(config, new HttpClientHandler())
+    {
+    }
+
+    internal OpenAiCompatClient(LlmConfig config, HttpMessageHandler handler)
     {
         _endpoint = LoopbackAlias.Apply(config.Endpoint);
         _model = config.Model;
-        _http = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+        _http = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(10) };
         EnsureRequestGate(config.MaxConcurrentRequests);
     }
 
@@ -132,7 +137,8 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
                     request, HttpCompletionOption.ResponseHeadersRead, ct);
 
                 if (response.StatusCode is System.Net.HttpStatusCode.InternalServerError
-                    or System.Net.HttpStatusCode.RequestEntityTooLarge)
+                    or System.Net.HttpStatusCode.RequestEntityTooLarge
+                    or System.Net.HttpStatusCode.BadRequest)
                 {
                     var body = await response.Content.ReadAsStringAsync(ct);
                     if (ContextOverflowException.IsOverflow(body, (int)response.StatusCode))
