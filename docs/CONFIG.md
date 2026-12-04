@@ -274,7 +274,7 @@ temp-file + rename), so a pasted PAT or API key is never left world-readable.
     "paths": [".openmono/playbooks/", "~/.openmono/playbooks/"]
   },
   "web": {
-    "gateway": "http://localhost:47480",
+    "gateway": "http://localhost:7480",
     "search": true,
     "scrape": true
   },
@@ -472,7 +472,7 @@ Controls the self-hosted web search and scraping gateway. Services are auto-dete
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `gateway` | string | *(same as `llm.endpoint`)* | Caddy gateway base URL (`:47480`) |
+| `gateway` | string | *(same as `llm.endpoint`)* | Caddy gateway base URL (`:7480`) |
 | `search` | bool | *(auto-detected)* | Force-enable/disable SearXNG routing for `WebSearch` |
 | `scrape` | bool | *(auto-detected)* | Force-enable/disable Scrapling routing for `WebFetch` |
 

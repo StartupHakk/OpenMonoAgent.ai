@@ -158,34 +158,20 @@ public static class StackDetector
             return """
                 # Project Stack
 
-                No standard build system was auto-detected in the working directory.
-
-                Determine the stack in this order before running any build, test, run, install, or
-                scaffolding command:
-                1. If the user's request names a language, framework, or tool (e.g. "my Next.js app",
-                   "run the Django server", "cargo build"), use that stack.
-                2. Otherwise inspect the project files to determine the language and toolchain, then
-                   use that stack's own build, test, and run commands.
-                3. If neither the request nor the files reveal the stack and the task needs a
-                   stack-specific command, ASK the user which language/framework they want to use
-                   (call the AskUser tool) before running anything.
-
-                Do not assume any particular stack (do not default to `dotnet`).
+                No standard build system was auto-detected. Before running any build/test/run/install/
+                scaffolding command: (1) if the user names a stack, use it; (2) otherwise inspect the
+                project files to determine the toolchain; (3) if still unclear, call the AskUser tool —
+                do not assume any particular stack (do not default to `dotnet`).
                 """;
         }
 
         var sb = new System.Text.StringBuilder();
         sb.AppendLine("# Project Stack (auto-detected)");
         sb.AppendLine();
-        sb.AppendLine("The stack(s) below were detected from files already in the working directory.");
-        sb.AppendLine("For work on the EXISTING code here, prefer these commands to build, test, run,");
-        sb.AppendLine("and add dependencies.");
-        sb.AppendLine();
-        sb.AppendLine("This is context, NOT a restriction on what you may build. If the user asks you");
-        sb.AppendLine("to create, scaffold, or add a project in a different stack (e.g. a Next.js app");
-        sb.AppendLine("with `npx create-next-app`, `cargo new`, `django-admin startproject`), use that");
-        sb.AppendLine("stack's own tooling freely — you are a full-stack agent and work in whatever");
-        sb.AppendLine("language and framework the user asks for, regardless of what is detected here.");
+        sb.AppendLine("Detected from files in the working directory. For work on the EXISTING code here,");
+        sb.AppendLine("prefer these commands to build, test, run, and add dependencies. This is context,");
+        sb.AppendLine("NOT a restriction: if the user asks you to create a project in a different stack (e.g. a");
+        sb.AppendLine("Next.js app with `npx create-next-app`), use that stack's own tooling freely.");
         sb.AppendLine();
         foreach (var stack in stacks)
         {

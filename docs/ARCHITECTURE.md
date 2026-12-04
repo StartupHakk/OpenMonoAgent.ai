@@ -60,14 +60,14 @@ service is absent.
 
 | | |
 |---|---|
-| **Gateway** | Caddy 2 · `:47480` |
+| **Gateway** | Caddy 2 · `:7480` |
 | **Search** | SearXNG — backs `WebSearch` |
 | **Scrape** | Scrapling + Camoufox — backs `WebFetch` |
 | **Auth** | shared `LLAMA_API_KEY` bearer on `/search*` and `/scrape*` |
 
 ```
                        ┌──────────── inference box ────────────┐
-agent ──frpc/relay──▶  │  Caddy gateway :8080 → :47480          │
+agent ──frpc/relay──▶  │  Caddy gateway :8080 → :7480          │
   llm.endpoint   ┐     │   /v1,/props,/metrics → llama-server   │ (pass-through, SSE flush -1)
   web.gateway  ──┴───▶ │   /search*  [Bearer]  → SearXNG:8080  │
                        │   /scrape*  [Bearer]  → Scrapling:5000 │
