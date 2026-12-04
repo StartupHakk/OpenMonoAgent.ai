@@ -37,7 +37,7 @@ public class ModelReasoningProfileTests
         info.EffortRejected.Should().Equal("minimal", "medium", "max");
         info.SupportsReasoningEffort.Should().BeTrue();
         info.ProbeVersion.Should().Be(ServerReasoningInfo.CurrentProbeVersion);
-        info.ProbeVersion.Should().Be(2);
+        info.ProbeVersion.Should().Be(3);
     }
 
     [Fact]

@@ -8,6 +8,7 @@ using OpenMono.Tools;
 
 namespace OpenMono.Tests.Tools;
 
+[Collection("ModelVision")]
 public class FileReadToolTests : IDisposable
 {
     private readonly string _tempDir;
@@ -35,6 +36,25 @@ public class FileReadToolTests : IDisposable
         result.Content.Should().Contain("1\tline one");
         result.Content.Should().Contain("2\tline two");
         result.Content.Should().Contain("3\tline three");
+    }
+
+    [Fact]
+    public async Task ReadImage_WhenServerReportsNoVision_ReturnsTextOnly()
+    {
+        var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=");
+        var filePath = Path.Combine(_tempDir, "shot.png");
+        await File.WriteAllBytesAsync(filePath, png);
+        var input = JsonDocument.Parse($$"""{"file_path": "{{filePath}}"}""").RootElement;
+
+        OpenMono.Utils.ModelVision.Record(_context.Config.Llm.Endpoint, _context.Session.Model ?? _context.Config.Llm.Model, false);
+        try
+        {
+            var result = await _tool.ExecuteAsync(input, _context, CancellationToken.None);
+            result.IsError.Should().BeFalse();
+            result.Images.Should().BeNull();
+            result.Content.Should().Contain("can't see images");
+        }
+        finally { OpenMono.Utils.ModelVision.Reset(); }
     }
 
     [Fact]

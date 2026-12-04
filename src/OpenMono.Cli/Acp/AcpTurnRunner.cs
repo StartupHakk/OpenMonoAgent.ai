@@ -328,6 +328,18 @@ public sealed class AcpTurnRunner : IAcpEventSink
         // Transform relative @ file references to absolute paths (e.g., @file.md → @/workspace/file.md)
         var transformedText = FileReferenceResolver.TransformRelativeReferences(userText, _loopFactory.Config.WorkingDirectory);
 
+        // Vision gate (mirrors ConversationLoop.RunTurnAsync): an image can only be sent
+        // to the model when it can see it. Otherwise keep the turn going with a text
+        // note in place of each image and tell the user, instead of dropping the turn.
+        if (imageParts is { Count: > 0 } && !_loopFactory.Config.VisionEnabled)
+        {
+            var dropped = imageParts.Count(p => p is ImagePart);
+            imageParts = [.. ModelVision.ReplaceImages(imageParts)];
+            var warning = "\u26a0 Image attached but vision is not enabled \u2014 it was not sent; the model only got a note that an image was attached. Enable it with: openmono config set inference.vision_enabled true (the inference server must serve a vision-capable model, i.e. llama-server needs --mmproj).";
+            await _writer.WriteEventAsync("text_delta", new { content = warning + "\n\n" });
+            Log.Info($"[OMA_VISION] Session {_acpSession.Id}: {dropped} image(s) attached but vision disabled \u2014 replaced by a text note.");
+        }
+
         _acpSession.Messages.Add(new Message
         {
             Role = MessageRole.User,
@@ -338,17 +350,6 @@ public sealed class AcpTurnRunner : IAcpEventSink
                 ? [new TextPart(transformedText), ..imageParts]
                 : null
         });
-
-        // Vision gate (mirrors ConversationLoop.RunTurnAsync): an image can only be
-        // sent to the model when the inference server actually supports it.
-        if (imageParts is { Count: > 0 } && !_loopFactory.Config.VisionEnabled)
-        {
-            var warning = "Image attached but vision is not enabled \u2014 enable it with: openmono config set inference.vision_enabled true (the inference server must serve a vision-capable model). Re-run 'openmono setup' on the inference box to install the projector.";
-            await _writer.WriteEventAsync("text_delta", new { content = warning });
-            await _writer.WriteEventAsync("done", new { });
-            Log.Info($"[OMA_VISION] Session {_acpSession.Id}: {imageParts.Count} image(s) attached but vision disabled \u2014 turn not run.");
-            return;
-        }
 
         _acpSession.TurnCount++;
         Log.Info($"[OMA_TURN] Session {_acpSession.Id} turn {_acpSession.TurnCount}: Processing message with {_acpSession.Messages.Count} total messages (first is System: {_acpSession.Messages[0].Role == MessageRole.System})");

@@ -11,7 +11,7 @@ public sealed record ServerReasoningInfo
 {
     /// <summary>Bump when the shape of what we parse from /props changes; cached
     /// entries with an older (or missing) version are re-probed.</summary>
-    public const int CurrentProbeVersion = 2;
+    public const int CurrentProbeVersion = 3;
 
     public int ProbeVersion { get; init; } = CurrentProbeVersion;
     public string? ReasoningFormat { get; init; }
@@ -37,6 +37,10 @@ public sealed record ServerReasoningInfo
     /// whatever was loaded at startup. Null when the server doesn't report it.
     /// </summary>
     public int? ContextWindow { get; init; }
+
+    /// <summary><c>modalities.vision</c> from /props: true when the server loaded a
+    /// vision projector (--mmproj). Null when the server doesn't report it (unknown).</summary>
+    public bool? Vision { get; init; }
 
     public static bool TemplateShowsThinking(string? chatTemplate)
     {
@@ -189,6 +193,7 @@ public sealed record ServerReasoningInfo
             EffortRejected = effortRejected,
             SupportsReasoningEffort = supportsEffort,
             ContextWindow = contextWindow,
+            Vision = OpenMono.Config.AppConfig.ParsePropsVision(root),
         };
     }
 }

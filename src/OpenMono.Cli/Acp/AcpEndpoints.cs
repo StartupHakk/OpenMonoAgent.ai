@@ -276,6 +276,8 @@ public static class AcpEndpoints
             thinking_levels = thinkingProfile.Levels,
             thinking_description = thinkingProfile.Kind != ReasoningKind.None ? ThinkingLevels.Describe(thinkingLevel) : "",
             thinking_source = store.ResolvedServerReasoning(session.Model, session.State.ActiveBackend)?.EffortSource ?? (thinkingProfile.Probed ? "probe" : "unprobed"),
+            // true / false as reported by the server (/props modalities.vision); null = unknown.
+            vision = store.ResolvedVision(session.Model, session.State.ActiveBackend),
         });
     }
 
