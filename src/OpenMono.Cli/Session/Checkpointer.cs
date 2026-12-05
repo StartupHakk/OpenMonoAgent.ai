@@ -173,13 +173,17 @@ public sealed class Checkpointer
 
         // Carry earlier summaries forward and keep the task in view, so consecutive
         // checkpoints don't silently drop what the previous one already summarised.
+        // An in-turn fold keeps the active task pinned, so the summary is taken in the
+        // middle of a still-running task — the prompt must reflect that.
+        var inTurn = plan.Value.Pinned.Length > 0;
+
         var summariserInput = new List<Message>();
         var previous = session.Checkpoints.LastOrDefault();
         if (previous is not null)
             summariserInput.Add(new Message
             {
                 Role = MessageRole.User,
-                Content = $"[Previous checkpoint summary]\n{previous.Summary}",
+                Content = "[PRIOR CHECKPOINT SUMMARY - authoritative record of everything done before the messages below. This is NOT a user message and NOT a previous session. Carry every completed step forward.]\n" + previous.Summary,
             });
         if (pinnedSet.Count > 0)
         {
@@ -190,13 +194,13 @@ public sealed class Checkpointer
             summariserInput.Add(new Message
             {
                 Role = MessageRole.User,
-                Content = $"[Task in progress - kept verbatim in context, do not repeat it]\n{pinnedText}",
+                Content = "[ACTIVE TASK - the user's current request, still in progress and kept verbatim in context. It is not a new request and must not be listed as a separate user message.]\n" + pinnedText,
             });
         }
         summariserInput.AddRange(toSummarise);
 
         var (evictedMessages, _, _) = SummarySafety.EvictLargeToolOutputs(summariserInput);
-        var summary = await GenerateSummaryAsync(evictedMessages, ct);
+        var summary = await GenerateSummaryAsync(evictedMessages, ct, inTurn: inTurn);
 
         var entry = new CheckpointEntry
         {
@@ -255,9 +259,9 @@ public sealed class Checkpointer
         return window;
     }
 
-    private async Task<string> GenerateSummaryAsync(List<Message> messages, CancellationToken ct)
+    private async Task<string> GenerateSummaryAsync(List<Message> messages, CancellationToken ct, bool inTurn = false)
     {
-        var systemPrompt = SummaryPrompt.BuildPrompt();
+        var systemPrompt = SummaryPrompt.BuildPrompt(customInstructions: null, inTurn: inTurn);
         var conversationText = SummarySafety.FitConversationText(BuildConversationText(messages), systemPrompt, _contextSize());
 
         var summaryMessages = new List<Message>
@@ -330,8 +334,28 @@ public sealed class Checkpointer
         foreach (var msg in messages)
         {
             var role = msg.Role.ToString().ToUpperInvariant();
-            var content = msg.Content ?? "(tool call/result)";
-            sb.AppendLine($"[{role}]: {content}\n");
+
+            if (msg.Role == MessageRole.Assistant && msg.ToolCalls is { Count: > 0 } calls)
+            {
+                if (!string.IsNullOrEmpty(msg.Content))
+                    sb.AppendLine($"[{role}]: {msg.Content}\n");
+                foreach (var call in calls)
+                {
+                    var args = call.Arguments.Length > 400
+                        ? call.Arguments[..400] + "..."
+                        : call.Arguments;
+                    sb.AppendLine($"  -> tool call {call.Name} {args}\n");
+                }
+                continue;
+            }
+
+            if (msg.Role == MessageRole.Tool)
+            {
+                sb.AppendLine($"[TOOL RESULT {msg.ToolCallId}]: {msg.Content}\n");
+                continue;
+            }
+
+            sb.AppendLine($"[{role}]: {msg.Content}\n");
         }
         return sb.ToString();
     }

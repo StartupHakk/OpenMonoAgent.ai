@@ -169,6 +169,8 @@ public class CheckpointerTests
         llm.Calls[1].Count.Should().BeGreaterThan(1);
         llm.Calls[1][1].Content.Should().Contain("summary 1",
             "the second checkpoint must carry the previous summary forward instead of silently dropping it");
+        llm.Calls[1][1].Content.Should().Contain("[PRIOR CHECKPOINT SUMMARY",
+            "the carried-forward summary must be framed as a prior checkpoint, not a user message");
 
         entry2.CutoffMessageIndex.Should().BeGreaterThan(entry1.CutoffMessageIndex);
         entry2.PinnedMessageIndices.Should().NotBeNull();
@@ -243,6 +245,65 @@ public class CheckpointerTests
         window.Should().Contain(m => m.Role == MessageRole.Assistant
             && m.ToolCalls != null && m.ToolCalls.Any(c => c.Id == "call_3"),
             "the cutoff must not fold past a pending tool call — resolving it later needs the message in history");
+    }
+
+    [Fact]
+    public async Task InTurnCheckpoint_SummariserSeesToolCalls_NotOpaquePlaceholder()
+    {
+        var llm = new RecordingSummaryLlm();
+        var cp = new Checkpointer(llm, contextSize: 100_000);
+        var session = BuildLongTurn(12, 6000);
+
+        await cp.CreateCheckpointAsync(session, CancellationToken.None);
+
+        var conversationText = llm.Calls[0][1].Content!;
+        conversationText.Should().Contain("tool call Read",
+            "the summariser must see which tool calls ran so it can enumerate completed steps");
+        conversationText.Should().NotContain("(tool call/result)",
+            "assistant messages with tool calls must never render as an opaque placeholder");
+    }
+
+    [Fact]
+    public async Task InTurnCheckpoint_PromptRequiresCompletedSteps_NormalCheckpointDoesNot()
+    {
+        var inTurnLlm = new RecordingSummaryLlm();
+        var inTurnCp = new Checkpointer(inTurnLlm, contextSize: 100_000);
+        var inTurnSession = BuildLongTurn(12, 6000);
+
+        await inTurnCp.CreateCheckpointAsync(inTurnSession, CancellationToken.None);
+
+        inTurnLlm.Calls[0][0].Content.Should().Contain("Completed steps",
+            "an in-turn fold happens mid-task, so the prompt must demand a cumulative completed-steps list");
+
+        // Same session shape as CreateCheckpointAsync_KeepsPendingToolCall_VisibleInContextWindow:
+        // a multi-turn fold via the recent-turns path, which must keep the original prompt.
+        var normalLlm = new RecordingSummaryLlm();
+        var normalCp = new Checkpointer(normalLlm, contextSize: 100_000);
+        var normalSession = SessionManager.CreateSession();
+        normalSession.AddMessage(new Message { Role = MessageRole.System, Content = "sys" });
+
+        var filler = new string('x', 6000);
+        for (var i = 0; i < 2; i++)
+        {
+            normalSession.AddMessage(new Message { Role = MessageRole.User, Content = $"pre {i}" });
+            normalSession.AddMessage(new Message { Role = MessageRole.Assistant, Content = $"pre-reply {i} {filler}" });
+        }
+        normalSession.AddMessage(new Message { Role = MessageRole.User, Content = "delete the prod table" });
+        normalSession.AddMessage(new Message
+        {
+            Role = MessageRole.Assistant,
+            ToolCalls = [new ToolCall { Id = "call_pending", Name = "DangerousTool", Arguments = "{}" }],
+        });
+        for (var i = 0; i < 5; i++)
+        {
+            normalSession.AddMessage(new Message { Role = MessageRole.User, Content = $"meanwhile {i}" });
+            normalSession.AddMessage(new Message { Role = MessageRole.Assistant, Content = $"ok {i}" });
+        }
+
+        await normalCp.CreateCheckpointAsync(normalSession, CancellationToken.None);
+
+        normalLlm.Calls[0][0].Content.Should().NotContain("Completed steps",
+            "a turn-boundary fold is not mid-task; the in-turn addendum must not leak into it");
     }
 
     private static SessionState BuildLongTurn(int groups, int fillerChars)
