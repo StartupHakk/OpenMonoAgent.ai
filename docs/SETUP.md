@@ -286,6 +286,17 @@ Intel Macs have no Metal GPU and no unified memory, so native inference is unsup
 
 ---
 
+## Qwen4-35B-A3B
+
+OpenMonoAgent.ai installs Qwen4 when `scripts/qwen4.sh` matches a row in `scripts/qwen4-profiles.json`. The tested rows are one 24 GB-class GPU with 64 GB-class RAM, one 8 GB-class GPU with 32 GB-class RAM, and two 32 GB-class GPUs (`2x32gb`, Strata `--layer-split auto`, cuda12 on V100 sm_70). Larger single-card RAM and VRAM tiers scale the expert cache, resident budget, context, and quant, and are marked `untested, estimated`. Force a row:
+
+```bash
+openmono setup --qwen4-profile=24gb-ram64
+openmono setup --qwen4-profile=llama
+```
+
+`llama` keeps llama.cpp. A CPU without AVX2 is built from source (`-DSTRATA_ISA_FLOOR=avx`, `-DSTRATA_GEOMETRY=q4_lite`). Two 32 GB GPUs use Strata `--layer-split auto`. More than two GPUs, or a driver older than CUDA 12, uses llama.cpp tensor split and the install says why. See [Qwen4-35B-A3B](../README.md#qwen4-35b-a3b).
+
 ## RTX 3060 12GB
 
 This branch installs the configuration measured on a reference box (Ubuntu, RTX 3060 12GB, 32 GB RAM) when `nvidia-smi` reports that card. A 3060 Ti, a 3060 with 8 GB, and every other GPU keep the stock installer. Pass `--options` or `--model=qwen` to keep the stock model on the 3060 as well.

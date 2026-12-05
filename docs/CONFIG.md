@@ -432,7 +432,7 @@ MCP servers started as subprocesses on session init. Each server's tools are reg
 
 ## `model_presets`
 
-Named LLM parameter bundles. Activate one via `"active": true` or the `OPENMONO_MODEL_PRESET` env var. Activation is applied at startup; there is no runtime command to switch presets. The built-in `qwen` and `qwen38` presets ship with the default sampling values for their model families.
+Named LLM parameter bundles. Activate one via `"active": true` or the `OPENMONO_MODEL_PRESET` env var. Activation is applied at startup; there is no runtime command to switch presets. The built-in `qwen` and `qwen38` presets ship with the default sampling values for their model families. The built-in `qwen4` preset is the 4 Dec 2026 bench: temperature 1.0, top_p 0.95, top_k 20, presence_penalty 0, max_output_tokens 16384, one concurrent request. Qwen4 does not send `reasoning_effort`. Activate it with `OPENMONO_MODEL_PRESET=qwen4`. A Qwen4 install also writes those values on `llm`.
 
 ```jsonc
 "model_presets": {

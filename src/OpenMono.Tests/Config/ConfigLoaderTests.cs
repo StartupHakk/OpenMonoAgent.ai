@@ -62,6 +62,48 @@ public class ConfigLoaderTests : IDisposable
     }
 
     [Fact]
+    public void Load_Qwen4Preset_AppliesTestedSampler_IncludingZeroPenalty()
+    {
+        Environment.SetEnvironmentVariable("OPENMONO_MODEL_PRESET", "qwen4");
+        try
+        {
+            var config = ConfigLoader.Load(_tempDir);
+            config.Llm.Temperature.Should().Be(1.0);
+            config.Llm.TopP.Should().Be(0.95);
+            config.Llm.TopK.Should().Be(20);
+            config.Llm.PresencePenalty.Should().Be(0);
+            config.Llm.MaxOutputTokens.Should().Be(16384);
+            config.Llm.MaxConcurrentRequests.Should().Be(1);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("OPENMONO_MODEL_PRESET", null);
+        }
+    }
+
+    [Fact]
+    public void Load_ExplicitPresencePenaltyZero_IsKept()
+    {
+        var dataDir = Path.Combine(_tempDir, "penalty-data");
+        Directory.CreateDirectory(dataDir);
+        File.WriteAllText(Path.Combine(dataDir, "settings.json"), """
+        { "llm": { "model": "Qwen4-35B-A3B", "presence_penalty": 0, "temperature": 1.0 } }
+        """);
+        Environment.SetEnvironmentVariable("OPENMONO_DATA_DIR", dataDir);
+        try
+        {
+            var config = ConfigLoader.Load(_tempDir);
+            config.Llm.PresencePenalty.Should().Be(0);
+            config.Llm.Temperature.Should().Be(1.0);
+            config.Llm.Model.Should().Be("Qwen4-35B-A3B");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("OPENMONO_DATA_DIR", _emptyDataDir);
+        }
+    }
+
+    [Fact]
     public void Load_WithDefaults_ReturnsDefaultConfig()
     {
         var config = ConfigLoader.Load(_tempDir);

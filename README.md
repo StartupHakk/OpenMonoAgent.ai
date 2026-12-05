@@ -21,7 +21,7 @@
     <img src="https://img.shields.io/badge/FREE%20COURSE-OMA%20%7C%20YouTube-FF0000?style=for-the-badge&labelColor=555555" alt="Free OMA Course on YouTube" />
   </a>
   <a href="docs/MODELS.md#why-qwen38-gpu--qwen36-cpu">
-    <img src="https://img.shields.io/badge/🚀_now_running-Qwen3.8--27B-A3FF66?style=for-the-badge&labelColor=555555" alt="Now running Qwen3.8-27B" />
+    <img src="https://img.shields.io/badge/🚀_now_running-Qwen4--35B--A3B-A3FF66?style=for-the-badge&labelColor=555555" alt="Now running Qwen4-35B-A3B" />
   </a>
 </div>
 
@@ -115,7 +115,7 @@ Most coding agents are cloud products wearing an open-source label. Your prompts
 <strong style="color:#A3FF66;">01</strong> · **Bundled inference — zero config, zero cost**  
 llama.cpp ships inside Docker. Installer detects your hardware and picks the right model. After setup, every token is free.
 
-`GPU` Qwen3.8-27B dense · ~60 tok/s  
+`GPU` Qwen4-35B-A3B on Strata 0.2.26 · ~291 tok/s decode on a 24 GB card  
 `iGPU` Qwen3.6-35B-A3B MoE · APU unified memory · ~20 tok/s  
 `Mac` Qwen3.6-35B-A3B MoE · Metal · ~45 to 48 tok/s
 
@@ -265,15 +265,31 @@ Stand up a server, trace a crash from system logs, or install and configure soft
   <img src="docs/assets/table-hardware-macos.svg" alt="macOS — Apple Silicon (Metal): the auto-selected model, context size, and speed for each unified-memory size" width="800" />
 </div>
 
-<sub>Setup auto-detects GPU, iGPU/APU, and Apple Silicon. No prompts. Pass <code>--options</code> to choose the model, vision, and parallel slots yourself, or <code>--model=&lt;name&gt;</code> to pin one. See <a href="#pick-your-model">Pick your model</a> for the menu, flags, and Linux context presets. The pick depends on VRAM <em>and</em> system RAM: on Linux a 24 GB+ card gets Qwen3.8-Flash-Next (Strata) on a 48 GB-class box and Qwen3.8-27B below that, a 16 GB card keeps Qwen3.8-27B, and a 12 GB card and AMD 780M iGPUs (Ryzen 9 7940HS, 32 GB+ RAM) get Ternary-Bonsai-2-27B via Prism. CPU mode runs Qwen on stock llama.cpp (about 20 GB RAM). Linux setup is for Ubuntu and Ubuntu derivatives, tested on Ubuntu 24.04 LTS. On macOS, the full and inference roles require Apple Silicon (M1+); 48 GB+ unified memory is the recommended, tested configuration. 24 to 47 GB and 16 to 23 GB Macs run Ternary-Bonsai (PQ2_0 / PTQ1_0) with a tighter context window. Intel Macs: agent-only mode. macOS 14+ (Sonoma/Sequoia) recommended.</sub>
+<sub>Setup auto-detects GPU, iGPU/APU, and Apple Silicon. No prompts. Pass <code>--options</code> to choose the model, vision, and parallel slots yourself, or <code>--model=&lt;name&gt;</code> to pin one. See <a href="#pick-your-model">Pick your model</a> for the menu, flags, and Linux context presets. The pick depends on VRAM <em>and</em> system RAM: on Linux, Qwen4-35B-A3B (Strata 0.2.26) is the recommended local model when a profile matches. A 24 GB card on a 48 GB-class box that is short of the 64 GB Qwen4 row can still get Qwen3.8-Flash-Next. A 16 GB card keeps Qwen3.8-27B, and a 12 GB card and AMD 780M iGPUs (Ryzen 9 7940HS, 32 GB+ RAM) get Ternary-Bonsai-2-27B via Prism. CPU mode runs Qwen on stock llama.cpp (about 20 GB RAM). Linux setup is for Ubuntu and Ubuntu derivatives, tested on Ubuntu 24.04 LTS. On macOS, the full and inference roles require Apple Silicon (M1+); 48 GB+ unified memory is the recommended, tested configuration. 24 to 47 GB and 16 to 23 GB Macs run Ternary-Bonsai (PQ2_0 / PTQ1_0) with a tighter context window. Intel Macs: agent-only mode. macOS 14+ (Sonoma/Sequoia) recommended.</sub>
 
 ### Pick your model
 
-By default, setup picks a model for the hardware and does not ask. On a terminal, `openmono setup --options` shows a menu of what this machine can run. The default answer is 1, Qwen on stock llama.cpp (always available, the safe default). Pin one with `--model=qwen|bonsai-pq2|bonsai-ptq1|flash-next`. Shorthands: `--qwen`, `--bonsai`, `--bonsai-ptq1`, `--flash-next`.
+By default, setup picks a model for the hardware and does not ask. On a terminal, `openmono setup --options` shows a menu of what this machine can run. The default answer is 1, the hardware pick (Qwen4 when a profile matches, otherwise Qwen on stock llama.cpp). Pin one with `--model=qwen4|qwen|bonsai-pq2|bonsai-ptq1|flash-next`. Shorthands: `--qwen4`, `--qwen`, `--bonsai`, `--bonsai-ptq1`, `--flash-next`. Force a Qwen4 row with `--qwen4-profile=ID`.
 
-**Qwen** is stock llama.cpp, including CPU mode (about 20 GB RAM). **Bonsai 2 27B** is a ternary build on the PrismML llama.cpp fork (PQ2_0 about 7.2 GB, PTQ1_0 about 5.9 GB). On Linux it runs on an NVIDIA GPU, or on the AMD Ryzen 9 7940HS iGPU (Radeon 780M) through the Prism Vulkan image. There is no CPU image. It keeps a real 27B on 12 GB NVIDIA cards, where Qwen drops to a 9B, and it is the auto-pick on that iGPU. **Qwen3.8-Flash-Next** runs on Strata: Linux, an NVIDIA GPU, and a 48 GB-class box (about 44 GiB or more of system RAM), with weights streamed from disk. Setup auto-picks it on those boxes when the card has 24 GB or more of VRAM. Otherwise it appears only in the `--options` menu, and only when the machine can run it.
+**Qwen4-35B-A3B** is the recommended local model. See [Qwen4-35B-A3B](#qwen4-35b-a3b). **Qwen** is stock llama.cpp, including CPU mode (about 20 GB RAM). **Bonsai 2 27B** is a ternary build on the PrismML llama.cpp fork (PQ2_0 about 7.2 GB, PTQ1_0 about 5.9 GB). On Linux it runs on an NVIDIA GPU, or on the AMD Ryzen 9 7940HS iGPU (Radeon 780M) through the Prism Vulkan image. There is no CPU image. It keeps a real 27B on 12 GB NVIDIA cards, where Qwen drops to a 9B, and it is the auto-pick on that iGPU. **Qwen3.8-Flash-Next** runs on Strata: Linux, an NVIDIA GPU, and a 48 GB-class box (about 44 GiB or more of system RAM), with weights streamed from disk. It stays available with `--model=flash-next` when Qwen4 does not take the box.
 
 Linux context presets, before the vision trim: Bonsai 196,608 on 24 GB, 131,072 on 16 GB, 98,304 on 12 GB, 32,768 on 8 GB. Qwen 196,608 on 24 GB and 180,224 on 16 GB. On a 24 GB card the two match. Bonsai's benefit is fitting a 27B model in less VRAM, not a longer window. Vision is on by default and trims the 24 GB preset to 172,032 for both (a 16 GB card goes to 98,304 for both).
+
+### Qwen4-35B-A3B
+
+OpenMonoAgent.ai recommends Unsloth Qwen4-35B-A3B (default quant UD-IQ4_XS) served by [Strata](https://github.com/Niko1221/Strata) v0.2.26 (engine strata-q4-lite 0.1.74). Setup detects the GPU, VRAM, GPU count, system RAM, CPU flags (AVX2, FMA, F16C), driver CUDA version, and disk speed, then writes the matching row from `scripts/qwen4-profiles.json`. The client settings from the 4 Dec 2026 bench are `max_output_tokens` 16384, temperature 1.0, top_p 0.95, top_k 20, presence_penalty 0, one slot, and `reasoning_effort` omitted. Pass `--qwen4-profile=ID` to force a row, or `--qwen4-profile=llama` to stay on llama.cpp.
+
+Tested on OpenMonoAgent.ai v1.9.0 (commit e4b8eae), local settings only:
+
+| Box | Result |
+|---|---|
+| 24 GB GPU, 64 GB RAM (RTX 3090 Ti) | SWE-style suite 8/10 in 797 s. Decode about 291 tok/s on code, prefill about 5000 tok/s. Needles 40/40 up to 233K tokens. 1 hour of hard load, 0 errors. |
+| 8 GB GPU, 32 GB RAM (RTX 3070) | 4/4 tasks in 109 s. Decode about 60 tok/s, prefill about 1800 tok/s on 12K. |
+| 2x 32 GB GPU (V100, sm_70), Strata cuda12 | SWE-style suite 10/10 in 442 s (Flash-Next about 1773 s). Short decode 150 tok/s (Flash-Next 76). 16K prefill 3175 tok/s. 4 concurrent requests 115 tok/s aggregate. GSM8K 98/100. Needles to about 240K tokens. |
+
+Qwen3.8-Flash-Next is slightly more accurate (MMLU 269 vs 259 of 285, SWE-style 9/10 vs 8/10) but about 4x slower and capped at 128K context. Qwen4 is the recommended default for speed and context. Flash-Next and the llama.cpp paths stay in place: `--model=flash-next` or `--model=qwen`.
+
+Tiers use VRAM and RAM thresholds, not GPU names. 64 GB, 96 GB, 128 GB, and 256 GB of system RAM keep the full 262K context and raise the expert cache or the resident budget. A single card with 48 GB, 64 GB, or 80 GB or more of VRAM keeps the whole model resident and steps the quant up (UD-Q4_K_XL, then Q6_K, then Q8_0). Those single-card rows are marked `untested, estimated`. Two 32 GB-class GPUs are a tested Strata row: `--layer-split auto` across both cards, UD-IQ4_XS, prefill 512, reasoning budget 256, and `--batch` for the one slot (`--parallel` is not sent with `--batch`). Volta and Turing cards, including V100 (sm_70), use the cuda12 package. More than two GPUs, or a driver older than CUDA 12, keeps llama.cpp tensor split and the install says so. A slow disk, or a box with no matching row, stays on llama.cpp. A CPU without AVX2 builds Strata from source with `-DSTRATA_ISA_FLOOR=avx` and `-DSTRATA_GEOMETRY=q4_lite`. Otherwise the cuda12 or cuda13 package follows the driver CUDA version from `nvidia-smi`.
 
 ---
 

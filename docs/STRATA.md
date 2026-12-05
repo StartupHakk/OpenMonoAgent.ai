@@ -1,4 +1,12 @@
-# Strata backend (Linux) — Qwen3.8-Flash-Next
+# Strata backend (Linux)
+
+## Qwen4-35B-A3B (recommended)
+
+OpenMonoAgent.ai uses Strata v0.2.26 (engine strata-q4-lite 0.1.74) for Unsloth Qwen4-35B-A3B when a row in `scripts/qwen4-profiles.json` matches. Install detects GPU name and VRAM (`nvidia-smi`), GPU count, compute capability, system RAM, AVX2/FMA/F16C, the driver CUDA version, and disk speed, prints the profile and why, and writes `~/.openmono/qwen4-server.json` plus the tested client settings. Override with `openmono setup --qwen4-profile=ID`.
+
+Tested rows are one 24 GB-class GPU with 64 GB-class RAM, one 8 GB-class GPU with 32 GB-class RAM, and two 32 GB-class GPUs (2x V100). On 4 Dec 2026 the 2x V100 box (sm_70, cuda12 package) scored SWE-style 10/10 in 442 s against Flash-Next at about 1773 s, short decode 150 tok/s against 76, 16K prefill 3175 tok/s, 4 concurrent requests at 115 tok/s aggregate, GSM8K 98/100, and needles to about 240K tokens. That row is UD-IQ4_XS, context 262144, int8 KV, MTP spec 4, spec-min-p 0.35, prefill 512, reasoning budget 256, and one slot via `--batch`. Strata splits the model with `--layer-split auto` (`layer_split` in the run config). Volta and Turing cards, including V100 (sm_70), use the cuda12 package. More than two GPUs, or a driver that cannot run that package, uses llama.cpp tensor split and the install says so. Other larger rows are marked `untested, estimated`. The rest of this page is the Qwen3.8-Flash-Next path, still selected with `--model=flash-next`.
+
+## Qwen3.8-Flash-Next
 
 On Linux, OpenMono runs inference through **[Strata](https://github.com/Niko1221/Strata)**
 instead of the legacy bundled llama.cpp Docker path. Strata serves the

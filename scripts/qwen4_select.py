@@ -1,0 +1,506 @@
+#!/usr/bin/env python3
+"""Pick a Qwen4-35B-A3B profile from scripts/qwen4-profiles.json.
+
+Hardware JSON on stdin (or --hardware). Prints the decision JSON.
+Exit 2 when --override names an unknown profile.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+DEFAULT_PROFILES = ROOT / "qwen4-profiles.json"
+
+
+def version_tuple(value: str) -> tuple[int, ...]:
+    parts: list[int] = []
+    for piece in str(value).strip().split("."):
+        digits = ""
+        for ch in piece:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        parts.append(int(digits or "0"))
+    return tuple(parts) or (0,)
+
+
+def version_ge(have: str | None, need: str) -> bool:
+    if not have:
+        return False
+    left = version_tuple(have)
+    right = version_tuple(need)
+    width = max(len(left), len(right))
+    left = left + (0,) * (width - len(left))
+    right = right + (0,) * (width - len(right))
+    return left >= right
+
+
+def load_profiles(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def flag_set(hw: dict) -> set[str]:
+    return {str(f).lower() for f in hw.get("cpu_flags") or []}
+
+
+def gpus(hw: dict) -> list[dict]:
+    rows = []
+    for index, gpu in enumerate(hw.get("gpus") or []):
+        try:
+            vram = int(gpu.get("vram_mib") or 0)
+        except (TypeError, ValueError):
+            vram = 0
+        row = {
+            "index": int(gpu.get("index", index)),
+            "name": str(gpu.get("name") or "").strip(),
+            "vram_mib": vram,
+        }
+        cap = gpu.get("compute_cap")
+        if cap not in (None, ""):
+            row["compute_cap"] = str(cap)
+        rows.append(row)
+    return rows
+
+
+def needs_cuda12(rows: list[dict]) -> bool:
+    """Volta and Turing (compute capability below 8.0), including V100 sm_70."""
+    for gpu in rows:
+        cap = gpu.get("compute_cap")
+        if not cap:
+            continue
+        if version_tuple(str(cap)) < (8,):
+            return True
+    return False
+
+
+def disk_is_slow(hw: dict, table: dict) -> bool:
+    policy = table.get("disk") or {}
+    if policy.get("slow_if_rotational") and hw.get("disk_rotational") is True:
+        return True
+    mbps = hw.get("disk_mbps")
+    limit = policy.get("slow_mbps_below")
+    if mbps is None or limit is None:
+        return False
+    try:
+        return float(mbps) < float(limit)
+    except (TypeError, ValueError):
+        return False
+
+
+def _in_range(value: int, low, high) -> bool:
+    if low is not None and value < int(low):
+        return False
+    if high is not None and value > int(high):
+        return False
+    return True
+
+
+def profile_matches(profile: dict, hw: dict, rows: list[dict]) -> bool:
+    match = profile.get("match") or {}
+    count = len(rows)
+    if "gpu_count" in match and count != int(match["gpu_count"]):
+        return False
+    if "gpu_count_min" in match and count < int(match["gpu_count_min"]):
+        return False
+    total = sum(g["vram_mib"] for g in rows)
+    primary = rows[0]["vram_mib"] if rows else 0
+    if "vram_total_mib_min" in match or "vram_total_mib_max" in match:
+        if not _in_range(total, match.get("vram_total_mib_min"), match.get("vram_total_mib_max")):
+            return False
+    if "vram_mib_min" in match or "vram_mib_max" in match:
+        if count != 1:
+            return False
+        if not _in_range(primary, match.get("vram_mib_min"), match.get("vram_mib_max")):
+            return False
+    if "vram_each_mib_min" in match or "vram_each_mib_max" in match:
+        if not rows:
+            return False
+        for gpu in rows:
+            if not _in_range(gpu["vram_mib"], match.get("vram_each_mib_min"), match.get("vram_each_mib_max")):
+                return False
+    ram = int(hw.get("ram_gib") or 0)
+    if "ram_gib_min" in match or "ram_gib_max" in match:
+        if not _in_range(ram, match.get("ram_gib_min"), match.get("ram_gib_max")):
+            return False
+    missing = [str(f).lower() for f in match.get("require_missing_flags") or []]
+    have = flag_set(hw)
+    if any(flag in have for flag in missing):
+        return False
+    return True
+
+
+def choose_cuda(hw: dict, table: dict, rows: list[dict] | None = None) -> tuple[str | None, str]:
+    packages = table.get("cuda_packages") or {}
+    cuda = hw.get("cuda") or ""
+    # Higher major first so 13 wins over 12 when both minima match.
+    ordered = sorted(
+        packages.items(),
+        key=lambda item: version_tuple(str((item[1] or {}).get("min_version") or "0")),
+        reverse=True,
+    )
+    picked: tuple[str | None, str] = (None, "")
+    for name, spec in ordered:
+        if version_ge(str(cuda) if cuda else None, str(spec.get("min_version") or "0")):
+            picked = (name, str(spec.get("file") or ""))
+            break
+    # V100 (sm_70) and other pre-Ampere cards were tested on the cuda12 build.
+    if picked[0] == "cuda13" and needs_cuda12(rows or []):
+        spec12 = packages.get("cuda12") or {}
+        if version_ge(str(cuda) if cuda else None, str(spec12.get("min_version") or "12.0")):
+            return "cuda12", str(spec12.get("file") or "")
+    return picked
+
+
+def quant_files(table: dict, quant: str) -> list[dict]:
+    spec = (table.get("quants") or {}).get(quant) or {}
+    folder = spec.get("folder") or quant
+    base = str(table.get("weights_base") or "").rstrip("/")
+    files = []
+    for item in spec.get("files") or []:
+        name = item["name"]
+        files.append({
+            "name": name,
+            "bytes": int(item.get("bytes") or 0),
+            "url": f"{base}/{folder}/{name}",
+        })
+    return files
+
+
+def tensor_split(rows: list[dict]) -> str:
+    return ",".join(str(g["vram_mib"]) for g in rows)
+
+
+def cpu_note(hw: dict) -> str:
+    have = flag_set(hw)
+    parts = []
+    for flag in ("avx2", "fma", "f16c"):
+        parts.append(f"{flag.upper()} {'yes' if flag in have else 'no'}")
+    return "CPU flags: " + ", ".join(parts)
+
+
+def gpu_note(rows: list[dict]) -> str:
+    if not rows:
+        return "no NVIDIA GPU"
+    bits = [f"{g['name'] or 'GPU'} {g['vram_mib']} MiB" for g in rows]
+    total = sum(g["vram_mib"] for g in rows)
+    return f"{len(rows)} GPU(s), {total} MiB total ({'; '.join(bits)})"
+
+
+def fallback_decision(table: dict, hw: dict, reason: str, *, slow: bool) -> dict:
+    fb = table.get("fallback") or {}
+    return {
+        "profile_id": fb.get("id") or "llama",
+        "status": fb.get("status") or "fallback",
+        "backend": "llama",
+        "use_qwen4": False,
+        "package": None,
+        "package_file": None,
+        "quant": None,
+        "quant_label": None,
+        "server": None,
+        "client": table.get("client"),
+        "cmake_flags": [],
+        "tensor_split": "",
+        "llama_args": [],
+        "parallel_slots": 1,
+        "omit_reasoning_effort": True,
+        "model_name": table.get("model_name"),
+        "model_file": None,
+        "model_shards": [],
+        "slow_disk": slow,
+        "override": False,
+        "reason": reason,
+        "hardware": hw,
+        "argv": [],
+    }
+
+
+def server_argv(server: dict | None) -> list[str]:
+    """Engine flags for one slot. Never emits --parallel (v0.2.26 rejects it with --batch)."""
+    if not server:
+        return []
+    argv = [
+        "--kv", str(server.get("kv") or "int8"),
+        "--max-context", str(server.get("context")),
+        "--prefill", str(server.get("prefill")),
+        "--spec", str(server.get("spec")),
+        "--spec-min-p", str(server.get("spec_min_p")),
+    ]
+    if server.get("expert_cache") is not None:
+        argv += ["--expert-cache", str(server["expert_cache"])]
+    if server.get("vram_reserve") is not None:
+        argv += ["--vram-reserve", str(server["vram_reserve"])]
+    if server.get("resident_budget_gib") is not None:
+        argv += ["--resident-budget-gib", str(server["resident_budget_gib"])]
+    if server.get("lock_expert_arena") is True:
+        argv += ["--lock-expert-arena"]
+    if server.get("stream_experts") is False:
+        argv += ["--no-stream-experts"]
+    if server.get("layer_split"):
+        argv += ["--layer-split", str(server["layer_split"])]
+    if server.get("gpus"):
+        argv += ["--gpus", ",".join(str(i) for i in server["gpus"])]
+    if server.get("batch") is not None:
+        # One slot is --batch N. v0.2.26 rejects --parallel together with --batch.
+        argv += ["--batch", str(server["batch"])]
+    if server.get("reasoning_budget_tokens") is not None:
+        argv += ["--reasoning-budget-tokens", str(server["reasoning_budget_tokens"])]
+    return argv
+
+
+def decide(hw: dict, table: dict, override: str | None = None) -> dict:
+    rows = gpus(hw)
+    slow = disk_is_slow(hw, table)
+    ram = int(hw.get("ram_gib") or 0)
+    cuda = hw.get("cuda") or ""
+    base_reason_bits = [
+        gpu_note(rows),
+        f"{ram} GiB RAM",
+        f"CUDA {cuda or 'unknown'}",
+        cpu_note(hw),
+    ]
+    if hw.get("disk_rotational") is True:
+        base_reason_bits.append("rotational disk")
+    elif hw.get("disk_mbps") is not None:
+        base_reason_bits.append(f"disk {hw.get('disk_mbps')} MB/s")
+    else:
+        base_reason_bits.append("disk speed not measured")
+    detected = "; ".join(base_reason_bits)
+
+    chosen = None
+    overridden = False
+    if override:
+        key = override.strip()
+        if key in ("", "auto"):
+            key = ""
+        if key:
+            overridden = True
+            if key in ("llama", "llama.cpp", "qwen"):
+                reason = f"Override --qwen4-profile={key}. {detected}. Using llama.cpp."
+                decision = fallback_decision(table, hw, reason, slow=slow)
+                decision["override"] = True
+                decision["slow_disk"] = False
+                return decision
+            for profile in table.get("profiles") or []:
+                if profile.get("id") == key:
+                    chosen = profile
+                    break
+            if chosen is None:
+                known = ", ".join(p.get("id", "") for p in table.get("profiles") or [])
+                raise SystemExit(f"Unknown Qwen4 profile '{key}'. Known profiles: {known}, llama")
+
+    if chosen is None and slow:
+        reason = (
+            f"Slow disk. {detected}. Strata streams experts from disk, so "
+            "OpenMonoAgent.ai keeps llama.cpp."
+        )
+        return fallback_decision(table, hw, reason, slow=True)
+
+    if chosen is None:
+        for profile in table.get("profiles") or []:
+            if profile_matches(profile, hw, rows):
+                chosen = profile
+                break
+
+    if chosen is None:
+        if len(rows) >= 2:
+            why = (
+                f"No Qwen4 tier for {len(rows)} GPUs under 48 GB total VRAM. "
+                f"{detected}. Leaving the existing llama.cpp pick in place."
+            )
+        elif len(rows) == 1:
+            why = (
+                f"No Qwen4 tier for this GPU and RAM. {detected}. "
+                "Leaving the existing llama.cpp pick in place."
+            )
+        else:
+            why = (
+                f"No Qwen4 tier for this CPU. {detected}. "
+                "Leaving the existing llama.cpp pick in place."
+            )
+        return fallback_decision(table, hw, why, slow=False)
+
+    server = dict(chosen.get("server") or {})
+    quant = str(server.get("quant") or "")
+    quant_spec = (table.get("quants") or {}).get(quant) or {}
+    shards = quant_files(table, quant) if quant else []
+    flags = flag_set(hw)
+    source = table.get("source_build") or {}
+    missing = [f for f in source.get("when_missing_flags") or [] if f.lower() not in flags]
+    force_source = server.get("package") == "source" or bool(missing)
+    cmake = list(source.get("cmake_flags") or []) if force_source else []
+
+    package = None
+    package_file = None
+    package_note = ""
+    strata_unusable = ""
+    if force_source:
+        package = "source"
+        package_note = str(source.get("note") or "source build")
+    else:
+        package, package_file = choose_cuda(hw, table, rows)
+        if package is None:
+            strata_unusable = (
+                f"the driver reports CUDA {cuda or 'unknown'}, older than the cuda12 package"
+            )
+            if len(rows) <= 1:
+                reason = (
+                    f"Profile {chosen.get('id')} needs a Strata CUDA package, but {strata_unusable}. "
+                    f"{detected}. OpenMonoAgent.ai keeps llama.cpp."
+                )
+                return fallback_decision(table, hw, reason, slow=False)
+
+    backend = str(chosen.get("backend") or "strata")
+    llama_args: list[str] = []
+    split = ""
+    multi = table.get("strata_multigpu") or {}
+    max_gpus = int(multi.get("max_gpus") or 2)
+    strata_split = (
+        len(rows) > 1
+        and bool(multi.get("supported"))
+        and len(rows) <= max_gpus
+        and not strata_unusable
+        and backend == "strata"
+    )
+    multi_note = ""
+    if strata_split:
+        server["layer_split"] = server.get("layer_split") or multi.get("split_value") or "auto"
+        server["gpus"] = server.get("gpus") or [gpu["index"] for gpu in rows]
+        flag = str(multi.get("split_flag") or "--layer-split")
+        multi_note = (
+            f"Strata layer split {server['layer_split']} across {len(rows)} GPUs "
+            f"({flag} {server['layer_split']})."
+        )
+    elif len(rows) > 1 and backend == "strata":
+        backend = "llama"
+        split = tensor_split(rows)
+        llama_args = ["--split-mode", "layer", "--tensor-split", split]
+        why = strata_unusable or (
+            f"Strata layer split is verified for up to {max_gpus} GPUs, and this box has {len(rows)}"
+        )
+        multi_note = (
+            f"Strata is not usable ({why}). "
+            f"OpenMonoAgent.ai is using llama.cpp with tensor split across {len(rows)} GPUs ({split})."
+        )
+
+    status = str(chosen.get("status") or "")
+    bits = [f"Profile {chosen.get('id')} ({status}).", detected]
+    if overridden:
+        bits.insert(0, f"Override --qwen4-profile={override}.")
+    if slow and overridden:
+        bits.append("Warning: the disk looks slow for Strata expert streaming.")
+    bits.append(str(chosen.get("summary") or ""))
+    if package == "source":
+        bits.append("Package: source build. Flags: " + " ".join(cmake))
+    elif package:
+        bits.append(f"Package: {package} ({package_file}).")
+    if multi_note:
+        bits.append(multi_note)
+    if missing and chosen.get("id") != "cpu-no-avx2":
+        bits.append(
+            "AVX2 is missing, so the shipped binary is not used. "
+            + str(source.get("note") or "")
+        )
+
+    client = table.get("client") or {}
+    return {
+        "profile_id": chosen.get("id"),
+        "status": status,
+        "backend": backend,
+        "use_qwen4": True,
+        "package": package,
+        "package_file": package_file,
+        "package_note": package_note,
+        "quant": quant,
+        "quant_label": quant_spec.get("label") or quant,
+        "server": server,
+        "client": client,
+        "cmake_flags": cmake,
+        "tensor_split": split,
+        "llama_args": llama_args,
+        "parallel_slots": int(client.get("parallel_slots") or 1),
+        "omit_reasoning_effort": bool(client.get("omit_reasoning_effort", True)),
+        "model_name": table.get("model_name"),
+        "model_file": shards[0]["name"] if shards else None,
+        "model_url": shards[0]["url"] if shards else None,
+        "model_shards": shards,
+        "slow_disk": False if overridden else slow,
+        "override": overridden,
+        "gpu_count": len(rows),
+        "reason": " ".join(bit for bit in bits if bit),
+        "hardware": hw,
+        "argv": server_argv(server) if backend == "strata" else [],
+        "strata_version": table.get("strata_version"),
+        "engine": table.get("engine"),
+        "engine_version": table.get("engine_version"),
+    }
+
+
+def shell_assignments(decision: dict) -> str:
+    import shlex
+
+    use = "1" if decision.get("use_qwen4") else "0"
+    slow = "1" if decision.get("slow_disk") else "0"
+    # Slow disk skips Flash-Next as well. A normal "no Qwen4 tier" result does not.
+    force_llama = "1" if decision.get("slow_disk") else "0"
+    server = decision.get("server") or {}
+    lines = [
+        f"QWEN4_PROFILE={shlex.quote(str(decision.get('profile_id') or ''))}",
+        f"QWEN4_STATUS={shlex.quote(str(decision.get('status') or ''))}",
+        f"QWEN4_BACKEND={shlex.quote(str(decision.get('backend') or 'llama'))}",
+        f"QWEN4_USE={use}",
+        f"QWEN4_PACKAGE={shlex.quote(str(decision.get('package') or ''))}",
+        f"QWEN4_PACKAGE_FILE={shlex.quote(str(decision.get('package_file') or ''))}",
+        f"QWEN4_QUANT={shlex.quote(str(decision.get('quant') or ''))}",
+        f"QWEN4_QUANT_LABEL={shlex.quote(str(decision.get('quant_label') or ''))}",
+        f"QWEN4_CONTEXT={int(server.get('context') or 0)}",
+        f"QWEN4_EXPERT_CACHE={shlex.quote('' if server.get('expert_cache') is None else str(server.get('expert_cache')))}",
+        f"QWEN4_MODEL_FILE={shlex.quote(str(decision.get('model_file') or ''))}",
+        f"QWEN4_MODEL_URL={shlex.quote(str(decision.get('model_url') or ''))}",
+        f"QWEN4_MODEL_NAME={shlex.quote(str(decision.get('model_name') or ''))}",
+        f"QWEN4_TENSOR_SPLIT={shlex.quote(str(decision.get('tensor_split') or ''))}",
+        f"QWEN4_GPU_COUNT={int(decision.get('gpu_count') or 0)}",
+        f"QWEN4_REASON={shlex.quote(str(decision.get('reason') or ''))}",
+        f"QWEN4_CMAKE_FLAGS={shlex.quote(' '.join(decision.get('cmake_flags') or []))}",
+        f"SLOW_DISK={slow}",
+        f"QWEN4_FORCE_LLAMA={force_llama}",
+        f"CAN_QWEN4={use}",
+    ]
+    if decision.get("backend") == "strata" and decision.get("use_qwen4"):
+        lines.append("STRATA_FLAVOR=qwen4-0.2.26")
+    else:
+        lines.append("STRATA_FLAVOR=")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Select a Qwen4 hardware profile")
+    parser.add_argument("--profiles", type=Path, default=DEFAULT_PROFILES)
+    parser.add_argument("--hardware", type=Path, help="Hardware JSON file. Default: stdin")
+    parser.add_argument("--override", default="", help="Profile id to force")
+    parser.add_argument("--shell", action="store_true", help="Print shell assignments")
+    args = parser.parse_args(argv)
+
+    raw = args.hardware.read_text(encoding="utf-8") if args.hardware else sys.stdin.read()
+    hw = json.loads(raw or "{}")
+    table = load_profiles(args.profiles)
+    try:
+        decision = decide(hw, table, args.override or None)
+    except SystemExit as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if args.shell:
+        sys.stdout.write(shell_assignments(decision))
+    else:
+        json.dump(decision, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

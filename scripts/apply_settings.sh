@@ -629,6 +629,11 @@ _apply() {
         fi
         if [[ "$(_env_get STRATA_FLAVOR "$STRATA_ENV")" == "cli-0.2.22" ]]; then
             info "Strata 0.2.22 profile — port, slots and context apply on the next strata launch"
+        elif [[ "$(_env_get STRATA_FLAVOR "$STRATA_ENV")" == "qwen4-0.2.26" ]]; then
+            info "Qwen4 profile: one slot. Port and context apply from qwen4-server.json on the next start."
+            if [[ "$parallel" != "1" ]]; then
+                warn "Qwen4 on Strata v0.2.26 uses one slot. --parallel is not combined with --batch."
+            fi
         else
             _apply_strata "$port" "$parallel" "$key" "$ctx"
         fi

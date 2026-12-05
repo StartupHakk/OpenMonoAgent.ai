@@ -519,13 +519,14 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
             ? m with { ContentParts = parts.Where(p => p is not ImagePart).ToList() }
             : m).ToList();
 
-    private static object BuildRequestBody(
+    internal static object BuildRequestBody(
         IReadOnlyList<Message> messages,
         JsonElement? tools,
         LlmOptions options,
         string configModel)
     {
         var model = string.IsNullOrEmpty(options.Model) ? configModel : options.Model;
+        var omitReasoningEffort = ModelReasoningProfile.OmitsReasoningEffort(model);
 
         // Old sessions may hold tool-call arguments truncated mid-JSON (max_tokens cutoff),
         // which providers reject with a 400. Sanitize before serializing.
@@ -589,7 +590,7 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
             {
                 ["enable_thinking"] = options.EnableThinking.Value,
             };
-            if (options.ReasoningEffort is { Length: > 0 })
+            if (!omitReasoningEffort && options.ReasoningEffort is { Length: > 0 })
                 kwargs["reasoning_effort"] = ModelReasoningProfile.NormalizeTemplateEffort(model, options.ReasoningEffort);
             if (options.PreserveThinking.HasValue)
                 kwargs["preserve_thinking"] = options.PreserveThinking.Value;
@@ -602,7 +603,7 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
         // sending both keeps one client working on either backend.
         // Inkling templates reject "high"; that clamp is model-specific and
         // does not change the Qwen xhigh→high rule.
-        if (options.EnableThinking.HasValue || options.ReasoningEffort is { Length: > 0 })
+        if (!omitReasoningEffort && (options.EnableThinking.HasValue || options.ReasoningEffort is { Length: > 0 }))
         {
             var effort = !string.IsNullOrEmpty(options.ReasoningEffort)
                 ? options.ReasoningEffort

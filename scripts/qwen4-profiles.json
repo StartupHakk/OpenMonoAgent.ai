@@ -1,0 +1,414 @@
+{
+  "_comment": [
+    "OpenMonoAgent.ai Qwen4-35B-A3B hardware profiles for Strata v0.2.26.",
+    "This file is the only profile table. Add a row to profiles[] to cover a new size.",
+    "Selection uses VRAM and RAM thresholds, never a GPU product name.",
+    "status tested: measured on OMA v1.9.0, 4 Dec 2026.",
+    "status untested, estimated: scaled from the tested rows, not yet benched.",
+    "status specified: the build flags are required; the runtime shape is not a bench.",
+    "First matching row wins. Put the larger threshold above the smaller one.",
+    "vram48, vram64, and vram80plus are single-GPU rows (gpu_count 1).",
+    "2x32gb is the tested two-GPU row: each card is 32 GB-class.",
+    "Two GPUs use Strata --layer-split auto. More than two GPUs, or a Strata",
+    "package the driver cannot run, falls back to llama.cpp tensor split."
+  ],
+  "schema": 1,
+  "strata_version": "0.2.26",
+  "engine": "strata-q4-lite",
+  "engine_version": "0.1.74",
+  "feed": "https://github.com/Niko1221/Strata/releases/download/v0.2.26",
+  "repo": "https://github.com/Niko1221/Strata.git",
+  "git_tag": "v0.2.26",
+  "model_name": "Qwen4-35B-A3B",
+  "weights_base": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main",
+  "client": {
+    "max_output_tokens": 16384,
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "presence_penalty": 0,
+    "max_concurrent_requests": 1,
+    "parallel_slots": 1,
+    "omit_reasoning_effort": true
+  },
+  "disk": {
+    "slow_if_rotational": true,
+    "slow_mbps_below": 150
+  },
+  "cuda_packages": {
+    "cuda12": {
+      "min_version": "12.0",
+      "file": "strata-q4-lite-0.1.74-linux-x86_64-cuda-cuda12.tar.gz",
+      "sha256": "7aeaccedbf7bae025bdebfabde204957a2817adccb68bd4b9a2a710f2114567e"
+    },
+    "cuda13": {
+      "min_version": "13.0",
+      "file": "strata-q4-lite-0.1.74-linux-x86_64-cuda-cuda13.tar.gz",
+      "sha256": "5247077894851509c3d8f2cb44f4d67a7bcdf780b5cd0050cf767868f6090ebd"
+    }
+  },
+  "source_build": {
+    "when_missing_flags": ["avx2"],
+    "cmake_flags": ["-DSTRATA_ISA_FLOOR=avx", "-DSTRATA_GEOMETRY=q4_lite"],
+    "note": "The shipped Strata binary refuses to start when AVX2 is missing. Build from the v0.2.26 tag with these flags."
+  },
+  "strata_multigpu": {
+    "supported": true,
+    "max_gpus": 2,
+    "split_flag": "--layer-split",
+    "split_value": "auto",
+    "gpu_flag": "--gpus",
+    "note": "Verified 4 Dec 2026 on 2x 32 GB (V100, sm_70), Strata v0.2.26: layer split auto across both GPUs. The source flag is --layer-split auto (config key layer_split). More than two GPUs still uses llama.cpp tensor split. Volta and Turing (compute capability below 8.0, including V100 sm_70) use the cuda12 package."
+  },
+  "quants": {
+    "UD-IQ4_XS": {
+      "label": "UD-IQ4_XS",
+      "files": [
+        {"name": "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", "bytes": 20516282464},
+        {"name": "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", "bytes": 11520258240}
+      ]
+    },
+    "UD-Q4_K_XL": {
+      "label": "UD-Q4_K_XL",
+      "files": [
+        {"name": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "bytes": 24719106144},
+        {"name": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", "bytes": 11520258240}
+      ]
+    },
+    "UD-Q6_K": {
+      "label": "Q6_K",
+      "folder": "UD-Q6_K",
+      "files": [
+        {"name": "Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf", "bytes": 29186981984},
+        {"name": "Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf", "bytes": 21760487616}
+      ]
+    },
+    "Q8_0": {
+      "label": "Q8_0",
+      "files": [
+        {"name": "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf", "bytes": 38232743776},
+        {"name": "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf", "bytes": 21760487616}
+      ]
+    }
+  },
+  "profiles": [
+    {
+      "id": "2x32gb",
+      "status": "tested",
+      "summary": "Two 32 GB-class GPUs (64 GB total), for example 2x V100. Tested 4 Dec 2026 on Strata v0.2.26: UD-IQ4_XS, context 262144, int8 KV, MTP spec 4, spec-min-p 0.35, prefill 512, reasoning budget 256, one slot via --batch (not --parallel), layer split auto. V100 (sm_70) uses the cuda12 package.",
+      "backend": "strata",
+      "match": {"gpu_count": 2, "vram_each_mib_min": 30000, "vram_each_mib_max": 36000},
+      "server": {
+        "quant": "UD-IQ4_XS",
+        "context": 262144,
+        "kv": "int8",
+        "expert_cache": null,
+        "prefill": 512,
+        "vram_reserve": null,
+        "spec": 4,
+        "spec_min_p": 0.35,
+        "parallel_slots": 1,
+        "batch": 1,
+        "layer_split": "auto",
+        "reasoning_budget_tokens": 256,
+        "lock_expert_arena": false,
+        "stream_experts": true,
+        "model_resident": "partial",
+        "resident_budget_gib": null
+      }
+    },
+    {
+      "id": "vram80plus",
+      "status": "untested, estimated",
+      "summary": "One card with 80 GB or more VRAM (A100 80, H100, 96 GB). Q8_0 stays resident, full 262K context. Untested. Not used for multi-GPU.",
+      "backend": "strata",
+      "match": {"vram_total_mib_min": 76000, "gpu_count": 1},
+      "server": {
+        "quant": "Q8_0",
+        "context": 262144,
+        "kv": "int8",
+        "expert_cache": null,
+        "prefill": 8192,
+        "vram_reserve": 64,
+        "spec": 4,
+        "spec_min_p": 0.35,
+        "parallel_slots": 1,
+        "lock_expert_arena": true,
+        "stream_experts": false,
+        "model_resident": "vram",
+        "resident_budget_gib": null
+      }
+    },
+    {
+      "id": "vram64",
+      "status": "untested, estimated",
+      "summary": "One card with 64 GB-class VRAM (about 59 to 74 GiB). Q6_K (Unsloth UD-Q6_K) stays resident, full 262K context. Untested. Two 32 GB cards use 2x32gb instead.",
+      "backend": "strata",
+      "match": {"vram_total_mib_min": 60000, "vram_total_mib_max": 75999, "gpu_count": 1},
+      "server": {
+        "quant": "UD-Q6_K",
+        "context": 262144,
+        "kv": "int8",
+        "expert_cache": null,
+        "prefill": 8192,
+        "vram_reserve": 64,
+        "spec": 4,
+        "spec_min_p": 0.35,
+        "parallel_slots": 1,
+        "lock_expert_arena": true,
+        "stream_experts": false,
+        "model_resident": "vram",
+        "resident_budget_gib": null
+      }
+    },
+    {
+      "id": "vram48",
+      "status": "untested, estimated",
+      "summary": "One card with 48 GB-class VRAM (about 43 to 58 GiB), such as A6000 or RTX 6000. UD-Q4_K_XL stays resident, full 262K context. Untested.",
+      "backend": "strata",
+      "match": {"vram_total_mib_min": 44000, "vram_total_mib_max": 59999, "gpu_count": 1},
+      "server": {
+        "quant": "UD-Q4_K_XL",
+        "context": 262144,
+        "kv": "int8",
+        "expert_cache": null,
+        "prefill": 8192,
+        "vram_reserve": 64,
+        "spec": 4,
+        "spec_min_p": 0.35,
+        "parallel_slots": 1,
+        "lock_expert_arena": true,
+        "stream_experts": false,
+        "model_resident": "vram",
+        "resident_budget_gib": null
+      }
+    },
+    {
+      "id": "24gb-ram256",
+      "status": "untested, estimated",
+      "summary": "One 24 GB-class GPU and 256 GB-class system RAM. Same full 262K context as the tested 64 GB row, with a larger expert cache.",
+      "backend": "strata",
+      "match": {"gpu_count": 1, "vram_mib_min": 20000, "vram_mib_max": 43999, "ram_gib_min": 192},
+      "server": {
+        "quant": "UD-IQ4_XS",
+        "context": 262144,
+        "kv": "int8",
+        "expert_cache": 30720,
+        "prefill": 8192,
+        "vram_reserve": 64,
+        "spec": 4,
+        "spec_min_p": 0.35,
+        "parallel_slots": 1,
+        "lock_expert_arena": false,
+        "stream_experts": true,
+        "model_resident": "partial",
+        "resident_budget_gib": null
+      }
+    },
+    {
+      "id": "24gb-ram128",
+      "status": "untested, estimated",
+      "summary": "One 24 GB-class GPU and 128 GB-class system RAM. Full 262K context, expert cache scaled up from the tested 10240.",
+      "backend": "strata",
+      "match": {"gpu_count": 1, "vram_mib_min": 20000, "vram_mib_max": 43999, "ram_gib_min": 112, "ram_gib_max": 191},
+      "server": {
+        "quant": "UD-IQ4_XS",
+        "context": 262144,
+        "kv": "int8",
+        "expert_cache": 20480,
+        "prefill": 8192,
+        "vram_reserve": 64,
+        "spec": 4,
+        "spec_min_p": 0.35,
+        "parallel_slots": 1,
+        "lock_expert_arena": false,
+        "stream_experts": true,
+        "model_resident": "partial",
+        "resident_budget_gib": null
+      }
+    },
+    {
+      "id": "24gb-ram96",
+      "status": "untested, estimated",
+      "summary": "One 24 GB-class GPU and 96 GB-class system RAM. Full 262K context, expert cache larger than the tested 64 GB row.",
+      "backend": "strata",
+      "match": {"gpu_count": 1, "vram_mib_min": 20000, "vram_mib_max": 43999, "ram_gib_min": 80, "ram_gib_max": 111},
+      "server": {
+        "quant": "UD-IQ4_XS",
+        "context": 262144,
+        "kv": "int8",
+        "expert_cache": 15360,
+        "prefill": 8192,
+        "vram_reserve": 64,
+        "spec": 4,
+        "spec_min_p": 0.35,
+        "parallel_slots": 1,
+        "lock_expert_arena": false,
+        "stream_experts": true,
+        "model_resident": "partial",
+        "resident_budget_gib": null
+      }
+    },
+    {
+      "id": "24gb-ram64",
+      "status": "tested",
+      "summary": "One 24 GB-class GPU and 64 GB-class system RAM. Tested 4 Dec 2026 on an RTX 3090 Ti with 64 GB RAM: UD-IQ4_XS, context 262144, int8 KV, expert cache 10240, prefill 8192, vram reserve 64, MTP spec 4.",
+      "backend": "strata",
+      "match": {"gpu_count": 1, "vram_mib_min": 20000, "vram_mib_max": 43999, "ram_gib_min": 56, "ram_gib_max": 79},
+      "server": {
+        "quant": "UD-IQ4_XS",
+        "context": 262144,
+        "kv": "int8",
+        "expert_cache": 10240,
+        "prefill": 8192,
+        "vram_reserve": 64,
+        "spec": 4,
+        "spec_min_p": 0.35,
+        "parallel_slots": 1,
+        "lock_expert_arena": false,
+        "stream_experts": true,
+        "model_resident": "partial",
+        "resident_budget_gib": null
+      }
+    },
+    {
+      "id": "8gb-ram256",
+      "status": "untested, estimated",
+      "summary": "One 8 GB-class GPU and 256 GB-class RAM. Prefill stays 2048 and the expert cache stays at the engine default (a large cache stalls this card). Resident budget and context scale up. The full expert arena is not locked.",
+      "backend": "strata",
+      "match": {"gpu_count": 1, "vram_mib_min": 7000, "vram_mib_max": 11999, "ram_gib_min": 192},
+      "server": {
+        "quant": "UD-IQ4_XS",
+        "context": 262144,
+        "kv": "int8",
+        "expert_cache": null,
+        "prefill": 2048,
+        "vram_reserve": null,
+        "spec": 4,
+        "spec_min_p": 0.35,
+        "parallel_slots": 1,
+        "lock_expert_arena": false,
+        "stream_experts": true,
+        "model_resident": "partial",
+        "resident_budget_gib": 120
+      }
+    },
+    {
+      "id": "8gb-ram128",
+      "status": "untested, estimated",
+      "summary": "One 8 GB-class GPU and 128 GB-class RAM. Full 262K context, resident budget 80 GiB, default expert cache, prefill 2048, expert arena not locked.",
+      "backend": "strata",
+      "match": {"gpu_count": 1, "vram_mib_min": 7000, "vram_mib_max": 11999, "ram_gib_min": 112, "ram_gib_max": 191},
+      "server": {
+        "quant": "UD-IQ4_XS",
+        "context": 262144,
+        "kv": "int8",
+        "expert_cache": null,
+        "prefill": 2048,
+        "vram_reserve": null,
+        "spec": 4,
+        "spec_min_p": 0.35,
+        "parallel_slots": 1,
+        "lock_expert_arena": false,
+        "stream_experts": true,
+        "model_resident": "partial",
+        "resident_budget_gib": 80
+      }
+    },
+    {
+      "id": "8gb-ram96",
+      "status": "untested, estimated",
+      "summary": "One 8 GB-class GPU and 96 GB-class RAM. Full 262K context, resident budget 56 GiB, default expert cache, prefill 2048, expert arena not locked.",
+      "backend": "strata",
+      "match": {"gpu_count": 1, "vram_mib_min": 7000, "vram_mib_max": 11999, "ram_gib_min": 80, "ram_gib_max": 111},
+      "server": {
+        "quant": "UD-IQ4_XS",
+        "context": 262144,
+        "kv": "int8",
+        "expert_cache": null,
+        "prefill": 2048,
+        "vram_reserve": null,
+        "spec": 4,
+        "spec_min_p": 0.35,
+        "parallel_slots": 1,
+        "lock_expert_arena": false,
+        "stream_experts": true,
+        "model_resident": "partial",
+        "resident_budget_gib": 56
+      }
+    },
+    {
+      "id": "8gb-ram64",
+      "status": "untested, estimated",
+      "summary": "One 8 GB-class GPU and 64 GB-class RAM. Full 262K context and a larger resident budget than the tested 32 GB row. Prefill stays 2048. Expert cache stays default. Expert arena is not locked.",
+      "backend": "strata",
+      "match": {"gpu_count": 1, "vram_mib_min": 7000, "vram_mib_max": 11999, "ram_gib_min": 56, "ram_gib_max": 79},
+      "server": {
+        "quant": "UD-IQ4_XS",
+        "context": 262144,
+        "kv": "int8",
+        "expert_cache": null,
+        "prefill": 2048,
+        "vram_reserve": null,
+        "spec": 4,
+        "spec_min_p": 0.35,
+        "parallel_slots": 1,
+        "lock_expert_arena": false,
+        "stream_experts": true,
+        "model_resident": "partial",
+        "resident_budget_gib": 40
+      }
+    },
+    {
+      "id": "8gb-ram32",
+      "status": "tested",
+      "summary": "One 8 GB-class GPU and 32 GB-class RAM. Tested 4 Dec 2026 on an RTX 3070 with 32 GB RAM: UD-IQ4_XS, context 65536, int8 KV, MTP spec 4, prefill 2048, default expert cache, resident budget 18 GiB, expert arena not locked.",
+      "backend": "strata",
+      "match": {"gpu_count": 1, "vram_mib_min": 7000, "vram_mib_max": 11999, "ram_gib_min": 28, "ram_gib_max": 55},
+      "server": {
+        "quant": "UD-IQ4_XS",
+        "context": 65536,
+        "kv": "int8",
+        "expert_cache": null,
+        "prefill": 2048,
+        "vram_reserve": null,
+        "spec": 4,
+        "spec_min_p": 0.35,
+        "parallel_slots": 1,
+        "lock_expert_arena": false,
+        "stream_experts": true,
+        "model_resident": "partial",
+        "resident_budget_gib": 18
+      }
+    },
+    {
+      "id": "cpu-no-avx2",
+      "status": "specified",
+      "summary": "No NVIDIA GPU and the CPU has no AVX2. The shipped binary will not start. Build Strata from source with -DSTRATA_ISA_FLOOR=avx and -DSTRATA_GEOMETRY=q4_lite.",
+      "backend": "strata",
+      "match": {"gpu_count": 0, "require_missing_flags": ["avx2"]},
+      "server": {
+        "quant": "UD-IQ4_XS",
+        "context": 65536,
+        "kv": "int8",
+        "expert_cache": null,
+        "prefill": 2048,
+        "vram_reserve": null,
+        "spec": 4,
+        "spec_min_p": 0.35,
+        "parallel_slots": 1,
+        "lock_expert_arena": false,
+        "stream_experts": true,
+        "model_resident": "partial",
+        "resident_budget_gib": 18,
+        "package": "source"
+      }
+    }
+  ],
+  "fallback": {
+    "id": "llama",
+    "status": "fallback",
+    "backend": "llama",
+    "summary": "No Qwen4 row matches, or the disk is too slow for Strata expert streaming. OpenMonoAgent.ai keeps llama.cpp (and the existing Flash-Next opt-in)."
+  }
+}

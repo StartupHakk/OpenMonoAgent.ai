@@ -1,0 +1,674 @@
+#!/usr/bin/env bash
+# OpenMonoAgent.ai — Qwen4-35B-A3B profiles for Strata v0.2.26.
+#
+# The profile table is scripts/qwen4-profiles.json. This script detects the
+# machine, selects a row, and writes the server config plus the OMA client
+# settings. Selection itself is scripts/qwen4_select.py so the table stays
+# the only place a new tier is added.
+#
+#   qwen4.sh probe                 hardware JSON (or mocked env)
+#   qwen4.sh decide                decision JSON
+#   qwen4.sh detect                shell assignments for install.sh
+#   qwen4.sh render                write qwen4-server.json and settings
+#   qwen4.sh prepare               render, weights, and the Strata package
+#   qwen4.sh fetch-weights         download the GGUF shards for the decision
+#   qwen4.sh serve|stop|status|logs
+#   qwen4.sh self-test             mocked hardware cases
+#
+# Mocked probe (self-test and CI):
+#   QWEN4_MOCK=1
+#   QWEN4_MOCK_GPUS=$'Name,24576\nName,24576'    empty means no GPU
+#   QWEN4_MOCK_CUDA=13.0                         empty means unknown
+#   QWEN4_MOCK_RAM_GIB=62
+#   QWEN4_MOCK_CPUFLAGS="avx avx2 fma f16c"
+#   QWEN4_MOCK_DISK_ROTATIONAL=0                 1 = HDD
+#   QWEN4_MOCK_DISK_MBPS=1800                    empty means not measured
+#   OPENMONO_QWEN4_PROFILE=24gb-ram64            optional override
+#
+# Strata v0.2.26 rejects --parallel together with --batch. Every Qwen4
+# profile is one slot, and serve never passes --parallel.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SELECT_PY="$SCRIPT_DIR/qwen4_select.py"
+PROFILES="$SCRIPT_DIR/qwen4-profiles.json"
+refresh_paths() {
+    STATE_DIR="${OPENMONO_STATE_DIR:-$HOME/.openmono}"
+    SETTINGS="${OPENMONO_SETTINGS_FILE:-$STATE_DIR/settings.json}"
+    MODEL_DIR="${QWEN4_MODEL_DIR:-$STATE_DIR/models}"
+}
+refresh_paths
+
+info() { printf '[qwen4] %s\n' "$*"; }
+warn() { printf '[qwen4] %s\n' "$*" >&2; }
+die()  { printf '[qwen4] %s\n' "$*" >&2; exit 1; }
+
+need_jq() { command -v jq >/dev/null 2>&1 || die "jq is required"; }
+need_py() { command -v python3 >/dev/null 2>&1 || die "python3 is required"; }
+
+trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
+probe_gpus_from_lines() {
+    # Lines are "name,vram_mib" or "name,vram_mib,compute_cap" (nvidia-smi CSV).
+    local line name mem cap rest gpus='[]'
+    while IFS= read -r line; do
+        line="$(trim "$line")"
+        [[ -z "$line" ]] && continue
+        name="$(trim "${line%%,*}")"
+        rest="${line#*,}"
+        if [[ "$rest" == *","* ]]; then
+            mem="$(trim "${rest%%,*}")"
+            cap="$(trim "${rest#*,}")"
+        else
+            mem="$(trim "$rest")"
+            cap=""
+        fi
+        [[ "$mem" =~ ^[0-9]+$ ]] || mem=0
+        if [[ -n "$cap" ]]; then
+            gpus="$(jq -n --argjson g "$gpus" --arg n "$name" --argjson m "$mem" --arg c "$cap" \
+                '$g + [{name:$n, vram_mib:$m, compute_cap:$c}]')"
+        else
+            gpus="$(jq -n --argjson g "$gpus" --arg n "$name" --argjson m "$mem" \
+                '$g + [{name:$n, vram_mib:$m}]')"
+        fi
+    done
+    printf '%s' "$gpus"
+}
+
+block_base() {
+    # sda1 -> sda, nvme0n1p2 -> nvme0n1. Leave nvme0n1 and dm-0 alone.
+    local base="$1"
+    if [[ "$base" =~ ^nvme[0-9]+n[0-9]+p[0-9]+$ ]]; then
+        printf '%s' "${base%%p[0-9]*}"
+        return
+    fi
+    if [[ "$base" =~ ^[a-z]+[0-9]+$ ]]; then
+        printf '%s' "${base%%[0-9]*}"
+        return
+    fi
+    printf '%s' "$base"
+}
+
+probe_disk() {
+    # Prints "rotational mbps" (mbps is empty when not measured).
+    local path="${QWEN4_DISK_PATH:-$HOME}" rota="" mbps="" dev base sys
+    [[ -d "$path" ]] || path="/"
+    dev="$(df -P "$path" 2>/dev/null | awk 'NR==2 {print $1}')"
+    if [[ -n "$dev" ]]; then
+        base="$(block_base "$(basename "$dev")")"
+        for sys in "/sys/block/$base/queue/rotational" "/sys/class/block/$base/queue/rotational"; do
+            if [[ -f "$sys" ]]; then
+                rota="$(tr -dc '0-9' < "$sys" || true)"
+                break
+            fi
+        done
+    fi
+    if [[ "$rota" == "1" ]]; then
+        printf '%s %s\n' "1" ""
+        return
+    fi
+    # One short synced write. Failure leaves the speed unset (not "slow").
+    local tmp bytes start end ns
+    tmp="$(mktemp "${TMPDIR:-/tmp}/qwen4-disk.XXXXXX")" || true
+    if [[ -n "$tmp" ]]; then
+        start="$(date +%s%N 2>/dev/null || echo 0)"
+        if dd if=/dev/zero of="$tmp" bs=1M count=16 conv=fdatasync status=none 2>/dev/null; then
+            end="$(date +%s%N 2>/dev/null || echo 0)"
+            bytes=$((16 * 1024 * 1024))
+            ns=$((end - start))
+            if [[ "$ns" -gt 0 ]]; then
+                mbps="$(awk -v b="$bytes" -v ns="$ns" 'BEGIN { printf "%.0f", (b/1048576) / (ns/1e9) }')"
+            fi
+        fi
+        rm -f "$tmp"
+    fi
+    printf '%s %s\n' "${rota:-}" "$mbps"
+}
+
+cmd_probe() {
+    need_jq
+    local gpus cuda ram flags rota mbps
+    if [[ "${QWEN4_MOCK:-0}" == "1" ]]; then
+        gpus="$(printf '%s\n' "${QWEN4_MOCK_GPUS:-}" | probe_gpus_from_lines)"
+        cuda="${QWEN4_MOCK_CUDA:-}"
+        ram="${QWEN4_MOCK_RAM_GIB:-0}"
+        flags="${QWEN4_MOCK_CPUFLAGS:-}"
+        rota="${QWEN4_MOCK_DISK_ROTATIONAL:-}"
+        mbps="${QWEN4_MOCK_DISK_MBPS:-}"
+    else
+        local query=""
+        if command -v nvidia-smi >/dev/null 2>&1; then
+            query="$(nvidia-smi --query-gpu=name,memory.total,compute_cap --format=csv,noheader,nounits 2>/dev/null || true)"
+            cuda="$(nvidia-smi 2>/dev/null | sed -n 's/.*CUDA Version: *\([0-9.][0-9.]*\).*/\1/p' | head -1 || true)"
+        else
+            cuda=""
+        fi
+        gpus="$(printf '%s\n' "$query" | probe_gpus_from_lines)"
+        ram=0
+        if [[ -r /proc/meminfo ]]; then
+            local kib
+            kib="$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo)"
+            [[ "$kib" =~ ^[0-9]+$ ]] && ram=$((kib / 1024 / 1024))
+        fi
+        flags=""
+        if [[ -r /proc/cpuinfo ]]; then
+            flags="$(awk -F: '/^flags/{gsub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo)"
+        fi
+        read -r rota mbps < <(probe_disk)
+    fi
+    [[ "$ram" =~ ^[0-9]+$ ]] || ram=0
+    local flag_json rota_json mbps_json cuda_json
+    flag_json="$(printf '%s' "$flags" | jq -R 'split(" ") | map(select(length>0))')"
+    if [[ "$rota" == "1" ]]; then rota_json=true
+    elif [[ "$rota" == "0" ]]; then rota_json=false
+    else rota_json=null
+    fi
+    if [[ "$mbps" =~ ^[0-9]+$ ]]; then mbps_json="$mbps"
+    else mbps_json=null
+    fi
+    if [[ -n "$cuda" ]]; then cuda_json="$(jq -n --arg c "$cuda" '$c')"
+    else cuda_json=null
+    fi
+    jq -n \
+        --argjson gpus "$gpus" \
+        --argjson cuda "$cuda_json" \
+        --argjson ram "$ram" \
+        --argjson flags "$flag_json" \
+        --argjson rota "$rota_json" \
+        --argjson mbps "$mbps_json" \
+        '{gpus:$gpus, cuda:$cuda, ram_gib:$ram, cpu_flags:$flags, disk_rotational:$rota, disk_mbps:$mbps}'
+}
+
+run_decide() {
+    need_py
+    local hw override="${OPENMONO_QWEN4_PROFILE:-${QWEN4_PROFILE_OVERRIDE:-}}"
+    hw="$(cmd_probe)"
+    printf '%s' "$hw" | python3 "$SELECT_PY" --profiles "$PROFILES" --override "$override" "$@"
+}
+
+cmd_decide() { run_decide; }
+cmd_detect() { run_decide --shell; }
+
+write_settings() {
+    local decision="$1"
+    local use
+    use="$(jq -r '.use_qwen4' <<<"$decision")"
+    [[ "$use" == "true" ]] || return 0
+    need_jq
+    mkdir -p "$(dirname "$SETTINGS")"
+    [[ -f "$SETTINGS" ]] || echo '{}' > "$SETTINGS"
+    local tmp
+    tmp="$(mktemp "${SETTINGS}.tmp.XXXXXX")"
+    jq --argjson d "$decision" '
+        .llm = (.llm // {})
+        | .llm.model = $d.model_name
+        | .llm.max_output_tokens = $d.client.max_output_tokens
+        | .llm.temperature = $d.client.temperature
+        | .llm.top_p = $d.client.top_p
+        | .llm.top_k = $d.client.top_k
+        | .llm.presence_penalty = $d.client.presence_penalty
+        | .llm.max_concurrent_requests = $d.client.max_concurrent_requests
+        | if (.llm.endpoint // "") == "" then .llm.endpoint = "http://127.0.0.1:7474" else . end
+        | del(.llm.reasoning_effort)
+        | .llm.context_size = ($d.server.context // .llm.context_size)
+        | .inference = (.inference // {})
+        | .inference.parallel_slots = 1
+        | .inference.ctx_size = ($d.server.context // .inference.ctx_size)
+        | .inference.qwen4_profile = $d.profile_id
+        | .model_presets = (.model_presets // {})
+        | .model_presets.qwen4 = {
+            temperature: $d.client.temperature,
+            top_p: $d.client.top_p,
+            top_k: $d.client.top_k,
+            presence_penalty: $d.client.presence_penalty,
+            max_output_tokens: $d.client.max_output_tokens,
+            max_concurrent_requests: $d.client.max_concurrent_requests,
+            active: false
+          }
+    ' "$SETTINGS" > "$tmp"
+    mv "$tmp" "$SETTINGS"
+    chmod 0600 "$SETTINGS" 2>/dev/null || true
+}
+
+cmd_render() {
+    need_jq
+    refresh_paths
+    local decision
+    decision="$(cmd_decide)"
+    mkdir -p "$STATE_DIR"
+    printf '%s\n' "$decision" > "$STATE_DIR/qwen4-server.json"
+    chmod 0600 "$STATE_DIR/qwen4-server.json" 2>/dev/null || true
+    python3 -c '
+import json, sys
+sys.path.insert(0, "'"$SCRIPT_DIR"'")
+from qwen4_select import shell_assignments
+decision = json.load(open(sys.argv[1]))
+open(sys.argv[2], "w").write(shell_assignments(decision))
+' "$STATE_DIR/qwen4-server.json" "$STATE_DIR/qwen4.env"
+    chmod 0600 "$STATE_DIR/qwen4.env" 2>/dev/null || true
+    if [[ "$(jq -r '.use_qwen4' <<<"$decision")" == "true" && "$(jq -r '.backend' <<<"$decision")" == "strata" ]]; then
+        local strata_env="$STATE_DIR/strata.env"
+        if [[ -f "$strata_env" ]] && ! grep -q '^STRATA_FLAVOR="qwen4-0.2.26"$' "$strata_env"; then
+            cp -a "$strata_env" "$strata_env.bak-before-qwen4"
+        fi
+        cat > "$strata_env" <<EOF
+STRATA_FLAVOR="qwen4-0.2.26"
+STRATA_VERSION="$(jq -r '.strata_version' <<<"$decision")"
+STRATA_ENGINE="$(jq -r '.engine' <<<"$decision")"
+STRATA_ENGINE_VERSION="$(jq -r '.engine_version' <<<"$decision")"
+INFERENCE_PORT="${INFERENCE_PORT:-7474}"
+INFERENCE_PARALLEL="1"
+STRATA_MODEL="$(jq -r '.model_name' <<<"$decision")"
+STRATA_QUANT="$(jq -r '.quant' <<<"$decision")"
+STRATA_CONTEXT="$(jq -r '.server.context' <<<"$decision")"
+STRATA_PACKAGE="$(jq -r '.package // empty' <<<"$decision")"
+QWEN4_PROFILE="$(jq -r '.profile_id' <<<"$decision")"
+EOF
+        chmod 0600 "$strata_env" 2>/dev/null || true
+    fi
+    write_settings "$decision"
+    jq -r '.reason' <<<"$decision"
+}
+
+fetch_one() {
+    local url="$1" dest="$2" bytes="$3"
+    mkdir -p "$(dirname "$dest")"
+    if [[ -f "$dest" ]]; then
+        local got
+        got="$(stat -c%s "$dest" 2>/dev/null || echo 0)"
+        if [[ "$bytes" =~ ^[0-9]+$ && "$bytes" -gt 0 && "$got" == "$bytes" ]]; then
+            info "Already present: $(basename "$dest")"
+            return 0
+        fi
+    fi
+    info "Downloading $(basename "$dest")"
+    curl -fL --retry 3 --retry-delay 2 -C - -o "$dest.partial" "$url"
+    if [[ "$bytes" =~ ^[0-9]+$ && "$bytes" -gt 0 ]]; then
+        local got
+        got="$(stat -c%s "$dest.partial" 2>/dev/null || echo 0)"
+        [[ "$got" == "$bytes" ]] || die "Size mismatch for $(basename "$dest") (got $got, expected $bytes)"
+    fi
+    mv "$dest.partial" "$dest"
+}
+
+cmd_fetch_weights() {
+    refresh_paths
+    [[ "${QWEN4_SKIP_DOWNLOAD:-0}" == "1" ]] && { info "Weight download skipped"; return 0; }
+    need_jq
+    local json="$STATE_DIR/qwen4-server.json"
+    [[ -f "$json" ]] || die "No $json. Run: bash scripts/qwen4.sh render"
+    local use
+    use="$(jq -r '.use_qwen4' "$json")"
+    [[ "$use" == "true" ]] || { info "Qwen4 weights not used for this machine"; return 0; }
+    local count i url dest bytes
+    count="$(jq -r '.model_shards | length' "$json")"
+    for ((i = 0; i < count; i++)); do
+        url="$(jq -r ".model_shards[$i].url" "$json")"
+        dest="$MODEL_DIR/$(jq -r ".model_shards[$i].name" "$json")"
+        bytes="$(jq -r ".model_shards[$i].bytes" "$json")"
+        fetch_one "$url" "$dest" "$bytes"
+    done
+}
+
+cmd_prepare() {
+    local reason
+    reason="$(cmd_render)"
+    info "$reason"
+    local json="$STATE_DIR/qwen4-server.json"
+    local use backend package
+    use="$(jq -r '.use_qwen4' "$json")"
+    [[ "$use" == "true" ]] || return 0
+    backend="$(jq -r '.backend' "$json")"
+    package="$(jq -r '.package // empty' "$json")"
+    cmd_fetch_weights
+    if [[ "$backend" != "strata" ]]; then
+        info "Backend is $backend. llama.cpp is started by openmono, not by qwen4.sh serve."
+        return 0
+    fi
+    if [[ "$package" == "source" ]]; then
+        cmd_build_source
+        return 0
+    fi
+    cmd_fetch_package
+}
+
+cmd_fetch_package() {
+    [[ "${QWEN4_SKIP_DOWNLOAD:-0}" == "1" ]] && { info "Package download skipped"; return 0; }
+    need_jq
+    local json="$STATE_DIR/qwen4-server.json"
+    local file sha feed dest
+    file="$(jq -r '.package_file // empty' "$json")"
+    [[ -n "$file" ]] || die "No CUDA package selected"
+    local pkg
+    pkg="$(jq -r '.package' "$json")"
+    sha="$(jq -r --arg p "$pkg" '.cuda_packages[$p].sha256 // empty' "$PROFILES")"
+    feed="$(jq -r '.feed' "$PROFILES")"
+    dest="$STATE_DIR/pkg/$file"
+    mkdir -p "$STATE_DIR/pkg"
+    if [[ ! -f "$dest" ]]; then
+        info "Downloading Strata package $file"
+        curl -fL --retry 3 --retry-delay 2 -o "$dest.partial" "$feed/$file"
+        if [[ -n "$sha" ]]; then
+            printf '%s  %s\n' "$sha" "$dest.partial" | sha256sum -c --status - \
+                || die "Checksum mismatch for $file"
+        fi
+        mv "$dest.partial" "$dest"
+    fi
+    local extract="$STATE_DIR/strata-q4-lite"
+    mkdir -p "$extract"
+    tar -xzf "$dest" -C "$extract"
+    info "Strata package extracted to $extract"
+}
+
+cmd_build_source() {
+    local flags dest
+    flags="$(jq -r '.cmake_flags | join(" ")' "$STATE_DIR/qwen4-server.json")"
+    info "Source build flags: $flags"
+    [[ "${QWEN4_SKIP_BUILD:-0}" == "1" ]] && { info "Source build skipped"; return 0; }
+    dest="${QWEN4_SRC_DIR:-$STATE_DIR/strata-src}"
+    local tag
+    tag="$(jq -r '.git_tag' "$PROFILES")"
+    if [[ ! -d "$dest/.git" ]]; then
+        git clone --depth 1 --branch "$tag" "$(jq -r '.repo' "$PROFILES")" "$dest"
+    fi
+    # shellcheck disable=SC2086
+    cmake -S "$dest" -B "$dest/build" $flags
+    cmake --build "$dest/build"
+    info "Source build finished in $dest/build"
+}
+
+cmd_serve() {
+    refresh_paths
+    need_jq
+    local json="$STATE_DIR/qwen4-server.json"
+    [[ -f "$json" ]] || die "No Qwen4 config. Run: bash scripts/qwen4.sh prepare"
+    local backend
+    backend="$(jq -r '.backend' "$json")"
+    if [[ "$backend" != "strata" ]]; then
+        info "This profile uses llama.cpp ($(jq -r '.reason' "$json"))"
+        return 0
+    fi
+    local port="${INFERENCE_PORT:-7474}"
+    local bin=""
+    bin="$(find "$STATE_DIR/strata-q4-lite" "$STATE_DIR/strata-src/build" -type f -executable \( -name strata -o -name strata-q4-lite \) 2>/dev/null | head -1 || true)"
+    [[ -n "$bin" ]] || die "Strata binary not found. Run: bash scripts/qwen4.sh prepare"
+    local model="$MODEL_DIR/$(jq -r '.model_file' "$json")"
+    [[ -f "$model" ]] || die "Model shard missing: $model"
+    local -a args=("$bin")
+    while IFS= read -r flag; do
+        [[ -n "$flag" ]] && args+=("$flag")
+    done < <(jq -r '.argv[]' "$json")
+    args+=(--model "$model" --alias "$(jq -r '.model_name' "$json")" --host 0.0.0.0 --port "$port")
+    info "Starting $(jq -r '.model_name' "$json") profile $(jq -r '.profile_id' "$json") on port $port (one slot)"
+    mkdir -p "$STATE_DIR"
+    nohup "${args[@]}" >> "$STATE_DIR/strata-server.log" 2>&1 &
+    echo "$!" > "$STATE_DIR/strata.pid"
+    info "PID $(cat "$STATE_DIR/strata.pid"). Log: $STATE_DIR/strata-server.log"
+}
+
+cmd_stop() {
+    refresh_paths
+    if [[ -f "$STATE_DIR/strata.pid" ]]; then
+        local pid
+        pid="$(cat "$STATE_DIR/strata.pid" 2>/dev/null || true)"
+        if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || true
+            info "Stopped pid $pid"
+        fi
+        rm -f "$STATE_DIR/strata.pid"
+    else
+        info "Qwen4 server is not running"
+    fi
+}
+
+cmd_status() {
+    refresh_paths
+    local port="${INFERENCE_PORT:-7474}"
+    if curl -sf "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
+        info "healthy on port $port"
+    else
+        info "not healthy on port $port"
+        return 1
+    fi
+}
+
+cmd_logs() {
+    refresh_paths
+    local tail_n=100
+    [[ "${1:-}" == "--tail" && -n "${2:-}" ]] && tail_n="$2"
+    [[ -f "$STATE_DIR/strata-server.log" ]] || die "No log at $STATE_DIR/strata-server.log"
+    tail -n "$tail_n" "$STATE_DIR/strata-server.log"
+}
+
+assert_eq() {
+    local name="$1" got="$2" want="$3"
+    if [[ "$got" != "$want" ]]; then
+        die "FAIL $name: got [$got] want [$want]"
+    fi
+}
+
+run_case() {
+    # name profile status quant backend extra-jq-filter
+    local name="$1" profile="$2" status="$3" quant="$4" backend="$5" filt="${6:-true}"
+    local out
+    out="$(cmd_decide)"
+    assert_eq "$name profile" "$(jq -r '.profile_id' <<<"$out")" "$profile"
+    assert_eq "$name status" "$(jq -r '.status' <<<"$out")" "$status"
+    assert_eq "$name quant" "$(jq -r '.quant // empty' <<<"$out")" "$quant"
+    assert_eq "$name backend" "$(jq -r '.backend' <<<"$out")" "$backend"
+    if ! jq -e "$filt" <<<"$out" >/dev/null; then
+        die "FAIL $name filter: $filt"
+    fi
+    info "ok $name"
+}
+
+cmd_self_test() {
+    need_jq
+    need_py
+    local fails=0
+    # Table contract: tested rows stay tested, scaled rows stay estimated.
+    local id status
+    while IFS=$'\t' read -r id status; do
+        case "$id" in
+            24gb-ram64|8gb-ram32) [[ "$status" == "tested" ]] || die "table $id must stay tested" ;;
+            cpu-no-avx2) [[ "$status" == "specified" ]] || die "table $id must stay specified" ;;
+            vram*|24gb-ram96|24gb-ram128|24gb-ram256|8gb-ram64|8gb-ram96|8gb-ram128|8gb-ram256)
+                [[ "$status" == "untested, estimated" ]] || die "table $id must be untested, estimated" ;;
+        esac
+    done < <(jq -r '.profiles[] | [.id, .status] | @tsv' "$PROFILES")
+    [[ "$(jq -r '.strata_multigpu.supported' "$PROFILES")" == "true" ]] \
+        || die "strata_multigpu.supported must stay true (2-GPU layer split is verified)"
+    [[ "$(jq -r '.strata_multigpu.split_flag' "$PROFILES")" == "--layer-split" ]] \
+        || die "strata split flag must be --layer-split"
+    [[ "$(jq -r '.profiles[] | select(.id=="2x32gb") | .status' "$PROFILES")" == "tested" ]] \
+        || die "2x32gb must stay tested"
+
+    export QWEN4_MOCK=1
+    export QWEN4_MOCK_CPUFLAGS="avx avx2 fma f16c"
+    export QWEN4_MOCK_DISK_ROTATIONAL=0
+    export QWEN4_MOCK_DISK_MBPS=1800
+    export QWEN4_MOCK_CUDA=13.0
+    unset OPENMONO_QWEN4_PROFILE QWEN4_PROFILE_OVERRIDE || true
+
+    # Tested 24 GB GPU + 64 GB RAM, CUDA 13.
+    export QWEN4_MOCK_RAM_GIB=62
+    export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3090 Ti,24576"
+    run_case "3090-64-cuda13" 24gb-ram64 tested UD-IQ4_XS strata \
+        '.package=="cuda13" and .server.expert_cache==10240 and .server.context==262144 and .server.prefill==8192 and .server.vram_reserve==64 and .server.spec==4 and .server.spec_min_p==0.35 and .server.lock_expert_arena==false and (.argv|index("--parallel")|not) and (.argv|index("--expert-cache"))'
+
+    # Same box, driver only speaks CUDA 12.
+    export QWEN4_MOCK_CUDA=12.4
+    run_case "3090-64-cuda12" 24gb-ram64 tested UD-IQ4_XS strata '.package=="cuda12"'
+    export QWEN4_MOCK_CUDA=13.0
+
+    # Driver too old for either package.
+    export QWEN4_MOCK_CUDA=11.8
+    run_case "3090-cuda11" llama fallback "" llama '.use_qwen4==false and (.reason|test("cuda12"))'
+    export QWEN4_MOCK_CUDA=13.0
+
+    # No AVX2 on the tested GPU: keep the 24 GB server row, build from source.
+    export QWEN4_MOCK_CPUFLAGS="avx fma f16c"
+    run_case "3090-no-avx2" 24gb-ram64 tested UD-IQ4_XS strata \
+        '.package=="source" and (.cmake_flags|index("-DSTRATA_ISA_FLOOR=avx")) and (.cmake_flags|index("-DSTRATA_GEOMETRY=q4_lite")) and (.reason|test("FMA yes")) and (.reason|test("F16C yes")) and (.reason|test("AVX2 no"))'
+    export QWEN4_MOCK_CPUFLAGS="avx avx2 fma f16c"
+
+    # RAM scales the expert cache. Context stays 262144. Names are not consulted.
+    export QWEN4_MOCK_RAM_GIB=90
+    export QWEN4_MOCK_GPUS="Some 24GB Card,24576"
+    run_case "ram96" 24gb-ram96 "untested, estimated" UD-IQ4_XS strata \
+        '.server.expert_cache==15360 and .server.context==262144 and .server.prefill==8192'
+    export QWEN4_MOCK_RAM_GIB=120
+    run_case "ram128" 24gb-ram128 "untested, estimated" UD-IQ4_XS strata '.server.expert_cache==20480 and .server.context==262144'
+    export QWEN4_MOCK_RAM_GIB=240
+    run_case "ram256" 24gb-ram256 "untested, estimated" UD-IQ4_XS strata '.server.expert_cache==30720 and .server.context==262144'
+    export QWEN4_MOCK_RAM_GIB=64
+    run_case "ram64-exact" 24gb-ram64 tested UD-IQ4_XS strata '.server.expert_cache==10240'
+    export QWEN4_MOCK_RAM_GIB=40
+    run_case "24gb-ram32-too-small" llama fallback "" llama '.use_qwen4==false'
+
+    # Tested 8 GB + 32 GB RAM.
+    export QWEN4_MOCK_RAM_GIB=30
+    export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3070,8192"
+    run_case "3070-32" 8gb-ram32 tested UD-IQ4_XS strata \
+        '.server.context==65536 and .server.prefill==2048 and .server.expert_cache==null and .server.resident_budget_gib==18 and .server.lock_expert_arena==false and (.argv|index("--expert-cache")|not) and (.argv|index("--lock-expert-arena")|not) and (.argv|index("--resident-budget-gib"))'
+    export QWEN4_MOCK_RAM_GIB=15
+    run_case "3070-16ram" llama fallback "" llama '.use_qwen4==false'
+
+    # 8 GB GPU, more RAM: full context, bigger resident budget, cache stays default.
+    export QWEN4_MOCK_RAM_GIB=62
+    run_case "8gb-ram64" 8gb-ram64 "untested, estimated" UD-IQ4_XS strata \
+        '.server.context==262144 and .server.resident_budget_gib==40 and .server.expert_cache==null and .server.prefill==2048 and .server.lock_expert_arena==false'
+    export QWEN4_MOCK_RAM_GIB=90
+    run_case "8gb-ram96" 8gb-ram96 "untested, estimated" UD-IQ4_XS strata '.server.resident_budget_gib==56 and .server.context==262144'
+    export QWEN4_MOCK_RAM_GIB=120
+    run_case "8gb-ram128" 8gb-ram128 "untested, estimated" UD-IQ4_XS strata '.server.resident_budget_gib==80'
+    export QWEN4_MOCK_RAM_GIB=250
+    run_case "8gb-ram256" 8gb-ram256 "untested, estimated" UD-IQ4_XS strata '.server.resident_budget_gib==120'
+
+    # Total VRAM tiers. Product names do not matter.
+    export QWEN4_MOCK_RAM_GIB=64
+    export QWEN4_MOCK_GPUS="Not A Named Card,49140"
+    run_case "vram48" vram48 "untested, estimated" UD-Q4_K_XL strata \
+        '.server.context==262144 and .server.lock_expert_arena==true and .server.stream_experts==false and .server.model_resident=="vram"'
+    export QWEN4_MOCK_GPUS="Card,65536"
+    run_case "vram64" vram64 "untested, estimated" UD-Q6_K strata '.quant_label=="Q6_K" and .server.context==262144'
+    export QWEN4_MOCK_GPUS="Card,81920"
+    run_case "vram80" vram80plus "untested, estimated" Q8_0 strata '.quant_label=="Q8_0"'
+    export QWEN4_MOCK_GPUS="Card,98304"
+    run_case "vram96" vram80plus "untested, estimated" Q8_0 strata '.server.context==262144'
+    export QWEN4_MOCK_RAM_GIB=128
+    export QWEN4_MOCK_GPUS="Card,131072"
+    run_case "vram128" vram80plus "untested, estimated" Q8_0 strata 'true'
+
+    # 2x 32 GB (V100 class): tested Strata layer split, UD-IQ4_XS, cuda12 on sm_70.
+    export QWEN4_MOCK_RAM_GIB=128
+    export QWEN4_MOCK_CUDA=12.2
+    export QWEN4_MOCK_GPUS=$'Tesla V100,32768,7.0\nTesla V100,32768,7.0'
+    run_case "2x32" 2x32gb tested UD-IQ4_XS strata \
+        '.package=="cuda12" and .server.context==262144 and .server.prefill==512 and .server.spec==4 and .server.spec_min_p==0.35 and .server.reasoning_budget_tokens==256 and .server.layer_split=="auto" and .server.batch==1 and .server.kv=="int8" and (.argv|index("--layer-split")) and (.argv|index("--batch")) and (.argv|index("--parallel")|not) and (.argv|index("--tensor-split")|not) and (.reason|test("layer split"))'
+    # A CUDA 13 driver still selects cuda12 for sm_70.
+    export QWEN4_MOCK_CUDA=13.0
+    run_case "2x32-sm70-cuda12" 2x32gb tested UD-IQ4_XS strata '.package=="cuda12"'
+    export QWEN4_MOCK_CUDA=13.0
+    # Four GPUs are past the verified 2-GPU Strata split, and Q8 stays single-card.
+    export QWEN4_MOCK_GPUS=$'GPU A,24576\nGPU B,24576\nGPU C,24576\nGPU D,24576'
+    run_case "4x24" llama fallback "" llama '.use_qwen4==false'
+    # Two 24 GB cards are not the tested 2x 32 GB row, and the high quant rows are single-card.
+    export QWEN4_MOCK_GPUS=$'GPU A,24576\nGPU B,24576'
+    run_case "2x24" llama fallback "" llama '.use_qwen4==false'
+    # Strata unusable (driver older than cuda12): llama.cpp tensor split keeps the 2x32 quant.
+    export QWEN4_MOCK_CUDA=11.4
+    export QWEN4_MOCK_GPUS=$'Tesla V100,32768,7.0\nTesla V100,32768,7.0'
+    run_case "2x32-old-cuda" 2x32gb tested UD-IQ4_XS llama \
+        '.backend=="llama" and .tensor_split=="32768,32768" and (.reason|test("llama.cpp")) and (.reason|test("tensor split"))'
+    export QWEN4_MOCK_CUDA=13.0
+
+    # Two small GPUs are not a Qwen4 tier.
+    export QWEN4_MOCK_GPUS=$'GPU A,8192\nGPU B,8192'
+    run_case "2x8" llama fallback "" llama '.use_qwen4==false'
+
+    # 16 GB and 12 GB cards stay on the existing picker.
+    export QWEN4_MOCK_GPUS="GPU,16384"
+    export QWEN4_MOCK_RAM_GIB=64
+    run_case "16gb" llama fallback "" llama '.use_qwen4==false'
+    export QWEN4_MOCK_GPUS="GPU,12288"
+    run_case "12gb" llama fallback "" llama '.use_qwen4==false'
+
+    # Slow disk and a slow measured SSD both keep llama.cpp.
+    export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3090 Ti,24576"
+    export QWEN4_MOCK_RAM_GIB=62
+    export QWEN4_MOCK_DISK_ROTATIONAL=1
+    export QWEN4_MOCK_DISK_MBPS=80
+    run_case "hdd" llama fallback "" llama '.slow_disk==true and (.reason|test("Slow disk")) and .use_qwen4==false'
+    export QWEN4_MOCK_DISK_ROTATIONAL=0
+    export QWEN4_MOCK_DISK_MBPS=90
+    run_case "slow-ssd" llama fallback "" llama '.slow_disk==true and .use_qwen4==false'
+    export QWEN4_MOCK_DISK_MBPS=1800
+
+    # CPU paths.
+    export QWEN4_MOCK_GPUS=""
+    export QWEN4_MOCK_CPUFLAGS="avx fma"
+    export QWEN4_MOCK_RAM_GIB=32
+    run_case "cpu-no-avx2" cpu-no-avx2 specified UD-IQ4_XS strata \
+        '.package=="source" and (.cmake_flags|index("-DSTRATA_ISA_FLOOR=avx")) and (.cmake_flags|index("-DSTRATA_GEOMETRY=q4_lite"))'
+    export QWEN4_MOCK_CPUFLAGS="avx avx2 fma f16c"
+    run_case "cpu-avx2" llama fallback "" llama '.use_qwen4==false'
+
+    # Override beats detection. Unknown id fails.
+    export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3090 Ti,24576"
+    export QWEN4_MOCK_RAM_GIB=62
+    export OPENMONO_QWEN4_PROFILE=8gb-ram32
+    run_case "override-8gb" 8gb-ram32 tested UD-IQ4_XS strata '.override==true and (.reason|test("Override"))'
+    export OPENMONO_QWEN4_PROFILE=vram80plus
+    run_case "override-vram80" vram80plus "untested, estimated" Q8_0 strata '.override==true'
+    export OPENMONO_QWEN4_PROFILE=llama
+    run_case "override-llama" llama fallback "" llama '.override==true and .use_qwen4==false'
+    export OPENMONO_QWEN4_PROFILE=not-a-profile
+    if cmd_decide >/dev/null 2>/tmp/qwen4-selftest.err; then
+        die "FAIL unknown override should exit 2"
+    fi
+    info "ok unknown override"
+    unset OPENMONO_QWEN4_PROFILE
+
+    # render writes the tested client settings and does not keep reasoning_effort.
+    local dir
+    dir="$(mktemp -d)"
+    OPENMONO_STATE_DIR="$dir" OPENMONO_SETTINGS_FILE="$dir/settings.json" \
+        QWEN4_MOCK=1 QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3090 Ti,24576" \
+        QWEN4_MOCK_RAM_GIB=62 QWEN4_MOCK_CUDA=13.0 \
+        QWEN4_MOCK_CPUFLAGS="avx avx2 fma f16c" QWEN4_MOCK_DISK_ROTATIONAL=0 QWEN4_MOCK_DISK_MBPS=1800 \
+        cmd_render >/dev/null
+    jq -e '.llm.temperature == 1 and .llm.top_p == 0.95 and .llm.top_k == 20 and .llm.presence_penalty == 0 and .llm.max_output_tokens == 16384' "$dir/settings.json" >/dev/null \
+        || die "FAIL settings sampler $(jq -c .llm "$dir/settings.json")"
+    assert_eq "settings slots" "$(jq -r '.inference.parallel_slots' "$dir/settings.json")" "1"
+    assert_eq "settings concurrent" "$(jq -r '.llm.max_concurrent_requests' "$dir/settings.json")" "1"
+    jq -e '.llm | has("reasoning_effort") | not' "$dir/settings.json" >/dev/null \
+        || die "FAIL settings must omit reasoning_effort"
+    jq -e '.argv | index("--parallel") | not' "$dir/qwen4-server.json" >/dev/null \
+        || die "FAIL server argv must not pass --parallel"
+    rm -rf "$dir"
+    info "ok render settings"
+    info "self-test ok"
+}
+
+case "${1:-help}" in
+    probe)         shift; cmd_probe "$@" ;;
+    decide)        shift; cmd_decide "$@" ;;
+    detect)        shift; cmd_detect "$@" ;;
+    render)        shift; cmd_render "$@" ;;
+    prepare|install) shift; cmd_prepare "$@" ;;
+    fetch-weights) shift; cmd_fetch_weights "$@" ;;
+    serve|start)   shift; cmd_serve "$@" ;;
+    stop)          shift; cmd_stop "$@" ;;
+    status)        shift; cmd_status "$@" ;;
+    logs)          shift; cmd_logs "$@" ;;
+    self-test)     shift; cmd_self_test "$@" ;;
+    help|--help|-h|*)
+        sed -n '2,/^set -euo pipefail$/p' "$0" | sed 's/^# \?//'
+        ;;
+esac
