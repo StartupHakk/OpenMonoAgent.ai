@@ -10,7 +10,7 @@ Commands are grouped by which box they run on.
 |---------|-------------|
 | `openmono setup [--full\|--inference\|--agent] [--gpu\|--cpu] [--model=NAME] [--vision=on\|off] [--options]` | Install and configure a box role |
 | `openmono config <list\|get\|set\|unset> [key] [value]` | Read/write `~/.openmono/settings.json` |
-| `openmono config backends <list\|add\|remove\|set-default\|set-key>` | Read/write `~/.openmono/backends.json` (inference backends) |
+| `openmono config backends <list\|add\|remove\|set-default\|set-key>` | Read/write `~/.openmono/backends.json` (inference backends). API keys are stored in `~/.openmono/backend-secrets.json` (0600), not in `backends.json` |
 | `openmono help` | Show help |
 
 ### Agent box
@@ -181,7 +181,7 @@ Flags passed to `openmono agent` override settings.json and env vars for that se
 | `--classic` | — | Use classic scrolling terminal instead of TUI |
 | `--no-acp` | — | Disable the ACP server |
 | `--acp-only` | — | Start in ACP server mode (no TUI) — for VS Code / Cursor extension |
-| `--acp-port <port>` | — | ACP server port (default: `7475`) |
+| `--acp-port <port>` | — | ACP server port (default: `7475`). The server binds loopback only and requires `Authorization: Bearer` with the token in `~/.openmono/acp.token` |
 | `--git-profile <name>` | `git.default` | Select a git auth profile for this session's commits/pushes (see `git` below) |
 
 ---

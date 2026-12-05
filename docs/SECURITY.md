@@ -58,6 +58,8 @@ We prefer coordinated disclosure. Please do not publish exploit details until we
 
 OpenMonoAgent is designed so that:
 
+- The ACP server (port 7475, used by the VS Code / Cursor extension) binds to loopback, requires a per-install bearer token (`~/.openmono/acp.token`, mode 0600), and rejects non-local `Host` / `Origin` headers. State-changing requests must use `Content-Type: application/json`.
+- Inference backend API keys are stored in `~/.openmono/backend-secrets.json` (0600), not in `backends.json`
 - The coding agent and project working tree stay under the user's control
 - Destructive or sensitive tool actions should go through permission gates
 - Agent execution prefers Docker sandbox isolation by default

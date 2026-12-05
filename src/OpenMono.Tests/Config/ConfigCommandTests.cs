@@ -135,4 +135,23 @@ public sealed class ConfigCommandTests : IDisposable
         // The file itself keeps the real value; only the echo is masked.
         File.ReadAllText(Path.Combine(_dataDir, "settings.json")).Should().Contain("gh-pat-abc");
     }
+
+    [Fact]
+    public void BackendsSetKey_WritesSecretsFile_NotBackendsJson()
+    {
+        var backends = Path.Combine(_dataDir, "backends.json");
+        File.WriteAllText(backends, """
+        {
+          "relay": { "name": "relay", "endpoint": "https://example.invalid", "provider_type": "openai-compat", "is_local": false, "api_key": "sk-old" }
+        }
+        """);
+
+        var (output, code) = ConfigCommand.Run(["backends", "set-key", "relay", "sk-from-config"]);
+
+        code.Should().Be(0);
+        output.Should().NotContain("sk-from-config");
+        var onDisk = File.ReadAllText(backends);
+        onDisk.Should().NotContain("sk-from-config").And.NotContain("sk-old").And.NotContain("api_key");
+        File.ReadAllText(Path.Combine(_dataDir, "backend-secrets.json")).Should().Contain("sk-from-config");
+    }
 }

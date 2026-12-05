@@ -13,10 +13,10 @@ namespace OpenMono.Llm;
 /// <c>Backends</c> are persisted to <c>~/.openmono/backends.json</c>. <c>Keys</c> live in a
 /// <see cref="ConcurrentDictionary{TKey, TValue}"/> and are re-supplied at runtime via
 /// <c>/models</c>, the ACP <c>POST /api/v1/backends</c> / <c>POST /api/v1/sessions/{id}/backend</c>
-/// endpoints, or the <c>OPENMONO_API_KEY</c> env var. A key may also be persisted to
-/// <c>backends.json</c> (0600) via <c>openmono config backends add --key</c> /
-/// <c>set-key</c> or when the ACP endpoints save the registry — that makes a non-local
-/// backend usable across restarts without re-entering the key.
+/// endpoints, or the <c>OPENMONO_API_KEY</c> env var. Persisted keys are stored in
+/// <c>backend-secrets.json</c> (0600) beside the registry — never in <c>backends.json</c>.
+/// A legacy <c>api_key</c> field still present in <c>backends.json</c> is loaded and moved
+/// into the secrets file on read so existing installs keep working.
 /// </para>
 /// </summary>
 public sealed class BackendRegistry : IDisposable
@@ -37,6 +37,7 @@ public sealed class BackendRegistry : IDisposable
     // never mistaken for deleted file entries).
     private string? _trackedFile;
     private DateTime _trackedMtime;
+    private DateTime _trackedSecretsMtime;
     private HashSet<string> _fileBackends = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Default backend name — the one a session uses when no backend is set.</summary>
@@ -80,7 +81,8 @@ public sealed class BackendRegistry : IDisposable
     /// <summary>
     /// Constructor that seeds the registry from a <c>backends.json</c> file (if present)
     /// plus an explicit <c>default</c> definition (endpoint/model from <c>AppConfig.Llm</c>).
-    /// Persisted <c>api_key</c> fields (when present) are loaded into the in-memory key store.
+    /// Persisted keys (and legacy <c>api_key</c> fields) are loaded into the in-memory key store.
+    /// Legacy fields are removed from <c>backends.json</c> and written to the secrets file.
     /// </summary>
     public BackendRegistry(BackendDefinition? defaultBackend)
     {
@@ -106,10 +108,17 @@ public sealed class BackendRegistry : IDisposable
             {
                 _trackedFile = path;
                 _trackedMtime = default;
+                _trackedSecretsMtime = default;
             }
+            var secretsPath = BackendSecretsFile.PathFor(path);
+            var secretsMtime = File.Exists(secretsPath) ? File.GetLastWriteTimeUtc(secretsPath) : default;
             var mtime = File.GetLastWriteTimeUtc(path);
-            if (mtime == _trackedMtime) return;
+            if (mtime == _trackedMtime && secretsMtime == _trackedSecretsMtime) return;
             _trackedMtime = mtime;
+            _trackedSecretsMtime = secretsMtime;
+
+            var secrets = BackendSecretsFile.Load(secretsPath);
+            var hadLegacyKey = false;
 
             using var doc = JsonDocument.Parse(File.ReadAllText(path));
 
@@ -156,16 +165,20 @@ public sealed class BackendRegistry : IDisposable
                         ? nEl.GetString()
                         : null,
                 };
-                if (string.IsNullOrWhiteSpace(def.Endpoint)) continue;
 
-                Add(def);
-
+                // Capture a legacy key even when the entry is skipped, so a later
+                // strip cannot drop a secret that never made it into the registry.
                 if (prop.Value.TryGetProperty("api_key", out var keyEl)
                     && keyEl.ValueKind == JsonValueKind.String
                     && !string.IsNullOrEmpty(keyEl.GetString()))
                 {
-                    SetKey(name, keyEl.GetString()!);
+                    secrets[name] = keyEl.GetString()!;
+                    hadLegacyKey = true;
                 }
+
+                if (string.IsNullOrWhiteSpace(def.Endpoint)) continue;
+
+                Add(def);
             }
 
             // Entries that came from the file before but are gone now were deleted
@@ -181,6 +194,8 @@ public sealed class BackendRegistry : IDisposable
             {
                 lock (_backends) _defaultName = resolvedDefault!;
             }
+
+            ApplyLoadedKeys(path, secrets, hadLegacyKey);
         }
         catch (Exception ex)
         {
@@ -217,6 +232,9 @@ public sealed class BackendRegistry : IDisposable
             {
                 legacyDefault = defEl.GetString();
             }
+
+            var secrets = BackendSecretsFile.Load(BackendSecretsFile.PathFor(path));
+            var hadLegacyKey = false;
 
             string? flaggedDefault = null;
             foreach (var prop in doc.RootElement.EnumerateObject())
@@ -262,7 +280,8 @@ public sealed class BackendRegistry : IDisposable
                     && keyEl.ValueKind == JsonValueKind.String
                     && !string.IsNullOrEmpty(keyEl.GetString()))
                 {
-                    SetKey(name, keyEl.GetString()!);
+                    secrets[name] = keyEl.GetString()!;
+                    hadLegacyKey = true;
                 }
             }
 
@@ -272,6 +291,8 @@ public sealed class BackendRegistry : IDisposable
             {
                 lock (_backends) _defaultName = resolvedDefault!;
             }
+
+            ApplyLoadedKeys(path, secrets, hadLegacyKey);
         }
         catch (Exception ex)
         {
@@ -280,16 +301,48 @@ public sealed class BackendRegistry : IDisposable
     }
 
     /// <summary>
-    /// Writes the backend definitions to <c>path</c> (0600). Keys currently held in the
-    /// in-memory key store are written alongside their backend so a restart does not lose
-    /// them (the file is 0600).
+    /// Copies secrets onto backends that actually loaded, then — when the registry
+    /// file still carried <c>api_key</c> fields — moves those keys into the secrets
+    /// file and strips them from <c>backends.json</c>.
+    /// </summary>
+    private void ApplyLoadedKeys(string backendsPath, IReadOnlyDictionary<string, string> secrets, bool hadLegacyKey)
+    {
+        foreach (var (name, key) in secrets)
+        {
+            if (!string.IsNullOrEmpty(key) && Has(name))
+                SetKey(name, key);
+        }
+
+        if (!hadLegacyKey)
+            return;
+
+        try
+        {
+            BackendSecretsFile.StripFromBackendsFile(backendsPath);
+            BackendSecretsFile.Save(BackendSecretsFile.PathFor(backendsPath), secrets);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"BackendRegistry: could not move API keys out of {backendsPath}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Writes backend definitions to <c>path</c> (0600) and keys to the sibling
+    /// secrets file. <c>backends.json</c> never contains API keys.
     /// </summary>
     public void SaveToFile(string path)
     {
         var dict = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        var keys = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var kv in _backends)
-            dict[kv.Key] = new BackendEntry(kv.Value, GetKey(kv.Key),
+        {
+            dict[kv.Key] = new BackendEntry(kv.Value,
                 string.Equals(kv.Key, DefaultName, StringComparison.OrdinalIgnoreCase));
+            var key = GetKey(kv.Key);
+            if (!string.IsNullOrEmpty(key))
+                keys[kv.Key] = key!;
+        }
         // Preserve which backend is the registry default across restarts (legacy marker,
         // kept alongside the per-entry "default": true flag for older readers).
         dict["_default_backend"] = DefaultName;
@@ -309,6 +362,7 @@ public sealed class BackendRegistry : IDisposable
         // Same owner-only atomic write as settings.json: unique temp name,
         // 0600 at creation, no external chmod.
         ConfigStore.WriteAtomicPrivate(path, json);
+        BackendSecretsFile.Save(BackendSecretsFile.PathFor(path), keys);
     }
 
     public void Add(BackendDefinition definition)
@@ -336,7 +390,7 @@ public sealed class BackendRegistry : IDisposable
 
     public IReadOnlyCollection<BackendDefinition> All => _backends.Values.ToList();
 
-    // ── KEY API (persisted to backends.json via SaveToFile) ──────────────────
+    // ── KEY API (persisted to backend-secrets.json via SaveToFile) ─────────────
 
     public void SetKey(string name, string key) => _keys[name] = key;
 
@@ -378,7 +432,7 @@ public sealed class BackendRegistry : IDisposable
 
     /// <summary>
     /// Serialization shape for <c>backends.json</c>: the public <see cref="BackendDefinition"/>
-    /// fields plus an optional <c>api_key</c> (written only when a key is held in memory).
+    /// fields. API keys are not part of this shape.
     /// </summary>
     private sealed class BackendEntry
     {
@@ -392,8 +446,6 @@ public sealed class BackendRegistry : IDisposable
         public string? ProviderType { get; init; }
         [System.Text.Json.Serialization.JsonPropertyName("is_local")]
         public bool? IsLocal { get; init; }
-        [System.Text.Json.Serialization.JsonPropertyName("api_key")]
-        public string? ApiKey { get; init; }
 
         [System.Text.Json.Serialization.JsonPropertyName("nickname")]
         public string? Nickname { get; init; }
@@ -404,7 +456,7 @@ public sealed class BackendRegistry : IDisposable
         [System.Text.Json.Serialization.JsonPropertyName("default")]
         public bool? Default { get; init; }
 
-        public BackendEntry(BackendDefinition def, string? apiKey, bool isDefault)
+        public BackendEntry(BackendDefinition def, bool isDefault)
         {
             Name = def.Name;
             Endpoint = def.Endpoint;
@@ -412,7 +464,6 @@ public sealed class BackendRegistry : IDisposable
             ProviderType = def.ProviderType;
             IsLocal = def.IsLocal;
             Nickname = def.Nickname;
-            ApiKey = apiKey;
             if (isDefault) Default = true;
         }
     }
