@@ -26,6 +26,9 @@ public sealed class AnsiTuiRenderer : IRenderer
         _painter.SetBgInputProvider(() => _inputReader.BgInputText);
         _painter.SetTurnActiveProvider(() => _inputReader.CurrentTurnCts is { } cts && !cts.IsCancellationRequested);
         _inputReader.OnSafeExit = SafeExit;
+        // Warn at paste time when the active model can't see images.
+        _inputReader.ImagesUnsupported = () => !config.VisionEnabled
+            || OpenMono.Utils.ModelVision.Get(config.Llm.Endpoint, config.Llm.Model) == OpenMono.Utils.VisionState.No;
 
         terminal.InterruptRequested += _ => SafeExit();
         AppDomain.CurrentDomain.ProcessExit += (_, _) => SafeExit();

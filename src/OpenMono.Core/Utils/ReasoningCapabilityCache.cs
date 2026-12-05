@@ -36,8 +36,19 @@ public sealed class ReasoningCapabilityCache
     /// <summary>Cached probe result for this (endpoint, model), or null.</summary>
     public ServerReasoningInfo? Get(string endpoint, string? model)
     {
+        ServerReasoningInfo? info;
         lock (_gate)
-            return _entries.TryGetValue(Key(endpoint, model), out var info) ? info : null;
+            info = _entries.TryGetValue(Key(endpoint, model), out var found) ? found : null;
+        if (info?.Vision is not null)
+            ModelVision.Record(endpoint, model, info.Vision);
+        return info;
+    }
+
+    /// <summary>What the server said about image input for (endpoint, model).</summary>
+    public VisionState GetVision(string endpoint, string? model)
+    {
+        Get(endpoint, model);
+        return ModelVision.Get(endpoint, model);
     }
 
     /// <summary>Store a probe result (called by the startup probe and after /model re-probes).</summary>
@@ -48,6 +59,7 @@ public sealed class ReasoningCapabilityCache
             _entries[Key(endpoint, model)] = info;
             Persist();
         }
+        ModelVision.Record(endpoint, model, info.Vision);
     }
 
     public void Invalidate(string endpoint, string? model)

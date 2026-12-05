@@ -1586,11 +1586,17 @@ internal sealed class AnsiInputReader(
         }
     }
 
+    /// <summary>True when the active model can't see images (server reports no vision,
+    /// or vision is disabled). Used to warn at paste time instead of failing at send time.</summary>
+    public Func<bool>? ImagesUnsupported { get; set; }
+
     private void StashImagePart(string mime, byte[] bytes)
     {
         lock (_pendingImagePartsLock)
             _pendingImageParts.Add(new ImagePart($"data:{mime};base64,{Convert.ToBase64String(bytes)}"));
-        painter.ShowToast($"[image] pasted ({mime}, {bytes.Length / 1024}KB) — send with Enter");
+        painter.ShowToast(ImagesUnsupported?.Invoke() == true
+            ? $"[image] pasted ({mime}, {bytes.Length / 1024}KB) — this model can't see images; only a note will be sent"
+            : $"[image] pasted ({mime}, {bytes.Length / 1024}KB) — send with Enter");
     }
 
     /// <summary>

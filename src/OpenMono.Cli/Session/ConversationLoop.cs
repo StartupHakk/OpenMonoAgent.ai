@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
@@ -200,6 +201,17 @@ public sealed class ConversationLoop : IDisposable
         _doomLoopState.Reset();
         // A fresh user message acknowledges any pending escalation barrier.
         _session.Meta.AwaitingEscalationAck = false;
+        // Vision gate: an image can only be sent when the model can see it. When it
+        // can't, keep the turn going with a text note in place of each image (and
+        // tell the user) instead of dropping the turn or sending a request that fails.
+        if (imageParts is { Count: > 0 } && !_config.VisionEnabled)
+        {
+            var dropped = imageParts.Count(p => p is ImagePart);
+            imageParts = [.. ModelVision.ReplaceImages(imageParts)];
+            _lastImageNoticeCount = Math.Max(_lastImageNoticeCount, dropped);
+            _output.WriteWarning("Image attached but vision is not enabled — it was not sent; the model only got a note that an image was attached. Enable it with: openmono config set inference.vision_enabled true (the inference server must serve a vision-capable model, i.e. llama-server needs --mmproj).");
+            Log.Info($"[OMA_VISION] {dropped} image(s) attached but vision disabled — replaced by a text note.");
+        }
         _session.AddMessage(new Message {
             Role = MessageRole.User,
             Content = imageParts is { Count: > 0 }
@@ -209,11 +221,6 @@ public sealed class ConversationLoop : IDisposable
                 ? [new TextPart(userInput), .. imageParts]
                 : null
         });
-        if (imageParts is { Count: > 0 } && !_config.VisionEnabled)
-        {
-            _output.WriteWarning("Image attached but vision is not enabled — enable it with: openmono config set inference.vision_enabled true (the inference server must serve a vision-capable model). Re-run 'openmono setup' on the inference box to install the projector.");
-            return;
-        }
         _session.TurnCount++;
         await RunTurnInternalAsync(ct);
     }
@@ -224,6 +231,31 @@ public sealed class ConversationLoop : IDisposable
 
 
     public Task ContinueTurnAsync(CancellationToken ct) => RunTurnInternalAsync(ct);
+
+    // ACP builds a fresh loop per turn, so the "images dropped" watermark lives with the session.
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<SessionState, StrongBox<int>> ImageNoticeMarks = new();
+    private StrongBox<int> ImageNoticeMark => ImageNoticeMarks.GetValue(_session, _ => new StrongBox<int>(0));
+    private int _lastImageNoticeCount
+    {
+        get => ImageNoticeMark.Value;
+        set => ImageNoticeMark.Value = value;
+    }
+
+    /// <summary>
+    /// The client replaced <paramref name="count"/> image(s) with a text note because the
+    /// model can't see them. Tell the user once per new batch of images (history keeps
+    /// the images, so every later request drops them again — not worth a notice each time).
+    /// </summary>
+    private async Task NotifyImagesDroppedAsync(int count, bool learnedFromRejection)
+    {
+        if (count < _lastImageNoticeCount) _lastImageNoticeCount = count;
+        if (count <= _lastImageNoticeCount && !learnedFromRejection) return;
+        _lastImageNoticeCount = count;
+        var notice = ModelVision.NoticeForUser(count);
+        _output.WriteWarning(notice);
+        if (_sink is not null)
+            await _sink.OnTextDeltaAsync("⚠ " + notice + "\n\n");
+    }
 
     /// <summary>
     /// Resume after a permission pause by actually executing (or, if denied, refusing)
@@ -474,6 +506,7 @@ public sealed class ConversationLoop : IDisposable
             ReasoningEffort = requestEffort,
             ReasoningEffortVerified = effort.Verified,
             PreserveThinking = profile.PreserveThinking && thinking,
+            OnImagesDropped = NotifyImagesDroppedAsync,
         };
 
         var maxIterations = _maxIterations;

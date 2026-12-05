@@ -21,6 +21,10 @@ public sealed record LlmOptions
     /// <summary>When set, constrains decoding to this JSON Schema (grammar-based on llama.cpp) so the
     /// response is guaranteed-valid JSON — no parsing/retry needed on providers that support it.</summary>
     public JsonElement? ResponseFormatSchema { get; init; }
+
+    /// <summary>Called (image count, learned-from-server-rejection) when images were swapped for a text
+    /// note because the model can't see them, so the surface can tell the user.</summary>
+    public Func<int, bool, Task>? OnImagesDropped { get; init; }
 }
 
 public sealed record StreamChunk

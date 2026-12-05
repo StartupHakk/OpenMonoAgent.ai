@@ -61,6 +61,21 @@ public sealed class AcpSessionStore : IDisposable
         return ReasoningResolver.Info(_config, endpoint, modelName);
     }
 
+    /// <summary>Whether the session's (endpoint, model) can take images, as the server
+    /// reported it (/props modalities.vision) or as learned from a rejection.
+    /// Null = unknown (the server didn't say).</summary>
+    internal bool? ResolvedVision(string? modelName, string? activeBackend = null)
+    {
+        var endpoint = _backends?.ResolveEndpoint(activeBackend);
+        if (string.IsNullOrWhiteSpace(endpoint)) endpoint = _config.Llm.Endpoint;
+        ReasoningResolver.Info(_config, endpoint, modelName); // feeds ModelVision from the cache / startup probe
+        var state = ModelVision.Get(endpoint, modelName);
+        if (state == VisionState.Unknown
+            && ReasoningResolver.Info(_config, endpoint, modelName)?.Vision is { } v)
+            return v;
+        return state switch { VisionState.Yes => true, VisionState.No => false, _ => null };
+    }
+
     public AcpSession Create(string? model, AppConfig cfg, string? backendName = null)
     {
         var now = DateTime.UtcNow;

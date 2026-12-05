@@ -108,6 +108,17 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
             }
 
             var resolvedModel = string.IsNullOrEmpty(options.Model) ? _model : options.Model;
+
+            // The server told us (/props modalities.vision) that this model can't take
+            // images: don't send image parts at all — swap each for a short text note.
+            if (ModelVision.Get(_endpoint, resolvedModel) == VisionState.No && ContainsImageParts(requestMessages))
+            {
+                var dropped = ModelVision.CountImages(requestMessages);
+                requestMessages = StripImageParts(requestMessages);
+                Log.Warn($"[OMA_VISION] {_endpoint} reports no vision for {resolvedModel}: {dropped} image(s) replaced by a text note");
+                if (options.OnImagesDropped is { } onDropped) await onDropped(dropped, false);
+            }
+
             var omitEffort = reasoningEffortStripped;
             var requestBody = BuildRequestBody(requestMessages, tools, options, _model, omitEffort);
             var requestJson = JsonSerializer.Serialize(requestBody, JsonOptions.Default);
@@ -164,6 +175,32 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
                     response.Content = new StringContent(body, Encoding.UTF8, "application/json");
                 }
 
+                // llama-server without --mmproj answers image input with HTTP 500
+                // ("image input is not supported ... provide the mmproj"); other
+                // servers use 400. Either way it is permanent, not transient: record it,
+                // swap the images for a text note and retry exactly once.
+                if (response.StatusCode is System.Net.HttpStatusCode.InternalServerError
+                        or System.Net.HttpStatusCode.BadRequest
+                    && !visionStripped && ContainsImageParts(requestMessages))
+                {
+                    var bodyVision = await response.Content.ReadAsStringAsync(ct);
+                    if (IsVisionUnsupportedError(bodyVision))
+                    {
+                        visionStripped = true;
+                        var dropped = ModelVision.CountImages(requestMessages);
+                        ModelVision.MarkUnsupported(_endpoint, resolvedModel);
+                        requestMessages = StripImageParts(requestMessages);
+                        Log.Warn($"[OMA_VISION] Server rejected image input (HTTP {(int)response.StatusCode}): {Truncate(bodyVision, 200)} — images replaced by a text note, retrying once");
+                        OnDebug?.Invoke("[LLM] \u26a0 This model/server has no vision support \u2014 images replaced by a text note, retrying");
+                        if (options.OnImagesDropped is { } onDropped) await onDropped(dropped, true);
+                        response.Dispose();
+                        response = null;
+                        attempt--; // recovery, not a retry — does not burn a retry slot
+                        continue;
+                    }
+                    response.Content = new StringContent(bodyVision, Encoding.UTF8, "application/json");
+                }
+
                 if (IsRetryableStatus(response.StatusCode))
                 {
                     lastException = new HttpRequestException(
@@ -173,24 +210,6 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
                     response.Dispose();
                     response = null;
                     continue;
-                }
-
-                if (response.StatusCode == System.Net.HttpStatusCode.BadRequest &&
-                    !visionStripped && ContainsImageParts(requestMessages))
-                {
-                    var body400 = await response.Content.ReadAsStringAsync(ct);
-                    if (IsVisionUnsupportedError(body400))
-                    {
-                        visionStripped = true;
-                        requestMessages = StripImageParts(requestMessages);
-                        Log.Warn($"[OMA_VISION] Server rejected image input (HTTP 400): {Truncate(body400, 200)} — retrying without images");
-                        OnDebug?.Invoke("[LLM] \u26a0 This model/server has no vision support \u2014 images removed from the request, retrying text-only");
-                        response.Dispose();
-                        response = null;
-                        attempt--; // recovery, not a retry — does not burn a retry slot
-                        continue;
-                    }
-                    response.Content = new StringContent(body400, Encoding.UTF8, "application/json");
                 }
 
                 if (response.StatusCode == System.Net.HttpStatusCode.BadRequest && !reasoningEffortStripped
@@ -354,7 +373,10 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
                         {
                             visionStripped = true;
                             visionStripRequested = true;
+                            var droppedMid = ModelVision.CountImages(requestMessages);
+                            ModelVision.MarkUnsupported(_endpoint, resolvedModel);
                             requestMessages = StripImageParts(requestMessages);
+                            if (options.OnImagesDropped is { } onDroppedMid) await onDroppedMid(droppedMid, true);
                             Log.Warn($"[OMA_VISION] Server rejected image input mid-stream: {Truncate(errorMsg, 200)} — retrying without images");
                             OnDebug?.Invoke("[LLM] \u26a0 This model/server has no vision support \u2014 images removed from the request, retrying text-only");
                             break;
@@ -578,14 +600,12 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
         msgs.Any(m => m.ContentParts is { Count: > 0 } parts && parts.Any(p => p is ImagePart));
 
     /// <summary>
-    /// Copy of the message list with every ImagePart removed. Text-only servers
-    /// still see all text context; an image-only message degrades to its text
-    /// content (possibly empty), matching how null-content user messages are sent.
+    /// Copy of the message list with every ImagePart replaced by a short text note
+    /// ("an image was attached but this model can't see it"). The model still sees
+    /// all text context and knows an image existed; session history is untouched.
     /// </summary>
     private static IReadOnlyList<Message> StripImageParts(IReadOnlyList<Message> msgs) =>
-        msgs.Select(m => m.ContentParts is { Count: > 0 } parts && parts.Any(p => p is ImagePart)
-            ? m with { ContentParts = parts.Where(p => p is not ImagePart).ToList() }
-            : m).ToList();
+        ModelVision.ReplaceImages(msgs);
 
     private static string? SentEffort(string requestJson)
     {
