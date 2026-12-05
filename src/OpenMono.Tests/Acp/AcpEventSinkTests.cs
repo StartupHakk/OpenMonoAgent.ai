@@ -373,11 +373,11 @@ public sealed class AcpEventSinkTests
         { ToolEnds.Add((callId, name, ok, durationMs, reason, errorCode)); return Task.CompletedTask; }
         public Task OnCompactionStartedAsync(string reason, int promptTokens)
         { CompactionStarted.Add((reason, promptTokens)); return Task.CompletedTask; }
-        public Task OnCompactionAsync(int messagesCompressed, double durationSeconds, int checkpointIndex, string? summaryText = null, string? reason = null, int messagesBefore = 0, int messagesAfter = 0, int tokensBefore = 0, int tokensAfter = 0)
+        public Task OnCompactionAsync(int messagesCompressed, double durationSeconds, int checkpointIndex, string? summaryText = null, string? reason = null, int messagesBefore = 0, int messagesAfter = 0, int tokensBefore = 0, int tokensAfter = 0, int chunks = 1)
         { Compactions.Add((messagesCompressed, durationSeconds, checkpointIndex, reason, messagesBefore, messagesAfter, tokensBefore, tokensAfter)); return Task.CompletedTask; }
         public Task OnCheckpointStartedAsync(string trigger, int promptTokens)
         { CheckpointStarted.Add((trigger, promptTokens)); return Task.CompletedTask; }
-        public Task OnCheckpointAsync(int messagesCompressed, double durationSeconds, int checkpointIndex, string? summaryText = null, string? trigger = null, int messagesKept = 0, int tokensAfter = 0)
+        public Task OnCheckpointAsync(int messagesCompressed, double durationSeconds, int checkpointIndex, string? summaryText = null, string? trigger = null, int messagesKept = 0, int tokensAfter = 0, bool mergedPrevious = false)
         { Checkpoints.Add((messagesCompressed, checkpointIndex, trigger, messagesKept)); return Task.CompletedTask; }
         public Task OnUsageAsync(int i, int o, int t, int ctx, int win, double genTps, double avgTps) { UsageEvents.Add((i, o, t, ctx, win)); return Task.CompletedTask; }
         public Task OnToolResultPreviewAsync(string callId, string preview, string? artifactId)

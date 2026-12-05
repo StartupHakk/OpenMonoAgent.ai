@@ -576,7 +576,7 @@ VRAM at startup and VRAM mid-session are different things. When the server first
 
 Each image adds roughly 1,000–1,280 tokens to the KV cache on top of the text. After a few exchanges the headroom that looked available at startup may be significantly reduced, and the vision encoder needs a short burst of extra VRAM each time it processes a new image. If that burst can't be satisfied, the server will crash with an out-of-memory error.
 
-If you run into this, two knobs in `docker/docker-compose.override.yml`:
+If you run into this, two knobs in `docker/docker-compose.override.yml` (or the matching `LLAMA_*` entries in `docker/.env`, e.g. `LLAMA_CACHE_RAM=2048`):
 
 ```
 --cache-ram 2048    # cap prompt cache at 2048 MiB instead of the default 8192 MiB
@@ -593,7 +593,34 @@ The mmproj uses ~1–2 GB of VRAM/RAM and reduces the context window to compensa
 2. Restore the full context size: e.g. `CTX_SIZE=196608` (the value printed during setup)
 3. Restart llama-server: `docker compose up -d llama-server`
 
-Or set `OPENMONO_VISION_ENABLED=0` to prevent the CLI from sending images without unloading the projector from the server.
+Or set `OPENMONO_VISION_ENABLED=0` to prevent the CLI from sending images without unloading the projector from the server. On a small-VRAM host you can instead keep the projector on CPU by setting `LLAMA_MMPROJ_OFFLOAD=1` in `docker/.env` (any non-empty value enables it; leave unset or empty to disable — it then costs RAM instead of VRAM).
+
+---
+
+## Inference tuning knobs (docker/.env)
+
+The generated `docker/docker-compose.override.yml` resolves every runtime knob
+from `docker/.env` — edit the file, then `docker compose up -d llama-server`;
+no re-install. The core knobs (`CTX_SIZE`, `KV_CACHE_K/V`, `LLAMA_THREADS`, …)
+are documented inline in `docker/.env.example`; it also lists the optional,
+default-off llama.cpp tuning knobs (`LLAMA_SPEC_TYPE`, `LLAMA_CACHE_RAM`,
+`LLAMA_CTX_CHECKPOINTS`, `LLAMA_CHECKPOINT_MIN_STEP`, `LLAMA_KV_UNIFIED`,
+`LLAMA_MMPROJ_OFFLOAD`, `LLAMA_EXTRA_ARGS`) — unset means the flag is not
+passed at all. Boolean knobs (`LLAMA_KV_UNIFIED`, `LLAMA_MMPROJ_OFFLOAD`) are
+toggled by presence, not value: set to any non-empty value (e.g. 1) to enable,
+leave unset or empty to disable.
+
+A note on parallel slots: llama.cpp **divides** `--ctx-size` across
+`--parallel N` slots — each slot sees ~`ctx/N` tokens (the server logs
+`n_ctx_slot`), and KV memory is about one `ctx-size` pool, not N of them. Set
+`LLAMA_KV_UNIFIED=1` to let all slots share the full pool on demand, or
+raise `CTX_SIZE` instead of adding slots. (Strata behaves differently: every
+slot keeps its own full-context K/V — see [STRATA.md](STRATA.md).) The agent
+reads the per-slot value from the server, so its checkpoint/compaction
+thresholds follow whatever the slots actually get; setting
+`llm.context_size` only lowers it (it is a cap). The newer knobs above are
+written only when the image build supports them — see
+[MODELS.md](MODELS.md#context-window-and-parallel-users).
 
 ---
 
@@ -631,7 +658,7 @@ The extension auto-connects at `localhost:7475`. The ACP server binds to loopbac
 
 On first start the agent writes that token to `~/.openmono/acp.token` (or `$OPENMONO_DATA_DIR/acp.token` when the data directory is overridden). The file is owner-read/write only (`0600`). The VS Code / Cursor extension reads this file and sends it as `Authorization: Bearer <token>`. The host bridge's ACP client does the same. Do not pass the token on a command line or commit it; it is created outside the workspace.
 
-`OPENMONO_ACP_TOKEN` seeds the file only when it does not exist yet. After that, the file is what both the server and the extension use. Delete the file to mint a new token on the next start (the extension must be restarted so it re-reads it).
+`OPENMONO_ACP_TOKEN` seeds the file only when it does not exist yet. After that, the file is what both the server and the extension use. If the variable is set but differs from an existing file, the agent logs a warning that names the variable and the file (never either value) and keeps using the file. Delete the file to mint a new token on the next start (the extension must be restarted so it re-reads it).
 
 State-changing ACP requests (`POST`, `PUT`, `PATCH`, `DELETE`) must send `Content-Type: application/json`.
 

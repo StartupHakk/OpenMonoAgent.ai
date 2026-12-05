@@ -4,7 +4,8 @@
 # so the relay still allocates a single port to the user; Caddy fans requests
 # out by path. SearXNG and Scrapling have no native auth, so Caddy enforces the
 # shared LLAMA_API_KEY (L7 bearer) in front of them. llama-server keeps enforcing
-# its own --api-key, so /v1 stays a transparent pass-through.
+# its own key (read from the LLAMA_API_KEY env var), so /v1 stays a transparent
+# pass-through.
 #
 # Substituted at load time from the environment (see docker-compose.yml):
 #   LLAMA_API_KEY       shared bearer token (reused from the inference key)
@@ -68,7 +69,7 @@
 	}
 
 	# Everything else → the inference backend (OpenAI-compatible API). The
-	# backend enforces its own API key (llama --api-key / Strata --api-key),
+	# backend enforces its own API key (llama LLAMA_API_KEY env / Strata --api-key),
 	# so no Caddy auth here. flush_interval -1 disables response
 	# buffering so SSE tokens stream through immediately.
 	handle {

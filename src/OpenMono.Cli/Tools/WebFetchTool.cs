@@ -38,9 +38,13 @@ public sealed partial class WebFetchTool : ToolBase
             ConnectCallback = GuardedConnectAsync,
         };
         var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
-        client.DefaultRequestHeaders.Add("User-Agent", "OpenMono.ai/0.1 (coding-agent)");
+        // Browser-like headers so bot walls don't reject the fast path outright;
+        // the Scrapling browser retry is the fallback when this still gets blocked.
+        client.DefaultRequestHeaders.Add("User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
         client.DefaultRequestHeaders.Add(
-            "Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.7");
+            "Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8");
+        client.DefaultRequestHeaders.Add("Accept-Language", "en-US,en;q=0.9");
         return client;
     }
 

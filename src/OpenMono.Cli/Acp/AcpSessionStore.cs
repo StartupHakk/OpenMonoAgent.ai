@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Text.Json;
 using OpenMono.Cli.Git;
 using OpenMono.Config;
+using OpenMono.Llm;
 using OpenMono.Session;
 using OpenMono.Utils;
 
@@ -33,6 +34,9 @@ public sealed class AcpSessionStore : IDisposable
 
         MigrateLegacyBlobs(cfg, settings);
 
+        if (startReaper)
+            ContentCache.PruneInBackground(cfg.DataDirectory);
+
         if (startReaper && _ttl != Timeout.InfiniteTimeSpan)
         {
             var period = TimeSpan.FromMinutes(5);
@@ -47,14 +51,29 @@ public sealed class AcpSessionStore : IDisposable
 
     /// <summary>Server-advertised reasoning for a model: capability cache first
     /// (shared across processes + refreshed on /model switches), falling back to
-    /// the startup probe result on config.Llm. The capability lookup keys off the
-    /// SESSION's active backend endpoint — a non-default backend's capabilities
-    /// would otherwise never be found.</summary>
+    /// the startup probe result on config.Llm — but only when the session's
+    /// endpoint IS the default endpoint (see <see cref="ReasoningResolver"/>).
+    /// The capability lookup keys off the SESSION's active backend endpoint — a
+    /// non-default backend's capabilities would otherwise never be found.</summary>
     internal ServerReasoningInfo? ResolvedServerReasoning(string? modelName, string? activeBackend = null)
     {
         var endpoint = _backends?.ResolveEndpoint(activeBackend);
+        return ReasoningResolver.Info(_config, endpoint, modelName);
+    }
+
+    /// <summary>Whether the session's (endpoint, model) can take images, as the server
+    /// reported it (/props modalities.vision) or as learned from a rejection.
+    /// Null = unknown (the server didn't say).</summary>
+    internal bool? ResolvedVision(string? modelName, string? activeBackend = null)
+    {
+        var endpoint = _backends?.ResolveEndpoint(activeBackend);
         if (string.IsNullOrWhiteSpace(endpoint)) endpoint = _config.Llm.Endpoint;
-        return _config.Capabilities.Get(endpoint, modelName) ?? _config.Llm.ServerReasoning;
+        ReasoningResolver.Info(_config, endpoint, modelName); // feeds ModelVision from the cache / startup probe
+        var state = ModelVision.Get(endpoint, modelName);
+        if (state == VisionState.Unknown
+            && ReasoningResolver.Info(_config, endpoint, modelName)?.Vision is { } v)
+            return v;
+        return state switch { VisionState.Yes => true, VisionState.No => false, _ => null };
     }
 
     public AcpSession Create(string? model, AppConfig cfg, string? backendName = null)
@@ -156,6 +175,45 @@ public sealed class AcpSessionStore : IDisposable
         return names;
     }
 
+    /// <summary>
+    /// One-shot per-session alignment of context window + model with the backend
+    /// the session runs on (create/resume). Persists the session and broadcasts a
+    /// model state_changed event when the adopted model differs.
+    /// </summary>
+    public async Task EnsureBackendSyncedAsync(AcpSession session, CancellationToken ct)
+    {
+        if (session.BackendSynced) return;
+        session.BackendSynced = true;
+
+        var oldModel = session.State.Model;
+        var before = ResolveReasoning(session.State.Model, session.State.ActiveBackend);
+        var synced = await SessionBackendSync.SyncAsync(session.State, _config, _backends, ct);
+        if (synced)
+        {
+            Save(session);
+            if (!string.Equals(oldModel, session.State.Model, StringComparison.Ordinal))
+                RaiseStateChanged(session, new StateChangedEventArgs(
+                    StateChangeKind.Model, new { model = session.State.Model }));
+        }
+
+        // The sync probe may have learned the server's reasoning capabilities
+        // after the session was seeded (e.g. Create seeded "off" from an
+        // unprobed profile). Re-seed a zero-turn session so thinking levels
+        // reflect what the backend actually advertises.
+        var after = ResolveReasoning(session.State.Model, session.State.ActiveBackend);
+        if (!before.Probed && after.Probed && session.State.TurnCount == 0)
+        {
+            var seeded = ModelReasoningProfile.SessionThinking(after, _config.Llm.ReasoningEffort);
+            session.State.Meta.ThinkingLevel = seeded.Level;
+            session.State.Meta.ThinkingEnabled = seeded.Enabled;
+            Save(session);
+        }
+        else if (after.Probed && session.Settings is not null)
+        {
+            await session.Settings.ClampThinkingToCapabilitiesAsync(ct);
+        }
+    }
+
     public void Save(AcpSession session)
     {
         _live[session.Id] = session;
@@ -219,6 +277,8 @@ public sealed class AcpSessionStore : IDisposable
         foreach (var s in summaries)
             if (s.LastActivityAt < cutoff)
                 Delete(s.Id);
+
+        ContentCache.PruneInBackground(_config.DataDirectory);
     }
 
     public void Dispose()
@@ -257,9 +317,14 @@ public sealed class AcpSessionStore : IDisposable
 
         live.DiskStamp = current;
 
+        // Checkpoints follow the revision, not the count: after a compaction the live copy
+        // legitimately has fewer (zero) checkpoints, and an older file with more must not
+        // resurrect them. Compare before the merge adopts the winning revision.
+        var diskRevisionNewer = loaded.Meta.Revision > live.State.Meta.Revision;
+
         var changed = SessionMetaMerger.Merge(live.State, loaded);
         changed |= UnionMessages(live.State, loaded);
-        if (loaded.Checkpoints.Count > live.State.Checkpoints.Count)
+        if (diskRevisionNewer && !loaded.Checkpoints.SequenceEqual(live.State.Checkpoints))
         {
             live.State.Checkpoints.Clear();
             live.State.Checkpoints.AddRange(loaded.Checkpoints);
@@ -331,6 +396,15 @@ public sealed class AcpSessionStore : IDisposable
             reasoningProfile: () => ResolveReasoning(session.State.Model, session.State.ActiveBackend),
             onChanged: args => RaiseStateChanged(session, args));
     }
+
+    /// <summary>
+    /// Broadcast a host state_changed event for a flag change made outside the
+    /// settings pipeline (e.g. the resume host heal), so a connected client is
+    /// told the same way an explicit toggle would tell it.
+    /// </summary>
+    internal void RaiseHostStateChanged(AcpSession session, bool enabled) =>
+        RaiseStateChanged(session, new StateChangedEventArgs(
+            StateChangeKind.Host, new { host_enabled = enabled }));
 
     /// <summary>
     /// Translate a settings mutation into the SSE wire shape. The sink only

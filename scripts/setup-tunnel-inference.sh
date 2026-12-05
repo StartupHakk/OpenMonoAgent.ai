@@ -14,6 +14,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
 # shellcheck source=lib/versions.sh
 source "$SCRIPT_DIR/lib/versions.sh"
+# Shared web gateway port default + helpers (single source of truth).
+# shellcheck source=lib/ports.sh
+source "$SCRIPT_DIR/lib/ports.sh"
+# Shared llama compose fragment + legacy API-key repair (single source of truth).
+# shellcheck source=lib/llama-compose.sh
+source "$SCRIPT_DIR/lib/llama-compose.sh"
 # Built-in default, used only when the repo catalog is absent.
 FRP_VERSION_DEFAULT="$(vp_catalog_frp)"; FRP_VERSION_DEFAULT="${FRP_VERSION_DEFAULT:-0.71.1}"
 ENV_FILE="$REPO_DIR/docker/.env"
@@ -24,8 +30,7 @@ RELAY_PUBLIC_HOST="relay.openmonoagent.ai"
 # If the Caddy web gateway is installed, tunnel it instead of the inference
 # backend directly — the single remote port then reaches inference + search +
 # scrape via path routing.
-GATEWAY_PORT="$(grep '^GATEWAY_PORT=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- | tr -d '[:space:]' || true)"
-GATEWAY_PORT="${GATEWAY_PORT:-47480}"
+GATEWAY_PORT="$(om_gateway_port "$ENV_FILE")"
 # Backend-aware direct port: Strata serves host-native :7474/v1 (Linux
 # default, see docs/STRATA.md); the legacy llama.cpp path also serves :7474.
 # settings.json inference.port is desired state and wins when present.
@@ -472,16 +477,19 @@ EOF
     fi
 fi
 
-# ── Patch docker-compose.override.yml if it predates the --api-key fix ──
-# Older installs baked the GPU override without the --api-key injection
-# (fixed in install.sh commit 2e9a3cf); .env alone can't fix those since
-# there's no ${LLAMA_API_KEY:+...} placeholder for compose to substitute into.
+# ── Patch docker-compose.override.yml if it predates the API key env wiring ──
+# Older installs baked the key into the llama-server command as an --api-key
+# argv flag (visible in `ps`) or omitted it entirely. The fix passes
+# LLAMA_API_KEY to the container as an environment variable instead, which
+# llama-server reads natively. Repair both old shapes via the shared lib
+# (om_llama_repair_legacy_api_key): strip any argv key line, then ensure the
+# env entry exists. Idempotent.
 
 OVERRIDE_FILE="$REPO_DIR/docker/docker-compose.override.yml"
-if [[ "$NATIVE_INFERENCE" != "true" && -f "$OVERRIDE_FILE" ]] && ! grep -q -- '--api-key' "$OVERRIDE_FILE"; then
-    warn "docker-compose.override.yml predates the API key fix — patching it in"
-    awk '{print} /^      --metrics/ && !p { print "      ${LLAMA_API_KEY:+--api-key ${LLAMA_API_KEY}}"; p=1 }' \
-        "$OVERRIDE_FILE" > "$OVERRIDE_FILE.tmp" && mv "$OVERRIDE_FILE.tmp" "$OVERRIDE_FILE"
+if [[ "$NATIVE_INFERENCE" != "true" && -f "$OVERRIDE_FILE" ]] &&
+   { grep -q -- '--api-key' "$OVERRIDE_FILE" || ! grep -q 'LLAMA_API_KEY=' "$OVERRIDE_FILE"; }; then
+    warn "docker-compose.override.yml predates the API key env fix — patching it in"
+    om_llama_repair_legacy_api_key "$OVERRIDE_FILE"
     ok "Patched $OVERRIDE_FILE"
 fi
 

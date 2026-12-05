@@ -39,7 +39,32 @@ public sealed class AcpTurnRunnerTests
     }
 
     [Fact]
-    public async Task RunUserMessageAsync_with_image_parts_and_vision_disabled_emits_warning_and_blocks_turn()
+    public async Task Usage_event_carries_checkpoint_and_compaction_thresholds()
+    {
+        var (runner, _, body) = BuildHarness(
+            tools: new ToolRegistry(),
+            llmRounds: new List<List<StreamChunk>>
+            {
+                new()
+                {
+                    new() { TextDelta = "Hello", IsComplete = false },
+                    new() { IsComplete = true, Usage = new UsageInfo { PromptTokens = 10, CompletionTokens = 1 } },
+                }
+            });
+
+        await runner.RunUserMessageAsync("hi", CancellationToken.None);
+
+        var usage = ParseSseEvents(body).Last(e => e.name == "usage").data;
+        var window = usage.GetProperty("context_window").GetInt32();
+        var checkpointAt = usage.GetProperty("checkpoint_at_tokens").GetInt32();
+        var compactAt = usage.GetProperty("compact_at_tokens").GetInt32();
+        checkpointAt.Should().BeGreaterThan(0);
+        compactAt.Should().BeGreaterThan(checkpointAt);
+        compactAt.Should().BeLessThan(window);
+    }
+
+    [Fact]
+    public async Task RunUserMessageAsync_with_image_parts_and_vision_disabled_swaps_images_for_a_note_and_runs_the_turn()
     {
         var (runner, session, body) = BuildHarness(
             tools: new ToolRegistry(),
@@ -56,23 +81,19 @@ public sealed class AcpTurnRunnerTests
 
         await runner.RunUserMessageAsync("describe this", imageParts, CancellationToken.None);
 
-        // Vision gate: the turn must NOT run (no LLM text_delta from the model),
-        // instead a warning text_delta + done is emitted.
+        // The user is told the image was not sent, and the turn still runs.
         var events = ParseSseEvents(body);
-        events.Should().Contain(e => e.name == "text_delta");
         events.Should().Contain(e => e.name == "done");
-        // The last text_delta should be the vision warning, not the scripted model reply.
-        var lastDelta = events.Last(e => e.name == "text_delta");
-        lastDelta.data.GetProperty("content").GetString().Should().Contain("vision");
+        events.Where(e => e.name == "text_delta")
+            .Select(e => e.data.GetProperty("content").GetString())
+            .Should().Contain(t => t!.Contains("vision") && t.Contains("not sent"));
+        session.TurnCount.Should().BeGreaterThanOrEqualTo(1);
 
-        // Turn must not have advanced (blocked before DriveLoopAsync).
-        session.TurnCount.Should().Be(0, "vision disabled blocks the turn; no turn counted");
-
-        // The user message is still recorded with a placeholder and the image parts.
-        var userMsg = session.Messages.Last(m => m.Role == MessageRole.User);
-        userMsg.Content.Should().Contain("[1 image(s)]");
+        // History holds a text note instead of the image (no base64 kept, nothing to resend).
+        var userMsg = session.Messages.Last(m => m.Role == MessageRole.User && m.ContentParts is { Count: > 0 });
         userMsg.ContentParts.Should().HaveCount(2);
-        userMsg.ContentParts.Should().ContainSingle(p => p is ImagePart);
+        userMsg.ContentParts.Should().NotContain(p => p is ImagePart);
+        userMsg.ContentParts!.OfType<TextPart>().Last().Text.Should().Contain("can't see images");
     }
 
     [Fact]
@@ -100,7 +121,7 @@ public sealed class AcpTurnRunnerTests
         // Vision enabled: the actual model turn ran.
         session.TurnCount.Should().BeGreaterThanOrEqualTo(1, "vision enabled allows the turn to run");
 
-        var userMsg = session.Messages.Last(m => m.Role == MessageRole.User);
+        var userMsg = session.Messages.Last(m => m.Role == MessageRole.User && !ModeInstructions.IsStateNotice(m.Content));
         userMsg.ContentParts.Should().HaveCount(2);
         userMsg.ContentParts.Should().ContainSingle(p => p is TextPart);
         userMsg.ContentParts.Should().ContainSingle(p => p is ImagePart);
@@ -928,7 +949,7 @@ public sealed class AcpTurnRunnerTests
         // permission is still outstanding, using the exact same Compactor the real loop
         // constructs internally (same class, same defaults — just invoked directly here so
         // the test doesn't have to fight token-threshold timing).
-        var compactor = new Compactor(new CompactionSummaryLlm(), contextSize: 100_000);
+        var compactor = new Compactor(new CompactionSummaryLlm(), contextSizeProvider: () => 100_000);
         var (compacted, report) = await compactor.CompactAsync(session.State);
         report.MessagesCompressed.Should().BeGreaterThan(0, "the two 'chat' turns should have actually been summarized");
         session.State.Messages.Clear();

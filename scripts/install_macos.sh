@@ -590,8 +590,8 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
         info "Parallel slots: $OM_PARALLEL_SLOTS (pass --options to change)"
     fi
     PARALLEL_SLOTS="$OM_PARALLEL_SLOTS"
-    # Warn-only: llama.cpp --parallel N reserves N independent full-context KV
-    # buffers, so on unified memory the slot count competes with the weights.
+    # Warn-only: llama.cpp divides --ctx-size across the --parallel N slots
+    # (each slot sees ~ctx/N tokens unless --kv-unified is set).
     om_warn_parallel_slots native-metal "$PARALLEL_SLOTS" "${_CTX_SIZE:-}"
     export PARALLEL_SLOTS
 

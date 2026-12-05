@@ -104,7 +104,7 @@ public static class ConfigCommand
         var mirrored = key.ToLowerInvariant() switch
         {
             "llm.endpoint" => MirrorDefaultBackend(AppConfigDataDirectory(), e => e["endpoint"] = value),
-            "llm.api_key" => MirrorDefaultBackendKey(AppConfigDataDirectory(), value),
+            "llm.api_key" => MirrorDefaultBackend(AppConfigDataDirectory(), e => e["api_key"] = value),
             "llm.model" => MirrorDefaultBackend(AppConfigDataDirectory(), e => e["default_model"] = value),
             _ => null,
         };
@@ -174,6 +174,10 @@ public static class ConfigCommand
                 && !DefaultBackendMarker(backendsFile).Equals(DefaultBackendName, StringComparison.OrdinalIgnoreCase))
                 return null;
 
+            // Secrets first: a legacy field is only stripped once the key is safely stored.
+            var secrets = BackendSecretsFile.PathFor(backendsFile);
+            BackendSecretsFile.Set(secrets, DefaultBackendName, value);
+
             if (File.Exists(backendsFile))
             {
                 var node = JsonNode.Parse(File.ReadAllText(backendsFile));
@@ -184,9 +188,6 @@ public static class ConfigCommand
                     WriteBackendsAtomic(backendsFile, root.ToJsonString(Indented));
                 }
             }
-
-            var secrets = BackendSecretsFile.PathFor(backendsFile);
-            BackendSecretsFile.Set(secrets, DefaultBackendName, value);
             return secrets;
         }
         catch (Exception)
@@ -223,6 +224,18 @@ public static class ConfigCommand
     // ── backends ─────────────────────────────────────────────────────────────────
 
     private static (string Output, int Code) Backends(string[] args)
+    {
+        try
+        {
+            return BackendsCore(args);
+        }
+        catch (BackendSecretsUnreadableException ex)
+        {
+            return ($"error: {ex.Message}", 1);
+        }
+    }
+
+    private static (string Output, int Code) BackendsCore(string[] args)
     {
         var sub = args.Length > 0 ? args[0].ToLowerInvariant() : "";
         var rest = args.Length > 1 ? args[1..] : [];
@@ -343,10 +356,12 @@ public static class ConfigCommand
                 if (fileDoc is JsonObject o && o.TryGetPropertyValue(name, out _))
                 {
                     o.Remove(name);
-                    File.WriteAllText(backendsFile, o.ToJsonString(Indented));
+                    WriteBackendsAtomic(backendsFile, o.ToJsonString(Indented));
+                    var keyNote = "";
                     try { BackendSecretsFile.Set(BackendSecretsFile.PathFor(backendsFile), name, null); }
+                    catch (BackendSecretsUnreadableException ex) { keyNote = $"\nwarning: its key was not removed: {ex.Message}"; }
                     catch (Exception) { /* the registry entry is already gone */ }
-                    return ($"removed backend '{name}'  [{backendsFile}]", 0);
+                    return ($"removed backend '{name}'  [{backendsFile}]{keyNote}", 0);
                 }
                 return ($"backend '{name}' not found.", 1);
             }
@@ -363,10 +378,11 @@ public static class ConfigCommand
                 if (!o.TryGetPropertyValue(name, out var entry) || entry is not JsonObject e)
                     return ($"backend '{name}' not found — add it first: openmono config backends add {name} --endpoint <url>", 1);
 
-                e.Remove("api_key");
-                WriteBackendsAtomic(backendsFile, o.ToJsonString(Indented));
+                // Secrets first: the legacy field is only stripped once the change is stored.
                 var secretsFile = BackendSecretsFile.PathFor(backendsFile);
                 BackendSecretsFile.Set(secretsFile, name, key.Length == 0 ? null : key);
+                if (e.Remove("api_key"))
+                    WriteBackendsAtomic(backendsFile, o.ToJsonString(Indented));
                 return (key.Length == 0
                     ? $"cleared key for '{name}'  [{secretsFile}]"
                     : $"set key for '{name}' (persisted, 0600)  [{secretsFile}]", 0);
@@ -586,29 +602,26 @@ public static class ConfigCommand
         if (nickname is not null && nickname.Length > 0) entry["nickname"] = nickname;
         entry["provider_type"] = providerType;
         entry["is_local"] = isLocal;
+
+        // Secrets first. A legacy api_key on an existing entry moves to the secrets
+        // file (an existing secrets entry wins) before the field is stripped.
+        var legacyKey = entry["api_key"] is JsonValue lv && lv.TryGetValue<string>(out var lk) && lk.Length > 0 ? lk : null;
+        var secretsPath = BackendSecretsFile.PathFor(path);
+        Directory.CreateDirectory(Path.GetDirectoryName(path) ?? ".");
+        if (key is not null)
+            BackendSecretsFile.Set(secretsPath, name, key.Length > 0 ? key : null);
+        else if (legacyKey is not null)
+            BackendSecretsFile.Update(secretsPath, all => all.TryAdd(name, legacyKey));
         entry.Remove("api_key");
 
-        Directory.CreateDirectory(Path.GetDirectoryName(path) ?? ".");
         WriteBackendsAtomic(path, root.ToJsonString(Indented));
-        if (key is not null)
-            BackendSecretsFile.Set(BackendSecretsFile.PathFor(path), name, key.Length > 0 ? key : null);
     }
 
-    /// <summary>backends.json holds API keys: create the temp file 0600 BEFORE the
-    /// secret is on disk, then rename atomically — a plain WriteAllText leaves the
-    /// key readable (umask) and a crash mid-write truncates the file.</summary>
+    /// <summary>Owner-only atomic write: a unique temp file created 0600, then renamed
+    /// over the target, so a crash mid-write never truncates the file and a concurrent
+    /// writer never shares the temp name.</summary>
     private static void WriteBackendsAtomic(string path, string json)
-    {
-        var tmp = path + ".tmp";
-        if (!OperatingSystem.IsWindows())
-        {
-            using (new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None,
-                       4096, FileOptions.None)) { }
-            File.SetUnixFileMode(tmp, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-        }
-        File.WriteAllText(tmp, json);
-        File.Move(tmp, path, overwrite: true);
-    }
+        => OpenMono.Config.ConfigStore.WriteAtomicPrivate(path, json);
 
     // ── usage ─────────────────────────────────────────────────────────────────────
 

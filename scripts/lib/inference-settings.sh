@@ -76,8 +76,10 @@ om_choose_parallel_slots() {
         echo "  Parallel slots: how many requests may the model serve at once?"
         echo "  More slots cost memory and can cost speed, but how depends on the"
         echo "  backend:"
-        echo "    llama.cpp / native - each slot gets its OWN full-context KV"
-        echo "                         cache, so KV memory grows with the slot count."
+        echo "    llama.cpp / native - the context is DIVIDED between slots:"
+        echo "                         each slot sees ~ctx/slots tokens, so more"
+        echo "                         slots means a shorter usable context each"
+        echo "                         (LLAMA_KV_UNIFIED=1 lets slots share one pool)."
         echo "    Strata             - each slot keeps its own K/V for the WHOLE"
         echo "                         context (the context is not divided between"
         echo "                         slots), but that K/V is taken from the expert"
@@ -106,8 +108,11 @@ om_choose_parallel_slots() {
 #
 # The two engines behave differently enough that one generic sentence misleads:
 #
-#   llama.cpp / native: --parallel N allocates N independent KV buffers, each
-#   sized for the full --ctx-size. KV memory really is ~N x single-slot.
+#   llama.cpp / native: --ctx-size is DIVIDED across the --parallel N slots —
+#   each slot gets ~ctx/N tokens (the server logs n_ctx_slot = ctx/N), so more
+#   slots shortens the usable context per slot. KV memory is about one ctx-size
+#   pool, not N x ctx-size. --kv-unified instead lets all slots share the whole
+#   ctx-size pool on demand (no per-slot split).
 #
 #   Strata: "parallel" is the engine's --batch/--slots. The configured context is
 #   NOT divided between slots — every slot owns a full-context K/V session. But
@@ -138,12 +143,17 @@ om_warn_parallel_slots() {
 
     # llama.cpp / native-metal
     if [ "$n" -gt 1 ]; then
-        if [ -n "$ctx" ] && [[ "$ctx" =~ ^[0-9]+$ ]]; then
-            info "llama.cpp: each of the $n slots reserves its own $ctx-token KV cache."
-            info "  KV memory is ~${n}x the single-slot cost — lower inference.ctx_size if it will not fit."
+        if [ -n "$ctx" ] && [[ "$ctx" =~ ^[0-9]+$ ]] && (( ctx % n == 0 )); then
+            info "llama.cpp: the $ctx-token context is divided across the $n slots —"
+            info "  each slot sees ~$(( ctx / n )) tokens. Use several slots only for"
+            info "  short concurrent sessions; for full-length ones, set"
+            info "  LLAMA_KV_UNIFIED=1 in docker/.env (any non-empty value enables; slots share one ctx-size pool)"
+            info "  or raise inference.ctx_size instead."
         else
-            info "llama.cpp: each slot reserves its own full-context KV cache, so KV memory"
-            info "  grows with the slot count — watch VRAM/RAM headroom."
+            info "llama.cpp: the context is divided across the $n slots — each sees"
+            info "  ~ctx/$n tokens. Set LLAMA_KV_UNIFIED=1 in docker/.env (any non-empty"
+            info "  value enables) to let all slots share one ctx-size pool, or raise"
+            info "  inference.ctx_size instead."
         fi
     fi
     return 0

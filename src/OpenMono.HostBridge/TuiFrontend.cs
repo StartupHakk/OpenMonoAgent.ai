@@ -108,7 +108,7 @@ internal sealed class TuiFrontend
 
     /// <summary>
     /// Feeds the status-bar context gauge. It reads
-    /// <c>TokenTracker.LastPromptTokens / AppConfig.Llm.ContextSize</c> — so
+    /// <c>TokenTracker.LastPromptTokens / SessionState.EffectiveContext</c> — so
     /// the bridge must feed both: the tracker's display-only estimate (never
     /// touches cumulative cost totals) and the window the server reported.
     /// </summary>
@@ -117,8 +117,16 @@ internal sealed class TuiFrontend
         _session.Meta.TokenTracker ??= new TokenTracker();
         if (contextTokens > 0)
             _session.Meta.TokenTracker.SetEstimatedPromptTokens((int)Math.Min(contextTokens, int.MaxValue));
+        // The server reports the bridge session's own window; keep it on the session
+        // (per-session context), never on the process-global config.
         if (contextWindow > 0)
-            _config.Llm.ContextSize = (int)Math.Min(contextWindow, int.MaxValue);
+        {
+            var window = (int)Math.Min(contextWindow, int.MaxValue);
+            if (_session.EffectiveContext?.Size != window)
+                _session.EffectiveContext = new OpenMono.Session.EffectiveContext(
+                    window, OpenMono.Config.ContextSizeSource.Server, _config.Llm.Endpoint,
+                    _session.Model, null, null, DateTime.UtcNow);
+        }
     }
 
     /// <summary>

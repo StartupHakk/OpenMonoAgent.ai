@@ -91,14 +91,8 @@ public sealed class SessionSettings
 
         var idx = Utils.ThinkingLevels.Resolve(level, profile.Levels);
         if (idx < 0)
-        {
-            // Clamp: keep the session's level only if the model still offers it,
-            // otherwise fall back to the profile default.
-            var current = _session.Meta.ThinkingLevel;
-            if (current is not null && Array.IndexOf(profile.Levels, current) >= 0)
-                return new ThinkingResult(false, current, $"Unknown level '{level}'.", profile.Levels);
-            return await ApplyThinkingAsync(profile.DefaultLevel, ct);
-        }
+            return new ThinkingResult(false, null,
+                $"Unknown level '{level}'. Supported: {string.Join(", ", profile.Levels)}", profile.Levels);
 
         return await ApplyThinkingAsync(profile.Levels[idx], ct);
     }
@@ -154,13 +148,20 @@ public sealed class SessionSettings
         var profile = ReasoningProfile;
         var level = _session.Meta.ThinkingLevel;
 
+        // Without a probe we don't know the server's levels — never rewrite a
+        // saved level based on name heuristics.
+        if (!profile.Probed)
+            return false;
+
         string? fixedLevel = profile.Kind switch
         {
             Utils.ReasoningKind.None => "off",
             Utils.ReasoningKind.BinaryToggle => level is "on" or "off" or null ? level : (_session.Meta.ThinkingEnabled ? "on" : "off"),
-            _ => level is not null && Array.IndexOf(profile.Levels, level) >= 0
-                ? level
-                : profile.DefaultLevel,
+            _ => level is null
+                ? null
+                : Array.IndexOf(profile.Levels, level) >= 0
+                    ? level
+                    : Utils.ModelReasoningProfile.NearestLevel(level, profile.Levels, profile.DefaultLevel),
         };
 
         if (fixedLevel == level && _session.Meta.ThinkingEnabled == (fixedLevel != "off"))
@@ -231,6 +232,131 @@ public sealed class SessionSettings
         Commit();
         await PersistAsync(ct);
         Raise(StateChangeKind.Model, new { model });
+    }
+
+    /// <summary>
+    /// Outcome of <see cref="SessionSettings.ApplyBackendModelAsync"/> — null when the
+    /// effective backend/model pair was already exactly what was requested and nothing
+    /// was written.
+    /// </summary>
+    public sealed record BackendModelSwitch(
+        string? Backend,
+        string? Model,
+        int OldWindow,
+        int NewWindow,
+        bool PendingShrink);
+
+    /// <summary>
+    /// Switch the session's backend + model as one settings-pipeline mutation:
+    /// persist, bump the revision, and raise the Backend and (on model change)
+    /// Model <c>state_changed</c> events so both UIs update their chips.
+    /// Then — because a different backend/model can advertise a <em>smaller</em>
+    /// context window than the session's current history — re-resolve the
+    /// session's context window through <paramref name="resolveWindow"/> (injected;
+    /// callers use <c>ContextResolver.ResolveForSessionAsync</c> so the probe runs
+    /// against the new backend with that backend's key) and compare the forward
+    /// token estimate against the new window. When history already exceeds the
+    /// window, set <see cref="SessionMetadata.PendingContextShrink"/> and return
+    /// <c>PendingShrink = true</c> — the conversation loop folds history
+    /// (checkpoint, else compaction) before its next LLM request and clears the
+    /// flag. The estimate is computed here so the shrink decision survives a
+    /// cross-process reload even though the resolved window itself is transient
+    /// (re-probed per process).
+    /// Capability side-effects (reasoning re-probe + clamping via
+    /// <paramref name="clampThinking"/>, client-pool invalidation, catalog
+    /// refresh) stay with the caller — only the persisted settings mutation and
+    /// the shrink decision live here.
+    /// </summary>
+    public async Task<BackendModelSwitch?> ApplyBackendModelAsync(
+        string? backendName,
+        string? model,
+        Func<CancellationToken, Task<EffectiveContext?>>? resolveWindow = null,
+        Func<int>? fallbackContextSize = null,
+        Func<int>? estimateForward = null,
+        Func<CancellationToken, Task>? clampThinking = null,
+        CancellationToken ct = default)
+    {
+        var targetBackend = string.IsNullOrWhiteSpace(backendName) ? null : backendName!;
+        var backendChanged = !string.Equals(_session.ActiveBackend, targetBackend, StringComparison.OrdinalIgnoreCase);
+        var modelChanged = !string.IsNullOrWhiteSpace(model) &&
+            !string.Equals(_session.Model, model, StringComparison.OrdinalIgnoreCase);
+        if (!backendChanged && !modelChanged)
+            return null;
+
+        var oldWindow = _session.ContextSizeOr(fallbackContextSize?.Invoke() ?? 0);
+
+        if (backendChanged)
+        {
+            _session.ActiveBackend = targetBackend;
+            Commit();
+            await PersistAsync(ct);
+            Raise(StateChangeKind.Backend, new { backend = targetBackend });
+        }
+        if (modelChanged)
+        {
+            _session.Model = model;
+            Commit();
+            await PersistAsync(ct);
+            Raise(StateChangeKind.Model, new { model });
+        }
+
+        if (clampThinking is not null)
+            await clampThinking(ct);
+
+        return await ReconcileContextWindowAsync(oldWindow, resolveWindow, fallbackContextSize, estimateForward, ct, persistWhenUnchanged: true);
+    }
+
+    /// <summary>
+    /// The window half of the switch pipeline, also used when a session is resumed or loaded
+    /// from disk: re-resolve the window of the backend now serving the session and, when it is
+    /// smaller than <paramref name="oldWindow"/> (the window the session last ran with) and the
+    /// history no longer fits, set <see cref="SessionMetadata.PendingContextShrink"/> so the
+    /// loop folds history before its next request. Clears
+    /// <see cref="SessionMetadata.WindowReconcilePending"/>.
+    /// </summary>
+    public async Task<BackendModelSwitch> ReconcileContextWindowAsync(
+        int oldWindow,
+        Func<CancellationToken, Task<EffectiveContext?>>? resolveWindow,
+        Func<int>? fallbackContextSize = null,
+        Func<int>? estimateForward = null,
+        CancellationToken ct = default,
+        bool persistWhenUnchanged = false)
+    {
+        _session.Meta.WindowReconcilePending = false;
+        int newWindow;
+        bool pending;
+        if (resolveWindow is not null)
+        {
+            await resolveWindow(ct);
+            newWindow = _session.ContextSizeOr(fallbackContextSize?.Invoke() ?? 0);
+            // Mirror the loop's pre-turn trigger: a fold happens when the forward
+            // estimate exceeds the checkpoint threshold (0.65×) — below which the
+            // compaction threshold (0.80×) can't fire either. Only flag when the
+            // window actually shrank; growth (or an unmeasurable forward estimate
+            // with no shrink) never needs a fold from this switch.
+            var forward = estimateForward?.Invoke();
+            var overWindow = forward is null
+                ? newWindow is > 0 && newWindow < oldWindow
+                : newWindow is > 0 && forward > (int)(newWindow * 0.65);
+            pending = overWindow && oldWindow > 0 && newWindow < oldWindow;
+        }
+        else
+        {
+            // No resolver wired: still flag so the loop re-checks with the real
+            // (re-resolved) window on its next turn.
+            newWindow = oldWindow;
+            pending = true;
+        }
+        // A switch always records its decision; a resume/load reconcile only writes when it
+        // actually has to flag a fold (no revision churn on every load).
+        if (persistWhenUnchanged || pending)
+        {
+            _session.Meta.PendingContextShrink = pending;
+            Commit();
+            await PersistAsync(ct);
+        }
+
+        return new BackendModelSwitch(_session.ActiveBackend, _session.Model, oldWindow, newWindow, pending);
     }
 
     public async Task SetTodosAsync(IEnumerable<TodoItem> todos, CancellationToken ct = default)

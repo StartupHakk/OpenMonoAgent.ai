@@ -16,6 +16,10 @@ public sealed class AppConfig
     public HookConfig Hooks { get; set; } = new();
     public PlaybookConfig Playbooks { get; set; } = new();
     public AgentConfig Agents { get; set; } = new();
+    /// <summary>Context budget knobs (settings.json "context" section).</summary>
+    public ContextConfig Context { get; set; } = new();
+    /// <summary>Operator logging knobs (settings.json "logging" section).</summary>
+    public LoggingConfig Logging { get; set; } = new();
     // Explore/read budget: consecutive non-act (read/explore) tool calls in a turn before a
     // nudge, additional calls before the turn is finished, and — once a successful write and a
     // passing targeted test exist — how many further wander calls are tolerated before the turn
@@ -107,7 +111,41 @@ public sealed class McpServerSettings
 
 public sealed class ModelPresetSettings : LlmConfig
 {
+    public ModelPresetSettings()
+    {
+        // A preset only changes what it names: no endpoint/context default leaks into llm.
+        base.Endpoint = "";
+        base.ContextSize = 0;
+    }
+
     public bool Active { get; set; }
+
+    /// <summary>Endpoint the preset switches to; null (absent in JSON) leaves llm.endpoint unchanged.</summary>
+    public new string? Endpoint
+    {
+        get => string.IsNullOrEmpty(base.Endpoint) ? null : base.Endpoint;
+        set => base.Endpoint = value ?? "";
+    }
+
+    /// <summary>Context size the preset configures (explicit, so a cap); null leaves llm.context_size unchanged.</summary>
+    public new int? ContextSize
+    {
+        get => base.ContextSize > 0 ? base.ContextSize : null;
+        set => base.ContextSize = value ?? 0;
+    }
+}
+
+/// <summary>How the effective LLM context size was obtained.</summary>
+public enum ContextSizeSource
+{
+    /// <summary>Reported by the inference server (/props, /slots, or /v1/models).</summary>
+    Server,
+    /// <summary>Explicitly configured by the user (settings.json or OPENMONO_CONTEXT_SIZE).</summary>
+    Configured,
+    /// <summary>Neither the server reported a size nor the user configured one — do not guess.</summary>
+    Unknown,
+    /// <summary>Startup detection has not run yet — must be replaced by a real source before any turn.</summary>
+    Unresolved,
 }
 
 public class LlmConfig
@@ -129,6 +167,11 @@ public class LlmConfig
     public double MinP { get; set; } = 0.0;
     public double RepetitionPenalty { get; set; } = 1.0;
 
+    // Optional per-turn-kind sampling overrides (settings.json llm.sampling_overrides.
+    // non_thinking / .thinking). Null fields mean "keep the effective config/profile
+    // value"; a configured field replaces it for that kind of turn. Applied in
+    // ConversationLoop request building, after the base values are chosen.
+    public SamplingOverridesConfig? SamplingOverrides { get; set; }
     /// <summary>
     /// When set, this effort is sent on every chat request and overrides the
     /// session or playbook level. The RTX 3060 profile sets it to "low"
@@ -139,6 +182,27 @@ public class LlmConfig
 
     [JsonIgnore]
     public bool ContextSizeExplicit { get; set; }
+
+    /// <summary>
+    /// The explicitly configured context size as loaded, kept after startup detection overwrites
+    /// <see cref="ContextSize"/> with the resolved value, so every later resolve (other backends,
+    /// switches, resume) caps against what the user configured rather than the default server's size.
+    /// </summary>
+    [JsonIgnore]
+    public int? ConfiguredContextCap { get; set; }
+
+    /// <summary>The cap to apply on resolve: the remembered explicit value, else the current one.</summary>
+    [JsonIgnore]
+    public int ExplicitContextSizeForResolve => ConfiguredContextCap ?? ContextSize;
+
+    /// <summary>
+    /// Where <see cref="ContextSize"/> came from. Always (re)set by context-size resolution at
+    /// startup. The default <see cref="ContextSizeSource.Unresolved"/> deliberately is NOT
+    /// <see cref="ContextSizeSource.Configured"/> so a config default can never masquerade as an
+    /// explicitly configured value before detection has run.
+    /// </summary>
+    [JsonIgnore]
+    public ContextSizeSource ContextSizeSource { get; set; } = ContextSizeSource.Unresolved;
 
     [JsonIgnore]
     public ServerReasoningInfo? ServerReasoning { get; set; }
@@ -157,8 +221,32 @@ public class LlmConfig
         if (source.PresencePenalty != 0) PresencePenalty = source.PresencePenalty;
         if (source.MinP > 0) MinP = source.MinP;
         if (source.RepetitionPenalty > 0) RepetitionPenalty = source.RepetitionPenalty;
+        if (source.SamplingOverrides is not null) SamplingOverrides = source.SamplingOverrides;
         if (!string.IsNullOrWhiteSpace(source.ReasoningEffort)) ReasoningEffort = source.ReasoningEffort;
     }
+}
+
+/// <summary>
+/// Optional per-mode sampling overrides from settings.json
+/// (llm.sampling_overrides). Both groups are optional; within a group every
+/// field is optional — only non-null fields override the effective values
+/// (explicit 0 is a real value here, unlike the default-carrying LlmConfig
+/// properties where presence is detected from the raw JSON instead).
+/// </summary>
+public sealed class SamplingOverridesConfig
+{
+    public SamplingConfig? NonThinking { get; set; }
+    public SamplingConfig? Thinking { get; set; }
+}
+
+public sealed class SamplingConfig
+{
+    public double? Temperature { get; set; }
+    public double? TopP { get; set; }
+    public int? TopK { get; set; }
+    public double? PresencePenalty { get; set; }
+    public double? MinP { get; set; }
+    public double? RepetitionPenalty { get; set; }
 }
 
 public sealed class WebConfig
@@ -302,6 +390,73 @@ public sealed class HookCondition
 public sealed class PlaybookConfig
 {
     public List<string> Paths { get; set; } = [".openmono/playbooks/", "~/.openmono/playbooks/"];
+}
+
+/// <summary>
+/// Context budget settings ("context" section): when to checkpoint and compact, as fractions
+/// of the output-aware budget (window − response reserve − tool definitions), and the token
+/// estimate charged per image part. Nullable so a missing key keeps the default.
+/// </summary>
+public sealed class ContextConfig
+{
+    public const double DefaultCheckpointPct = 0.65;
+    public const double DefaultCompactPct = 0.80;
+    public const int DefaultImageTokens = 1280;
+
+    public double? CheckpointPct { get; set; }
+    public double? CompactPct { get; set; }
+    public int? ImageTokens { get; set; }
+
+    public double CheckpointPctValue => CheckpointPct is > 0 and < 1 ? CheckpointPct.Value : DefaultCheckpointPct;
+    public double CompactPctValue => CompactPct is > 0 and < 1 ? CompactPct.Value : DefaultCompactPct;
+    public int ImageTokensValue => ImageTokens is > 0 ? ImageTokens.Value : DefaultImageTokens;
+
+    public void MergeFrom(ContextConfig source)
+    {
+        if (source.CheckpointPct.HasValue) CheckpointPct = source.CheckpointPct;
+        if (source.CompactPct.HasValue) CompactPct = source.CompactPct;
+        if (source.ImageTokens.HasValue) ImageTokens = source.ImageTokens;
+    }
+}
+
+/// <summary>settings.json "logging" section.</summary>
+public sealed class LoggingConfig
+{
+    public ToolResultLogSettings ToolResults { get; set; } = new();
+
+    public void MergeFrom(LoggingConfig source) => ToolResults.MergeFrom(source.ToolResults);
+}
+
+/// <summary>
+/// settings.json "logging.tool_results": durable, redacted per-call records for operators
+/// (never fed back to the model). Nullable so a file can set one key without resetting others.
+/// </summary>
+public sealed class ToolResultLogSettings
+{
+    public const int DefaultPreviewBytes = 2048;
+    public const long DefaultMaxBytesPerSession = 50L * 1024 * 1024;
+    public const long DefaultMaxBytesPerCall = 10L * 1024 * 1024;
+
+    public bool? Enabled { get; set; }
+    public int? PreviewBytes { get; set; }
+    public bool? FullOutput { get; set; }
+    public long? MaxBytesPerSession { get; set; }
+    public long? MaxBytesPerCall { get; set; }
+
+    public bool EnabledValue => Enabled ?? true;
+    public int PreviewBytesValue => PreviewBytes is >= 0 ? PreviewBytes.Value : DefaultPreviewBytes;
+    public bool FullOutputValue => FullOutput ?? true;
+    public long MaxBytesPerSessionValue => MaxBytesPerSession is >= 0 ? MaxBytesPerSession.Value : DefaultMaxBytesPerSession;
+    public long MaxBytesPerCallValue => MaxBytesPerCall is >= 0 ? MaxBytesPerCall.Value : DefaultMaxBytesPerCall;
+
+    public void MergeFrom(ToolResultLogSettings source)
+    {
+        if (source.Enabled.HasValue) Enabled = source.Enabled;
+        if (source.PreviewBytes.HasValue) PreviewBytes = source.PreviewBytes;
+        if (source.FullOutput.HasValue) FullOutput = source.FullOutput;
+        if (source.MaxBytesPerSession.HasValue) MaxBytesPerSession = source.MaxBytesPerSession;
+        if (source.MaxBytesPerCall.HasValue) MaxBytesPerCall = source.MaxBytesPerCall;
+    }
 }
 
 public sealed class AgentConfig

@@ -36,8 +36,19 @@ public sealed class ReasoningCapabilityCache
     /// <summary>Cached probe result for this (endpoint, model), or null.</summary>
     public ServerReasoningInfo? Get(string endpoint, string? model)
     {
+        ServerReasoningInfo? info;
         lock (_gate)
-            return _entries.TryGetValue(Key(endpoint, model), out var info) ? info : null;
+            info = _entries.TryGetValue(Key(endpoint, model), out var found) ? found : null;
+        if (info?.Vision is not null)
+            ModelVision.Record(endpoint, model, info.Vision);
+        return info;
+    }
+
+    /// <summary>What the server said about image input for (endpoint, model).</summary>
+    public VisionState GetVision(string endpoint, string? model)
+    {
+        Get(endpoint, model);
+        return ModelVision.Get(endpoint, model);
     }
 
     /// <summary>Store a probe result (called by the startup probe and after /model re-probes).</summary>
@@ -48,6 +59,7 @@ public sealed class ReasoningCapabilityCache
             _entries[Key(endpoint, model)] = info;
             Persist();
         }
+        ModelVision.Record(endpoint, model, info.Vision);
     }
 
     public void Invalidate(string endpoint, string? model)
@@ -75,51 +87,7 @@ public sealed class ReasoningCapabilityCache
                     new AuthenticationHeaderValue("Bearer", apiKey);
             var json = await http.GetStringAsync(LoopbackAlias.Apply(endpoint) + "/props", ct);
             using var doc = JsonDocument.Parse(json);
-            var root = doc.RootElement;
-
-            string? reasoningFormat = null;
-            var reasoningInContent = false;
-            string? chatTemplate = null;
-            if (root.TryGetProperty("default_generation_settings", out var rdgs)
-                && rdgs.TryGetProperty("params", out var rparams)
-                && rparams.ValueKind == JsonValueKind.Object)
-            {
-                if (rparams.TryGetProperty("reasoning_format", out var rf)
-                    && rf.ValueKind == JsonValueKind.String)
-                    reasoningFormat = rf.GetString();
-                if (rparams.TryGetProperty("reasoning_in_content", out var ric)
-                    && ric.ValueKind is JsonValueKind.True or JsonValueKind.False)
-                    reasoningInContent = ric.GetBoolean();
-            }
-            if (root.TryGetProperty("chat_template", out var ctEl)
-                && ctEl.ValueKind == JsonValueKind.String)
-                chatTemplate = ctEl.GetString();
-
-            var (effortLevels, effortDefault) = ServerReasoningInfo.ParseEffortLevels(chatTemplate);
-
-            int? contextWindow = null;
-            if (root.TryGetProperty("default_generation_settings", out var cgs)
-                && cgs.ValueKind == JsonValueKind.Object
-                && cgs.TryGetProperty("n_ctx", out var nCtxNested)
-                && nCtxNested.TryGetInt32(out var ctxNested) && ctxNested > 0)
-            {
-                contextWindow = ctxNested;
-            }
-            else if (root.TryGetProperty("n_ctx", out var nCtx)
-                && nCtx.TryGetInt32(out var ctx) && ctx > 0)
-            {
-                contextWindow = ctx;
-            }
-
-            return new ServerReasoningInfo
-            {
-                ReasoningFormat = reasoningFormat,
-                ReasoningInContent = reasoningInContent,
-                HasThinkingTemplate = ServerReasoningInfo.TemplateShowsThinking(chatTemplate),
-                EffortLevels = effortLevels,
-                EffortDefaultLevel = effortDefault,
-                ContextWindow = contextWindow,
-            };
+            return ServerReasoningInfo.FromProps(doc.RootElement);
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
         {
@@ -162,8 +130,23 @@ public sealed class ReasoningCapabilityCache
     {
         try
         {
-            return JsonSerializer.Deserialize<Dictionary<string, ServerReasoningInfo>>(
+            var raw = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(
                 File.ReadAllText(path)) ?? new();
+            var entries = new Dictionary<string, ServerReasoningInfo>();
+            foreach (var (key, element) in raw)
+            {
+                // Drop entries written by an older probe version (missing or stale
+                // ProbeVersion) so they get re-probed instead of trusted.
+                if (element.ValueKind != JsonValueKind.Object
+                    || !element.TryGetProperty("ProbeVersion", out var version)
+                    || version.ValueKind != JsonValueKind.Number
+                    || !version.TryGetInt32(out var probeVersion)
+                    || probeVersion < ServerReasoningInfo.CurrentProbeVersion)
+                    continue;
+                if (element.Deserialize<ServerReasoningInfo>() is { } info)
+                    entries[key] = info;
+            }
+            return entries;
         }
         catch
         {

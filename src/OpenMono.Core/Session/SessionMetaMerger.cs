@@ -51,6 +51,7 @@ public static class SessionMetaMerger
         changed |= Assign(live.Meta.AutoApproveWrites, winner.AutoApproveWrites, v => live.Meta.AutoApproveWrites = v);
         changed |= Assign(live.Meta.GitProfileName, winner.GitProfileName, v => live.Meta.GitProfileName = v);
         changed |= Assign(live.Meta.GitProfileTouched, winner.GitProfileTouched, v => live.Meta.GitProfileTouched = v);
+        changed |= Assign(live.Meta.PendingContextShrink, winner.PendingContextShrink, v => live.Meta.PendingContextShrink = v);
 
         if (live.Meta.Revision != winner.Revision)
         {

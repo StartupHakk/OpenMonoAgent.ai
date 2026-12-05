@@ -56,6 +56,21 @@ public sealed class SessionState
     [System.Text.Json.Serialization.JsonIgnore]
     public SessionSettings? Settings { get; set; }
 
+    /// <summary>
+    /// The context window resolved for the backend this session points at (see
+    /// <c>ContextResolver</c>). Null until resolved; each session carries its own so
+    /// sessions on different backends compact at their own thresholds. Not persisted.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public EffectiveContext? EffectiveContext { get; set; }
+
+    /// <summary>
+    /// The session's effective context size, or <paramref name="fallback"/> when no
+    /// effective context has been resolved yet (or it reported size 0).
+    /// </summary>
+    public int ContextSizeOr(int fallback)
+        => EffectiveContext is { Size: > 0 } ctx ? ctx.Size : fallback;
+
     public void AddMessage(Message message) => Messages.Add(message);
 }
 

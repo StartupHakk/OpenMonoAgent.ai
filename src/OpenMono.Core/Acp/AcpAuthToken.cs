@@ -17,7 +17,8 @@ public sealed class AcpAuthToken
     /// <summary>
     /// When set and the token file does not exist yet, this value is written
     /// to the file and used. An existing file always wins so the editor and
-    /// the server cannot drift.
+    /// the server cannot drift; when the two differ a warning is logged
+    /// (it never includes either value).
     /// </summary>
     public const string EnvVar = "OPENMONO_ACP_TOKEN";
 
@@ -46,6 +47,11 @@ public sealed class AcpAuthToken
     /// Load the install token, creating it when missing. Never returns an empty token.
     /// </summary>
     public static AcpAuthToken LoadOrCreate(string dataDirectory)
+        => LoadOrCreate(dataDirectory, OpenMono.Utils.Log.Warn);
+
+    /// <param name="warn">Receives a warning when <see cref="EnvVar"/> is set but differs
+    /// from an existing token file. The message names the variable and the file only.</param>
+    public static AcpAuthToken LoadOrCreate(string dataDirectory, Action<string>? warn)
     {
         var path = PathFor(dataDirectory);
         if (File.Exists(path))
@@ -54,7 +60,12 @@ public sealed class AcpAuthToken
             if (existing.Length > 0)
             {
                 Tighten(path);
-                return new AcpAuthToken(existing, path);
+                var token = new AcpAuthToken(existing, path);
+                var envToken = Environment.GetEnvironmentVariable(EnvVar);
+                if (!string.IsNullOrWhiteSpace(envToken) && !token.Matches(envToken.Trim()))
+                    warn?.Invoke($"{EnvVar} is set but differs from the existing token file {path}; the file wins. " +
+                                 $"Unset {EnvVar}, or delete the file to have it seeded from the variable on the next start.");
+                return token;
             }
         }
 

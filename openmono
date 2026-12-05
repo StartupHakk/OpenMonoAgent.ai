@@ -38,6 +38,10 @@ dotnet_activate_best || true
 # shellcheck source=scripts/lib/versions.sh
 source "$REPO_DIR/scripts/lib/versions.sh"
 
+# Web gateway port default + helpers (single source of truth for shell callers).
+# shellcheck source=scripts/lib/ports.sh
+source "$REPO_DIR/scripts/lib/ports.sh"
+
 # On macOS Apple Silicon, llama-server runs natively via Homebrew (Metal GPU).
 # It is never started/stopped via Docker on this platform.
 _OPENMONO_OS=$(uname -s)
@@ -166,6 +170,11 @@ _env_set() {
     mv "$tmp" "$env_file"
     chmod 0600 "$env_file"
 }
+
+# Effective web gateway port: docker/.env GATEWAY_PORT, else the shared default
+# in scripts/lib/ports.sh — the single source of truth for every gateway-port
+# consumer (settings.json web.gateway, the frpc tunnel target, status probes).
+_gateway_port() { om_gateway_port "$DOCKER_DIR/.env"; }
 
 # Mirror the LLAMA_API_KEY into ~/.openmono/settings.json (llm.api_key) so the
 # local agent's config never drifts from the backend's live key: docker/.env is
@@ -369,7 +378,7 @@ _start_web_services() {
     # override on an already-consistent box is never clobbered at start.
     if [[ "$search" == true || "$scrape" == true ]] && [[ "$gateway" != true ]]; then
         _env_set GATEWAY_ENABLED true; gateway=true
-        local gw_port; gw_port="$(_env_get GATEWAY_PORT)"; gw_port="${gw_port:-7480}"
+        local gw_port; gw_port="$(_gateway_port)"
         _sync_agent_web_config "$gw_port"
     fi
     [[ "$gateway" == true ]] || return 0
@@ -395,10 +404,11 @@ _setup_gateway() {
         err "Failed to start the gateway. Check: docker compose ps"; return 1
     }
     _apply_llama_key_restart
-    local gw_port; gw_port="$(_env_get GATEWAY_PORT)"; gw_port="${gw_port:-7480}"
+    local gw_port; gw_port="$(_gateway_port)"
     _retarget_tunnel_to_gateway "$gw_port"
     _sync_agent_web_config "$gw_port"
     ok "Caddy gateway running on port ${gw_port}"
+    _warn_gateway_unreachable "http://host.docker.internal:${gw_port}"
 }
 
 # Mirror the server-side registry (WEB_*_ENABLED) into the local agent config so
@@ -419,6 +429,56 @@ _sync_agent_web_config() {
     fi
     local key; key="$(_env_get LLAMA_API_KEY)"
     [[ -n "$key" ]] && cmd_config set llm.api_key "$key" >/dev/null
+}
+
+# Probe the web gateway's /services endpoint with the shared bearer key. web.gateway
+# is normally host.docker.internal (a name meant for containers), which usually
+# does not resolve on the host, so probe om_host_probe_url (127.0.0.1) while the
+# caller's original URL stays in messages. The bearer is read from docker/.env and
+# passed to curl on stdin via -H @- (never argv, which is visible in ps, and never
+# echoed). Prints "ok" on HTTP 200, else "fail:<code or reason>". Never prints the key.
+_probe_web_gateway() {
+    local url="${1%/}" probe_url key code
+    probe_url="$(om_host_probe_url "$url")"
+    key="$(_env_get LLAMA_API_KEY)"
+    if [[ -n "$key" ]]; then
+        code="$(printf 'Authorization: Bearer %s\n' "$key" | \
+            curl -s -o /dev/null --max-time 3 -w '%{http_code}' -H @- "$probe_url/services" 2>/dev/null || true)"
+    else
+        code="$(curl -s -o /dev/null --max-time 3 -w '%{http_code}' "$probe_url/services" 2>/dev/null || true)"
+    fi
+    [[ "$code" == "200" ]] && { printf 'ok'; return 0; }
+    printf 'fail:%s' "${code:-no-response}"
+    return 1
+}
+
+# Loud post-setup / status warning when the gateway does not answer /services.
+_warn_gateway_unreachable() {
+    local url="$1" probe
+    probe="$(_probe_web_gateway "$url")" && return 0
+    warn "Web gateway not reachable at ${url}/services (${probe#fail:}) — run: openmono start"
+    local port; port="${url#*://}"; port="${port%%/*}"; port="${port##*:}"
+    if [[ "$port" == "$OM_GATEWAY_PORT_LEGACY" ]]; then
+        warn "The configured URL still uses the legacy gateway port ${OM_GATEWAY_PORT_LEGACY}; 'openmono start' migrates it"
+    fi
+}
+
+# ── Status: web gateway section (printed when settings.json has .web.gateway) ──
+_web_gateway_status() {
+    command -v jq &>/dev/null || return 0
+    local settings url
+    settings="$(_settings_file)"
+    [[ -f "$settings" ]] || return 0
+    url="$(jq -r '.web.gateway // empty' "$settings" 2>/dev/null || true)"
+    [[ -n "$url" ]] || return 0
+    echo -e "${BLUE}── Web gateway ──────────────────────────────────────${NC}"
+    echo "  url     : ${url}"
+    if [[ "$(_probe_web_gateway "$url")" == "ok" ]]; then
+        ok "${url}/services → OK"
+    else
+        _warn_gateway_unreachable "$url"
+    fi
+    echo ""
 }
 
 # If an frpc tunnel already exists, re-point it at the gateway so the single
@@ -463,11 +523,12 @@ cmd_setup_search() {
     _apply_llama_key_restart
 
     # Point a local (full-mode) agent at the gateway; reuse the shared key.
-    local gw_port; gw_port="$(_env_get GATEWAY_PORT)"; gw_port="${gw_port:-7480}"
+    local gw_port; gw_port="$(_gateway_port)"
     _retarget_tunnel_to_gateway "$gw_port"
     _sync_agent_web_config "$gw_port"
 
     ok "SearXNG installed — WebSearch now routes through the gateway"
+    _warn_gateway_unreachable "http://host.docker.internal:${gw_port}"
 }
 
 cmd_setup_scraper() {
@@ -487,11 +548,12 @@ cmd_setup_scraper() {
     }
     _apply_llama_key_restart
 
-    local gw_port; gw_port="$(_env_get GATEWAY_PORT)"; gw_port="${gw_port:-7480}"
+    local gw_port; gw_port="$(_gateway_port)"
     _retarget_tunnel_to_gateway "$gw_port"
     _sync_agent_web_config "$gw_port"
 
     ok "Scrapling installed — WebFetch now routes through the gateway"
+    _warn_gateway_unreachable "http://host.docker.internal:${gw_port}"
 }
 
 # Offered at the end of a fresh full/inference install. Skipped when stdin is
@@ -2005,6 +2067,8 @@ cmd_status() {
         echo ""
     fi
 
+    _web_gateway_status
+
     if [[ "$NATIVE_INFERENCE" == "true" ]]; then
         native_cmd_status
     elif [[ "$(_inference_backend)" == "strata" ]]; then
@@ -2916,23 +2980,28 @@ USAGE
     }
 
     # API keys live in backend-secrets.json (0600). An empty key removes the entry.
+    # Files are created under umask 077 so a key is never readable by others, even
+    # for the moment before the chmod. A file jq cannot parse is left untouched.
+    # A third argument "keep" only adds the key when the name has none yet.
     _backends_secret_set() {
-        local name="$1" key="$2"
+        local name="$1" key="$2" mode="${3:-}"
         local secrets="$HOME/.openmono/backend-secrets.json"
         mkdir -p "$(dirname "$secrets")"
         if [[ ! -f "$secrets" ]]; then
-            printf '%s\n' '{}' > "$secrets"
+            ( umask 077; printf '%s\n' '{}' > "$secrets" )
             chmod 0600 "$secrets"
         fi
         local tmp="$secrets.tmp.$$"
         if [[ -z "$key" ]]; then
-            if ! jq --arg n "$name" 'del(.[$n])' "$secrets" > "$tmp"; then
+            if ! ( umask 077; jq --arg n "$name" 'del(.[$n])' "$secrets" > "$tmp" ); then
                 rm -f "$tmp"
                 err "could not write $secrets"
                 return 1
             fi
         else
-            if ! jq --arg n "$name" --arg k "$key" '.[$n] = $k' "$secrets" > "$tmp"; then
+            local filter='.[$n] = $k'
+            [[ "$mode" == keep ]] && filter='if (.[$n] // "") != "" then . else .[$n] = $k end'
+            if ! ( umask 077; jq --arg n "$name" --arg k "$key" "$filter" "$secrets" > "$tmp" ); then
                 rm -f "$tmp"
                 err "could not write $secrets"
                 return 1
@@ -3074,7 +3143,19 @@ USAGE
                 return 1
             fi
             _backends_seed
-            if ! jq --arg name "$name" --arg endpoint "$endpoint" --arg ptype "$provider_type" \
+            # Secrets first. Without --key, a legacy api_key on an existing entry moves
+            # to the secrets file (an existing secrets entry wins) before the rewrite
+            # below drops the field.
+            if [[ -n "$key" ]]; then
+                _backends_secret_set "$name" "$key" || return 1
+            else
+                local legacy_key
+                legacy_key="$(jq -r --arg n "$name" '(.[$n] // {}) | objects | .api_key // empty | strings' "$backends" 2>/dev/null || true)"
+                if [[ -n "$legacy_key" ]]; then
+                    _backends_secret_set "$name" "$legacy_key" keep || return 1
+                fi
+            fi
+            if ! ( umask 077; jq --arg name "$name" --arg endpoint "$endpoint" --arg ptype "$provider_type" \
                     --argjson local "$is_local" --arg model "$model" --arg nickname "$nickname" '
                 (. + {})
                 | .[$name] = (
@@ -3084,16 +3165,13 @@ USAGE
                     + (if $nickname != "" then { nickname: $nickname }      else {} end)
                 )
                 | del(.[$name].api_key)
-            ' "$backends" > "$backends.tmp"; then
+            ' "$backends" > "$backends.tmp" ); then
                 rm -f "$backends.tmp"
                 err "could not write $backends"
                 return 1
             fi
             mv "$backends.tmp" "$backends"
             chmod 0600 "$backends"
-            if [[ -n "$key" ]]; then
-                _backends_secret_set "$name" "$key" || return 1
-            fi
             ok "added backend '$name' -> $endpoint$([[ -n "$key" ]] && echo ' (key persisted)')  [$backends]"
             ;;
         remove)
@@ -3117,7 +3195,7 @@ USAGE
                 err "backend '$name' not found."
                 return 1
             fi
-            if ! jq --arg n "$name" 'del(.[$n])' "$backends" > "$backends.tmp"; then
+            if ! ( umask 077; jq --arg n "$name" 'del(.[$n])' "$backends" > "$backends.tmp" ); then
                 rm -f "$backends.tmp"
                 err "could not write $backends"
                 return 1
@@ -3140,11 +3218,11 @@ USAGE
             if ! _backends_ensure_valid; then
                 return 1
             fi
-            if ! jq --arg n "$name" '
+            if ! ( umask 077; jq --arg n "$name" '
                 ((.[] | select(type == "object") | .default) = false)
                 | .[$n].default = true
                 | ._default_backend = $n
-            ' "$backends" > "$backends.tmp"; then
+            ' "$backends" > "$backends.tmp" ); then
                 rm -f "$backends.tmp"
                 err "could not write $backends"
                 return 1
@@ -3167,17 +3245,17 @@ USAGE
             if ! _backends_ensure_valid; then
                 return 1
             fi
-            # Drop a legacy api_key field so the secret cannot remain in backends.json.
-            if ! jq --arg n "$name" 'del(.[$n].api_key)' "$backends" > "$backends.tmp"; then
+            # Store the change in the secrets file first; only then drop a legacy
+            # api_key field, so a failed secrets write never loses the old key.
+            local secrets="$HOME/.openmono/backend-secrets.json"
+            _backends_secret_set "$name" "$key" || return 1
+            if ! ( umask 077; jq --arg n "$name" 'del(.[$n].api_key)' "$backends" > "$backends.tmp" ); then
                 rm -f "$backends.tmp"; err "could not write $backends"; return 1
             fi
             mv "$backends.tmp" "$backends"; chmod 0600 "$backends"
-            local secrets="$HOME/.openmono/backend-secrets.json"
             if [[ -z "$key" ]]; then
-                _backends_secret_set "$name" "" || return 1
                 ok "cleared key for '$name'  [$secrets]"
             else
-                _backends_secret_set "$name" "$key" || return 1
                 ok "set key for '$name' (persisted, 0600)  [$secrets]"
             fi
             ;;
@@ -3411,7 +3489,7 @@ cmd_config() {
             else
                 ujq="$(_openmono_jq_path "$upath")"
             fi
-            jq "del($ujq)" "$ufile" > "$ufile.tmp"
+            ( umask 077; jq "del($ujq)" "$ufile" > "$ufile.tmp" )
             mv "$ufile.tmp" "$ufile"
             chmod 0600 "$ufile"
             ok "unset $upath"

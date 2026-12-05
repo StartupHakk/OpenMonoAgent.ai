@@ -246,6 +246,23 @@ public class BackendRegistryTests : IDisposable
     }
 
     [Fact]
+    public void ContextSize_RoundTripsThroughBackendsJson()
+    {
+        var r = new BackendRegistry();
+        r.Add(Def("sized") with { ContextSize = 32_768 });
+        r.Add(Def("plain"));
+        var path = Path.Combine(_tempDir, "backends-ctx.json");
+        r.SaveToFile(path);
+
+        File.ReadAllText(path).Should().Contain("\"context_size\": 32768");
+
+        var loaded = new BackendRegistry();
+        loaded.LoadFromFile(path);
+        loaded.Get("sized")!.ContextSize.Should().Be(32_768);
+        loaded.Get("plain")!.ContextSize.Should().BeNull();
+    }
+
+    [Fact]
     public void SaveToFile_IsOwnerOnlyAndLeavesNoTempFile()
     {
         var r = new BackendRegistry();

@@ -257,18 +257,61 @@ public sealed class ModelsCommand : ICommand
 
         context.LlmClientPool?.Invalidate(name);
 
-        context.Session.ActiveBackend = name;
-        context.Session.Model = def.DefaultModel;
+        // Re-probe reasoning capabilities for the new backend's endpoint (its own
+        // in-memory key; the config key only ever fits the default backend) so the
+        // pipeline's clamp step sees fresh data. Best-effort: a dead endpoint just
+        // leaves the heuristic profile in place.
+        var isDefaultBackend = string.Equals(name, registry.DefaultName, StringComparison.OrdinalIgnoreCase);
+        var apiKey = registry.HasKey(name) ? registry.GetKey(name)
+            : isDefaultBackend ? context.Config.Llm.ApiKey : null;
+        context.Config.Capabilities.Invalidate(def.Endpoint, def.DefaultModel);
+        var info = await OpenMono.Utils.ReasoningCapabilityCache.ProbeAsync(def.Endpoint, apiKey, ct);
+        if (info is not null)
+            context.Config.Capabilities.Set(def.Endpoint, def.DefaultModel, info);
+
+        // Same switch pipeline as the ACP endpoint and /model: backend + model move
+        // as one settings mutation (revision bump, write-through, broadcasts), the
+        // session's context window is re-resolved against the new backend, and a
+        // shrink below the forward estimate flags the session for a pre-turn fold.
+        var settings = context.Session.Settings
+            ??= OpenMono.Session.SessionSettings.Attach(
+                context.Session, "tui",
+                reasoningProfile: () => OpenMono.Utils.ModelReasoningProfile.Resolve(
+                    context.Session.Model,
+                    context.Config.Capabilities.Get(def.Endpoint, context.Session.Model)
+                        ?? context.Config.Llm.ServerReasoning));
+
+        var clamped = false;
+        var result = await settings.ApplyBackendModelAsync(
+            name,
+            def.DefaultModel,
+            resolveWindow: async c =>
+            {
+                var resolver = OpenMono.Utils.ContextResolver.Shared;
+                resolver.Invalidate(def.Endpoint, context.Session.Model);
+                return await resolver.ResolveForSessionAsync(
+                    context.Session, registry, context.Config, c);
+            },
+            fallbackContextSize: () => context.Config.Llm.ContextSize,
+            estimateForward: () => OpenMono.Utils.TokenEstimate.EstimatePayload(context.Session.Messages),
+            clampThinking: async c => clamped = await settings.ClampThinkingToCapabilitiesAsync(c),
+            ct);
 
         // The model list is per-backend: re-seed the catalog now so the next
         // /model menu (and the inline suggestion overlay) offers the new
         // backend's models, not the previous backend's.
-        ModelCatalog.Set([def.DefaultModel ?? ""]);
-        var apiKey = registry.HasKey(name) ? registry.GetKey(name) : null;
-        _ = ModelCatalog.RefreshAsync(def.Endpoint, apiKey, fallback: [def.DefaultModel ?? ""]);
+        ModelCatalog.Set([context.Session.Model ?? ""]);
+        _ = ModelCatalog.RefreshAsync(def.Endpoint, apiKey, fallback: [context.Session.Model ?? ""]);
 
         context.Renderer.WriteInfo($"Switched to backend '{name}': {def.Endpoint}");
         context.Renderer.WriteInfo($"  Model: {context.Session.Model ?? "(default)"}");
+        if (result is { PendingShrink: true })
+            context.Renderer.WriteInfo(
+                $"Context window is now {result.NewWindow} tokens; the conversation will be " +
+                "checkpointed or compacted before the next request.");
+        if (clamped)
+            context.Renderer.WriteInfo(
+                $"Thinking level adjusted to '{context.Session.Meta.ThinkingLevel}' for '{context.Session.Model}'.");
         context.Renderer.WriteInfo("  Takes effect on your next message.");
     }
 

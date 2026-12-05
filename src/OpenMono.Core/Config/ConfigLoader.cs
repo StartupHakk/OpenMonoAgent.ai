@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using OpenMono.Utils;
 
 namespace OpenMono.Config;
 
@@ -174,14 +175,29 @@ public static class ConfigLoader
             var overrides = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions.Default);
             if (overrides is null) return;
 
+            // Sampling keys need key-presence semantics: the deserialized LlmConfig
+            // already carries the class defaults, so MergeFrom's value heuristics
+            // (Temperature > 0, PresencePenalty != 0, …) cannot distinguish an
+            // explicit 0 from an absent key. Apply present keys from the raw JSON
+            // here, then neutralize them on the deserialized source so MergeFrom
+            // can't re-apply a value that validation rejected.
+            MergeSamplingKeysFromJson(config.Llm, overrides.Llm, json, warn);
+
             config.Llm.MergeFrom(overrides.Llm);
             config.MergeFrom(overrides);
             config.Agents.MergeFrom(overrides.Agents);
+            config.Context.MergeFrom(overrides.Context);
+            config.Logging.MergeFrom(overrides.Logging);
             config.Web.MergeFrom(overrides.Web);
             config.Inference.MergeFrom(overrides.Inference);
             if (trustGitSection)
                 config.Git.MergeFrom(overrides.Git);
+            // Extra ACP Host names widen who may address the server, so, like git
+            // profiles, a project-level file inside a cloned repo cannot set them.
+            if (trustGitSection && overrides.AcpServer?.AllowedHosts is { Count: > 0 } allowedHosts)
+                (config.AcpServer ??= new OpenMono.Acp.AcpServerSettings()).AllowedHosts = [.. allowedHosts];
             config.IdenticalOutput.MergeFrom(overrides.IdenticalOutput);
+            config.Tools.MergeFrom(overrides.Tools);
 
             foreach (var (tool, rules) in overrides.Permissions.Tools)
             {
@@ -223,11 +239,149 @@ public static class ConfigLoader
         }
     }
 
+    // Sampling keys present in a settings file's "llm" object are applied even
+    // when their value is 0 ("presence_penalty": 0 must be settable). A key that
+    // is absent must not override; an out-of-range value is ignored with a warn.
+    // Also zeroes the corresponding properties on the deserialized overrides
+    // object so the subsequent MergeFrom (value heuristics) is a no-op for them.
+    private static void MergeSamplingKeysFromJson(LlmConfig target, LlmConfig fromFile, string json, Action<string>? warn)
+    {
+        JsonDocument doc;
+        try
+        {
+            doc = JsonDocument.Parse(json);
+        }
+        catch (JsonException)
+        {
+            return; // MergeFromFile reports the malformed-file warning
+        }
+
+        using (doc)
+        {
+            if (doc.RootElement.ValueKind != JsonValueKind.Object ||
+                !doc.RootElement.TryGetProperty("llm", out var llmObj) ||
+                llmObj.ValueKind != JsonValueKind.Object)
+                return;
+
+            var temperature = ReadSamplingDouble(llmObj, "temperature", warn);
+            var topP = ReadSamplingDouble(llmObj, "top_p", warn);
+            var topK = ReadSamplingInt(llmObj, "top_k", warn);
+            var presencePenalty = ReadSamplingDouble(llmObj, "presence_penalty", warn);
+            var minP = ReadSamplingDouble(llmObj, "min_p", warn);
+            var repetitionPenalty = ReadSamplingDouble(llmObj, "repetition_penalty", warn);
+
+            // A present key must not be second-guessed by MergeFrom's heuristics
+            // afterwards: zero the source property (the exact values the heuristics
+            // skip), whether the value was applied or rejected as invalid.
+            if (temperature is { } t)
+            {
+                if (t >= 0) target.Temperature = t;
+                else warn?.Invoke($"Ignoring llm.temperature {t}: must be >= 0");
+                fromFile.Temperature = 0;
+            }
+            if (topP is { } p)
+            {
+                if (p > 0 && p <= 1) target.TopP = p;
+                else warn?.Invoke($"Ignoring llm.top_p {p}: must be in (0, 1]");
+                fromFile.TopP = 0;
+            }
+            if (topK is { } k)
+            {
+                if (k >= 0) target.TopK = k;
+                else warn?.Invoke($"Ignoring llm.top_k {k}: must be >= 0");
+                fromFile.TopK = 0;
+            }
+            if (presencePenalty is { } pp)
+            {
+                if (pp is >= -2 and <= 2) target.PresencePenalty = pp;
+                else warn?.Invoke($"Ignoring llm.presence_penalty {pp}: must be in [-2, 2]");
+                fromFile.PresencePenalty = 0;
+            }
+            if (minP is { } mp)
+            {
+                if (mp >= 0) target.MinP = mp;
+                else warn?.Invoke($"Ignoring llm.min_p {mp}: must be >= 0");
+                fromFile.MinP = 0;
+            }
+            if (repetitionPenalty is { } rp)
+            {
+                if (rp > 0) target.RepetitionPenalty = rp;
+                else warn?.Invoke($"Ignoring llm.repetition_penalty {rp}: must be > 0");
+                fromFile.RepetitionPenalty = 0;
+            }
+        }
+    }
+
+    // Null result = key absent or value invalid (invalid values are warned about
+    // by the caller's range check — here only non-numeric JSON values are rejected).
+    private static double? ReadSamplingDouble(JsonElement llmObj, string key, Action<string>? warn)
+    {
+        if (!llmObj.TryGetProperty(key, out var el)) return null;
+        if (el.ValueKind != JsonValueKind.Number)
+        {
+            warn?.Invoke($"Ignoring llm.{key}: expected a number, got {el.ValueKind}");
+            return null;
+        }
+        return el.GetDouble();
+    }
+
+    private static int? ReadSamplingInt(JsonElement llmObj, string key, Action<string>? warn)
+    {
+        if (!llmObj.TryGetProperty(key, out var el)) return null;
+        if (el.ValueKind != JsonValueKind.Number || !el.TryGetInt32(out var v))
+        {
+            warn?.Invoke($"Ignoring llm.{key}: expected an integer number");
+            return null;
+        }
+        return v;
+    }
+
+    // OPENMONO_TOOL_LOG* overrides for logging.tool_results; invalid values are ignored with a warning.
+    private static void ApplyToolLogEnvironment(ToolResultLogSettings settings)
+    {
+        static bool? ParseBool(string name)
+        {
+            var raw = Environment.GetEnvironmentVariable(name);
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            switch (raw.Trim().ToLowerInvariant())
+            {
+                case "1": case "true": case "yes": case "on": return true;
+                case "0": case "false": case "no": case "off": return false;
+                default:
+                    Log.Warn($"Ignoring {name}={raw}: expected 0/1/true/false");
+                    return null;
+            }
+        }
+
+        static long? ParseNonNegative(string name)
+        {
+            var raw = Environment.GetEnvironmentVariable(name);
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            if (long.TryParse(raw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) && v >= 0)
+                return v;
+            Log.Warn($"Ignoring {name}={raw}: expected a non-negative integer");
+            return null;
+        }
+
+        if (ParseBool("OPENMONO_TOOL_LOG") is { } enabled) settings.Enabled = enabled;
+        if (ParseNonNegative("OPENMONO_TOOL_LOG_PREVIEW_BYTES") is { } preview)
+        {
+            if (preview <= int.MaxValue) settings.PreviewBytes = (int)preview;
+            else Log.Warn("Ignoring OPENMONO_TOOL_LOG_PREVIEW_BYTES: too large");
+        }
+        if (ParseBool("OPENMONO_TOOL_LOG_FULL_OUTPUT") is { } full) settings.FullOutput = full;
+        if (ParseNonNegative("OPENMONO_TOOL_LOG_MAX_BYTES_PER_SESSION") is { } perSession) settings.MaxBytesPerSession = perSession;
+        if (ParseNonNegative("OPENMONO_TOOL_LOG_MAX_BYTES_PER_CALL") is { } perCall) settings.MaxBytesPerCall = perCall;
+    }
+
     private static void ApplyActiveModelPreset(AppConfig config)
     {
         var active = config.ModelPresets.FirstOrDefault(p => p.Value.Active);
         if (active.Value is null) return;
         config.Llm.MergeFrom(active.Value);
+        // A preset that names a context size configures it explicitly (it caps the server value).
+        if (active.Value.ContextSize is > 0)
+            config.Llm.ContextSizeExplicit = true;
     }
 
     internal static void ApplyEnvironmentOverrides(AppConfig config)
@@ -319,6 +473,24 @@ public static class ConfigLoader
         if (!string.IsNullOrEmpty(presencePenalty) && double.TryParse(presencePenalty, out var ppVal))
             config.Llm.PresencePenalty = ppVal;
 
+        // Per-turn-kind presence penalty overrides (bench A/B and per-mode tuning).
+        // Explicit 0 is meaningful, so only a non-parseable or out-of-range value is ignored.
+        var nonThinkingPp = Environment.GetEnvironmentVariable("OPENMONO_NONTHINKING_PRESENCE_PENALTY");
+        if (!string.IsNullOrEmpty(nonThinkingPp) && double.TryParse(nonThinkingPp, CultureInfo.InvariantCulture, out var ntppVal) && ntppVal is >= -2 and <= 2)
+        {
+            config.Llm.SamplingOverrides ??= new SamplingOverridesConfig();
+            config.Llm.SamplingOverrides.NonThinking ??= new SamplingConfig();
+            config.Llm.SamplingOverrides.NonThinking.PresencePenalty = ntppVal;
+        }
+
+        var thinkingPp = Environment.GetEnvironmentVariable("OPENMONO_THINKING_PRESENCE_PENALTY");
+        if (!string.IsNullOrEmpty(thinkingPp) && double.TryParse(thinkingPp, CultureInfo.InvariantCulture, out var thppVal) && thppVal is >= -2 and <= 2)
+        {
+            config.Llm.SamplingOverrides ??= new SamplingOverridesConfig();
+            config.Llm.SamplingOverrides.Thinking ??= new SamplingConfig();
+            config.Llm.SamplingOverrides.Thinking.PresencePenalty = thppVal;
+        }
+
         var minP = Environment.GetEnvironmentVariable("OPENMONO_MIN_P");
         if (!string.IsNullOrEmpty(minP) && double.TryParse(minP, out var minPVal) && minPVal > 0)
             config.Llm.MinP = minPVal;
@@ -327,6 +499,7 @@ public static class ConfigLoader
         if (!string.IsNullOrEmpty(repetitionPenalty) && double.TryParse(repetitionPenalty, out var rpVal) && rpVal > 0)
             config.Llm.RepetitionPenalty = rpVal;
 
+        ApplyToolLogEnvironment(config.Logging.ToolResults);
         var reasoningEffort = Environment.GetEnvironmentVariable("OPENMONO_REASONING_EFFORT");
         if (!string.IsNullOrWhiteSpace(reasoningEffort))
             config.Llm.ReasoningEffort = reasoningEffort.Trim();

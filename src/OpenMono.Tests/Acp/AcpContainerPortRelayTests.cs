@@ -44,6 +44,76 @@ public sealed class AcpContainerPortRelayTests
         backend.Stop();
     }
 
+    [Fact]
+    public async Task Relay_keeps_the_response_after_the_client_half_closes()
+    {
+        var backend = new TcpListener(IPAddress.Loopback, 0);
+        backend.Start();
+        var loopback = ((IPEndPoint)backend.LocalEndpoint).Port;
+
+        // The server only answers after it sees the end of the request stream.
+        var served = Task.Run(async () =>
+        {
+            using var client = await backend.AcceptTcpClientAsync();
+            await using var stream = client.GetStream();
+            var buf = new byte[4096];
+            var received = 0;
+            int n;
+            while ((n = await stream.ReadAsync(buf.AsMemory(received))) > 0)
+                received += n;
+            await Task.Delay(100);
+            var reply = Encoding.ASCII.GetBytes($"got {received} bytes;" + new string('x', 64 * 1024));
+            await stream.WriteAsync(reply);
+        });
+
+        var publish = FreePort();
+        using var relay = AcpContainerPortRelay.Start(publish, loopback);
+        using var tcp = new TcpClient();
+        await tcp.ConnectAsync(IPAddress.Loopback, publish);
+        var ns = tcp.GetStream();
+        await ns.WriteAsync(Encoding.ASCII.GetBytes("request-body"));
+        tcp.Client.Shutdown(SocketShutdown.Send);
+
+        using var ms = new MemoryStream();
+        var copy = ns.CopyToAsync(ms);
+        (await Task.WhenAny(copy, Task.Delay(TimeSpan.FromSeconds(10)))).Should().Be(copy);
+        var text = Encoding.ASCII.GetString(ms.ToArray());
+        text.Should().StartWith("got 12 bytes;");
+        text.Length.Should().Be("got 12 bytes;".Length + 64 * 1024);
+        await served;
+        backend.Stop();
+    }
+
+    [Fact]
+    public void Bind_failure_throws_instead_of_running_without_a_relay()
+    {
+        var holder = new TcpListener(IPAddress.Any, 0);
+        holder.Start();
+        try
+        {
+            var port = ((IPEndPoint)holder.LocalEndpoint).Port;
+            var bind = () => AcpContainerPortRelay.Bind(port, 1);
+            bind.Should().Throw<InvalidOperationException>().WithMessage($"*{port}*");
+        }
+        finally
+        {
+            holder.Stop();
+        }
+    }
+
+    [Theory]
+    [InlineData("/.dockerenv", null, true)]
+    [InlineData("/run/.containerenv", null, true)]
+    [InlineData(null, "1", true)]
+    [InlineData(null, "true", true)]
+    [InlineData(null, "0", false)]
+    [InlineData(null, null, false)]
+    public void IsInContainer_checks_docker_podman_and_the_env_opt_in(string? file, string? env, bool expected)
+        => AcpContainerPortRelay.IsInContainer(
+                path => path == file,
+                name => name == AcpContainerPortRelay.InContainerEnvVar ? env : null)
+            .Should().Be(expected);
+
     private static int FreePort()
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);

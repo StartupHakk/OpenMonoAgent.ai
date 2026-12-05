@@ -449,7 +449,7 @@ public sealed class LocalToolExecutor : IToolExecutor
             tracker.TotalCompletionTokens,
             tracker.TotalTokens,
             contextTokens,
-            _session.Meta.ContextWindow ?? _config.Llm.ContextSize,
+            _session.ContextSizeOr(_config.Llm.ContextSize),
             tracker.LastGenTokensPerSecond,
             tracker.AvgGenTokensPerSecond);
     }

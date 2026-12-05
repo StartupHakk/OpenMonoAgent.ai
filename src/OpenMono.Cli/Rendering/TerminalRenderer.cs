@@ -123,10 +123,15 @@ public sealed class TerminalRenderer : IRenderer
     {
         var baseLabel = string.IsNullOrEmpty(label) ? "Thinking" : label;
         _waitingLabel = string.IsNullOrEmpty(agentLabel) ? baseLabel : $"{agentLabel} · {baseLabel}";
-        if (_thinkingCts is not null) return;
 
-        _thinkingCts = new CancellationTokenSource();
-        var ct = _thinkingCts.Token;
+        var newCts = new CancellationTokenSource();
+        if (Interlocked.CompareExchange(ref _thinkingCts, newCts, null) is not null)
+        {
+            newCts.Dispose();
+            return;
+        }
+
+        var ct = newCts.Token;
         _thinkingTask = Task.Run(async () =>
         {
             var sequence = new[] { 1, 2, 3, 4, 3, 2 };
@@ -147,16 +152,15 @@ public sealed class TerminalRenderer : IRenderer
 
     public void ClearWaitingIndicator(string? agentLabel)
     {
-        if (_thinkingCts is not null)
-        {
-            _thinkingCts.Cancel();
-            _thinkingCts.Dispose();
-            _thinkingCts = null;
-            _thinkingTask = null;
-            _waitingLabel = "Thinking";
-            Console.Write("\r\u001b[K");
-            Console.Out.Flush();
-        }
+        var cts = Interlocked.Exchange(ref _thinkingCts, null);
+        if (cts is null) return;
+
+        cts.Cancel();
+        cts.Dispose();
+        _thinkingTask = null;
+        _waitingLabel = "Thinking";
+        Console.Write("\r\u001b[K");
+        Console.Out.Flush();
     }
 
     private string? _toolProgressLabel;
@@ -227,14 +231,13 @@ public sealed class TerminalRenderer : IRenderer
 
     private void ClearThinkingAnimation()
     {
-        if (_thinkingCts is not null)
-        {
-            _thinkingCts.Cancel();
-            try { _thinkingTask?.Wait(); } catch {  }
-            _thinkingCts.Dispose();
-            _thinkingCts = null;
-            _thinkingTask = null;
-        }
+        var cts = Interlocked.Exchange(ref _thinkingCts, null);
+        if (cts is null) return;
+
+        cts.Cancel();
+        try { _thinkingTask?.Wait(); } catch {  }
+        cts.Dispose();
+        _thinkingTask = null;
     }
 
     public void StartAssistantResponse()

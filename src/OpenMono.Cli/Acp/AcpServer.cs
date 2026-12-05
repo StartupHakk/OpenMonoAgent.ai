@@ -30,7 +30,7 @@ public static class AcpServer
 
     private static WebApplication BuildCore(AcpServerSettings settings, IServiceCollection services)
     {
-        var inContainer = File.Exists("/.dockerenv");
+        var inContainer = AcpContainerPortRelay.IsInContainer();
         // Inside a container the published port has to accept the docker-proxy
         // connection on the container IP. Kestrel itself stays on loopback; a
         // relay owns the public port. On the host, Kestrel binds the public port.
@@ -56,9 +56,15 @@ public static class AcpServer
             allowedPorts.Add(hostPort);
 
         var app = builder.Build();
+        var extraHosts = AcpRequestGuard.ParseAllowedHosts(
+            settings.AllowedHosts,
+            Environment.GetEnvironmentVariable(AcpRequestGuard.AllowedHostsEnvVar),
+            OpenMono.Utils.Log.Warn);
+        if (extraHosts.Count > 0)
+            OpenMono.Utils.Log.Info($"ACP extra allowed hosts: {string.Join(", ", extraHosts.Order(StringComparer.OrdinalIgnoreCase))}");
         app.Use(async (ctx, next) =>
         {
-            var rejection = AcpRequestGuard.Evaluate(ctx.Request, token, allowedPorts);
+            var rejection = AcpRequestGuard.Evaluate(ctx.Request, token, allowedPorts, extraHosts);
             if (rejection is { } rejected)
             {
                 ctx.Response.StatusCode = rejected.Status;
@@ -75,21 +81,13 @@ public static class AcpServer
 
         if (inContainer)
         {
-            var relay = new RelayHolder();
-            var publish = settings.Port;
-            var loopback = listenPort;
-            app.Lifetime.ApplicationStarted.Register(() =>
-            {
-                try
-                {
-                    relay.Value = AcpContainerPortRelay.Start(publish, loopback);
-                }
-                catch (Exception ex)
-                {
-                    app.Logger.LogError(ex, "ACP container relay failed to bind port {Port}", publish);
-                }
-            });
-            app.Lifetime.ApplicationStopping.Register(() => relay.Value?.Dispose());
+            // Bind the public port now: a conflict fails startup instead of leaving a
+            // server nobody outside the container can reach. Accepting starts once
+            // the loopback listener is up.
+            var relay = AcpContainerPortRelay.Bind(settings.Port, listenPort);
+            app.Lifetime.ApplicationStarted.Register(relay.StartAccepting);
+            app.Lifetime.ApplicationStopping.Register(relay.Dispose);
+            app.Lifetime.ApplicationStopped.Register(relay.Dispose);
         }
 
         return app;
@@ -121,10 +119,5 @@ public static class AcpServer
         }
 
         throw new InvalidOperationException("Could not allocate a loopback port for the ACP server.");
-    }
-
-    private sealed class RelayHolder
-    {
-        public IDisposable? Value;
     }
 }

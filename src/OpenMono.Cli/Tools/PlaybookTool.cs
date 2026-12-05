@@ -114,7 +114,15 @@ public sealed class PlaybookTool : ToolBase
                 context.Config.DataDirectory, name, context.Session.Id, ct);
         }
 
-        var execResult = await _executor.ExecuteDetailedAsync(playbook, parameters, state, context.Session.Id, ct);
+        // Route the playbook's requests to the invoking session's backend, model and window.
+        var routedModel = string.IsNullOrWhiteSpace(context.Session.Model) ? null : context.Session.Model;
+        var effective = context.EffectiveContext ?? context.Session.EffectiveContext;
+        var routing = new PlaybookExecutor.PlaybookCallRouting(
+            context.LlmClientFactory?.Invoke(),
+            routedModel,
+            effective is not null ? context.Config.Capabilities.Get(effective.Endpoint, routedModel ?? context.Config.Llm.Model) : null,
+            effective?.Size);
+        var execResult = await _executor.ExecuteDetailedAsync(playbook, parameters, state, context.Session.Id, routing, ct);
         Utils.Log.Info($"[PLAYBOOK_EXEC] Playbook '{name}' completed, backend mode is: {(context.Session.Meta.PlanMode ? "PLAN" : "BUILD")}");
         if (execResult.Abort is not null)
         {

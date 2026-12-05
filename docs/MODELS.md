@@ -308,7 +308,7 @@ Override any of these in `settings.json` under `llm.*` or per-model under `model
 
 ## Context window and parallel users
 
-The KV cache for the full context is allocated at startup. `--parallel N` splits it equally across slots:
+The KV cache for the full context is allocated at startup. On llama.cpp, `--parallel N` splits it equally across slots (unless `LLAMA_KV_UNIFIED=1`, where all slots share one pool on demand):
 
 | Mode | Context | Per-user context |
 |------|---------|-----------------|
@@ -317,6 +317,23 @@ The KV cache for the full context is allocated at startup. `--parallel N` splits
 | CPU, `--parallel 1` (default) | 192K | **192K** |
 
 For a single-user setup (typical), keep `--parallel 1` to maximise context. To add users, edit `docker/docker-compose.override.yml`.
+
+Strata is different: every slot keeps its own K/V for the whole context, so
+adding slots does not shorten anyone's window (see [STRATA.md](STRATA.md)).
+
+What the agent reads: `/props` `default_generation_settings.n_ctx` (already the
+per-slot value on llama.cpp — never multiplied by `total_slots`), `/props`
+`n_ctx`, `/slots` `n_ctx`, and Strata's `/health` `max_context`. A backend in
+`backends.json` may carry `"context_size"` as a fallback for servers that
+report nothing. See [CONFIG.md](CONFIG.md#context-window-per-session).
+
+The optional llama-server knobs `LLAMA_SPEC_TYPE`, `LLAMA_CACHE_RAM`,
+`LLAMA_CTX_CHECKPOINTS`, `LLAMA_CHECKPOINT_MIN_STEP` and `LLAMA_KV_UNIFIED` are
+only written into the generated compose file when the image's llama.cpp build
+supports them (b11723+ for `--spec-type`, b10969+ for the others). Stock images
+carry the build in their tag; for the Prism fork the upstream base build is
+`prism_upstream_build` in `versions.json` — while it is `unknown`, those knobs
+are skipped with a warning instead of stopping the server.
 
 ---
 
@@ -367,7 +384,7 @@ one named `default` (seeded from `llm.endpoint` in `settings.json`) is used.
 | `default_model` | no | Model adopted when you switch to this backend. Leave unset and the backend's own `/v1/models` response is the truth. |
 | `is_local` | no | `true` for on-box servers (endpoint reachable via loopback on the host). A key is still required whenever the server enforces one. |
 | `default` | no | `true` marks this entry as the default backend new sessions start on. Only one entry should carry it; the first one wins. Written by the extension's "make default" control or `openmono config backends set-default`. |
-| `api_key` | no | Not stored in this file. `openmono config backends set-key` / `--key` and the ACP create endpoint write it to `backend-secrets.json` (0600). A legacy `api_key` left in `backends.json` is moved there the next time the agent loads the file. |
+| `api_key` | no | Persisted in the 0600 file so the backend survives restarts. Can also be supplied at runtime (kept in memory only). |
 
 ### Runtime commands (TUI / terminal)
 
@@ -418,6 +435,15 @@ so host and container commands operate on the same files.
 | VS Code / Cursor extension | host, via the agent's ACP HTTP API | yes (`SaveToFile` on create) | immediately (same process) |
 | `openmono config set llm.endpoint …` | host (launcher) | mirrors into the `default` entry (see below) | next agent start; ACP read handlers reload on demand |
 
+
+`openmono config set llm.endpoint <url>` / `openmono config set llm.api_key <key>` address a
+different surface: they rewrite `settings.json`, which seeds the `default` backend when
+`backends.json` has no explicit default. When `backends.json` already exists and its default
+still points at `default`, these commands also **mirror the value into the `default` entry**
+of `backends.json` (printed in the command output), so a stale entry can never shadow the new
+setting. If you moved the default to a named backend (`set-default`), mirroring stops — the
+named entry is authoritative. Named backends are never touched by `config set`; use
+`backends add` to add a second endpoint.
 
 `openmono config set llm.endpoint <url>` / `openmono config set llm.api_key <key>` address a
 different surface: they rewrite `settings.json`, which seeds the `default` backend when

@@ -27,6 +27,7 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
     private string? _origAgentIdEnv;
     private WebApplication _app = null!;
     private HttpClient _client = null!;
+    private readonly List<HttpListener> _extraListeners = [];
     private string _token = "";
     private int _port;
 
@@ -50,6 +51,7 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
         {
             Port = _port,
             SessionTtlHours = 1,
+            AllowedHosts = ["oma-endpoint-test"],
             SessionsDirectory = Path.Combine(_tempDir, "acp-sessions"),
         };
 
@@ -102,7 +104,7 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
         await _app.StartAsync(_cts.Token);
 
         _token = File.ReadAllText(Path.Combine(_tempDir, AcpAuthToken.FileName)).Trim();
-        _client = new HttpClient(new EnsureJsonContentHandler())
+        _client = new HttpClient(new JsonPostContentHandler())
         {
             BaseAddress = new Uri($"http://localhost:{_port}"),
         };
@@ -111,6 +113,8 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
 
     public async Task DisposeAsync()
     {
+        foreach (var l in _extraListeners)
+            try { l.Stop(); } catch { }
         _llm.Release();
         _client.Dispose();
         await _cts.CancelAsync();
@@ -176,6 +180,42 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ConfiguredAllowedHost_is_accepted_case_insensitively()
+    {
+        using var raw = new HttpClient();
+        var req = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{_port}/api/v1/discovery");
+        req.Headers.Host = $"OMA-Endpoint-Test:{_port}";
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+    }
+
+    [Theory]
+    [InlineData("attacker-rebind.example")]
+    [InlineData("oma-endpoint-test.attacker.example")]
+    [InlineData("attacker.oma-endpoint-test")]
+    public async Task RebindingStyleHost_is_rejected_even_with_allowed_hosts(string host)
+    {
+        using var raw = new HttpClient();
+        var req = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{_port}/api/v1/discovery");
+        req.Headers.Host = $"{host}:{_port}";
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+    }
+
+    [Fact]
+    public async Task ConfiguredAllowedHost_on_wrong_port_is_rejected()
+    {
+        using var raw = new HttpClient();
+        var req = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{_port}/api/v1/discovery");
+        req.Headers.Host = "oma-endpoint-test:1";
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+    }
+
+    [Fact]
     public async Task HostWithoutExpectedPort_is_rejected()
     {
         using var raw = new HttpClient();
@@ -222,10 +262,56 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task DeleteWithoutJsonContentType_is_rejected()
+    public async Task BodylessDelete_needs_no_content_type()
     {
         using var raw = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_port}") };
         var req = new HttpRequestMessage(HttpMethod.Delete, "/api/v1/sessions/sess_missing");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().Be(HttpStatusCode.NoContent, "closing an unknown session is a no-op");
+    }
+
+    [Fact]
+    public async Task DeleteWithNonJsonBody_is_rejected()
+    {
+        using var raw = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_port}") };
+        var req = new HttpRequestMessage(HttpMethod.Delete, "/api/v1/sessions/sess_missing")
+        {
+            Content = new StringContent("x", System.Text.Encoding.UTF8, "text/plain"),
+        };
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().Be(HttpStatusCode.UnsupportedMediaType);
+    }
+
+    [Fact]
+    public async Task BodylessPut_needs_no_content_type()
+    {
+        using var raw = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_port}") };
+        var req = new HttpRequestMessage(HttpMethod.Put, "/api/v1/backends/default/default");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().NotBe(HttpStatusCode.UnsupportedMediaType);
+    }
+
+    [Fact]
+    public async Task PutWithNonJsonBody_is_rejected()
+    {
+        using var raw = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_port}") };
+        var req = new HttpRequestMessage(HttpMethod.Put, "/api/v1/backends/default/default")
+        {
+            Content = new StringContent("{}", System.Text.Encoding.UTF8, "text/plain"),
+        };
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().Be(HttpStatusCode.UnsupportedMediaType);
+    }
+
+    [Fact]
+    public async Task BodylessPost_without_json_content_type_is_rejected()
+    {
+        using var raw = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_port}") };
+        var req = new HttpRequestMessage(HttpMethod.Post, "/api/v1/sessions");
         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
         var res = await raw.SendAsync(req);
         res.StatusCode.Should().Be(HttpStatusCode.UnsupportedMediaType);
@@ -580,6 +666,21 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
     }
 
 
+
+    [Fact]
+    public async Task GetSession_reports_context_size_and_source()
+    {
+        var sid = await CreateSessionAsync();
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        store.TryGet(sid)!.State.EffectiveContext =
+            new EffectiveContext(32768, ContextSizeSource.Server, "http://x/v1", "test-model", 1, null, DateTime.UtcNow);
+
+        var res = await _client.GetAsync($"/api/v1/sessions/{sid}");
+
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("context_size").GetInt32().Should().Be(32768);
+        doc.RootElement.GetProperty("context_size_source").GetString().Should().Be("server");
+    }
 
     [Fact]
     public async Task GetMessages_returns_camelCase_history_with_toolCalls_folded_in()
@@ -1057,6 +1158,86 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
         var session = _app.Services.GetRequiredService<AcpSessionStore>().TryGet(sid);
         session!.State.ActiveBackend.Should().Be("testhub");
         session.State.Model.Should().Be("gpt-4o-turbo");
+    }
+
+    /// <summary>Starts a local inference stub advertising <c>n_ctx</c> on /props
+    /// (plus an empty /v1/models) and records nothing else. Returns its port.</summary>
+    private int StartWindowStub(int nCtx)
+    {
+        var port = GetFreePort();
+        var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+        _extraListeners.Add(listener);
+        _ = Task.Run(async () =>
+        {
+            while (listener.IsListening)
+            {
+                HttpListenerContext ctx;
+                try { ctx = await listener.GetContextAsync(); } catch { return; }
+                var path = ctx.Request.Url!.AbsolutePath;
+                var body = path == "/props" ? $"{{\"n_ctx\":{nCtx},\"total_slots\":1}}" : "{\"data\":[]}";
+                var bytes = System.Text.Encoding.UTF8.GetBytes(body);
+                ctx.Response.StatusCode = 200;
+                ctx.Response.ContentType = "application/json";
+                await ctx.Response.OutputStream.WriteAsync(bytes);
+                ctx.Response.Close();
+            }
+        });
+        return port;
+    }
+
+    [Fact]
+    public async Task SetSessionBackend_windowShrink_responseCarriesNotice()
+    {
+        var port = StartWindowStub(nCtx: 2048);
+        var sid = await CreateSessionAsync();
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var session = store.TryGet(sid)!;
+        // ~3000 estimated tokens of history — well over 0.65x the 2048 stub window.
+        session.State.Messages.Add(new Message { Role = MessageRole.User, Content = new string('x', 12000) });
+
+        var registry = _app.Services.GetRequiredService<OpenMono.Llm.BackendRegistry>();
+        registry.Add(new OpenMono.Llm.BackendDefinition
+        {
+            Name = "tinyhub",
+            Endpoint = $"http://127.0.0.1:{port}",
+            DefaultModel = "m-tiny",
+            IsLocal = true,
+        });
+
+        var res = await _client.PostAsJsonAsync($"/api/v1/sessions/{sid}/backend",
+            new { backend = "tinyhub" });
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("context_window").GetInt32().Should().Be(2048);
+        doc.RootElement.GetProperty("pending_context_shrink").GetBoolean().Should().BeTrue();
+        doc.RootElement.GetProperty("notice").GetString().Should()
+            .Be("Context window is now 2048 tokens; the conversation will be checkpointed or compacted before the next request.");
+    }
+
+    [Fact]
+    public async Task SetSessionBackend_noShrink_noticeIsNull()
+    {
+        var sid = await CreateSessionAsync();
+
+        var registry = _app.Services.GetRequiredService<OpenMono.Llm.BackendRegistry>();
+        registry.Add(new OpenMono.Llm.BackendDefinition
+        {
+            Name = "deadhub",
+            Endpoint = "http://127.0.0.1:1", // unreachable: window falls back to the configured size
+            DefaultModel = "m-dead",
+            IsLocal = true,
+        });
+
+        var res = await _client.PostAsJsonAsync($"/api/v1/sessions/{sid}/backend",
+            new { backend = "deadhub" });
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("pending_context_shrink").GetBoolean().Should().BeFalse();
+        doc.RootElement.GetProperty("notice").ValueKind.Should().Be(JsonValueKind.Null);
     }
 
 
@@ -1648,6 +1829,33 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
         }
     }
 
+    [Fact]
+    public async Task GetSession_caps_probe_in_cache_reports_levels_and_server_caps_source()
+    {
+        var cfg = _app.Services.GetRequiredService<AppConfig>();
+        var sid = await CreateSessionAsync();
+
+        // The create-time SessionBackendSync probe can't reach a real server, so
+        // the cache is empty; seed it for the session's endpoint+model.
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var session = store.TryGet(sid)!;
+        var endpoint = cfg.Llm.Endpoint;
+        cfg.Capabilities.Set(endpoint, session.Model, new OpenMono.Utils.ServerReasoningInfo
+        {
+            EffortLevels = ["low", "high", "xhigh"],
+            EffortSource = "server_caps",
+            HasThinkingTemplate = true,
+        });
+
+        var res = await _client.GetAsync($"/api/v1/sessions/{sid}");
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        var levels = doc.RootElement.GetProperty("thinking_levels").EnumerateArray()
+            .Select(e => e.GetString()).ToArray();
+        levels.Should().Equal("off", "low", "high", "xhigh");
+        doc.RootElement.GetProperty("thinking_source").GetString().Should().Be("server_caps");
+    }
+
     private async Task<string> CreateSessionAsync()
     {
         var res = await _client.PostAsJsonAsync("/api/v1/sessions", new { });
@@ -1670,18 +1878,18 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
 
 
     /// <summary>
-    /// The shared fixture client stands in for a compliant extension: state-changing
-    /// calls that omit a content type (HttpClient DELETE/PUT) still send JSON.
-    /// Security tests use a raw client to assert the rejection.
+    /// The shared fixture client stands in for a compliant client: a POST always
+    /// carries JSON, so bodyless POSTs (undo, redo, cancel) get an empty JSON body.
+    /// Bodyless PUT and DELETE go out unchanged; the server accepts them without a
+    /// content type. Content-type tests use a raw client to assert the rules.
     /// </summary>
-    private sealed class EnsureJsonContentHandler : DelegatingHandler
+    private sealed class JsonPostContentHandler : DelegatingHandler
     {
-        public EnsureJsonContentHandler() : base(new HttpClientHandler()) { }
+        public JsonPostContentHandler() : base(new HttpClientHandler()) { }
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            if (request.Method == HttpMethod.Post || request.Method == HttpMethod.Put
-                || request.Method == HttpMethod.Patch || request.Method == HttpMethod.Delete)
+            if (request.Method == HttpMethod.Post)
             {
                 request.Content ??= new ByteArrayContent([]);
                 request.Content.Headers.ContentType ??= new MediaTypeHeaderValue("application/json");

@@ -1,4 +1,5 @@
 # Pin before production rollout once a known-good Scrapling release is chosen.
 scrapling[fetchers]
+markdownify
 fastapi
 uvicorn[standard]

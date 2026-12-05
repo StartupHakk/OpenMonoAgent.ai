@@ -58,7 +58,7 @@ We prefer coordinated disclosure. Please do not publish exploit details until we
 
 OpenMonoAgent is designed so that:
 
-- The ACP server (port 7475, used by the VS Code / Cursor extension) binds to loopback, requires a per-install bearer token (`~/.openmono/acp.token`, mode 0600), and rejects non-local `Host` / `Origin` headers. State-changing requests must use `Content-Type: application/json`.
+- The ACP server (port 7475, used by the VS Code / Cursor extension) binds to loopback, requires a per-install bearer token (`~/.openmono/acp.token`, mode 0600), and rejects non-local `Host` / `Origin` headers. POST requests must use `Content-Type: application/json`, as must PUT, PATCH and DELETE requests that carry a body. See [ACP server access control](#acp-server-access-control).
 - Inference backend API keys are stored in `~/.openmono/backend-secrets.json` (0600), not in `backends.json`
 - The coding agent and project working tree stay under the user's control
 - Destructive or sensitive tool actions should go through permission gates
@@ -66,6 +66,26 @@ OpenMonoAgent is designed so that:
 - Optional inference via StartupHakk-hosted hardware uses a secure anonymous relay path intended **not to store or train on user data**
 
 Threat modeling and hardening of these boundaries is ongoing. Security reports help that work.
+
+### ACP server access control
+
+This is security hardening for the agent-control API the editor extension uses.
+
+**What the token protects against.** Every `/api/v1/*` request must send `Authorization: Bearer <token>` with the value from `acp.token`. Together with the `Host`, `Origin` and content-type checks, this keeps out:
+
+- other local users, and local processes that cannot read your `~/.openmono` directory
+- web pages open in your browser, including DNS-rebinding pages that resolve their own name to `127.0.0.1`
+- the network: the server listens on loopback only (inside a container, a relay forwards the published port to that loopback listener, and the same checks apply)
+
+**What it does not protect against.** Anything that can read the token file can call the API. That includes code running as your user on the host and, in particular, code running inside the agent's own container: the agent's shell and tools run there and can read the token. The token is not a sandbox boundary between the agent and its own API.
+
+**Host header.** Loopback names (`localhost`, `127.0.0.1`, `::1`) are always accepted on the server's ports. Extra names, such as a container name another container uses to reach the agent, can be added with `acp_server.allowed_hosts` in the user settings file or `OPENMONO_ACP_ALLOWED_HOSTS`. Entries are exact host names, matched case-insensitively; wildcards are rejected, the list is empty by default, and a project's `.openmono/settings.json` cannot add to it. The port must still be one the server answers on. A rebinding page's own domain never matches.
+
+**Content type.** A browser can send a cross-site POST with a simple content type such as `text/plain` without asking the server first (no CORS preflight), so every POST must be `application/json`, including POSTs with no body (send `{}`). Cross-site PUT, PATCH and DELETE always trigger a preflight, so they need `application/json` only when they carry a body (`Content-Length` above zero or a chunked body). A bodyless `DELETE /api/v1/sessions/{id}` or `PUT /api/v1/backends/{name}/default` needs only the token.
+
+**Token file precedence.** An existing `acp.token` always wins. `OPENMONO_ACP_TOKEN` only seeds the file when it does not exist yet; if the variable is set and differs from the file, the agent logs a warning (never either value) and uses the file.
+
+**Backend keys.** API keys live in `backend-secrets.json` (0600) beside `backends.json`. Writes go to a 0600 temp file that is renamed into place, and they merge rather than replace: entries the writer did not load are kept. A secrets file that cannot be parsed is never overwritten; a one-time `backend-secrets.json.bak` copy is kept and saves fail with an error until the file is fixed or moved aside. During migration from an older `backends.json`, an existing secrets entry wins over a legacy `api_key`, and the legacy field is removed only after the key is stored.
 
 ## Preferred languages
 

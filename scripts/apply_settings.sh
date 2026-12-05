@@ -38,6 +38,10 @@ DEFAULT_PARALLEL=1
 # scripts/lib/inference-settings.sh (om_persist_*).
 source "$SCRIPT_DIR/lib/model-config.sh"
 
+# Web gateway port default + helpers (single source of truth for shell callers).
+# shellcheck source=lib/ports.sh
+source "$SCRIPT_DIR/lib/ports.sh"
+
 MODE="check"
 QUIET=0
 
@@ -265,9 +269,9 @@ _new_api_key() {
     printf '%s' "$key"
 }
 
-# Every local inference backend takes a bearer key: llama-server runs with
-# --api-key, and Strata requires one and refuses to start without it on a
-# non-loopback bind. An empty key is an unauthenticated model endpoint on the
+# Every local inference backend takes a bearer key: llama-server reads it from
+# the LLAMA_API_KEY container env var, and Strata requires one and refuses to
+# start without it on a non-loopback bind. An empty key is an unauthenticated model endpoint on the
 # LAN, so always make one. llm.api_key is the desired state; the docker/.env
 # and Strata config writes below turn it into applied state.
 _ensure_api_key() {
@@ -489,6 +493,22 @@ _check() {
             ;;
     esac
 
+    # Web gateway port drift: docker/.env should record the shared default when
+    # an install predates it, and settings.json web.gateway must not still point
+    # at the legacy port. Both mirror what _apply writes (check-only here).
+    if [[ -f "$DOCKER_ENV" ]]; then
+        local gw_eff mgw
+        gw_eff="$(om_env_gateway_port_raw "$DOCKER_ENV")"
+        if [[ -z "$gw_eff" ]]; then
+            echo "  drift: GATEWAY_PORT is unset (want $OM_GATEWAY_PORT_DEFAULT)  [$DOCKER_ENV]" >&2
+            drift=1
+        fi
+        mgw="$(om_migrate_web_gateway "$SETTINGS_FILE" "${gw_eff:-$OM_GATEWAY_PORT_DEFAULT}" --check)"
+        case "$mgw" in
+            migrated:*) echo "  drift: web.gateway ${mgw#migrated:}" >&2; drift=1 ;;
+        esac
+    fi
+
     # The local endpoint is part of the applied state for single-box installs.
     local cur_ep
     cur_ep="$(_settings_get '.llm.endpoint')"
@@ -577,6 +597,24 @@ _apply() {
     if ! _settings_has '.inference.model_accuracy' && [[ -n "$acc" ]]; then
         _settings_update '.inference = (.inference // {}) | .inference.model_accuracy = $n' \
             --arg n "$acc" || true
+    fi
+
+    # Web gateway port: the single source of truth is scripts/lib/ports.sh.
+    # Record the default in docker/.env when an install predates the key, then
+    # migrate a stale settings.json web.gateway still pinned to the legacy port.
+    if [[ -f "$DOCKER_ENV" ]]; then
+        local gw_eff mgw
+        gw_eff="$(om_env_gateway_port_raw "$DOCKER_ENV")"
+        if [[ -z "$gw_eff" ]]; then
+            _env_set GATEWAY_PORT "$OM_GATEWAY_PORT_DEFAULT" "$DOCKER_ENV"
+            info "recorded gateway port: GATEWAY_PORT=$OM_GATEWAY_PORT_DEFAULT"
+            gw_eff="$OM_GATEWAY_PORT_DEFAULT"
+        fi
+        mgw="$(om_migrate_web_gateway "$SETTINGS_FILE" "$gw_eff")"
+        case "$mgw" in
+            migrated:*) info "migrated web.gateway from :$OM_GATEWAY_PORT_LEGACY to :$gw_eff" ;;
+            error:*)    warn "web.gateway migration skipped (${mgw#error:})" ;;
+        esac
     fi
 
     _env_set INFERENCE_PORT "$port" "$DOCKER_ENV"

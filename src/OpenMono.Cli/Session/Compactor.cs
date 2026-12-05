@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using OpenMono.Config;
 using OpenMono.Llm;
 using OpenMono.Utils;
 
@@ -9,7 +10,7 @@ namespace OpenMono.Session;
 public sealed class Compactor
 {
     private readonly ILlmClient _llm;
-    private readonly int _contextSize;
+    private readonly Func<int> _contextSizeProvider;
 
     private static readonly HashSet<string> FileToolNames = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -17,29 +18,55 @@ public sealed class Compactor
     };
 
     public Compactor(ILlmClient llm, int contextSize)
+        : this(llm, () => contextSize)
+    {
+    }
+
+    public Compactor(ILlmClient llm, Func<int> contextSizeProvider)
     {
         _llm = llm;
-        _contextSize = contextSize;
+        _contextSizeProvider = contextSizeProvider;
     }
+
+    /// <summary>Current resolved context size — re-read per call so a later re-detection is honored.</summary>
+    private int ContextSize => _contextSizeProvider();
+
+    /// <summary>
+    /// Source of max_output_tokens and the context.* percentages. Null = defaults
+    /// (16384 max output, compaction at 80% of the output-aware budget).
+    /// </summary>
+    public AppConfig? Config { get; init; }
+
+    private int MaxOutputTokens => Config?.Llm.MaxOutputTokens ?? 16384;
+    private double CompactPct => Config?.Context.CompactPctValue ?? ContextConfig.DefaultCompactPct;
+
+    /// <summary>Absolute compaction threshold (forward-estimate tokens) for the current window.</summary>
+    public int CompactionThreshold(int toolDefTokens = 0)
+        => ContextBudget.CompactAt(ContextSize, MaxOutputTokens, toolDefTokens, CompactPct);
 
     public bool NeedsCompaction(SessionState session, int lastPromptTokens = 0)
         => NeedsCompaction(session.Messages, lastPromptTokens);
 
-    public bool NeedsCompaction(IReadOnlyList<Message> effectiveMessages, int lastPromptTokens = 0)
+    /// <param name="lastPromptTokens">Forward estimate (conversation + tool definitions), or 0 to estimate the messages.</param>
+    /// <param name="toolDefTokens">Tool-definition tokens included in <paramref name="lastPromptTokens"/>.</param>
+    public bool NeedsCompaction(IReadOnlyList<Message> effectiveMessages, int lastPromptTokens = 0, int toolDefTokens = 0)
     {
         if (!HasCompactableContent(effectiveMessages))
             return false;
 
-        var tokens = lastPromptTokens > 0 ? lastPromptTokens : TokenEstimator.EstimateMessages(effectiveMessages);
-        var threshold = (int)(_contextSize * 0.80);
-        return tokens > threshold;
+        var tokens = lastPromptTokens;
+        if (tokens <= 0)
+        {
+            tokens = TokenEstimator.EstimateMessages(effectiveMessages);
+            toolDefTokens = 0;
+        }
+        return tokens > CompactionThreshold(toolDefTokens);
     }
 
     public static bool HasCompactableContent(IReadOnlyList<Message> messages)
     {
-        var systemMessages = messages.Where(m => m.Role == MessageRole.System).ToList();
-        var recentTurns = GetRecentTurns(messages, keepTurns: 4);
-        return messages.Except(systemMessages).Except(recentTurns).Count() >= 4;
+        var nonSystem = messages.Where(m => m.Role != MessageRole.System).ToList();
+        return GetRecentStartIndex(nonSystem, keepTurns: 4) >= 4;
     }
 
     public async Task<(SessionState Session, CompactionReport Report)> CompactAsync(
@@ -49,14 +76,18 @@ public sealed class Compactor
     {
         var sw = Stopwatch.StartNew();
         var messagesBefore = session.Messages.Count;
-        var tokensBefore = TokenEstimator.EstimateMessages(session.Messages);
 
-        var systemMessages = session.Messages.Where(m => m.Role == MessageRole.System).ToList();
-        var recentTurns = GetRecentTurns(session.Messages, keepTurns: 4);
-        var toSummarize = session.Messages
-            .Except(systemMessages)
-            .Except(recentTurns)
-            .ToList();
+        // Summarize what is actually sent: the latest checkpoint summary + messages after its
+        // cutoff (or raw history without a checkpoint). Re-sending pre-checkpoint raw history
+        // could exceed a window that has since shrunk (e.g. after a model switch).
+        var window = Checkpointer.BuildWindow(session);
+        var tokensBefore = TokenEstimator.EstimateMessages(window);
+
+        var systemMessages = window.Where(m => m.Role == MessageRole.System).ToList();
+        var nonSystem = window.Where(m => m.Role != MessageRole.System).ToList();
+        var recentStart = GetRecentStartIndex(nonSystem, keepTurns: 4);
+        var recentTurns = nonSystem.Skip(recentStart).ToList();
+        var toSummarize = nonSystem.Take(recentStart).ToList();
 
         if (toSummarize.Count < 4)
         {
@@ -90,7 +121,7 @@ public sealed class Compactor
 
         var (evictedMessages, evictedCount, evictedBytes) = SummarySafety.EvictLargeToolOutputs(toSummarize);
 
-        var summary = await GenerateSummaryAsync(evictedMessages, customInstructions, ct);
+        var (summary, chunks) = await GenerateSummaryAsync(evictedMessages, customInstructions, ct);
         var formatted = SummaryPrompt.FormatSummary(summary);
 
         var compacted = new SessionState();
@@ -131,39 +162,32 @@ public sealed class Compactor
             ToolOutputsEvicted = evictedCount,
             EvictedBytes = evictedBytes,
             Duration = sw.Elapsed,
-            ContextWindowSize = _contextSize,
+            ContextWindowSize = ContextSize,
             SummaryText = formatted,
+            Chunks = chunks,
         };
 
         return (compacted, report);
     }
 
-    private async Task<string> GenerateSummaryAsync(
+    /// <summary>
+    /// Summarizes <paramref name="messages"/> in one request when it fits the summary budget;
+    /// otherwise chunks it (see <see cref="ChunkedSummary"/>). Returns the raw summary text and
+    /// the number of first-level chunks (1 = not chunked).
+    /// </summary>
+    private Task<(string Summary, int Chunks)> GenerateSummaryAsync(
         List<Message> messages,
         string? customInstructions,
         CancellationToken ct)
-    {
-        var conversationText = BuildConversationText(messages);
+        => ChunkedSummary.SummarizeAsync(
+            _llm, ContextSize,
+            SummaryPrompt.BuildPrompt(customInstructions),
+            SummaryPrompt.BuildPrompt(customInstructions, mergeChunks: true),
+            messages.Select(m => BuildConversationText([m])).ToList(),
+            ct);
 
-        var summaryMessages = new List<Message>
-        {
-            new() { Role = MessageRole.System, Content = SummaryPrompt.BuildPrompt(customInstructions) },
-            new() { Role = MessageRole.User, Content = conversationText },
-        };
-
-        SummarySafety.EnsureSummaryFits(summaryMessages, _contextSize);
-
-        var sb = new StringBuilder();
-        var options = new LlmOptions { MaxTokens = 4096, Temperature = 0.1, EnableThinking = false };
-
-        await foreach (var chunk in _llm.StreamChatAsync(summaryMessages, tools: null, options, ct))
-        {
-            if (chunk.TextDelta is not null)
-                sb.Append(chunk.TextDelta);
-        }
-
-        return sb.ToString();
-    }
+    internal static List<string> PackIntoChunks(IReadOnlyList<string> texts, string systemPrompt, int contextSize)
+        => ChunkedSummary.PackIntoChunks(texts, systemPrompt, contextSize);
 
     private static string? TryExtractFilePath(string argumentsJson)
     {
@@ -186,9 +210,9 @@ public sealed class Compactor
     internal static int EstimateTokens(IReadOnlyList<Message> messages)
         => TokenEstimate.EstimatePayload(messages);
 
-    private static List<Message> GetRecentTurns(IReadOnlyList<Message> messages, int keepTurns)
+    /// <summary>Index into <paramref name="nonSystem"/> where the kept recent turns start.</summary>
+    private static int GetRecentStartIndex(List<Message> nonSystem, int keepTurns)
     {
-        var nonSystem = messages.Where(m => m.Role != MessageRole.System).ToList();
         var turns = 0;
         var startIndex = nonSystem.Count;
 
@@ -206,7 +230,7 @@ public sealed class Compactor
         if (pendingIndex is int p && p < startIndex)
             startIndex = p;
 
-        return nonSystem.Skip(startIndex).ToList();
+        return startIndex;
     }
 
     private static int? FindEarliestUnansweredToolCallIndex(List<Message> nonSystem)
@@ -252,6 +276,6 @@ public sealed class Compactor
             ToolOutputsEvicted = 0,
             EvictedBytes = 0,
             Duration = duration,
-            ContextWindowSize = _contextSize,
+            ContextWindowSize = ContextSize,
         };
 }

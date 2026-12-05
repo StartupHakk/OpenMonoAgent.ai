@@ -864,7 +864,7 @@ internal sealed partial class AnsiPainter(AppConfig config, SessionState session
     internal void OnTokensUpdated()
     {
         var tracker = session.Meta.TokenTracker;
-        var ctx = config.Llm.ContextSize;
+        var ctx = session.ContextSizeOr(config.Llm.ContextSize);
         if (ctx > 0)
         {
             var lastPrompt = tracker?.LastPromptTokens ?? 0;
@@ -1874,7 +1874,7 @@ internal sealed partial class AnsiPainter(AppConfig config, SessionState session
         lines.Add($"{B}{Fw}{(!string.IsNullOrEmpty(lastUserText) ? Trunc(lastUserText, _sideW - 2) : "New session")}{R}");
         lines.Add("");
 
-        var (lastPrompt, window, promptPct) = BuildContextUsage(session.Meta.TokenTracker, config.Llm.ContextSize);
+        var (lastPrompt, window, promptPct) = BuildContextUsage(session.Meta.TokenTracker, session.ContextSizeOr(config.Llm.ContextSize));
         var promptColor = promptPct >= 95 ? Fr : promptPct >= 80 ? Fy : Fk;
         lines.Add($"{B}Context{R}");
         lines.Add($"{promptColor}{lastPrompt:N0} tokens · {promptPct}% used{R}");
@@ -1945,7 +1945,7 @@ internal sealed partial class AnsiPainter(AppConfig config, SessionState session
         sb.Append($"{E}[?7l{E}[{_th};1H{E}[2K{BgStatus}");
         var tracker = session.Meta.TokenTracker;
         var tok     = tracker?.LastPromptTokens ?? 0;
-        var ctx     = config.Llm.ContextSize;
+        var ctx     = session.ContextSizeOr(config.Llm.ContextSize);
         var pct     = ctx > 0 ? (int)((double)tok / ctx * 100) : 0;
 
         var now = Stopwatch.GetTimestamp();

@@ -91,8 +91,9 @@ openmono start                                 # apply + start
 
 Strata is bound to `0.0.0.0`, not `127.0.0.1`: on Linux the agent runs in a
 container, and a loopback bind gives it `Connection refused`. Every OpenMono
-inference server runs with a bearer key — llama.cpp takes `--api-key`, Strata
-requires one and refuses to start without it on a non-loopback bind — so the
+inference server runs with a bearer key — llama.cpp reads it from the
+`LLAMA_API_KEY` container env var, Strata takes `--api-key` and refuses to
+start without it on a non-loopback bind — so the
 key is not optional on any backend. `apply_settings.sh` creates one into
 `llm.api_key` when it is missing, and the install and every `openmono start`
 run that apply — so an install made before this existed repairs itself on the
@@ -117,6 +118,9 @@ slots does not shrink anyone's context; it trades per-request speed for
 concurrency. Strata serves **2..8 slots** (8 per group with a layer split) and
 never refuses a larger number — it logs the count it can actually run
 (`batch_slots=N`, also visible as `concurrency.serving` in `GET /v1/status`).
+The agent reads the per-slot context from `/health` `max_context` (or `/props`
+`n_ctx`) and identifies the backend as `strata`; because slots are not a share
+of the context, that number is the full window for every session.
 On a lone 12 or 16 GB card upstream recommends staying at 1: a batch costs about
 10-25% speed per request there, because different conversations route to
 different experts and the expert cache shrinks.

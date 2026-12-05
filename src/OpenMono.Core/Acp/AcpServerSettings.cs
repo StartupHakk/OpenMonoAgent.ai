@@ -21,6 +21,14 @@ public sealed class AcpServerSettings
     /// </summary>
     public bool BindAllInterfaces { get; set; } = false;
     public int SessionTtlHours { get; set; } = 0;
+    /// <summary>
+    /// Extra host names (exact, case-insensitive, no wildcards) accepted in the
+    /// <c>Host</c> header besides loopback. Empty by default. Use it when another
+    /// container reaches the server by a container or network alias name. Merged
+    /// with <c>OPENMONO_ACP_ALLOWED_HOSTS</c> (comma-separated). Only read from the
+    /// user-level settings file, never from a project's <c>.openmono/settings.json</c>.
+    /// </summary>
+    public List<string> AllowedHosts { get; set; } = [];
     public int PendingUserResponseTimeoutMinutes { get; set; } = 10;
 
 

@@ -69,6 +69,8 @@ source "$SCRIPT_DIR/lib/vision.sh"
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/lib/inference-settings.sh"
 # shellcheck source=/dev/null
+source "$SCRIPT_DIR/lib/llama-compose.sh"
+# shellcheck source=/dev/null
 source "$SCRIPT_DIR/lib/versions.sh"
 
 # ── Context size presets (tokens) — edit here to change globally ─────────────
@@ -1020,24 +1022,9 @@ services:
   llama-server:
     image: \${LLAMA_IMAGE:-$_LLAMA_IMAGE}
     command: >
-      --model /models/\${MODEL_NAME}
-      --alias \${MODEL_ALIAS:-model}
-      --host 0.0.0.0
-      --port 7474
-      --ctx-size \${CTX_SIZE:-$_CTX}
-      --threads \${LLAMA_THREADS:-14}
-      --n-gpu-layers \${N_GPU_LAYERS:-99}
-      --flash-attn \${LLAMA_FLASH_ATTN:-on}
-      --cache-type-k \${KV_CACHE_K:-$_KV_K}
-      --cache-type-v \${KV_CACHE_V:-$_KV_V}
-      --batch-size \${LLAMA_BATCH:-2048}
-      --ubatch-size \${LLAMA_UBATCH:-1024}
-      --parallel \${INFERENCE_PARALLEL:-1}
-      --jinja
-      --reasoning off
-      --metrics \${MODEL_MMPROJ:+--mmproj /models/\${MODEL_MMPROJ} --image-min-tokens 1024 --image-max-tokens 1280}
-      \${LLAMA_API_KEY:+--api-key \${LLAMA_API_KEY}}
+$(om_llama_command_lines cuda "$_CTX" "$_KV_K" "$_KV_V" 14 "$_LLAMA_IMAGE")
     environment:
+$(om_llama_api_key_env_lines)
       - NVIDIA_VISIBLE_DEVICES=all
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility
     deploy:
@@ -1057,7 +1044,8 @@ EOF
     printf "     ${DIM}                  presets: 32k=32768  64k=65536  96k=98304  128k=131072  192k=196608${NC}\n"
     printf "     ${DIM}KV_CACHE_K/V      f16 (best) → q8_0 → q5_1 → q4_1 → q4_0 (least VRAM)${NC}\n"
     printf "     ${DIM}N_GPU_LAYERS      99=all on GPU; lower to spill layers to CPU RAM${NC}\n"
-    printf "     ${DIM}INFERENCE_PARALLEL=N  N concurrent slots, each costs ctx-size of KV cache${NC}\n"
+    printf "     ${DIM}INFERENCE_PARALLEL=N  N concurrent slots sharing one ctx-size KV pool;${NC}\n"
+    printf "     ${DIM}                  each sees ~ctx/N tokens unless LLAMA_KV_UNIFIED=1 (any value = on)${NC}\n"
     if [ -n "${MODEL_MMPROJ:-}" ]; then
     printf "\n  ${BOLD}${CYAN}Vision (enabled by default)${NC}\n"
     printf "     ${DIM}Vision encoder (mmproj) is loaded alongside the model${NC}\n"
@@ -1122,29 +1110,11 @@ services:
       - "109"
     shm_size: "4gb"
     environment:
+$(om_llama_api_key_env_lines)
       - GGML_VULKAN_DEVICE=0
       - RADV_PERFTEST=compute
     command: >
-      --model /models/\${MODEL_NAME}
-      --alias \${MODEL_ALIAS:-model}
-      --host 0.0.0.0
-      --port 7474
-      --ctx-size \${CTX_SIZE:-$_CTX}
-      --no-mmap
-      --threads \${LLAMA_THREADS:-8}
-      --threads-batch \${LLAMA_THREADS:-8}
-      --batch-size \${LLAMA_BATCH:-512}
-      --ubatch-size \${LLAMA_UBATCH:-256}
-      -ngl \${N_GPU_LAYERS:-99}
-      --n-gpu-layers \${N_GPU_LAYERS:-99}
-      --flash-attn \${LLAMA_FLASH_ATTN:-on}
-      --cache-type-k \${KV_CACHE_K:-q8_0}
-      --cache-type-v \${KV_CACHE_V:-q8_0}
-      --parallel \${INFERENCE_PARALLEL:-1}
-      --jinja
-      --reasoning off
-      --metrics \${MODEL_MMPROJ:+--mmproj /models/\${MODEL_MMPROJ} --image-min-tokens 1024 --image-max-tokens 1280}
-      \${LLAMA_API_KEY:+--api-key \${LLAMA_API_KEY}}
+$(om_llama_command_lines vulkan "$_CTX" q8_0 q8_0 8 "$_VULKAN_IMAGE")
 EOF
     ok "AMD iGPU override written"
     printf "     ${DIM}model: $MODEL_NAME  ·  ctx: $(( _CTX / 1024 ))k  ·  kv: q8_0  ·  gpu-layers: 99  ·  vision: ${MODEL_MMPROJ:-disabled}${NC}\n"
@@ -1197,23 +1167,9 @@ services:
   llama-server:
     image: \${LLAMA_IMAGE:-$_CPU_IMAGE}
     command: >
-      --model /models/\${MODEL_NAME}
-      --alias \${MODEL_ALIAS:-model}
-      --host 0.0.0.0
-      --port 7474
-      --ctx-size \${CTX_SIZE:-$_CTX}
-      --threads \${LLAMA_THREADS:-$CPU_THREADS}
-      --threads-batch \${LLAMA_THREADS:-$CPU_THREADS}
-      --batch-size \${LLAMA_BATCH:-2048}
-      --ubatch-size \${LLAMA_UBATCH:-1024}
-      --flash-attn \${LLAMA_FLASH_ATTN:-on}
-      --cache-type-k \${KV_CACHE_K:-q8_0}
-      --cache-type-v \${KV_CACHE_V:-q8_0}
-      --parallel \${INFERENCE_PARALLEL:-1}
-      --jinja
-      --reasoning off
-      --metrics \${MODEL_MMPROJ:+--mmproj /models/\${MODEL_MMPROJ} --image-min-tokens 1024 --image-max-tokens 1280}
-      \${LLAMA_API_KEY:+--api-key \${LLAMA_API_KEY}}
+$(om_llama_command_lines cpu "$_CTX" q8_0 q8_0 "$CPU_THREADS" "$_CPU_IMAGE")
+    environment:
+$(om_llama_api_key_env_lines)
 EOF
     ok "CPU override written"
     printf "     ${DIM}model: $MODEL_NAME  ·  ctx: $(( _CTX / 1024 ))k  ·  kv: q8_0  ·  threads: $CPU_THREADS (physical cores)  ·  vision: ${MODEL_MMPROJ:-disabled}${NC}\n"

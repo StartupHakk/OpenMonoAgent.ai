@@ -74,6 +74,15 @@ public sealed class FileReadTool : ToolBase
         var ext = Path.GetExtension(resolvedPath).TrimStart('.').ToLowerInvariant();
         if (ImageUtils.Extensions.Contains(ext))
         {
+            // The server told us this model can't see images: say so instead of
+            // attaching an image it would never receive.
+            var visionEndpoint = context.Config.Llm.Endpoint;
+            var visionModel = string.IsNullOrWhiteSpace(context.Session.Model) ? context.Config.Llm.Model : context.Session.Model;
+            if (Utils.ModelVision.Get(visionEndpoint, visionModel) == Utils.VisionState.No)
+            {
+                var size = new FileInfo(resolvedPath).Length;
+                return ToolResult.Success($"[Image file: {Path.GetFileName(resolvedPath)} ({size / 1024}KB, {ext}). The current model can't see images (its server has no vision projector), so the image was not loaded. Tell the user, or use a non-visual way to work with the file.]");
+            }
             try
             {
                 var raw = await File.ReadAllBytesAsync(resolvedPath, ct);

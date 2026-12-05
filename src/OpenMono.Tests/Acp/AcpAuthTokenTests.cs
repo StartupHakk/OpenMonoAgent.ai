@@ -37,6 +37,54 @@ public sealed class AcpAuthTokenTests : IDisposable
     }
 
     [Fact]
+    public void EnvToken_SeedsANewFile_AndAMatchingEnvDoesNotWarn()
+    {
+        WithEnv("env-seeded-token-value", () =>
+        {
+            var warnings = new List<string>();
+            AcpAuthToken.LoadOrCreate(_dir, warnings.Add).Value.Should().Be("env-seeded-token-value");
+            AcpAuthToken.LoadOrCreate(_dir, warnings.Add).Value.Should().Be("env-seeded-token-value");
+            warnings.Should().BeEmpty();
+        });
+    }
+
+    [Fact]
+    public void EnvToken_ThatDiffersFromTheFile_LogsAWarning_WithoutEitherValue()
+    {
+        var fileToken = AcpAuthToken.LoadOrCreate(_dir, null).Value;
+        WithEnv("different-env-token-value", () =>
+        {
+            var warnings = new List<string>();
+            var loaded = AcpAuthToken.LoadOrCreate(_dir, warnings.Add);
+
+            loaded.Value.Should().Be(fileToken, "the existing file wins");
+            warnings.Should().ContainSingle();
+            warnings[0].Should().Contain(AcpAuthToken.EnvVar).And.Contain(AcpAuthToken.PathFor(_dir));
+            warnings[0].Should().NotContain(fileToken).And.NotContain("different-env-token-value");
+        });
+    }
+
+    [Fact]
+    public void NoEnvToken_DoesNotWarn()
+    {
+        AcpAuthToken.LoadOrCreate(_dir, null);
+        WithEnv(null, () =>
+        {
+            var warnings = new List<string>();
+            AcpAuthToken.LoadOrCreate(_dir, warnings.Add);
+            warnings.Should().BeEmpty();
+        });
+    }
+
+    private static void WithEnv(string? value, Action body)
+    {
+        var saved = Environment.GetEnvironmentVariable(AcpAuthToken.EnvVar);
+        Environment.SetEnvironmentVariable(AcpAuthToken.EnvVar, value);
+        try { body(); }
+        finally { Environment.SetEnvironmentVariable(AcpAuthToken.EnvVar, saved); }
+    }
+
+    [Fact]
     public void TryReadInstalled_DoesNotCreateAToken()
     {
         AcpAuthToken.TryReadInstalled(_dir).Should().BeNull();

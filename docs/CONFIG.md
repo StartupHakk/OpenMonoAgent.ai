@@ -296,7 +296,7 @@ temp-file + rename), so a pasted PAT or API key is never left world-readable.
 
 ## `llm`
 
-Controls the active LLM connection and sampling parameters. At startup, `model` and `context_size` are overridden automatically from the llama.cpp `/props` endpoint.
+Controls the active LLM connection and sampling parameters. At startup, `model` is read from the server's `/props` endpoint and the context size is detected from the server (see [Context window](#context-window-per-session)).
 
 For multiple inference endpoints with runtime switching, see **Backends** in
 [`MODELS.md`](MODELS.md#backends-multiple-inference-endpoints) — configured in
@@ -307,7 +307,7 @@ For multiple inference endpoints with runtime switching, see **Backends** in
 | `endpoint` | string | `http://localhost:7474` | OpenAI-compatible chat endpoint |
 | `model` | string | *(from /props)* | Model name sent in requests |
 | `api_key` | string | — | API key for cloud providers |
-| `context_size` | int | *(from /props)* | Context window size in tokens |
+| `context_size` | int | *(from the server)* | Explicit context size in tokens. Acts as a **cap**: the effective size is `min(server value, context_size)`; used as-is when the server reports nothing. Also `OPENMONO_CONTEXT_SIZE` |
 | `max_output_tokens` | int | `16384` | Max tokens per response |
 | `temperature` | float | `0.7` | Sampling temperature |
 | `top_p` | float | `0.8` | Nucleus sampling threshold |
@@ -316,6 +316,54 @@ For multiple inference endpoints with runtime switching, see **Backends** in
 | `min_p` | float | `0.0` | Min-P sampling cutoff |
 | `repetition_penalty` | float | `1.0` | Repetition penalty multiplier |
 | `reasoning_effort` | string | *(unset)* | When set, this effort is sent on every request and overrides the session or playbook level. The RTX 3060 profile sets `low`. Remove the key to use the model profile |
+
+### Context window (per session)
+
+Every session plans against the window of the backend **it** runs on, not a
+process-wide number. The size is resolved when the session starts, on every
+`/models` backend or model switch, and on resume:
+
+1. The server's own value: `/props` `default_generation_settings.n_ctx`
+   (per slot on llama.cpp), `/props` `n_ctx`, the minimum `/slots` `n_ctx`,
+   `/health` `max_context` (Strata), then `/v1/models` fields.
+2. `llm.context_size` / `OPENMONO_CONTEXT_SIZE` (or an active preset's
+   `context_size`) caps that value; with no server value it is used directly
+   (source `configured`).
+3. A backend's `context_size` in `~/.openmono/backends.json` is used only when
+   neither of the above gives a number.
+4. Otherwise the size is `unknown` and model calls are refused until one is
+   configured. A built-in default is never applied silently.
+
+The startup log names the detected backend kind (`llama.cpp`,
+`llama.cpp-fork`, `strata` or `unknown`) next to the size. When a switch or a
+resume lands on a smaller window, the history is checkpointed/compacted to fit
+before the next request.
+
+### `context`
+
+Thresholds for automatic checkpointing and compaction. All are optional.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `checkpoint_pct` | float (0–1) | `0.65` | Checkpoint (summarize older turns, keep the full history on disk) when the conversation reaches this share of the budget |
+| `compact_pct` | float (0–1) | `0.80` | Compact the current window when it reaches this share of the budget |
+| `image_tokens` | int | `1280` | Tokens counted per attached image when estimating the prompt |
+
+The budget is `context − reserve − tool definitions`, where
+`reserve = min(max_output_tokens, max(4096, context/8))` is kept free for the
+response; `max_tokens` on each request is clamped so prompt + output fit the
+window. When the server reports `prompt_tokens`, that number is preferred over
+the local estimate.
+
+ACP frontends see the same numbers: usage events carry `context_window`,
+`context_source` (`server` | `configured` | `unknown`), `checkpoint_at_tokens`
+and `compact_at_tokens`; checkpoint events carry `merged_previous`, compaction
+events carry `chunks`; the backend switch response carries `context_window`,
+`context_source`, `pending_context_shrink` and `notice`; and
+`GET /api/v1/sessions/{id}` reports `context_size` and `context_size_source`.
+
+`--ctx-checkpoints` and `--cache-ram` on llama-server are server-side caches
+for prompt reuse; they are unrelated to the agent's checkpoints above.
 
 ---
 
@@ -450,7 +498,7 @@ Named LLM parameter bundles. Activate one via `"active": true` or the `OPENMONO_
 }
 ```
 
-Presets support all fields from [`llm`](#llm). Only one preset can be active at a time.
+Presets support all fields from [`llm`](#llm). Only one preset can be active at a time. A preset changes only what it names: without `endpoint` or `context_size` the `llm` values stay as they are; a preset `context_size` is explicit, so it caps the server value like `llm.context_size`.
 
 ---
 
@@ -558,6 +606,31 @@ Install-time presets (non-interactive): `OPENMONO_HOST_BRIDGE`, `OPENMONO_HOST_E
 
 ---
 
+## `acp_server`
+
+The ACP server is configured mostly through CLI flags (see above). One key is read from the user-level settings file (`~/.openmono/settings.json`); a project's `.openmono/settings.json` cannot set it.
+
+```json
+{
+  "acp_server": {
+    "allowed_hosts": ["oma_agent1"]
+  }
+}
+```
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `allowed_hosts` | `[]` | Extra `Host` header names the server accepts besides loopback, for example a container name another container uses to reach the agent. Exact host names only (letters, digits, `.`, `-`, `_`), matched case-insensitively. Wildcards, ports and schemes are rejected with a warning. Merged with `OPENMONO_ACP_ALLOWED_HOSTS`. The port in the `Host` header must still be one the server answers on |
+
+Request rules (see [SECURITY.md](SECURITY.md#acp-server-access-control) for why):
+
+- Every request needs `Authorization: Bearer <token>` with the value from `~/.openmono/acp.token`.
+- POST needs `Content-Type: application/json`, even with no body (send `{}`).
+- PUT, PATCH and DELETE need `Content-Type: application/json` only when they carry a body.
+- The token protects against other local users, web pages and the network. It does not protect against code running inside the agent's own container, which can read the token.
+
+---
+
 ## Top-level controls
 
 These are resolved from CLI flags or environment variables. The current config loader does not apply their `settings.json` equivalents, except `auto_detect_code_graph`, where only `true` is honored.
@@ -573,11 +646,36 @@ These are resolved from CLI flags or environment variables. The current config l
 
 ---
 
+## `logging`
+
+### `logging.tool_results`
+
+Every tool call leaves a record for operators; none of it is ever sent to the
+model. The agent log gets an `[OMA_TOOLCALL] id=… tool=… args_bytes=…` line and
+a matching `[OMA_TOOLRESULT] id=… tool=… class=… exit=… duration_ms=… bytes=…
+sha256=… artifact=… preview="…"` line (paired by call id). With `full_output`
+on, the whole output is written to
+`<data_directory>/artifacts/<session>/tool-log/<call id>.txt`. Secrets are
+masked before anything is written; `bytes`/`sha256` describe the original output.
+Playbooks with `log_output` also write a failed or aborted step's transcript
+(assistant text, tool calls, result previews) before the error.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `enabled` | bool | `true` | Write the lines and files at all |
+| `preview_bytes` | int | `2048` | Max bytes of the redacted preview in the result line |
+| `full_output` | bool | `true` | Write the redacted full output file |
+| `max_bytes_per_call` | int | `10485760` | Larger outputs keep head and tail with a marker |
+| `max_bytes_per_session` | int | `52428800` | After this, no more files (`artifact=capped`) |
+
+---
+
 ## Environment variables
 
-All env vars override their settings.json equivalents regardless of load order,
-with one exception: `OPENMONO_CONTEXT_SIZE` is a fallback — a usable
-server-reported `n_ctx` (at least 1024) takes precedence at startup.
+All env vars override their settings.json equivalents regardless of load order.
+`OPENMONO_CONTEXT_SIZE`, like `llm.context_size`, caps the server-reported
+context size (`min(server, explicit)`) and is used as-is when the server reports
+none.
 
 | Variable | Equivalent setting |
 |----------|--------------------|
@@ -601,3 +699,11 @@ server-reported `n_ctx` (at least 1024) takes precedence at startup.
 | `OPENMONO_WEB_SEARCH` | `web.search` — set to `1` to force-enable SearXNG routing |
 | `OPENMONO_WEB_SCRAPE` | `web.scrape` — set to `1` to force-enable Scrapling routing |
 | `OPENMONO_GIT_PROFILE` | `git.default` — the per-session git auth profile selection (never written to settings.json) |
+| `OPENMONO_TOOL_LOG` | `logging.tool_results.enabled` (`0`/`1`/`true`/`false`) |
+| `OPENMONO_TOOL_LOG_PREVIEW_BYTES` | `logging.tool_results.preview_bytes` |
+| `OPENMONO_TOOL_LOG_FULL_OUTPUT` | `logging.tool_results.full_output` |
+| `OPENMONO_TOOL_LOG_MAX_BYTES_PER_SESSION` | `logging.tool_results.max_bytes_per_session` |
+| `OPENMONO_TOOL_LOG_MAX_BYTES_PER_CALL` | `logging.tool_results.max_bytes_per_call` |
+| `OPENMONO_ACP_ALLOWED_HOSTS` | `acp_server.allowed_hosts` — comma-separated; merged with the settings list |
+| `OPENMONO_ACP_TOKEN` | Seeds `acp.token` only when the file does not exist yet; an existing file wins (a mismatch logs a warning without either value) |
+| `OPENMONO_IN_CONTAINER` | Set to `1` to run the ACP container port relay when `/.dockerenv` and `/run/.containerenv` are both absent |

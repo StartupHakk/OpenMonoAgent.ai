@@ -28,6 +28,16 @@ public sealed class BackendRegistry : IDisposable
     private readonly ConcurrentDictionary<string, string> _keys =
         new(StringComparer.OrdinalIgnoreCase);
 
+    // Names whose in-memory key came from backend-secrets.json. A reload that no
+    // longer finds one of them in the file clears it from memory too.
+    private readonly ConcurrentDictionary<string, byte> _fileKeys =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    // Keys removed in memory since the last save. SaveToFile deletes exactly these
+    // from the secrets file and leaves every other entry alone.
+    private readonly ConcurrentDictionary<string, byte> _pendingKeyRemovals =
+        new(StringComparer.OrdinalIgnoreCase);
+
     // Serializes ReloadIfChanged against concurrent HTTP callers (GET /backends,
     // GET /models) that read the same dictionary state.
     private readonly object _reloadLock = new();
@@ -117,7 +127,7 @@ public sealed class BackendRegistry : IDisposable
             _trackedMtime = mtime;
             _trackedSecretsMtime = secretsMtime;
 
-            var secrets = BackendSecretsFile.Load(secretsPath);
+            var secretsReadable = BackendSecretsFile.TryLoad(secretsPath, out var secrets);
             var hadLegacyKey = false;
 
             using var doc = JsonDocument.Parse(File.ReadAllText(path));
@@ -164,15 +174,22 @@ public sealed class BackendRegistry : IDisposable
                     Nickname = prop.Value.TryGetProperty("nickname", out var nEl)
                         ? nEl.GetString()
                         : null,
+                    ContextSize = prop.Value.TryGetProperty("context_size", out var csEl)
+                        && csEl.ValueKind == JsonValueKind.Number
+                        && csEl.TryGetInt32(out var cs) && cs > 0
+                        ? cs
+                        : null,
+                    WebGateway = ReadWebGateway(prop.Value),
                 };
 
                 // Capture a legacy key even when the entry is skipped, so a later
                 // strip cannot drop a secret that never made it into the registry.
+                // The secrets file wins over a legacy field for the same name.
                 if (prop.Value.TryGetProperty("api_key", out var keyEl)
                     && keyEl.ValueKind == JsonValueKind.String
                     && !string.IsNullOrEmpty(keyEl.GetString()))
                 {
-                    secrets[name] = keyEl.GetString()!;
+                    secrets.TryAdd(name, keyEl.GetString()!);
                     hadLegacyKey = true;
                 }
 
@@ -195,7 +212,7 @@ public sealed class BackendRegistry : IDisposable
                 lock (_backends) _defaultName = resolvedDefault!;
             }
 
-            ApplyLoadedKeys(path, secrets, hadLegacyKey);
+            ApplyLoadedKeys(path, secrets, hadLegacyKey, secretsReadable, clearMissing: true);
         }
         catch (Exception ex)
         {
@@ -233,7 +250,7 @@ public sealed class BackendRegistry : IDisposable
                 legacyDefault = defEl.GetString();
             }
 
-            var secrets = BackendSecretsFile.Load(BackendSecretsFile.PathFor(path));
+            var secretsReadable = BackendSecretsFile.TryLoad(BackendSecretsFile.PathFor(path), out var secrets);
             var hadLegacyKey = false;
 
             string? flaggedDefault = null;
@@ -272,15 +289,22 @@ public sealed class BackendRegistry : IDisposable
                     Nickname = prop.Value.TryGetProperty("nickname", out var nEl)
                         ? nEl.GetString()
                         : null,
+                    ContextSize = prop.Value.TryGetProperty("context_size", out var csEl)
+                        && csEl.ValueKind == JsonValueKind.Number
+                        && csEl.TryGetInt32(out var cs) && cs > 0
+                        ? cs
+                        : null,
+                    WebGateway = ReadWebGateway(prop.Value),
                 };
 
                 Add(def);
 
+                // The secrets file wins over a legacy field for the same name.
                 if (prop.Value.TryGetProperty("api_key", out var keyEl)
                     && keyEl.ValueKind == JsonValueKind.String
                     && !string.IsNullOrEmpty(keyEl.GetString()))
                 {
-                    secrets[name] = keyEl.GetString()!;
+                    secrets.TryAdd(name, keyEl.GetString()!);
                     hadLegacyKey = true;
                 }
             }
@@ -292,7 +316,7 @@ public sealed class BackendRegistry : IDisposable
                 lock (_backends) _defaultName = resolvedDefault!;
             }
 
-            ApplyLoadedKeys(path, secrets, hadLegacyKey);
+            ApplyLoadedKeys(path, secrets, hadLegacyKey, secretsReadable, clearMissing: false);
         }
         catch (Exception ex)
         {
@@ -301,25 +325,53 @@ public sealed class BackendRegistry : IDisposable
     }
 
     /// <summary>
-    /// Copies secrets onto backends that actually loaded, then — when the registry
-    /// file still carried <c>api_key</c> fields — moves those keys into the secrets
-    /// file and strips them from <c>backends.json</c>.
+    /// Copies secrets onto backends that actually loaded. On a reload
+    /// (<paramref name="clearMissing"/>), a key that came from the secrets file and is no
+    /// longer in it is cleared from memory too. When the registry file still carried
+    /// <c>api_key</c> fields, those keys are added to the secrets file (existing entries
+    /// win) and only then stripped from <c>backends.json</c>. An unreadable secrets file
+    /// is left alone and the legacy fields stay where they are.
     /// </summary>
-    private void ApplyLoadedKeys(string backendsPath, IReadOnlyDictionary<string, string> secrets, bool hadLegacyKey)
+    private void ApplyLoadedKeys(
+        string backendsPath, IReadOnlyDictionary<string, string> secrets, bool hadLegacyKey,
+        bool secretsReadable, bool clearMissing)
     {
         foreach (var (name, key) in secrets)
         {
-            if (!string.IsNullOrEmpty(key) && Has(name))
-                SetKey(name, key);
+            if (!string.IsNullOrEmpty(key) && KnownKeyName(name) && !_pendingKeyRemovals.ContainsKey(name))
+            {
+                _keys[name] = key;
+                _fileKeys[name] = 0;
+            }
+        }
+
+        if (clearMissing && secretsReadable)
+        {
+            foreach (var name in _fileKeys.Keys.ToList())
+            {
+                if (secrets.ContainsKey(name)) continue;
+                _keys.TryRemove(name, out _);
+                _fileKeys.TryRemove(name, out _);
+            }
         }
 
         if (!hadLegacyKey)
             return;
 
+        if (!secretsReadable)
+        {
+            Log.Warn($"BackendRegistry: api_key fields stay in {backendsPath} because the secrets file could not be read.");
+            return;
+        }
+
         try
         {
+            BackendSecretsFile.Update(BackendSecretsFile.PathFor(backendsPath), current =>
+            {
+                foreach (var (name, key) in secrets)
+                    current.TryAdd(name, key);
+            });
             BackendSecretsFile.StripFromBackendsFile(backendsPath);
-            BackendSecretsFile.Save(BackendSecretsFile.PathFor(backendsPath), secrets);
         }
         catch (Exception ex)
         {
@@ -328,8 +380,12 @@ public sealed class BackendRegistry : IDisposable
     }
 
     /// <summary>
-    /// Writes backend definitions to <c>path</c> (0600) and keys to the sibling
-    /// secrets file. <c>backends.json</c> never contains API keys.
+    /// Writes keys to the sibling secrets file, then backend definitions to <c>path</c>
+    /// (0600). <c>backends.json</c> never contains API keys. The secrets file is merged,
+    /// not replaced: entries this registry never loaded are kept, and only keys removed
+    /// here since the last save are deleted. Throws
+    /// <see cref="BackendSecretsUnreadableException"/> (before touching either file)
+    /// when the existing secrets file cannot be read.
     /// </summary>
     public void SaveToFile(string path)
     {
@@ -342,7 +398,14 @@ public sealed class BackendRegistry : IDisposable
             var key = GetKey(kv.Key);
             if (!string.IsNullOrEmpty(key))
                 keys[kv.Key] = key!;
+            var gwName = BackendSecretsFile.WebGatewayKeyName(kv.Key);
+            var gwKey = GetKey(gwName);
+            if (!string.IsNullOrEmpty(gwKey))
+                keys[gwName] = gwKey!;
         }
+        var globalGw = BackendSecretsFile.WebGatewayKeyName(null);
+        if (_keys.TryGetValue(globalGw, out var globalGwKey) && !string.IsNullOrEmpty(globalGwKey))
+            keys[globalGw] = globalGwKey;
         // Preserve which backend is the registry default across restarts (legacy marker,
         // kept alongside the per-entry "default": true flag for older readers).
         dict["_default_backend"] = DefaultName;
@@ -359,10 +422,20 @@ public sealed class BackendRegistry : IDisposable
         var dir = Path.GetDirectoryName(path) ?? ".";
         Directory.CreateDirectory(dir);
 
+        var removals = _pendingKeyRemovals.Keys.ToList();
+        BackendSecretsFile.Update(BackendSecretsFile.PathFor(path), current =>
+        {
+            foreach (var name in removals)
+                if (!keys.ContainsKey(name)) current.Remove(name);
+            foreach (var (name, key) in keys)
+                current[name] = key;
+        });
+        foreach (var name in removals)
+            _pendingKeyRemovals.TryRemove(name, out _);
+
         // Same owner-only atomic write as settings.json: unique temp name,
         // 0600 at creation, no external chmod.
         ConfigStore.WriteAtomicPrivate(path, json);
-        BackendSecretsFile.Save(BackendSecretsFile.PathFor(path), keys);
     }
 
     public void Add(BackendDefinition definition)
@@ -376,7 +449,11 @@ public sealed class BackendRegistry : IDisposable
     public void Remove(string name)
     {
         if (_backends.TryRemove(name, out _))
-            _keys.TryRemove(name, out _);
+        {
+            RemoveKey(name);
+            if (_keys.ContainsKey(BackendSecretsFile.WebGatewayKeyName(name)))
+                RemoveKey(BackendSecretsFile.WebGatewayKeyName(name));
+        }
         lock (_backends)
         {
             if (string.Equals(_defaultName, name, StringComparison.OrdinalIgnoreCase))
@@ -392,13 +469,57 @@ public sealed class BackendRegistry : IDisposable
 
     // ── KEY API (persisted to backend-secrets.json via SaveToFile) ─────────────
 
-    public void SetKey(string name, string key) => _keys[name] = key;
+    public void SetKey(string name, string key)
+    {
+        _keys[name] = key;
+        _fileKeys.TryRemove(name, out _);
+        _pendingKeyRemovals.TryRemove(name, out _);
+    }
 
     public string? GetKey(string name) => _keys.GetValueOrDefault(name);
 
     public bool HasKey(string name) => _keys.ContainsKey(name);
 
-    public void RemoveKey(string name) => _keys.TryRemove(name, out _);
+    /// <summary>Clears the key in memory; the next <see cref="SaveToFile"/> deletes it on disk.</summary>
+    public void RemoveKey(string name)
+    {
+        _keys.TryRemove(name, out _);
+        _fileKeys.TryRemove(name, out _);
+        _pendingKeyRemovals[name] = 0;
+    }
+
+    // ── WEB GATEWAY KEYS (secrets entries "<name>@web_gateway"; "@web_gateway" = global) ──
+
+    /// <summary>Gateway key for <paramref name="backend"/>'s <c>web_gateway</c>; null backend = the global <c>web.gateway</c> key.</summary>
+    public string? GetWebGatewayKey(string? backend)
+    {
+        var key = GetKey(BackendSecretsFile.WebGatewayKeyName(backend));
+        return string.IsNullOrEmpty(key) ? null : key;
+    }
+
+    public bool HasWebGatewayKey(string? backend) => GetWebGatewayKey(backend) is not null;
+
+    /// <summary>Sets (or, with null/empty, clears) a gateway key; persisted by <see cref="SaveToFile"/>.</summary>
+    public void SetWebGatewayKey(string? backend, string? key)
+    {
+        var name = BackendSecretsFile.WebGatewayKeyName(backend);
+        if (string.IsNullOrEmpty(key)) RemoveKey(name);
+        else SetKey(name, key);
+    }
+
+    private bool KnownKeyName(string name)
+    {
+        if (Has(name)) return true;
+        return BackendSecretsFile.IsWebGatewayKeyName(name, out var backend)
+            && (backend.Length == 0 || Has(backend));
+    }
+
+    private static string? ReadWebGateway(JsonElement entry)
+        => entry.TryGetProperty("web_gateway", out var el)
+           && el.ValueKind == JsonValueKind.String
+           && !string.IsNullOrWhiteSpace(el.GetString())
+            ? el.GetString()!.Trim()
+            : null;
 
     /// <summary>Resolves a backend by name or nickname (case-insensitive).</summary>
     public BackendDefinition? Resolve(string nameOrNickname)
@@ -428,6 +549,8 @@ public sealed class BackendRegistry : IDisposable
     {
         _backends.Clear();
         _keys.Clear();
+        _fileKeys.Clear();
+        _pendingKeyRemovals.Clear();
     }
 
     /// <summary>
@@ -450,6 +573,12 @@ public sealed class BackendRegistry : IDisposable
         [System.Text.Json.Serialization.JsonPropertyName("nickname")]
         public string? Nickname { get; init; }
 
+        [System.Text.Json.Serialization.JsonPropertyName("context_size")]
+        public int? ContextSize { get; init; }
+
+        [System.Text.Json.Serialization.JsonPropertyName("web_gateway")]
+        public string? WebGateway { get; init; }
+
         // Written as true on whichever entry is the registry default; omitted otherwise
         // so the common (non-default) entry shape stays byte-identical to before
         // (nulls are dropped via DefaultIgnoreCondition in SaveToFile).
@@ -464,6 +593,8 @@ public sealed class BackendRegistry : IDisposable
             ProviderType = def.ProviderType;
             IsLocal = def.IsLocal;
             Nickname = def.Nickname;
+            ContextSize = def.ContextSize;
+            WebGateway = string.IsNullOrWhiteSpace(def.WebGateway) ? null : def.WebGateway;
             if (isDefault) Default = true;
         }
     }

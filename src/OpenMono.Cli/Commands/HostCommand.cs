@@ -74,7 +74,6 @@ public sealed class HostCommand : ICommand
                     break;
                 }
                 await Settings(context).SetHostEnabledAsync(true, ct);
-                InjectStandingOrders(context, paired);
                 context.Renderer.WriteInfo(
                     $"HOST:ON — paired to {paired.BaseUrl} (run as {paired.RunAs}, sudo={paired.Sudo}). " +
                     "Every host command now shows a HOST EXECUTION card before running on bare metal.");
@@ -102,18 +101,4 @@ public sealed class HostCommand : ICommand
     private static OpenMono.Session.SessionSettings Settings(CommandContext context)
         => context.Session.Settings
             ??= OpenMono.Session.SessionSettings.Attach(context.Session, "tui");
-
-    private static void InjectStandingOrders(CommandContext context, HostGateway gateway)
-    {
-        var orders = gateway.BuildStandingOrders();
-        if (orders is null) return;
-        // Append to the live system message so the standing orders take effect
-        // for the rest of the session without rebuilding the whole prompt.
-        var system = context.Session.Messages.FirstOrDefault(m => m.Role == MessageRole.System);
-        if (system is not null)
-            context.Session.Messages[context.Session.Messages.IndexOf(system)] =
-                system with { Content = system.Content + "\n\n" + orders };
-        else
-            context.Session.Messages.Insert(0, new Message { Role = MessageRole.System, Content = orders });
-    }
 }

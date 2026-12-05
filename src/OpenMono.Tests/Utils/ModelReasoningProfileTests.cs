@@ -6,117 +6,193 @@ namespace OpenMono.Tests.Utils;
 
 public class ModelReasoningProfileTests
 {
-    [Fact]
-    public void Inkling_DefaultsToLow_AndDoesNotOfferHigh()
+    private static ServerReasoningInfo CapsInfo(
+        string[] levels,
+        string[]? rejected = null,
+        string? chatTemplate = null)
     {
-        var profile = ModelReasoningProfile.Resolve("inkling-2-mini-sq-10");
-
-        profile.Kind.Should().Be(ReasoningKind.EffortLevels);
-        profile.DefaultEnabled.Should().BeTrue();
-        profile.DefaultLevel.Should().Be("low");
-        profile.Levels.Should().Contain("low");
-        profile.Levels.Should().NotContain("high");
+        var rejectedJson = rejected is null
+            ? ""
+            : ",\n    \"reasoning_effort_rejected\": " + System.Text.Json.JsonSerializer.Serialize(rejected);
+        var props = $$"""
+        {
+          "chat_template": {{System.Text.Json.JsonSerializer.Serialize(chatTemplate ?? "")}},
+          "chat_template_caps": {
+            "supports_reasoning_effort": true,
+            "reasoning_effort_levels": {{System.Text.Json.JsonSerializer.Serialize(levels)}}{{rejectedJson}}
+          }
+        }
+        """;
+        using var doc = System.Text.Json.JsonDocument.Parse(props);
+        return ServerReasoningInfo.FromProps(doc.RootElement);
     }
 
     [Fact]
-    public void Qwen38_ProfileIsUnchanged()
+    public void FromProps_WithChatTemplateCaps_ReadsLevelsAndRejected()
     {
-        var profile = ModelReasoningProfile.Resolve("Qwen3.8-27B-UD-Q4_K_M");
+        var info = CapsInfo(["low", "high", "xhigh"], ["minimal", "medium", "max"]);
+
+        info.EffortSource.Should().Be("server_caps");
+        info.EffortLevels.Should().Equal("low", "high", "xhigh");
+        info.EffortRejected.Should().Equal("minimal", "medium", "max");
+        info.SupportsReasoningEffort.Should().BeTrue();
+        info.ProbeVersion.Should().Be(ServerReasoningInfo.CurrentProbeVersion);
+        info.ProbeVersion.Should().Be(3);
+    }
+
+    [Fact]
+    public void FromProps_WithoutCaps_FallsBackToTemplateRegex()
+    {
+        var template = "reasoning_effort not in ('xhigh', 'high', 'low', 'off')";
+        var props = $$"""
+        { "chat_template": {{System.Text.Json.JsonSerializer.Serialize(template)}} }
+        """;
+        using var doc = System.Text.Json.JsonDocument.Parse(props);
+        var info = ServerReasoningInfo.FromProps(doc.RootElement);
+
+        info.EffortSource.Should().Be("template");
+        info.EffortLevels.Should().Equal("xhigh", "high", "low", "off");
+    }
+
+    [Fact]
+    public void Resolve_Qwen38WithCaps_UsesServerLevels()
+    {
+        var info = CapsInfo(["low", "high", "xhigh"]);
+
+        var profile = ModelReasoningProfile.Resolve("Qwen3.8-27B-UD-Q4_K_M", info);
 
         profile.Kind.Should().Be(ReasoningKind.EffortLevels);
-        profile.DefaultLevel.Should().Be("low");
-        profile.Levels.Should().Contain(new[] { "off", "low", "medium", "xhigh" });
+        profile.Probed.Should().BeTrue();
+        profile.Levels.Should().Equal("off", "low", "high", "xhigh");
         profile.ThinkingTemperature.Should().Be(1.0);
     }
 
     [Fact]
-    public void Inkling_AdvertisedHigh_IsDropped_AndDefaultStaysLow()
+    public void Resolve_NullServerInfo_IsNone()
+    {
+        var profile = ModelReasoningProfile.Resolve("Qwen3.8-27B-UD-Q4_K_M", serverInfo: null);
+
+        profile.Kind.Should().Be(ReasoningKind.None);
+        profile.Probed.Should().BeFalse();
+        profile.Levels.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void Resolve_ThinkingTemplateWithoutLevels_IsBinaryToggle()
+    {
+        var info = new ServerReasoningInfo { HasThinkingTemplate = true, ProbeVersion = 2 };
+
+        var profile = ModelReasoningProfile.Resolve("some-model", info);
+
+        profile.Kind.Should().Be(ReasoningKind.BinaryToggle);
+        profile.Probed.Should().BeTrue();
+        profile.Levels.Should().Equal("off", "on");
+        profile.DefaultLevel.Should().Be("off");
+    }
+
+    [Fact]
+    public void FromAdvertisedLevels_TemplateSource_OrdersByRankAndKeepsOff()
     {
         var info = new ServerReasoningInfo
         {
-            EffortLevels = ["low", "medium", "high", "xhigh"],
-            EffortDefaultLevel = "high",
+            EffortLevels = ["xhigh", "high", "low", "off"],
+            EffortSource = "template",
+            ProbeVersion = 2,
+        };
+
+        var profile = ModelReasoningProfile.Resolve("Qwen4-27B", info);
+
+        profile.Levels.Should().Equal("off", "low", "high", "xhigh");
+        profile.DefaultLevel.Should().Be("low");
+        profile.Probed.Should().BeTrue();
+    }
+
+    [Fact]
+    public void FromAdvertisedLevels_InklingTemplate_DropsHigh()
+    {
+        var info = new ServerReasoningInfo
+        {
+            EffortLevels = ["low", "high", "xhigh"],
+            EffortSource = "template",
+            ProbeVersion = 2,
         };
 
         var profile = ModelReasoningProfile.Resolve("inkling-2-mini-sq-10", info);
 
-        profile.DefaultLevel.Should().Be("low");
+        profile.Kind.Should().Be(ReasoningKind.EffortLevels);
+        profile.Levels.Should().Equal("low", "xhigh");
         profile.Levels.Should().NotContain("high");
-        profile.Levels.Should().Contain("xhigh");
     }
 
     [Fact]
-    public void Inkling_OnlyHighAdvertised_FallsBackToKnownProfile()
+    public void FromAdvertisedLevels_InklingWithServerCaps_KeepsHigh()
+    {
+        var info = CapsInfo(["low", "high", "xhigh"]);
+
+        var profile = ModelReasoningProfile.Resolve("inkling-2-mini-sq-10", info);
+
+        profile.Levels.Should().Equal("off", "low", "high", "xhigh");
+    }
+
+    [Fact]
+    public void FromAdvertisedLevels_InklingOnlyHighTemplate_FallsBackToBinaryToggle()
     {
         var info = new ServerReasoningInfo
         {
             EffortLevels = ["high"],
-            EffortDefaultLevel = "high",
+            EffortSource = "template",
+            ProbeVersion = 2,
         };
 
         var profile = ModelReasoningProfile.Resolve("inkling-2-mini-sq-10", info);
 
-        // Dropping "high" empties the advertised list: the profile must fall
-        // back to the known Inkling levels, never to EffortLevels whose
-        // DefaultLevel ("low") is absent from Levels (["off"]).
-        profile.DefaultLevel.Should().Be("low");
-        profile.Levels.Should().Contain(new[] { "off", "low", "medium", "xhigh" });
+        profile.Kind.Should().Be(ReasoningKind.BinaryToggle);
+        profile.Probed.Should().BeTrue();
+        profile.Levels.Should().Equal("off", "on");
     }
 
     [Fact]
-    public void AdvertisedLevels_ExcludingKnownDefault_KeepsDefaultInsideLevels()
+    public void ThinkingLevels_Resolve_UsesExactAliasesAndPrefixes()
     {
-        var info = new ServerReasoningInfo
-        {
-            EffortLevels = ["medium", "xhigh"],
-        };
+        var levels = new[] { "off", "low", "high", "xhigh" };
 
-        var profile = ModelReasoningProfile.Resolve("inkling-2-mini", info);
-
-        // The known profile's DefaultLevel ("low") is not advertised here;
-        // blindly keeping it would put DefaultLevel outside Levels, so the
-        // UI offers a default that can never be selected.
-        profile.Levels.Should().Contain(profile.DefaultLevel,
-            "the default must be one of the advertised levels");
+        ThinkingLevels.Resolve("high", levels).Should().Be(Array.IndexOf(levels, "high"));
+        ThinkingLevels.Resolve("medium", levels).Should().Be(-1);
+        ThinkingLevels.Resolve("x", levels).Should().Be(Array.IndexOf(levels, "xhigh"));
+        ThinkingLevels.Resolve("h", levels).Should().Be(Array.IndexOf(levels, "high"));
     }
 
     [Fact]
-    public void TopLevelEffort_InklingHighBecomesLow_QwenXhighBecomesHigh()
+    public void NearestLevel_MapsToOfferedLevels()
     {
-        ModelReasoningProfile.NormalizeTopLevelEffort("inkling-2-mini-sq-10", "high").Should().Be("low");
-        ModelReasoningProfile.NormalizeTopLevelEffort("inkling-2-mini-sq-10", "xhigh").Should().Be("xhigh");
-        ModelReasoningProfile.NormalizeTopLevelEffort("inkling-2-mini-sq-10", "low").Should().Be("low");
-        ModelReasoningProfile.NormalizeTopLevelEffort("Qwen3.8-27B", "xhigh").Should().Be("high");
-        ModelReasoningProfile.NormalizeTopLevelEffort("Qwen3.8-27B", "low").Should().Be("low");
+        var levels = new[] { "off", "low", "high", "xhigh" };
+
+        ModelReasoningProfile.NearestLevel("medium", levels, "low").Should().Be("low");
+        ModelReasoningProfile.NearestLevel("max", levels, "low").Should().Be("xhigh");
+        ModelReasoningProfile.NearestLevel("minimal", levels, "low").Should().Be("low");
+        ModelReasoningProfile.NearestLevel("none", levels, "low").Should().Be("off");
+        ModelReasoningProfile.NearestLevel("high", levels, "low").Should().Be("high");
     }
 
     [Fact]
-    public void TemplateEffort_LeavesQwenXhigh_AndRewritesInklingHigh()
+    public void SelectRequestEffort_ProfileOverload_VerifiesAgainstProbedLevels()
     {
-        ModelReasoningProfile.NormalizeTemplateEffort("Qwen3.8-27B", "xhigh").Should().Be("xhigh");
-        ModelReasoningProfile.NormalizeTemplateEffort("inkling-2-mini-sq-10", "high").Should().Be("low");
-        ModelReasoningProfile.NormalizeTemplateEffort("inkling-2-mini-sq-10", "medium").Should().Be("medium");
-    }
+        var profile = ModelReasoningProfile.Resolve("Qwen3.8-27B", CapsInfo(["low", "high", "xhigh"]));
 
-    [Fact]
-    public void SelectRequestEffort_ConfiguredValueWins()
-    {
-        ModelReasoningProfile.SelectRequestEffort("low", "high", thinking: false, ReasoningKind.None)
-            .Should().Be("low");
-        ModelReasoningProfile.SelectRequestEffort(null, "medium", thinking: true, ReasoningKind.EffortLevels)
-            .Should().Be("medium");
-        ModelReasoningProfile.SelectRequestEffort(null, "medium", thinking: false, ReasoningKind.EffortLevels)
-            .Should().BeNull();
-        ModelReasoningProfile.SelectRequestEffort(null, "medium", thinking: true, ReasoningKind.None)
-            .Should().BeNull();
-        ModelReasoningProfile.SelectRequestEffort("off", "high", thinking: true, ReasoningKind.EffortLevels)
-            .Should().BeNull();
+        ModelReasoningProfile.SelectRequestEffort(profile, configured: null, level: "medium", thinking: true)
+            .Should().BeEquivalentTo(new ModelReasoningProfile.RequestEffort("low", true));
+        ModelReasoningProfile.SelectRequestEffort(profile, configured: null, level: "medium", thinking: false)
+            .Should().BeEquivalentTo(new ModelReasoningProfile.RequestEffort(null, true));
+
+        var unprobed = ModelReasoningProfile.Resolve("Qwen3.8-27B", serverInfo: null);
+        ModelReasoningProfile.SelectRequestEffort(unprobed, configured: null, level: "medium", thinking: true)
+            .Should().BeEquivalentTo(new ModelReasoningProfile.RequestEffort(null, false));
     }
 
     [Fact]
     public void SessionThinking_UsesConfiguredEffort()
     {
-        var profile = ModelReasoningProfile.Resolve("inkling-2-mini-sq-10");
+        var profile = ModelReasoningProfile.Resolve("Qwen3.8-27B", CapsInfo(["low", "high", "xhigh"]));
         var seeded = ModelReasoningProfile.SessionThinking(profile, "low");
 
         seeded.Enabled.Should().BeTrue();
