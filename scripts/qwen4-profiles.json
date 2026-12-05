@@ -7,9 +7,10 @@
     "status untested, estimated: scaled from the tested rows, not yet benched.",
     "status specified: the build flags are required; the runtime shape is not a bench.",
     "First matching row wins. Put the larger threshold above the smaller one.",
-    "vram_mib is total VRAM across GPUs for vram48 / vram64 / vram80plus,",
-    "and the single GPU for the 24gb and 8gb rows (those rows require gpu_count 1).",
-    "Multi-GPU uses llama.cpp tensor split until strata_multigpu.supported is true."
+    "vram48, vram64, and vram80plus are single-GPU rows (gpu_count 1).",
+    "2x32gb is the tested two-GPU row: each card is 32 GB-class.",
+    "Two GPUs use Strata --layer-split auto. More than two GPUs, or a Strata",
+    "package the driver cannot run, falls back to llama.cpp tensor split."
   ],
   "schema": 1,
   "strata_version": "0.2.26",
@@ -52,10 +53,12 @@
     "note": "The shipped Strata binary refuses to start when AVX2 is missing. Build from the v0.2.26 tag with these flags."
   },
   "strata_multigpu": {
-    "supported": false,
-    "split_flag": "",
-    "fill_in": "Set supported to true and split_flag to the verified Qwen4 GGUF split flag. Until then any multi-GPU tier uses llama.cpp --split-mode layer and --tensor-split, and install says so.",
-    "note": "Upstream has multi-GPU measurements. OpenMonoAgent.ai has no confirmed Strata v0.2.26 flag for splitting this GGUF across GPUs."
+    "supported": true,
+    "max_gpus": 2,
+    "split_flag": "--layer-split",
+    "split_value": "auto",
+    "gpu_flag": "--gpus",
+    "note": "Verified 4 Dec 2026 on 2x 32 GB (V100, sm_70), Strata v0.2.26: layer split auto across both GPUs. The source flag is --layer-split auto (config key layer_split). More than two GPUs still uses llama.cpp tensor split. Volta and Turing (compute capability below 8.0, including V100 sm_70) use the cuda12 package."
   },
   "quants": {
     "UD-IQ4_XS": {
@@ -90,11 +93,36 @@
   },
   "profiles": [
     {
+      "id": "2x32gb",
+      "status": "tested",
+      "summary": "Two 32 GB-class GPUs (64 GB total), for example 2x V100. Tested 4 Dec 2026 on Strata v0.2.26: UD-IQ4_XS, context 262144, int8 KV, MTP spec 4, spec-min-p 0.35, prefill 512, reasoning budget 256, one slot via --batch (not --parallel), layer split auto. V100 (sm_70) uses the cuda12 package.",
+      "backend": "strata",
+      "match": {"gpu_count": 2, "vram_each_mib_min": 30000, "vram_each_mib_max": 36000},
+      "server": {
+        "quant": "UD-IQ4_XS",
+        "context": 262144,
+        "kv": "int8",
+        "expert_cache": null,
+        "prefill": 512,
+        "vram_reserve": null,
+        "spec": 4,
+        "spec_min_p": 0.35,
+        "parallel_slots": 1,
+        "batch": 1,
+        "layer_split": "auto",
+        "reasoning_budget_tokens": 256,
+        "lock_expert_arena": false,
+        "stream_experts": true,
+        "model_resident": "partial",
+        "resident_budget_gib": null
+      }
+    },
+    {
       "id": "vram80plus",
       "status": "untested, estimated",
-      "summary": "80 GB or more total VRAM (A100 80, H100, 96 GB cards, or several GPUs that add up). Q8_0 stays resident, full 262K context.",
+      "summary": "One card with 80 GB or more VRAM (A100 80, H100, 96 GB). Q8_0 stays resident, full 262K context. Untested. Not used for multi-GPU.",
       "backend": "strata",
-      "match": {"vram_total_mib_min": 76000, "gpu_count_min": 1},
+      "match": {"vram_total_mib_min": 76000, "gpu_count": 1},
       "server": {
         "quant": "Q8_0",
         "context": 262144,
@@ -114,9 +142,9 @@
     {
       "id": "vram64",
       "status": "untested, estimated",
-      "summary": "64 GB class total VRAM (about 59 to 74 GiB), including 2x 32 GB such as V100s. Q6_K (Unsloth UD-Q6_K) stays resident, full 262K context.",
+      "summary": "One card with 64 GB-class VRAM (about 59 to 74 GiB). Q6_K (Unsloth UD-Q6_K) stays resident, full 262K context. Untested. Two 32 GB cards use 2x32gb instead.",
       "backend": "strata",
-      "match": {"vram_total_mib_min": 60000, "vram_total_mib_max": 75999, "gpu_count_min": 1},
+      "match": {"vram_total_mib_min": 60000, "vram_total_mib_max": 75999, "gpu_count": 1},
       "server": {
         "quant": "UD-Q6_K",
         "context": 262144,
@@ -136,9 +164,9 @@
     {
       "id": "vram48",
       "status": "untested, estimated",
-      "summary": "48 GB class total VRAM (about 43 to 58 GiB), such as A6000 or RTX 6000. UD-Q4_K_XL stays resident, full 262K context.",
+      "summary": "One card with 48 GB-class VRAM (about 43 to 58 GiB), such as A6000 or RTX 6000. UD-Q4_K_XL stays resident, full 262K context. Untested.",
       "backend": "strata",
-      "match": {"vram_total_mib_min": 44000, "vram_total_mib_max": 59999, "gpu_count_min": 1},
+      "match": {"vram_total_mib_min": 44000, "vram_total_mib_max": 59999, "gpu_count": 1},
       "server": {
         "quant": "UD-Q4_K_XL",
         "context": 262144,

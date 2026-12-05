@@ -50,13 +50,32 @@ def flag_set(hw: dict) -> set[str]:
 
 def gpus(hw: dict) -> list[dict]:
     rows = []
-    for gpu in hw.get("gpus") or []:
+    for index, gpu in enumerate(hw.get("gpus") or []):
         try:
             vram = int(gpu.get("vram_mib") or 0)
         except (TypeError, ValueError):
             vram = 0
-        rows.append({"name": str(gpu.get("name") or "").strip(), "vram_mib": vram})
+        row = {
+            "index": int(gpu.get("index", index)),
+            "name": str(gpu.get("name") or "").strip(),
+            "vram_mib": vram,
+        }
+        cap = gpu.get("compute_cap")
+        if cap not in (None, ""):
+            row["compute_cap"] = str(cap)
+        rows.append(row)
     return rows
+
+
+def needs_cuda12(rows: list[dict]) -> bool:
+    """Volta and Turing (compute capability below 8.0), including V100 sm_70."""
+    for gpu in rows:
+        cap = gpu.get("compute_cap")
+        if not cap:
+            continue
+        if version_tuple(str(cap)) < (8,):
+            return True
+    return False
 
 
 def disk_is_slow(hw: dict, table: dict) -> bool:
@@ -98,6 +117,12 @@ def profile_matches(profile: dict, hw: dict, rows: list[dict]) -> bool:
             return False
         if not _in_range(primary, match.get("vram_mib_min"), match.get("vram_mib_max")):
             return False
+    if "vram_each_mib_min" in match or "vram_each_mib_max" in match:
+        if not rows:
+            return False
+        for gpu in rows:
+            if not _in_range(gpu["vram_mib"], match.get("vram_each_mib_min"), match.get("vram_each_mib_max")):
+                return False
     ram = int(hw.get("ram_gib") or 0)
     if "ram_gib_min" in match or "ram_gib_max" in match:
         if not _in_range(ram, match.get("ram_gib_min"), match.get("ram_gib_max")):
@@ -109,7 +134,7 @@ def profile_matches(profile: dict, hw: dict, rows: list[dict]) -> bool:
     return True
 
 
-def choose_cuda(hw: dict, table: dict) -> tuple[str | None, str]:
+def choose_cuda(hw: dict, table: dict, rows: list[dict] | None = None) -> tuple[str | None, str]:
     packages = table.get("cuda_packages") or {}
     cuda = hw.get("cuda") or ""
     # Higher major first so 13 wins over 12 when both minima match.
@@ -118,10 +143,17 @@ def choose_cuda(hw: dict, table: dict) -> tuple[str | None, str]:
         key=lambda item: version_tuple(str((item[1] or {}).get("min_version") or "0")),
         reverse=True,
     )
+    picked: tuple[str | None, str] = (None, "")
     for name, spec in ordered:
         if version_ge(str(cuda) if cuda else None, str(spec.get("min_version") or "0")):
-            return name, str(spec.get("file") or "")
-    return None, ""
+            picked = (name, str(spec.get("file") or ""))
+            break
+    # V100 (sm_70) and other pre-Ampere cards were tested on the cuda12 build.
+    if picked[0] == "cuda13" and needs_cuda12(rows or []):
+        spec12 = packages.get("cuda12") or {}
+        if version_ge(str(cuda) if cuda else None, str(spec12.get("min_version") or "12.0")):
+            return "cuda12", str(spec12.get("file") or "")
+    return picked
 
 
 def quant_files(table: dict, quant: str) -> list[dict]:
@@ -209,6 +241,15 @@ def server_argv(server: dict | None) -> list[str]:
         argv += ["--lock-expert-arena"]
     if server.get("stream_experts") is False:
         argv += ["--no-stream-experts"]
+    if server.get("layer_split"):
+        argv += ["--layer-split", str(server["layer_split"])]
+    if server.get("gpus"):
+        argv += ["--gpus", ",".join(str(i) for i in server["gpus"])]
+    if server.get("batch") is not None:
+        # One slot is --batch N. v0.2.26 rejects --parallel together with --batch.
+        argv += ["--batch", str(server["batch"])]
+    if server.get("reasoning_budget_tokens") is not None:
+        argv += ["--reasoning-budget-tokens", str(server["reasoning_budget_tokens"])]
     return argv
 
 
@@ -297,33 +338,55 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
     package = None
     package_file = None
     package_note = ""
+    strata_unusable = ""
     if force_source:
         package = "source"
         package_note = str(source.get("note") or "source build")
     else:
-        package, package_file = choose_cuda(hw, table)
+        package, package_file = choose_cuda(hw, table, rows)
         if package is None:
-            reason = (
-                f"Profile {chosen.get('id')} needs a Strata CUDA package, but the driver "
-                f"reports CUDA {cuda or 'unknown'}, older than cuda12. {detected}. "
-                "OpenMonoAgent.ai keeps llama.cpp."
+            strata_unusable = (
+                f"the driver reports CUDA {cuda or 'unknown'}, older than the cuda12 package"
             )
-            return fallback_decision(table, hw, reason, slow=False)
+            if len(rows) <= 1:
+                reason = (
+                    f"Profile {chosen.get('id')} needs a Strata CUDA package, but {strata_unusable}. "
+                    f"{detected}. OpenMonoAgent.ai keeps llama.cpp."
+                )
+                return fallback_decision(table, hw, reason, slow=False)
 
     backend = str(chosen.get("backend") or "strata")
     llama_args: list[str] = []
     split = ""
     multi = table.get("strata_multigpu") or {}
+    max_gpus = int(multi.get("max_gpus") or 2)
+    strata_split = (
+        len(rows) > 1
+        and bool(multi.get("supported"))
+        and len(rows) <= max_gpus
+        and not strata_unusable
+        and backend == "strata"
+    )
     multi_note = ""
-    if len(rows) > 1 and not multi.get("supported"):
+    if strata_split:
+        server["layer_split"] = server.get("layer_split") or multi.get("split_value") or "auto"
+        server["gpus"] = server.get("gpus") or [gpu["index"] for gpu in rows]
+        flag = str(multi.get("split_flag") or "--layer-split")
+        multi_note = (
+            f"Strata layer split {server['layer_split']} across {len(rows)} GPUs "
+            f"({flag} {server['layer_split']})."
+        )
+    elif len(rows) > 1 and backend == "strata":
         backend = "llama"
         split = tensor_split(rows)
         llama_args = ["--split-mode", "layer", "--tensor-split", split]
+        why = strata_unusable or (
+            f"Strata layer split is verified for up to {max_gpus} GPUs, and this box has {len(rows)}"
+        )
         multi_note = (
-            "Strata v0.2.26 has no confirmed Qwen4 GGUF multi-GPU split flag, so "
-            f"OpenMonoAgent.ai is using llama.cpp with tensor split across {len(rows)} GPUs ({split}). "
-            + str(multi.get("fill_in") or "")
-        ).strip()
+            f"Strata is not usable ({why}). "
+            f"OpenMonoAgent.ai is using llama.cpp with tensor split across {len(rows)} GPUs ({split})."
+        )
 
     status = str(chosen.get("status") or "")
     bits = [f"Profile {chosen.get('id')} ({status}).", detected]
@@ -371,7 +434,7 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
         "gpu_count": len(rows),
         "reason": " ".join(bit for bit in bits if bit),
         "hardware": hw,
-        "argv": server_argv(server),
+        "argv": server_argv(server) if backend == "strata" else [],
         "strata_version": table.get("strata_version"),
         "engine": table.get("engine"),
         "engine_version": table.get("engine_version"),

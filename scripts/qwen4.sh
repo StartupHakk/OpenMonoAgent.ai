@@ -54,15 +54,28 @@ trim() {
 }
 
 probe_gpus_from_lines() {
-    local line name mem gpus='[]'
+    # Lines are "name,vram_mib" or "name,vram_mib,compute_cap" (nvidia-smi CSV).
+    local line name mem cap rest gpus='[]'
     while IFS= read -r line; do
         line="$(trim "$line")"
         [[ -z "$line" ]] && continue
         name="$(trim "${line%%,*}")"
-        mem="$(trim "${line##*,}")"
+        rest="${line#*,}"
+        if [[ "$rest" == *","* ]]; then
+            mem="$(trim "${rest%%,*}")"
+            cap="$(trim "${rest#*,}")"
+        else
+            mem="$(trim "$rest")"
+            cap=""
+        fi
         [[ "$mem" =~ ^[0-9]+$ ]] || mem=0
-        gpus="$(jq -n --argjson g "$gpus" --arg n "$name" --argjson m "$mem" \
-            '$g + [{name:$n, vram_mib:$m}]')"
+        if [[ -n "$cap" ]]; then
+            gpus="$(jq -n --argjson g "$gpus" --arg n "$name" --argjson m "$mem" --arg c "$cap" \
+                '$g + [{name:$n, vram_mib:$m, compute_cap:$c}]')"
+        else
+            gpus="$(jq -n --argjson g "$gpus" --arg n "$name" --argjson m "$mem" \
+                '$g + [{name:$n, vram_mib:$m}]')"
+        fi
     done
     printf '%s' "$gpus"
 }
@@ -130,7 +143,7 @@ cmd_probe() {
     else
         local query=""
         if command -v nvidia-smi >/dev/null 2>&1; then
-            query="$(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>/dev/null || true)"
+            query="$(nvidia-smi --query-gpu=name,memory.total,compute_cap --format=csv,noheader,nounits 2>/dev/null || true)"
             cuda="$(nvidia-smi 2>/dev/null | sed -n 's/.*CUDA Version: *\([0-9.][0-9.]*\).*/\1/p' | head -1 || true)"
         else
             cuda=""
@@ -468,8 +481,12 @@ cmd_self_test() {
                 [[ "$status" == "untested, estimated" ]] || die "table $id must be untested, estimated" ;;
         esac
     done < <(jq -r '.profiles[] | [.id, .status] | @tsv' "$PROFILES")
-    [[ "$(jq -r '.strata_multigpu.supported' "$PROFILES")" == "false" ]] \
-        || die "strata_multigpu.supported must stay false until a split flag is filled in"
+    [[ "$(jq -r '.strata_multigpu.supported' "$PROFILES")" == "true" ]] \
+        || die "strata_multigpu.supported must stay true (2-GPU layer split is verified)"
+    [[ "$(jq -r '.strata_multigpu.split_flag' "$PROFILES")" == "--layer-split" ]] \
+        || die "strata split flag must be --layer-split"
+    [[ "$(jq -r '.profiles[] | select(.id=="2x32gb") | .status' "$PROFILES")" == "tested" ]] \
+        || die "2x32gb must stay tested"
 
     export QWEN4_MOCK=1
     export QWEN4_MOCK_CPUFLAGS="avx avx2 fma f16c"
@@ -548,15 +565,28 @@ cmd_self_test() {
     export QWEN4_MOCK_GPUS="Card,131072"
     run_case "vram128" vram80plus "untested, estimated" Q8_0 strata 'true'
 
-    # 2x 32 GB (V100 class) and 4x 24 GB: llama.cpp tensor split, estimated quant.
+    # 2x 32 GB (V100 class): tested Strata layer split, UD-IQ4_XS, cuda12 on sm_70.
     export QWEN4_MOCK_RAM_GIB=128
-    export QWEN4_MOCK_GPUS=$'Tesla V100,32768\nTesla V100,32768'
-    run_case "2x32" vram64 "untested, estimated" UD-Q6_K llama \
-        '.tensor_split=="32768,32768" and (.llama_args|index("--tensor-split")) and (.reason|test("llama.cpp")) and (.reason|test("tensor split"))'
+    export QWEN4_MOCK_CUDA=12.2
+    export QWEN4_MOCK_GPUS=$'Tesla V100,32768,7.0\nTesla V100,32768,7.0'
+    run_case "2x32" 2x32gb tested UD-IQ4_XS strata \
+        '.package=="cuda12" and .server.context==262144 and .server.prefill==512 and .server.spec==4 and .server.spec_min_p==0.35 and .server.reasoning_budget_tokens==256 and .server.layer_split=="auto" and .server.batch==1 and .server.kv=="int8" and (.argv|index("--layer-split")) and (.argv|index("--batch")) and (.argv|index("--parallel")|not) and (.argv|index("--tensor-split")|not) and (.reason|test("layer split"))'
+    # A CUDA 13 driver still selects cuda12 for sm_70.
+    export QWEN4_MOCK_CUDA=13.0
+    run_case "2x32-sm70-cuda12" 2x32gb tested UD-IQ4_XS strata '.package=="cuda12"'
+    export QWEN4_MOCK_CUDA=13.0
+    # Four GPUs are past the verified 2-GPU Strata split, and Q8 stays single-card.
     export QWEN4_MOCK_GPUS=$'GPU A,24576\nGPU B,24576\nGPU C,24576\nGPU D,24576'
-    run_case "4x24" vram80plus "untested, estimated" Q8_0 llama '.tensor_split=="24576,24576,24576,24576" and .backend=="llama"'
+    run_case "4x24" llama fallback "" llama '.use_qwen4==false'
+    # Two 24 GB cards are not the tested 2x 32 GB row, and the high quant rows are single-card.
     export QWEN4_MOCK_GPUS=$'GPU A,24576\nGPU B,24576'
-    run_case "2x24" vram48 "untested, estimated" UD-Q4_K_XL llama '.backend=="llama"'
+    run_case "2x24" llama fallback "" llama '.use_qwen4==false'
+    # Strata unusable (driver older than cuda12): llama.cpp tensor split keeps the 2x32 quant.
+    export QWEN4_MOCK_CUDA=11.4
+    export QWEN4_MOCK_GPUS=$'Tesla V100,32768,7.0\nTesla V100,32768,7.0'
+    run_case "2x32-old-cuda" 2x32gb tested UD-IQ4_XS llama \
+        '.backend=="llama" and .tensor_split=="32768,32768" and (.reason|test("llama.cpp")) and (.reason|test("tensor split"))'
+    export QWEN4_MOCK_CUDA=13.0
 
     # Two small GPUs are not a Qwen4 tier.
     export QWEN4_MOCK_GPUS=$'GPU A,8192\nGPU B,8192'

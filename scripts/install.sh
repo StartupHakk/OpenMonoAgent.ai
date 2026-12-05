@@ -34,7 +34,7 @@ set -euo pipefail
 #                                matches a profile. Flash-Next remains
 #                                --model=flash-next. Pass --options to choose.
 #   OPENMONO_QWEN4_PROFILE  Force a row from scripts/qwen4-profiles.json
-#                         (24gb-ram64, 8gb-ram32, vram48, vram64, vram80plus,
+#                         (24gb-ram64, 8gb-ram32, 2x32gb, vram48, vram64, vram80plus,
 #                         cpu-no-avx2, llama, ...). Also: --qwen4-profile=ID.
 #   OPENMONO_SETUP_OPTIONS
 #                         1 = setup asks about model, vision and parallel slots
