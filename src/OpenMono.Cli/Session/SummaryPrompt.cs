@@ -124,10 +124,17 @@ internal static class SummaryPrompt
         REMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block. Tool calls will be rejected and you will fail the task.
         """;
 
-    public static string BuildPrompt(string? customInstructions = null)
+    private const string InTurnAddendum = """
+        IMPORTANT - this summary is taken in the MIDDLE of a single task that is still running. In section 8 (Current Work) add a 'Completed steps' list that enumerates, cumulatively and with exact identifiers (file paths, commands, ids, counts), EVERYTHING already done in this task - including every step recorded in the prior checkpoint summary - followed by 'Remaining steps' and the single next step. Derive completed steps from the tool calls in the conversation. Never describe progress as uncertain, never suggest restarting or re-doing completed steps. Do not list the [PRIOR CHECKPOINT SUMMARY] or [ACTIVE TASK] framing blocks under 'All user messages'; the active task goes under Primary Request and Intent.
+        """;
+
+    public static string BuildPrompt(string? customInstructions = null, bool inTurn = false)
     {
         var body = BaseCompactBody.Replace("{ANALYSIS}", DetailedAnalysisInstruction);
         var prompt = NoToolsPreamble + body;
+
+        if (inTurn)
+            prompt += InTurnAddendum;
 
         if (!string.IsNullOrWhiteSpace(customInstructions))
             prompt += $"\n\nAdditional Instructions:\n{customInstructions}";

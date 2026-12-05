@@ -409,8 +409,8 @@ public sealed class ConversationLoop : IDisposable
 
         await SpillOversizedUserMessagesAsync(ct);
 
-        var preForwardEstimate = TokenEstimate.EstimatePayload(_checkpointer.BuildContextWindow(_session), _tools.BuildToolDefinitionsFor(_tools.All.Select(t => t.Name)), ActiveModel);
-        _output.WriteDebug($"[OMA_TRIGGER] pre-turn forward={preForwardEstimate} contextSize={ContextSize}");
+        var preForwardEstimate = CalibrateEstimate(TokenEstimate.EstimatePayload(_checkpointer.BuildContextWindow(_session), _tools.BuildToolDefinitionsFor(_tools.All.Select(t => t.Name)), ActiveModel), _serverTokenRatio);
+        _output.WriteDebug($"[OMA_TRIGGER] pre-turn forward={preForwardEstimate} contextSize={ContextSize} ratio={_serverTokenRatio:0.00}");
 
         if (_checkpointer.NeedsCheckpoint(_session, preForwardEstimate))
         {
@@ -477,6 +477,10 @@ public sealed class ConversationLoop : IDisposable
         };
 
         var maxIterations = _maxIterations;
+        // Mid-turn folds restart the iteration counter (i = -1), so a pathological payload
+        // could fold forever. Cap the folds per turn.
+        const int MaxMidTurnFolds = 32;
+        var midTurnFolds = 0;
         var overflowRecoveredThisTurn = false;
         var overflowAttempts = 0;
         // Truncation retries are bounded per turn: a model stuck on a payload
@@ -534,10 +538,11 @@ public sealed class ConversationLoop : IDisposable
                     }
                 }
 
-                var iterForwardEstimate = TokenEstimate.EstimatePayload(_checkpointer.BuildContextWindow(_session), _tools.BuildToolDefinitionsFor(_tools.All.Select(t => t.Name)), ActiveModel);
-                _output.WriteDebug($"[OMA_TRIGGER] mid-turn forward={iterForwardEstimate} contextSize={ContextSize}");
-                if (_checkpointer.NeedsCheckpoint(_session, iterForwardEstimate))
+                var iterForwardEstimate = CalibrateEstimate(TokenEstimate.EstimatePayload(_checkpointer.BuildContextWindow(_session), _tools.BuildToolDefinitionsFor(_tools.All.Select(t => t.Name)), ActiveModel), _serverTokenRatio);
+                _output.WriteDebug($"[OMA_TRIGGER] mid-turn forward={iterForwardEstimate} contextSize={ContextSize} ratio={_serverTokenRatio:0.00}");
+                if (midTurnFolds < MaxMidTurnFolds && _checkpointer.NeedsCheckpoint(_session, iterForwardEstimate))
                 {
+                    midTurnFolds++;
                     _output.WriteDebug($"[Checkpoint] Triggered mid-turn — messages={_session.Messages.Count} forward={iterForwardEstimate}");
                     _session.Meta.IsCheckpointing = true;
                     _output.ShowWaitingIndicator("Checkpointing");
@@ -567,11 +572,18 @@ public sealed class ConversationLoop : IDisposable
                     _doomLoop.Reset();
                     i = -1; continue;
                 }
-                else if (_compactor.NeedsCompaction(_checkpointer.BuildContextWindow(_session), iterForwardEstimate))
+                else if (midTurnFolds < MaxMidTurnFolds && _compactor.NeedsCompaction(_checkpointer.BuildContextWindow(_session), iterForwardEstimate))
                 {
+                    midTurnFolds++;
                     await RunCompactionAsync(iterForwardEstimate, customInstructions: null, ct, reason: "auto");
                     _doomLoop.Reset();
                     i = -1; continue;
+                }
+                else if (midTurnFolds >= MaxMidTurnFolds &&
+                         (_checkpointer.NeedsCheckpoint(_session, iterForwardEstimate) ||
+                          _compactor.NeedsCompaction(_checkpointer.BuildContextWindow(_session), iterForwardEstimate)))
+                {
+                    Log.Warn($"[OMA_TRIGGER] mid-turn folding capped at {MaxMidTurnFolds} per turn — not folding further (forward={iterForwardEstimate})");
                 }
             }
 
@@ -798,6 +810,8 @@ public sealed class ConversationLoop : IDisposable
 
             if (hasUsage)
             {
+                if (accumPromptTokens > 0)
+                    _serverTokenRatio = Math.Clamp((double)accumPromptTokens / Math.Max(1, preSendEstimate), 1.0, 4.0);
                 _session.Meta.TokenTracker?.RecordUsage(accumPromptTokens, accumCompletionTokens);
                 _session.Meta.TokenTracker?.RecordTimings(accumPredictedTokens, accumPredictedMs, accumPredictedPerSecond);
             }
@@ -1468,6 +1482,10 @@ public sealed class ConversationLoop : IDisposable
     /// exit another way (abort, error) — every turn ends with terminal numbers.
     /// </summary>
     private bool _turnUsageReported;
+    private double _serverTokenRatio = 1.0;
+
+    private static int CalibrateEstimate(int localEstimate, double ratio)
+        => (int)Math.Min(int.MaxValue, localEstimate * ratio);
 
     private Task EmitTurnUsageAsync()
     {
