@@ -466,7 +466,7 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
 
 
         var runningInDocker = File.Exists("/.dockerenv");
-        acp.BindAllInterfaces = runningInDocker;
+        // ACP always binds loopback. BindAllInterfaces is ignored (see AcpServer).
 
         Environment.SetEnvironmentVariable("HOST_WORKSPACE_PATH",
             hostWorkspaceExternal ?? config.WorkingDirectory);
@@ -518,6 +518,7 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
         {
             await acpHost.StartAsync(acpCts.Token);
             renderer.WriteInfo($"ACP server listening on http://127.0.0.1:{acp.Port}");
+            renderer.WriteInfo($"ACP auth token file: {AcpAuthToken.PathFor(config.DataDirectory)} (0600). Send it as Authorization: Bearer.");
             renderer.WriteInfo($"Lock file: {lockFileWriter.LockFilePath}");
         }
         catch (Exception ex)

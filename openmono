@@ -2844,11 +2844,12 @@ _openmono_host_key_to_jq() {
 
 # ── openmono config backends — manage ~/.openmono/backends.json ────────────────
 # Same file the agent's BackendRegistry reads/writes and the extension reads off
-# disk. Running agents pick up changes live (ReloadIfChanged). Keys mirror the
-# C# writer: one object per backend (name, endpoint, default_model, nickname,
-# provider_type, is_local, api_key, default flag) plus a legacy
-# "_default_backend" pointer; exactly one entry carries "default": true; file
-# mode 0600. jq rewrites preserve unknown fields, same as the C# side.
+# disk. Running agents pick up changes live (ReloadIfChanged). One object per
+# backend (name, endpoint, default_model, nickname, provider_type, is_local,
+# default flag) plus a legacy "_default_backend" pointer; exactly one entry
+# carries "default": true; file mode 0600. API keys live in
+# ~/.openmono/backend-secrets.json (0600), not in backends.json. jq rewrites
+# preserve unknown fields, same as the C# side.
 _cmd_config_backends() {
     local backends="$HOME/.openmono/backends.json"
     local settings="$HOME/.openmono/settings.json"
@@ -2864,18 +2865,19 @@ openmono config backends <list|add|remove|set-default|set-key>
                                         (single-model servers only; multi-model
                                         servers and offline ones stay blank)
       [--nickname <n>]                  display label shown in menus
-      [--key <k>]                       persist the API key (0600)
+      [--key <k>]                       persist the API key in backend-secrets.json (0600)
       [--provider-type <t>]             openai-compat (default) | anthropic
       [--local true|false]              override the loopback-based local flag
   remove <name>                         remove a backend (not 'default' while it is the default)
   set-default <name>                    make <name> the default for new sessions
-  set-key <name> <key>                  persist (or clear, with an empty key) a backend's API key
+  set-key <name> <key>                  persist (or clear, with an empty key) a backend's API key in backend-secrets.json
 
 Examples:
   openmono config backends add local --endpoint http://localhost:7474
   openmono config backends add relay --endpoint http://relay.openmonoagent.ai:10422 --key <key>
 
 File: ~/.openmono/backends.json — shared with the agent and the extension.
+Keys: ~/.openmono/backend-secrets.json (0600). backends.json does not store API keys.
 USAGE
     }
 
@@ -2911,6 +2913,34 @@ USAGE
     _backends_seed() {
         mkdir -p "$(dirname "$backends")"
         [[ -f "$backends" ]] || echo '{}' > "$backends"
+    }
+
+    # API keys live in backend-secrets.json (0600). An empty key removes the entry.
+    _backends_secret_set() {
+        local name="$1" key="$2"
+        local secrets="$HOME/.openmono/backend-secrets.json"
+        mkdir -p "$(dirname "$secrets")"
+        if [[ ! -f "$secrets" ]]; then
+            printf '%s\n' '{}' > "$secrets"
+            chmod 0600 "$secrets"
+        fi
+        local tmp="$secrets.tmp.$$"
+        if [[ -z "$key" ]]; then
+            if ! jq --arg n "$name" 'del(.[$n])' "$secrets" > "$tmp"; then
+                rm -f "$tmp"
+                err "could not write $secrets"
+                return 1
+            fi
+        else
+            if ! jq --arg n "$name" --arg k "$key" '.[$n] = $k' "$secrets" > "$tmp"; then
+                rm -f "$tmp"
+                err "could not write $secrets"
+                return 1
+            fi
+        fi
+        chmod 0600 "$tmp"
+        mv "$tmp" "$secrets"
+        chmod 0600 "$secrets"
     }
 
     # Probe <endpoint>/v1/models and print one model id per line, like the
@@ -2959,11 +2989,16 @@ USAGE
                     def_key="set"
                 fi
             fi
-            local active
+            local active secrets secjson
             active="$(_backends_active_default)"
+            secrets="$HOME/.openmono/backend-secrets.json"
+            secjson='{}'
+            if [[ -f "$secrets" ]]; then
+                secjson="$(cat "$secrets")"
+            fi
             echo "Backend (inference endpoint):"
             if [[ -f "$backends" ]]; then
-                jq -r --arg def "$active" '
+                jq -r --arg def "$active" --argjson sec "$secjson" '
                     def pad($n): . as $s | $s + (" " * ([$n - ($s|length), 0] | max));
                     to_entries
                     | map(select((.value|type)=="object"))
@@ -2972,7 +3007,7 @@ USAGE
                     | . as $e | ($e.value) as $v
                     | ((if ($v.nickname // "") != "" then "\($e.key) \"\($v.nickname)\"" else $e.key end) | pad(27)) as $label
                     | "  \(if ($e.key|ascii_downcase) == ($def|ascii_downcase) then "*" else " " end) \($label)  endpoint=\(($v.endpoint // "-") | pad(40)) model=\(($v.default_model // "-") | pad(32))" +
-                      (if (($v.api_key // "") | length) > 0 then "key=set" elif $v.is_local == true then "(local)" else "key=NONE" end)
+                      (if ((($sec[$e.key] // "") | length) > 0) or ((($v.api_key // "") | length) > 0) then "key=set" elif $v.is_local == true then "(local)" else "key=NONE" end)
                 ' "$backends"
             fi
             if ! _backends_has_default_entry; then
@@ -3040,15 +3075,15 @@ USAGE
             fi
             _backends_seed
             if ! jq --arg name "$name" --arg endpoint "$endpoint" --arg ptype "$provider_type" \
-                    --argjson local "$is_local" --arg model "$model" --arg nickname "$nickname" --arg key "$key" '
+                    --argjson local "$is_local" --arg model "$model" --arg nickname "$nickname" '
                 (. + {})
                 | .[$name] = (
                     ((.[$name] // {}) | if type == "object" then . else {} end)
                     + { name: $name, endpoint: $endpoint, provider_type: $ptype, is_local: $local }
                     + (if $model    != "" then { default_model: $model }    else {} end)
                     + (if $nickname != "" then { nickname: $nickname }      else {} end)
-                    + (if $key      != "" then { api_key: $key }            else {} end)
                 )
+                | del(.[$name].api_key)
             ' "$backends" > "$backends.tmp"; then
                 rm -f "$backends.tmp"
                 err "could not write $backends"
@@ -3056,6 +3091,9 @@ USAGE
             fi
             mv "$backends.tmp" "$backends"
             chmod 0600 "$backends"
+            if [[ -n "$key" ]]; then
+                _backends_secret_set "$name" "$key" || return 1
+            fi
             ok "added backend '$name' -> $endpoint$([[ -n "$key" ]] && echo ' (key persisted)')  [$backends]"
             ;;
         remove)
@@ -3086,6 +3124,7 @@ USAGE
             fi
             mv "$backends.tmp" "$backends"
             chmod 0600 "$backends"
+            _backends_secret_set "$name" "" || true
             ok "removed backend '$name'  [$backends]"
             ;;
         set-default)
@@ -3128,18 +3167,18 @@ USAGE
             if ! _backends_ensure_valid; then
                 return 1
             fi
+            # Drop a legacy api_key field so the secret cannot remain in backends.json.
+            if ! jq --arg n "$name" 'del(.[$n].api_key)' "$backends" > "$backends.tmp"; then
+                rm -f "$backends.tmp"; err "could not write $backends"; return 1
+            fi
+            mv "$backends.tmp" "$backends"; chmod 0600 "$backends"
+            local secrets="$HOME/.openmono/backend-secrets.json"
             if [[ -z "$key" ]]; then
-                if ! jq --arg n "$name" 'del(.[$n].api_key)' "$backends" > "$backends.tmp"; then
-                    rm -f "$backends.tmp"; err "could not write $backends"; return 1
-                fi
-                mv "$backends.tmp" "$backends"; chmod 0600 "$backends"
-                ok "cleared key for '$name'  [$backends]"
+                _backends_secret_set "$name" "" || return 1
+                ok "cleared key for '$name'  [$secrets]"
             else
-                if ! jq --arg n "$name" --arg key "$key" '.[$n].api_key = $key' "$backends" > "$backends.tmp"; then
-                    rm -f "$backends.tmp"; err "could not write $backends"; return 1
-                fi
-                mv "$backends.tmp" "$backends"; chmod 0600 "$backends"
-                ok "set key for '$name' (persisted, 0600)  [$backends]"
+                _backends_secret_set "$name" "$key" || return 1
+                ok "set key for '$name' (persisted, 0600)  [$secrets]"
             fi
             ;;
         *)
@@ -3166,6 +3205,7 @@ cmd_config() {
         echo "Settings file:  ~/.openmono/settings.json  (get/set/unset/list)"
         echo "Backend file:   ~/.openmono/backends.json  (backends; shared with the"
         echo "                agent and the extension — running agents pick up changes live)"
+        echo "Backend keys:   ~/.openmono/backend-secrets.json  (0600; not stored in backends.json)"
         echo ""
         echo "Host-bridge settings (openmono agent --host) live in"
         echo "~/.openmono/host-bridge.json and use host.* keys:"

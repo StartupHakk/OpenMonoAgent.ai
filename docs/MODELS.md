@@ -326,7 +326,7 @@ A **backend** is a named inference endpoint (e.g. your local llama.cpp server, a
 Ollama, OpenAI). You can configure several and switch between them **at runtime, per session,
 without restarting the agent.**
 
-Backends live in `~/.openmono/backends.json` (0600). **Which backend is the default is a flag
+Backends live in `~/.openmono/backends.json` (0600). API keys live in `~/.openmono/backend-secrets.json` (0600) and are not written to `backends.json`. **Which backend is the default is a flag
 on the entry itself** — exactly one entry carries `"default": true`, and that is what a new
 session starts on; every other entry is reachable via `/models`. If no entry is flagged, the
 one named `default` (seeded from `llm.endpoint` in `settings.json`) is used.
@@ -340,8 +340,7 @@ one named `default` (seeded from `llm.endpoint` in `settings.json`) is used.
     "endpoint": "http://relay.example:10422",   // OpenAI-compatible endpoint
     "default_model": "Qwen3.8-27B-UD-Q4_K_M",  // model used when switching to this backend
     "provider_type": "openai-compat",           // only "openai-compat" is supported
-    "is_local": false,
-    "api_key": "..."                            // optional; 0600 file, never logged
+    "is_local": false
   },
   "local": {
     "name": "local",
@@ -355,8 +354,7 @@ one named `default` (seeded from `llm.endpoint` in `settings.json`) is used.
     "name": "remote-gpu",
     "nickname": "remote-gpu",                     // optional display name shown in menus
     "endpoint": "http://relay.example:10070",
-    "default_model": "qwen3.8-flash-next-iq3_s",
-    "api_key": "..."
+    "default_model": "qwen3.8-flash-next-iq3_s"
   }
 }
 ```
@@ -369,7 +367,7 @@ one named `default` (seeded from `llm.endpoint` in `settings.json`) is used.
 | `default_model` | no | Model adopted when you switch to this backend. Leave unset and the backend's own `/v1/models` response is the truth. |
 | `is_local` | no | `true` for on-box servers (endpoint reachable via loopback on the host). A key is still required whenever the server enforces one. |
 | `default` | no | `true` marks this entry as the default backend new sessions start on. Only one entry should carry it; the first one wins. Written by the extension's "make default" control or `openmono config backends set-default`. |
-| `api_key` | no | Persisted in the 0600 file so the backend survives restarts. Can also be supplied at runtime (kept in memory only). |
+| `api_key` | no | Not stored in this file. `openmono config backends set-key` / `--key` and the ACP create endpoint write it to `backend-secrets.json` (0600). A legacy `api_key` left in `backends.json` is moved there the next time the agent loads the file. |
 
 ### Runtime commands (TUI / terminal)
 
@@ -405,9 +403,10 @@ case); a multi-model server or an unreachable endpoint leaves it blank and the M
 the backend until it is reachable. `is_local` is derived from the endpoint host (loopback,
 `localhost`, `host.docker.internal` → local, no key required); `--local false` overrides.
 
-Writes directly to `~/.openmono/backends.json` (0600) — useful for provisioning relays from
+Writes definitions to `~/.openmono/backends.json` (0600) and API keys to
+`~/.openmono/backend-secrets.json` (0600) — useful for provisioning relays from
 setup scripts. The host `~/.openmono` directory is bind-mounted into the sandbox container,
-so host and container commands operate on the same file.
+so host and container commands operate on the same files.
 
 #### Where each door lives, and what it persists
 
@@ -453,7 +452,7 @@ the extension can list, create, remove, and switch backends — including by nic
 | Method & path | Purpose | Body / response |
 |---------------|---------|-----------------|
 | `GET /api/v1/backends` | List backends | `{ backends: [{ name, endpoint, nickname, default_model, provider_type, is_local, has_key }] }` — keys are never exposed. |
-| `POST /api/v1/backends` | Create/update a backend | `{ name, endpoint, default_model?, nickname?, provider_type?, is_local?, api_key? }` → `{ ok, name, endpoint, has_key }`. `api_key` is in-memory only. |
+| `POST /api/v1/backends` | Create/update a backend | `{ name, endpoint, default_model?, nickname?, provider_type?, is_local?, api_key? }` → `{ ok, name, endpoint, has_key }`. `api_key` is stored in `backend-secrets.json`, not `backends.json`, and is not returned. |
 | `DELETE /api/v1/backends/{name}` | Remove a backend | 204 / 404. |
 | `PUT /api/v1/backends/{name}/default` | Make a backend the default for new sessions | optional `{ "model": "..." }` → `{ ok, default_backend, default_model }`. 404 unknown backend. |
 | `POST /api/v1/sessions/{id}/backend` | Switch a session's backend | `{ backend, api_key? }` — `backend` is a name **or nickname** → `{ ok, backend, model, has_key }`. 404 unknown session, 400 unknown backend, `ok: false, error: "no_api_key"` when a remote backend has no key. |
@@ -464,15 +463,19 @@ Notes for the extension:
 - `GET /api/v1/sessions/{id}` returns `active_backend`.
 - The menu's **offline** annotation is computed client-side by probing `/v1/models` (5 s
 timeout per backend, in parallel); the extension can do the same to badge dead relays.
-- `has_key` is advisory: a persisted key in `backends.json` loads at startup; a key supplied
-via `POST` lives in memory until process exit.
+- `has_key` is advisory: a key in `backend-secrets.json` loads at startup. A legacy
+  `api_key` in `backends.json` is moved into that file on load. A key supplied via
+  `POST /api/v1/backends` is persisted to the secrets file.
+- Every ACP request needs `Authorization: Bearer` with the token from `~/.openmono/acp.token`.
+  `POST` / `PUT` / `PATCH` / `DELETE` also need `Content-Type: application/json`.
 
 ### Key handling
 
-- Keys are kept **in memory** while the process runs. A persisted `api_key` in
-  `backends.json` is the only on-disk form, and the file is written 0600.
+- Keys are kept **in memory** while the process runs and persisted to
+  `~/.openmono/backend-secrets.json` (0600). `backends.json` does not contain them.
 - `/models add` and the TUI prompt store the key in memory for the session lifetime;
-  re-entering it after a restart is only needed if it was never persisted.
+  re-entering it after a restart is only needed if it was never persisted
+  (`openmono config backends set-key`, or the ACP create endpoint).
 - Keys are never logged and never returned by `GET /api/v1/backends` (only `has_key`).
 
 ---

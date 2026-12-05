@@ -55,14 +55,27 @@ docker run -d --rm --name "$NAME" \
   -e HOST_WORKSPACE_PATH="$WORKSPACE" \
   "$IMAGE" >/dev/null
 
+echo ">> waiting for the ACP auth token"
+TOKEN=""
+for _ in $(seq 1 60); do
+  TOKEN="$(docker exec "$NAME" sh -c 'tr -d "[:space:]" < "${OPENMONO_DATA_DIR:-$HOME/.openmono}/acp.token"' 2>/dev/null || true)"
+  if [[ -n "$TOKEN" ]]; then break; fi
+  sleep 0.5
+done
+if [[ -z "$TOKEN" ]]; then
+  echo "ACP auth token was not written" >&2
+  exit 1
+fi
+AUTH=(-H "Authorization: Bearer $TOKEN")
+
 echo ">> waiting for /api/v1/discovery"
 for _ in $(seq 1 60); do
-  if curl -fsS "http://127.0.0.1:$PORT/api/v1/discovery" >/dev/null 2>&1; then break; fi
+  if curl -fsS "${AUTH[@]}" "http://127.0.0.1:$PORT/api/v1/discovery" >/dev/null 2>&1; then break; fi
   sleep 0.5
 done
 
 echo ">> discovery"
-DISC=$(curl -fsS "http://127.0.0.1:$PORT/api/v1/discovery")
+DISC=$(curl -fsS "${AUTH[@]}" "http://127.0.0.1:$PORT/api/v1/discovery")
 echo "$DISC"
 echo "$DISC" | jq -e ".host_workspace == \"$WORKSPACE\"" >/dev/null
 
@@ -73,15 +86,16 @@ jq -e ".host_workspace == \"$WORKSPACE\"" "$WORKSPACE/.openmono/agent.lock" >/de
 
 echo ">> POST /sessions"
 SID=$(curl -fsS -X POST "http://127.0.0.1:$PORT/api/v1/sessions" \
-  -H 'Content-Type: application/json' -d '{}' | jq -r .session_id)
+  "${AUTH[@]}" -H 'Content-Type: application/json' -d '{}' | jq -r .session_id)
 echo "session_id=$SID"
 test -n "$SID"
 
 echo ">> GET /sessions/$SID"
-curl -fsS "http://127.0.0.1:$PORT/api/v1/sessions/$SID" >/dev/null
+curl -fsS "${AUTH[@]}" "http://127.0.0.1:$PORT/api/v1/sessions/$SID" >/dev/null
 
 echo ">> POST /sessions/$SID/turn (looking for `event: done`)"
 STREAM=$(curl -N -fsS -X POST "http://127.0.0.1:$PORT/api/v1/sessions/$SID/turn" \
+  "${AUTH[@]}" \
   -H 'Content-Type: application/json' \
   -H 'Accept: text/event-stream' \
   --max-time 60 \

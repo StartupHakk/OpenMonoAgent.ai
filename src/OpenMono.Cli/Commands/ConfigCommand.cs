@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using OpenMono.Llm;
 
 namespace OpenMono.Commands;
 
@@ -15,8 +16,8 @@ namespace OpenMono.Commands;
 /// that are not modeled in <see cref="OpenMono.Config.AppConfig"/> are preserved untouched.</item>
 /// <item><c>openmono config backends list|add|remove|set-key</c> manage
 /// <c>~/.openmono/backends.json</c> — the persisted inference backends the ACP server and
-/// TUI load at startup. Keys may be persisted here (file is 0600) so a named backend
-/// survives restarts without re-entering the key.</item>
+/// TUI load at startup. API keys are stored in <c>backend-secrets.json</c> (0600),
+/// not in <c>backends.json</c>.</item>
 /// </list>
 /// </summary>
 public static class ConfigCommand
@@ -103,7 +104,7 @@ public static class ConfigCommand
         var mirrored = key.ToLowerInvariant() switch
         {
             "llm.endpoint" => MirrorDefaultBackend(AppConfigDataDirectory(), e => e["endpoint"] = value),
-            "llm.api_key" => MirrorDefaultBackend(AppConfigDataDirectory(), e => e["api_key"] = value),
+            "llm.api_key" => MirrorDefaultBackendKey(AppConfigDataDirectory(), value),
             "llm.model" => MirrorDefaultBackend(AppConfigDataDirectory(), e => e["default_model"] = value),
             _ => null,
         };
@@ -155,6 +156,41 @@ public static class ConfigCommand
         catch (Exception)
         {
             // Best-effort mirror — settings.json remains the source of truth.
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Records the default backend's API key in the secrets file and strips any
+    /// legacy <c>api_key</c> left on the <c>default</c> entry. Returns null when
+    /// the registry default has moved off <c>default</c>.
+    /// </summary>
+    private static string? MirrorDefaultBackendKey(string dataDir, string value)
+    {
+        var backendsFile = Path.Combine(dataDir, "backends.json");
+        try
+        {
+            if (File.Exists(backendsFile)
+                && !DefaultBackendMarker(backendsFile).Equals(DefaultBackendName, StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            if (File.Exists(backendsFile))
+            {
+                var node = JsonNode.Parse(File.ReadAllText(backendsFile));
+                if (node is JsonObject root && root["default"] is JsonObject entry && entry.ContainsKey("api_key"))
+                {
+                    entry.Remove("api_key");
+                    Directory.CreateDirectory(dataDir);
+                    WriteBackendsAtomic(backendsFile, root.ToJsonString(Indented));
+                }
+            }
+
+            var secrets = BackendSecretsFile.PathFor(backendsFile);
+            BackendSecretsFile.Set(secrets, DefaultBackendName, value);
+            return secrets;
+        }
+        catch (Exception)
+        {
             return null;
         }
     }
@@ -308,6 +344,8 @@ public static class ConfigCommand
                 {
                     o.Remove(name);
                     File.WriteAllText(backendsFile, o.ToJsonString(Indented));
+                    try { BackendSecretsFile.Set(BackendSecretsFile.PathFor(backendsFile), name, null); }
+                    catch (Exception) { /* the registry entry is already gone */ }
                     return ($"removed backend '{name}'  [{backendsFile}]", 0);
                 }
                 return ($"backend '{name}' not found.", 1);
@@ -325,12 +363,13 @@ public static class ConfigCommand
                 if (!o.TryGetPropertyValue(name, out var entry) || entry is not JsonObject e)
                     return ($"backend '{name}' not found — add it first: openmono config backends add {name} --endpoint <url>", 1);
 
-                if (key.Length == 0) e.Remove("api_key");
-                else e["api_key"] = key;
+                e.Remove("api_key");
                 WriteBackendsAtomic(backendsFile, o.ToJsonString(Indented));
+                var secretsFile = BackendSecretsFile.PathFor(backendsFile);
+                BackendSecretsFile.Set(secretsFile, name, key.Length == 0 ? null : key);
                 return (key.Length == 0
-                    ? $"cleared key for '{name}'  [{backendsFile}]"
-                    : $"set key for '{name}' (persisted, 0600)  [{backendsFile}]", 0);
+                    ? $"cleared key for '{name}'  [{secretsFile}]"
+                    : $"set key for '{name}' (persisted, 0600)  [{secretsFile}]", 0);
             }
 
             default:
@@ -517,9 +556,11 @@ public static class ConfigCommand
                 var model = prop.Value.TryGetProperty("default_model", out var m) ? m.GetString() : null;
                 var ptype = prop.Value.TryGetProperty("provider_type", out var pt) ? pt.GetString() ?? "openai-compat" : "openai-compat";
                 var isLocal = prop.Value.TryGetProperty("is_local", out var il) && il.ValueKind == JsonValueKind.True;
-                var hasKey = prop.Value.TryGetProperty("api_key", out var k)
-                             && k.ValueKind == JsonValueKind.String
-                             && !string.IsNullOrEmpty(k.GetString());
+                var secretsPath = BackendSecretsFile.PathFor(path);
+                var hasKey = BackendSecretsFile.Contains(secretsPath, prop.Name)
+                             || (prop.Value.TryGetProperty("api_key", out var k)
+                                 && k.ValueKind == JsonValueKind.String
+                                 && !string.IsNullOrEmpty(k.GetString()));
                 var nickname = prop.Value.TryGetProperty("nickname", out var nk) ? nk.GetString() : null;
                 result[prop.Name] = (endpoint, model, ptype, isLocal, hasKey, nickname);
             }
@@ -545,10 +586,12 @@ public static class ConfigCommand
         if (nickname is not null && nickname.Length > 0) entry["nickname"] = nickname;
         entry["provider_type"] = providerType;
         entry["is_local"] = isLocal;
-        if (key is not null && key.Length > 0) entry["api_key"] = key;
+        entry.Remove("api_key");
 
         Directory.CreateDirectory(Path.GetDirectoryName(path) ?? ".");
         WriteBackendsAtomic(path, root.ToJsonString(Indented));
+        if (key is not null)
+            BackendSecretsFile.Set(BackendSecretsFile.PathFor(path), name, key.Length > 0 ? key : null);
     }
 
     /// <summary>backends.json holds API keys: create the temp file 0600 BEFORE the
@@ -585,7 +628,8 @@ Usage:
 Notes:
   - settings.json is edited in place; unknown keys are preserved.
   - 'default' backend = llm.endpoint / llm.api_key from settings.json (auto-seeded at startup).
-  - backends.json is the persisted backend list the ACP server loads; keys are 0600.
+  - backends.json is the persisted backend list the ACP server loads.
+  - API keys live in backend-secrets.json (0600), not in backends.json.
   - the agent picks up backends.json on next start (restart the agent to apply).
 """;
 
@@ -597,13 +641,13 @@ openmono config backends <list|add|remove|set-default|set-key>
   add <name> --endpoint <url>           add a backend
       [--model <m>]                     default model for the backend
       [--nickname <n>]                  display label shown in menus
-      [--key <k>]                       persist the API key (0600)
+      [--key <k>]                       persist the API key in backend-secrets.json (0600)
       [--provider-type <t>]             openai-compat (default) | anthropic
       [--local true]                    mark as a local server (a key is still
                                         required whenever the server enforces one)
   remove <name>                         remove a backend (not 'default')
   set-default <name>                    make <name> the default for new sessions
-  set-key <name> <key>                  persist (or clear) a backend's API key
+  set-key <name> <key>                  persist (or clear) a backend's API key in backend-secrets.json
 
 Examples:
   openmono config backends add local --endpoint http://localhost:7474 --model Ternary-Bonsai-2-27B-PQ2_0 --local true

@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
@@ -26,6 +27,7 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
     private string? _origAgentIdEnv;
     private WebApplication _app = null!;
     private HttpClient _client = null!;
+    private string _token = "";
     private int _port;
 
     public async Task InitializeAsync()
@@ -85,10 +87,26 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
             sp.GetRequiredService<ILiveFeedback>()));
         services.AddSingleton<AcpTurnRunnerFactory>();
 
-        _app = AcpServer.Build(settings, services);
+        // The agent image defaults ASPNETCORE_URLS to a wildcard. The server must
+        // still come up on loopback only.
+        var previousUrls = Environment.GetEnvironmentVariable("ASPNETCORE_URLS");
+        Environment.SetEnvironmentVariable("ASPNETCORE_URLS", $"http://0.0.0.0:{_port}");
+        try
+        {
+            _app = AcpServer.Build(settings, services);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("ASPNETCORE_URLS", previousUrls);
+        }
         await _app.StartAsync(_cts.Token);
 
-        _client = new HttpClient { BaseAddress = new Uri($"http://localhost:{_port}") };
+        _token = File.ReadAllText(Path.Combine(_tempDir, AcpAuthToken.FileName)).Trim();
+        _client = new HttpClient(new EnsureJsonContentHandler())
+        {
+            BaseAddress = new Uri($"http://localhost:{_port}"),
+        };
+        _client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", _token);
     }
 
     public async Task DisposeAsync()
@@ -123,6 +141,183 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
         root.GetProperty("container_workspace").GetString().Should().Be("/workspace");
         root.GetProperty("status").GetString().Should().Be("ready");
         root.GetProperty("uptime_seconds").GetInt32().Should().BeGreaterThanOrEqualTo(0);
+    }
+
+    [Fact]
+    public async Task MissingToken_is_rejected()
+    {
+        using var raw = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_port}") };
+        var res = await raw.GetAsync("/api/v1/discovery");
+        res.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        var body = await res.Content.ReadAsStringAsync();
+        body.Should().Contain("unauthorized");
+        body.Should().NotContain(_token);
+    }
+
+    [Fact]
+    public async Task WrongToken_is_rejected()
+    {
+        using var raw = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_port}") };
+        raw.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", new string('a', _token.Length));
+        var res = await raw.GetAsync("/api/v1/discovery");
+        res.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await res.Content.ReadAsStringAsync()).Should().NotContain(_token);
+    }
+
+    [Fact]
+    public async Task ForeignHost_is_rejected()
+    {
+        using var raw = new HttpClient();
+        var req = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{_port}/api/v1/discovery");
+        req.Headers.Host = $"evil.example:{_port}";
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+    }
+
+    [Fact]
+    public async Task HostWithoutExpectedPort_is_rejected()
+    {
+        using var raw = new HttpClient();
+        var req = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{_port}/api/v1/discovery");
+        req.Headers.Host = "localhost:1";
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+    }
+
+    [Fact]
+    public async Task ForeignOrigin_is_rejected()
+    {
+        using var raw = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_port}") };
+        var req = new HttpRequestMessage(HttpMethod.Get, "/api/v1/discovery");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        req.Headers.TryAddWithoutValidation("Origin", "https://evil.example");
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+    }
+
+    [Fact]
+    public async Task LocalhostLookalikeOrigin_is_rejected()
+    {
+        using var raw = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_port}") };
+        var req = new HttpRequestMessage(HttpMethod.Get, "/api/v1/discovery");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        req.Headers.TryAddWithoutValidation("Origin", "http://localhost.evil.example");
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+    }
+
+    [Fact]
+    public async Task NonJsonContentType_on_write_is_rejected()
+    {
+        using var raw = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_port}") };
+        var req = new HttpRequestMessage(HttpMethod.Post, "/api/v1/sessions")
+        {
+            Content = new StringContent("{}", System.Text.Encoding.UTF8, "text/plain"),
+        };
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().Be(HttpStatusCode.UnsupportedMediaType);
+    }
+
+    [Fact]
+    public async Task DeleteWithoutJsonContentType_is_rejected()
+    {
+        using var raw = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_port}") };
+        var req = new HttpRequestMessage(HttpMethod.Delete, "/api/v1/sessions/sess_missing");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().Be(HttpStatusCode.UnsupportedMediaType);
+    }
+
+    [Fact]
+    public async Task ValidRequest_with_token_localhost_origin_and_json_succeeds()
+    {
+        using var raw = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_port}") };
+        var req = new HttpRequestMessage(HttpMethod.Post, "/api/v1/sessions")
+        {
+            Content = new StringContent("{}", System.Text.Encoding.UTF8, "application/json"),
+        };
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        req.Headers.TryAddWithoutValidation("Origin", $"http://localhost:{_port}");
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        var editor = new HttpRequestMessage(HttpMethod.Get, "/api/v1/discovery");
+        editor.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        editor.Headers.TryAddWithoutValidation("Origin", "vscode-webview://openmono");
+        var editorRes = await raw.SendAsync(editor);
+        editorRes.StatusCode.Should().Be(HttpStatusCode.OK);
+    }
+
+    [Fact]
+    public void Server_binds_loopback_only()
+    {
+        AssertLoopbackListeners(_port);
+        var tokenPath = Path.Combine(_tempDir, AcpAuthToken.FileName);
+        File.Exists(tokenPath).Should().BeTrue();
+        if (!OperatingSystem.IsWindows())
+        {
+            var mode = File.GetUnixFileMode(tokenPath);
+            mode.HasFlag(UnixFileMode.GroupRead).Should().BeFalse();
+            mode.HasFlag(UnixFileMode.OtherRead).Should().BeFalse();
+            mode.HasFlag(UnixFileMode.UserRead).Should().BeTrue();
+        }
+    }
+
+    [Fact]
+    public async Task PostBackend_does_not_write_api_key_into_backends_json()
+    {
+        var res = await _client.PostAsJsonAsync("/api/v1/backends", new
+        {
+            name = "relay-secret",
+            endpoint = "https://example.invalid/v1",
+            api_key = "sk-should-not-be-in-backends",
+            is_local = false,
+        });
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        var backendsPath = Path.Combine(_tempDir, "backends.json");
+        File.Exists(backendsPath).Should().BeTrue();
+        var backends = File.ReadAllText(backendsPath);
+        backends.Should().NotContain("sk-should-not-be-in-backends");
+        backends.Should().NotContain("api_key");
+
+        var secrets = File.ReadAllText(Path.Combine(_tempDir, "backend-secrets.json"));
+        secrets.Should().Contain("sk-should-not-be-in-backends");
+    }
+
+    private static void AssertLoopbackListeners(int port)
+    {
+        var portHex = port.ToString("X4");
+        var saw = false;
+        foreach (var (proc, loopback) in new[]
+        {
+            ("/proc/net/tcp", "0100007F"),
+            ("/proc/net/tcp6", "00000000000000000000000001000000"),
+        })
+        {
+            if (!File.Exists(proc))
+                continue;
+            foreach (var line in File.ReadAllLines(proc).Skip(1))
+            {
+                var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length < 4)
+                    continue;
+                var local = parts[1];
+                if (!local.EndsWith(":" + portHex, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (!parts[3].Equals("0A", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                saw = true;
+                var addr = local.Split(':')[0];
+                addr.Should().Be(loopback, $"ACP port {port} must bind loopback ({line.Trim()})");
+            }
+        }
+
+        if (OperatingSystem.IsLinux())
+            saw.Should().BeTrue($"expected a loopback listener on port {port}");
     }
 
 
@@ -1473,6 +1668,28 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
 
 
 
+
+    /// <summary>
+    /// The shared fixture client stands in for a compliant extension: state-changing
+    /// calls that omit a content type (HttpClient DELETE/PUT) still send JSON.
+    /// Security tests use a raw client to assert the rejection.
+    /// </summary>
+    private sealed class EnsureJsonContentHandler : DelegatingHandler
+    {
+        public EnsureJsonContentHandler() : base(new HttpClientHandler()) { }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.Method == HttpMethod.Post || request.Method == HttpMethod.Put
+                || request.Method == HttpMethod.Patch || request.Method == HttpMethod.Delete)
+            {
+                request.Content ??= new ByteArrayContent([]);
+                request.Content.Headers.ContentType ??= new MediaTypeHeaderValue("application/json");
+            }
+
+            return base.SendAsync(request, cancellationToken);
+        }
+    }
 
     private sealed class HangingLlm : ILlmClient
     {

@@ -15,6 +15,10 @@ public sealed class AcpServerSettings
 
     public bool Enabled { get; set; } = false;
     public int Port { get; set; } = 7475;
+    /// <summary>
+    /// Ignored. The ACP server always binds loopback; a stored <c>true</c> cannot
+    /// widen the listen address. The property remains so older settings files deserialize.
+    /// </summary>
     public bool BindAllInterfaces { get; set; } = false;
     public int SessionTtlHours { get; set; } = 0;
     public int PendingUserResponseTimeoutMinutes { get; set; } = 10;

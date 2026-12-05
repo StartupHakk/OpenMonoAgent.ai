@@ -1,49 +1,130 @@
+using System.Net;
+using System.Net.Sockets;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using OpenMono.Config;
 
 namespace OpenMono.Acp;
-
-
-
-
-
 
 public static class AcpServer
 {
     public static WebApplication Build(AcpServerSettings settings, IServiceCollection services)
     {
-        var builder = WebApplication.CreateBuilder();
+        // The agent image sets ASPNETCORE_URLS=http://0.0.0.0:7475. Capture and
+        // clear it before the host builder reads configuration so Kestrel cannot
+        // add a wildcard endpoint beside the loopback listener.
+        var previousUrls = Environment.GetEnvironmentVariable("ASPNETCORE_URLS");
+        Environment.SetEnvironmentVariable("ASPNETCORE_URLS", null);
+        try
+        {
+            return BuildCore(settings, services);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("ASPNETCORE_URLS", previousUrls);
+        }
+    }
 
-        // Suppress noisy ASP.NET Core pipeline logs (request start/finish,
-        // endpoint selection, result-writing). Keep Warning+ so real errors
-        // still surface.
+    private static WebApplication BuildCore(AcpServerSettings settings, IServiceCollection services)
+    {
+        var inContainer = File.Exists("/.dockerenv");
+        // Inside a container the published port has to accept the docker-proxy
+        // connection on the container IP. Kestrel itself stays on loopback; a
+        // relay owns the public port. On the host, Kestrel binds the public port.
+        var listenPort = inContainer ? AllocateLoopbackPort(settings.Port) : settings.Port;
+
+        var builder = WebApplication.CreateBuilder();
         builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
 
         foreach (var d in services)
             builder.Services.Add(d);
 
-
-
-
-
-
-
-
-
-
-
-        builder.WebHost.ConfigureKestrel(o =>
-        {
-            if (settings.BindAllInterfaces) o.ListenAnyIP(settings.Port);
-            else o.ListenLocalhost(settings.Port);
-        });
+        builder.WebHost.PreferHostingUrls(false);
+        builder.WebHost.ConfigureKestrel(o => o.ListenLocalhost(listenPort));
 
         builder.Services.AddSingleton(settings);
 
+        var token = AcpAuthToken.LoadOrCreate(ResolveDataDirectory(services));
+        builder.Services.AddSingleton(token);
+
+        var allowedPorts = new HashSet<int> { settings.Port, listenPort };
+        if (int.TryParse(Environment.GetEnvironmentVariable("HOST_ACP_PORT"), out var hostPort)
+            && hostPort is > 0 and <= 65535)
+            allowedPorts.Add(hostPort);
+
         var app = builder.Build();
+        app.Use(async (ctx, next) =>
+        {
+            var rejection = AcpRequestGuard.Evaluate(ctx.Request, token, allowedPorts);
+            if (rejection is { } rejected)
+            {
+                ctx.Response.StatusCode = rejected.Status;
+                ctx.Response.ContentType = "application/json; charset=utf-8";
+                if (rejected.Status == StatusCodes.Status401Unauthorized)
+                    ctx.Response.Headers.WWWAuthenticate = "Bearer";
+                await ctx.Response.WriteAsync($"{{\"error\":\"{rejected.Error}\"}}", ctx.RequestAborted);
+                return;
+            }
+
+            await next(ctx);
+        });
         AcpEndpoints.Map(app);
+
+        if (inContainer)
+        {
+            var relay = new RelayHolder();
+            var publish = settings.Port;
+            var loopback = listenPort;
+            app.Lifetime.ApplicationStarted.Register(() =>
+            {
+                try
+                {
+                    relay.Value = AcpContainerPortRelay.Start(publish, loopback);
+                }
+                catch (Exception ex)
+                {
+                    app.Logger.LogError(ex, "ACP container relay failed to bind port {Port}", publish);
+                }
+            });
+            app.Lifetime.ApplicationStopping.Register(() => relay.Value?.Dispose());
+        }
+
         return app;
+    }
+
+    private static string ResolveDataDirectory(IServiceCollection services)
+    {
+        foreach (var descriptor in services)
+        {
+            if (descriptor.ServiceType == typeof(AppConfig)
+                && descriptor.ImplementationInstance is AppConfig config
+                && !string.IsNullOrWhiteSpace(config.DataDirectory))
+                return config.DataDirectory;
+        }
+
+        return AcpAuthToken.DefaultDirectory();
+    }
+
+    private static int AllocateLoopbackPort(int avoid)
+    {
+        for (var attempt = 0; attempt < 8; attempt++)
+        {
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            listener.Stop();
+            if (port != 0 && port != avoid)
+                return port;
+        }
+
+        throw new InvalidOperationException("Could not allocate a loopback port for the ACP server.");
+    }
+
+    private sealed class RelayHolder
+    {
+        public IDisposable? Value;
     }
 }

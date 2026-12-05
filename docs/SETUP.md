@@ -627,7 +627,15 @@ cd your-project/
 openmono agent --acp-only --acp-port 7475
 ```
 
-The extension auto-connects at `localhost:7475`. Open the **OpenMono Agent** panel in the VS Code sidebar, then use the commands:
+The extension auto-connects at `localhost:7475`. The ACP server binds to loopback only and requires a bearer token on every request.
+
+On first start the agent writes that token to `~/.openmono/acp.token` (or `$OPENMONO_DATA_DIR/acp.token` when the data directory is overridden). The file is owner-read/write only (`0600`). The VS Code / Cursor extension reads this file and sends it as `Authorization: Bearer <token>`. The host bridge's ACP client does the same. Do not pass the token on a command line or commit it; it is created outside the workspace.
+
+`OPENMONO_ACP_TOKEN` seeds the file only when it does not exist yet. After that, the file is what both the server and the extension use. Delete the file to mint a new token on the next start (the extension must be restarted so it re-reads it).
+
+State-changing ACP requests (`POST`, `PUT`, `PATCH`, `DELETE`) must send `Content-Type: application/json`.
+
+Open the **OpenMono Agent** panel in the VS Code sidebar, then use the commands:
 
 | Command | What it does |
 |---------|-------------|

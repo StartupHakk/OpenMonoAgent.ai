@@ -1305,8 +1305,8 @@ public static class AcpEndpoints
 
     /// <summary>
     /// Creates or updates a backend. The body may include <c>api_key</c>; if present it is
-    /// stored in-memory only (never persisted to disk). Wire contract: 200 with
-    /// <c>{ ok, name, has_key }</c>; 400 malformed body.
+    /// stored in memory and in <c>backend-secrets.json</c> (never in <c>backends.json</c>).
+    /// Wire contract: 200 with <c>{ ok, name, has_key }</c>; 400 malformed body.
     /// </summary>
     private static async Task<IResult> PostBackend(
         HttpContext ctx,
@@ -1431,8 +1431,8 @@ public static class AcpEndpoints
     }
 
     /// <summary>
-    /// Persists the registry to <c>backends.json</c> best-effort — a write failure must not
-    /// fail a live API request, so errors are logged, not thrown.
+    /// Persists the registry best-effort — definitions to <c>backends.json</c>, keys to
+    /// <c>backend-secrets.json</c>. A write failure must not fail a live API request.
     /// </summary>
     private static void TrySaveBackends(BackendRegistry registry, AppConfig config)
     {
@@ -1448,7 +1448,8 @@ public static class AcpEndpoints
 
     /// <summary>
     /// Switches a session's active backend. The body may include <c>api_key</c>; if present
-    /// it is stored in-memory only. The backend name must exist (or be "default").
+    /// it is stored in memory (a later registry save writes it to the secrets file, never
+    /// to <c>backends.json</c>). The backend name must exist (or be "default").
     /// Wire contract: 200 with <c>{ ok, backend, has_key }</c>; 404 unknown session;
     /// 400 unknown backend.
     /// </summary>
