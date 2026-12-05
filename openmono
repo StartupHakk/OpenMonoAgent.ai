@@ -635,10 +635,12 @@ cmd_setup() {
             --bonsai-ptq1)  export OPENMONO_MODEL=bonsai-ptq1 ;;
             --qwen)         export OPENMONO_MODEL=qwen ;;
             --flash-next)   export OPENMONO_MODEL=flash-next ;;
+            --qwen4)        export OPENMONO_MODEL=qwen4 ;;
+            --qwen4-profile=*) export OPENMONO_QWEN4_PROFILE="${arg#--qwen4-profile=}" ;;
             --options)      export OPENMONO_SETUP_OPTIONS=1 ;;
             --verbose|-v)   export OPENMONO_VERBOSE=1 ;;
             --help|-h)
-                echo "Usage: openmono setup [--full|--inference|--agent] [--gpu|--cpu] [--model=NAME] [--vision=on|off] [--options] [--verbose]"
+                echo "Usage: openmono setup [--full|--inference|--agent] [--gpu|--cpu] [--model=NAME] [--qwen4-profile=ID] [--vision=on|off] [--options] [--verbose]"
                 echo ""
                 echo "Installs one of three roles. Pick based on what the box will do:"
                 echo ""
@@ -652,7 +654,8 @@ cmd_setup() {
                 echo "                inference server via 'openmono config set llm.endpoint …'."
                 echo ""
                 echo "Model engine — by default setup picks the BEST model your hardware can run and does not ask:"
-                echo "  24GB+ VRAM + 48GB-class RAM → Qwen3.8-Flash-Next (Strata)   24GB+ VRAM, less RAM → Qwen3.8-27B"
+                echo "  Qwen4-35B-A3B (Strata 0.2.26) when a row in scripts/qwen4-profiles.json matches."
+                echo "  Otherwise: 24GB+ VRAM + 48GB-class RAM can still use --model=flash-next."
                 echo "  16GB VRAM → Qwen3.8-27B IQ3_XXS          12GB VRAM / AMD iGPU (32GB+ RAM) → Bonsai PQ2_0"
                 echo "  CPU only → Qwen3.6-35B-A3B              macOS 48GB+ → Qwen3.6-35B-A3B · 24-47GB → PQ2_0 · 16-23GB → PTQ1_0"
                 echo "  (full table: docs/MODELS.md). Pass --options to choose model, vision and parallel slots yourself."
@@ -661,8 +664,10 @@ cmd_setup() {
                 echo "  --model=qwen         Stock Qwen on standard llama.cpp"
                 echo "  --model=bonsai-pq2   Ternary-Bonsai-2-27B PQ2_0 (~7.2GB) [NVIDIA CUDA / AMD iGPU Vulkan / Apple Silicon]"
                 echo "  --model=bonsai-ptq1  Ternary-Bonsai-2-27B PTQ1_0 (~5.9GB, tightest memory)"
+                echo "  --model=qwen4        Qwen4-35B-A3B (Strata 0.2.26, or llama.cpp tensor split on multi-GPU)"
                 echo "  --model=flash-next   Qwen3.8-Flash-Next via Strata (~70GB, Linux + NVIDIA / CUDA 13, 48GB-class RAM+)"
-                echo "  --bonsai / --bonsai-ptq1 / --qwen / --flash-next   shorthands for the above"
+                echo "  --qwen4-profile=ID   Force a row from scripts/qwen4-profiles.json (or llama)"
+                echo "  --bonsai / --bonsai-ptq1 / --qwen / --qwen4 / --flash-next   shorthands for the above"
                 echo ""
                 echo "GPU mode (applies to --full and --inference):"
                 echo "  --gpu         Force GPU mode (requires NVIDIA + nvidia-container-toolkit)"

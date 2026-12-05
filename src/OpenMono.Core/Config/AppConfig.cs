@@ -128,7 +128,10 @@ public class LlmConfig
         if (source.Temperature > 0) Temperature = source.Temperature;
         if (source.TopP > 0) TopP = source.TopP;
         if (source.TopK > 0) TopK = source.TopK;
-        if (source.PresencePenalty != 0) PresencePenalty = source.PresencePenalty;
+        // 0 is a real Qwen4 setting. A missing JSON key still deserializes as the
+        // property default (1.5), so this does not treat "omitted" as zero.
+        PresencePenalty = source.PresencePenalty;
+        if (source.MaxConcurrentRequests > 0) MaxConcurrentRequests = source.MaxConcurrentRequests;
         if (source.MinP > 0) MinP = source.MinP;
         if (source.RepetitionPenalty > 0) RepetitionPenalty = source.RepetitionPenalty;
         if (!string.IsNullOrWhiteSpace(source.ReasoningEffort)) ReasoningEffort = source.ReasoningEffort;

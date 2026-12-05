@@ -19,6 +19,14 @@ public class ModelReasoningProfileTests
     }
 
     [Fact]
+    public void Qwen4_DoesNotInheritTheQwen3Toggle()
+    {
+        var profile = ModelReasoningProfile.Resolve("Qwen4-35B-A3B");
+        profile.Kind.Should().Be(ReasoningKind.None);
+        ModelReasoningProfile.OmitsReasoningEffort("Qwen4-35B-A3B").Should().BeTrue();
+    }
+
+    [Fact]
     public void Qwen38_ProfileIsUnchanged()
     {
         var profile = ModelReasoningProfile.Resolve("Qwen3.8-27B-UD-Q4_K_M");

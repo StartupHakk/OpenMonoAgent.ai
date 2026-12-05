@@ -1,0 +1,29 @@
+{
+  "llm": {
+    "endpoint": "http://127.0.0.1:7474",
+    "model": "Qwen4-35B-A3B",
+    "max_output_tokens": 16384,
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "presence_penalty": 0,
+    "max_concurrent_requests": 1
+  },
+  "inference": {
+    "port": 7474,
+    "parallel_slots": 1,
+    "ctx_size": 262144,
+    "qwen4_profile": "24gb-ram64"
+  },
+  "model_presets": {
+    "qwen4": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "presence_penalty": 0,
+      "max_output_tokens": 16384,
+      "max_concurrent_requests": 1,
+      "active": false
+    }
+  }
+}

@@ -33,6 +33,8 @@ runtime preset-switch command yet.
 
 ### Linux
 
+Qwen4-35B-A3B is chosen first when `scripts/qwen4-profiles.json` matches this machine. The table below is the fallback (Flash-Next, Qwen, Bonsai). A slow disk skips both Qwen4 and Flash-Next and stays on llama.cpp. Details and the 4 Dec 2026 bench numbers: [Qwen4-35B-A3B](../README.md#qwen4-35b-a3b).
+
 | # | VRAM | System RAM | Model | Engine | Context / KV | Vision |
 |---|------|------------|-------|--------|--------------|--------|
 | 1 | NVIDIA **24 GB+** | **44 GB+** (48 GB-class) | Qwen3.8-Flash-Next | Strata (CUDA 13) | sized by Strata | on |
