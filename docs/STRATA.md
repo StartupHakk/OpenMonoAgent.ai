@@ -168,9 +168,13 @@ Single-box (`docs/config-examples/strata-single-box.settings.json`):
 ```bash
 openmono config set llm.endpoint http://localhost:7474
 openmono config set llm.model Qwen3.8-Flash-Next
-# api_key: the shared key. OpenMono creates it in settings.json (llm.api_key)
-# because Strata requires one.
+# The key: Strata requires one. The installer (and every `openmono start`) creates
+# it once on the managed local backend, in ~/.openmono/backend-secrets.json (0600),
+# never in settings.json, and never rotates it.
 ```
+
+`config set llm.*` edits the default backend in `~/.openmono/backends.json`
+(see [CONFIG.md](CONFIG.md#one-connection-model)).
 
 Thinking levels: the agent's `off / low / medium / high` knob maps to Strata's
 `reasoning_effort` directly (the client's `xhigh` is clamped to `high`, which
