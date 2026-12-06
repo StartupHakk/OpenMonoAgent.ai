@@ -1586,7 +1586,7 @@ cmd_host() {
             local secret inv
             secret="$(_host_daemon_pair_secret)"
             [[ -z "$secret" ]] && { err "no pair_secret in ~/.openmono/host-bridge.json"; return 1; }
-            inv="$(curl -sf --max-time 3 -X POST -d '' -H "X-Pair-Secret: $secret" \
+            inv="$(curl -sf --max-time 3 -X POST -H "Content-Type: application/json" -d '{}' -H "X-Pair-Secret: $secret" \
                 "http://127.0.0.1:${HOST_DAEMON_PORT}/admin/invite" 2>/dev/null \
                 | jq -r '.invite // empty' 2>/dev/null)"
             if [[ -z "$inv" ]]; then err "daemon did not issue an invite (old daemon version?)"; return 1; fi
@@ -1750,7 +1750,7 @@ cmd_agent_host() {
     # Preferred path: a TTL-bounded invite (every session in the run may pair
     # with it). If the daemon is
     # too old to have /admin/invite, fall back to the shared secret.
-    invite="$(curl -sf --max-time 3 -X POST -d '' \
+    invite="$(curl -sf --max-time 3 -X POST -H "Content-Type: application/json" -d '{}' \
         -H "X-Pair-Secret: $secret" \
         "http://127.0.0.1:${HOST_DAEMON_PORT}/admin/invite" 2>/dev/null \
         | jq -r '.invite // empty' 2>/dev/null)"

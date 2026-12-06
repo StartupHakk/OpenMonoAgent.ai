@@ -257,7 +257,9 @@ public class PairSecurityTests
         daemon.Start();
 
         using var http = new HttpClient();
-        var resp = await http.PostAsync($"http://127.0.0.1:{daemon.Port}/admin/invite", null);
+        // A well-formed JSON post (the content-type check comes first; see HostDaemonRequestGuardTests).
+        var resp = await http.PostAsync($"http://127.0.0.1:{daemon.Port}/admin/invite",
+            new StringContent("{}", Encoding.UTF8, "application/json"));
         resp.StatusCode.Should().Be(System.Net.HttpStatusCode.Forbidden);
     }
 
