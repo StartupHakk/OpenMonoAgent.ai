@@ -370,6 +370,29 @@ public sealed class AcpEventSinkTests
         sink.ToolEnds[idx].reason.Should().StartWith("Exit code: 3");
     }
 
+    [Fact]
+    public async Task User_denied_permission_on_resume_ends_the_row_with_permission_denied()
+    {
+        var sink = new RecordingSink();
+        var tools = new ToolRegistry();
+        tools.Register(new RecordingWriteTool());
+        var session = new SessionState();
+        session.AddMessage(new Message { Role = MessageRole.System, Content = "sys" });
+        session.AddMessage(new Message
+        {
+            Role = MessageRole.Assistant,
+            ToolCalls = new() { new ToolCall { Id = "r1", Name = "RecordingWrite", Arguments = "{}" } },
+        });
+
+        var (loop, _) = BuildLoop(sink, new FakeLlm(new List<StreamChunk> { new() { IsComplete = true } }), session, tools);
+        await loop.ResolvePendingToolCallsAsync(granted: false, CancellationToken.None);
+
+        var end = sink.ToolEnds.Should().ContainSingle(e => e.callId == "r1").Subject;
+        end.ok.Should().BeFalse();
+        end.errorCode.Should().Be(ToolEndCodes.PermissionDenied);
+        end.reason.Should().Be("Permission denied by user.");
+    }
+
     private static (ConversationLoop loop, SessionState session) BuildLoop(
         IAcpEventSink? sink,
         FakeLlm llm,

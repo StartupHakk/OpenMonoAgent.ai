@@ -353,7 +353,8 @@ public sealed class ConversationLoop : IDisposable
                     // model-directed "do not retry / tell the user…" text that lives in ModelPreview.
                     await _sink.OnToolResultPreviewAsync(call.Id, "Permission denied by user.", null);
                     await _sink.OnToolStatusAsync(call.Id, "failed");
-                    await _sink.OnToolEndAsync(call.Id, call.Name, ok: false, durationMs: 0.0);
+                    await _sink.OnToolEndAsync(call.Id, call.Name, ok: false, durationMs: 0.0,
+                        reason: "Permission denied by user.", errorCode: ToolEndCodes.PermissionDenied);
                 }
                 else
                 {
