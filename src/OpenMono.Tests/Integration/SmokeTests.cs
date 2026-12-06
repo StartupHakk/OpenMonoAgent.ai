@@ -15,6 +15,10 @@ public class SmokeTests
     private static readonly string? TestEndpoint =
         Environment.GetEnvironmentVariable("OPENMONO_TEST_ENDPOINT");
 
+    /// <summary>Inference API key for the live server (never logged).</summary>
+    private static readonly string? TestApiKey =
+        Environment.GetEnvironmentVariable("OPENMONO_TEST_API_KEY");
+
     private static readonly string TestModel =
         Environment.GetEnvironmentVariable("OPENMONO_TEST_MODEL") ?? "";
 
@@ -24,8 +28,8 @@ public class SmokeTests
         var endpoint = await GetReachableEndpoint();
         Skip.If(endpoint is null, "No LLM endpoint reachable");
 
-        var config = new LlmConfig { Endpoint = endpoint, Model = TestModel };
-        using var client = new OpenAiCompatClient(config);
+        var config = new LlmConfig { Endpoint = endpoint, Model = TestModel, ApiKey = TestApiKey };
+        using var client = new OpenAiCompatClient(config) { ApiKey = TestApiKey };
 
         var messages = new List<Message>
         {
@@ -52,8 +56,8 @@ public class SmokeTests
         var endpoint = await GetReachableEndpoint();
         Skip.If(endpoint is null, "No LLM endpoint reachable");
 
-        var config = new LlmConfig { Endpoint = endpoint, Model = TestModel };
-        using var client = new OpenAiCompatClient(config);
+        var config = new LlmConfig { Endpoint = endpoint, Model = TestModel, ApiKey = TestApiKey };
+        using var client = new OpenAiCompatClient(config) { ApiKey = TestApiKey };
 
         var toolDefs = JsonDocument.Parse("""
         [
@@ -104,9 +108,10 @@ public class SmokeTests
         config.Llm.Endpoint = endpoint;
         config.Llm.Model = TestModel;
         config.Llm.MaxOutputTokens = 200;
+        config.Llm.ApiKey = TestApiKey;
 
-        var llmConfig = new LlmConfig { Endpoint = endpoint, Model = TestModel, MaxOutputTokens = 200 };
-        using var client = new OpenAiCompatClient(llmConfig);
+        var llmConfig = new LlmConfig { Endpoint = endpoint, Model = TestModel, MaxOutputTokens = 200, ApiKey = TestApiKey };
+        using var client = new OpenAiCompatClient(llmConfig) { ApiKey = TestApiKey };
 
         var tools = new ToolRegistry();
         tools.Register(new FileReadTool());
@@ -126,8 +131,20 @@ public class SmokeTests
         session.Messages.Last().Content.Should().NotBeNullOrWhiteSpace();
     }
 
+    /// <summary>
+    /// Live tests talk to a real inference server, so they only run on explicit opt-in
+    /// (OPENMONO_LIVE_TESTS=1) with an inference key in OPENMONO_TEST_API_KEY. Without both,
+    /// every test here skips and the normal suite never sends a request to a server on the
+    /// test host.
+    /// </summary>
+    private static bool LiveTestsEnabled =>
+        Environment.GetEnvironmentVariable("OPENMONO_LIVE_TESTS") == "1";
+
     private static async Task<string?> GetReachableEndpoint()
     {
+        Skip.IfNot(LiveTestsEnabled, "Live inference tests are opt-in: set OPENMONO_LIVE_TESTS=1");
+        Skip.If(string.IsNullOrWhiteSpace(TestApiKey), "Live inference tests need OPENMONO_TEST_API_KEY");
+
         var candidates = new List<string>();
         if (TestEndpoint is not null)
             candidates.Add(TestEndpoint);
