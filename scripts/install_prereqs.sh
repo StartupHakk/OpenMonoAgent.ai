@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# apt and dpkg must never wait on a prompt: no debconf questions, and
+# needrestart (Ubuntu 22.04+) must not open its service-restart dialog, which
+# hangs dpkg when there is no terminal. Values already set by the caller win.
+export DEBIAN_FRONTEND="${DEBIAN_FRONTEND:-noninteractive}"
+export NEEDRESTART_SUSPEND="${NEEDRESTART_SUSPEND:-1}"
+export NEEDRESTART_MODE="${NEEDRESTART_MODE:-l}"
+
 # ──────────────────────────────────────────────────────────────────────────────
 # OpenMono.ai — Prerequisite Installer for Ubuntu (and Ubuntu derivatives)
 #
@@ -119,7 +126,8 @@ else
     if ! command -v sudo &>/dev/null; then
         die "sudo is required. Run as root or install sudo first."
     fi
-    SUDO="sudo"
+    # sudo resets the environment, so pass the no-prompt apt settings through.
+    SUDO="sudo DEBIAN_FRONTEND=$DEBIAN_FRONTEND NEEDRESTART_SUSPEND=$NEEDRESTART_SUSPEND NEEDRESTART_MODE=$NEEDRESTART_MODE"
     ok "sudo available"
 fi
 
