@@ -7,7 +7,7 @@ namespace OpenMono.Tests.Scripts;
 /// <summary>
 /// Runs tests/scripts/test-compose-override.sh under bash so the shared
 /// scripts/lib/llama-compose.sh generator behind install.sh's compose
-/// overrides (no --api-key argv leak, LLAMA_API_KEY env wiring, default-off
+/// overrides (no --api-key argv leak, key-file wiring, no LLAMA_API_KEY env, default-off
 /// tuning knobs, variant equality) is exercised in the normal dotnet test
 /// suite. Skips (not fails) when bash is unavailable.
 /// </summary>

@@ -51,15 +51,15 @@ native_inference_key() {
 # nothing when there is no key. It sits beside docker/.env (which already holds
 # the key) rather than in ~/.openmono, which agent containers mount.
 native_inference_key_file() {
-    local key file dir tmp
+    local key file repo
     key="$(native_inference_key)"
     [[ -n "$key" ]] || return 0
-    file="${OPENMONO_INFERENCE_KEY_FILE:-${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}/docker/.llama-api-key}"
-    dir="$(dirname "$file")"
-    mkdir -p "$dir" || return 1
-    tmp="$(umask 077; mktemp "$dir/.llama-api-key.XXXXXX")" || return 1
-    ( umask 077; printf '%s\n' "$key" > "$tmp" ) && chmod 0600 "$tmp" && mv "$tmp" "$file" && chmod 0600 "$file" \
-        || { rm -f "$tmp"; return 1; }
+    repo="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+    # The lib ships beside this script (REPO_DIR may point at another checkout's data).
+    declare -F om_llama_key_file_write >/dev/null \
+        || source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../lib" && pwd)/llama-key.sh" || return 1
+    file="$(om_llama_key_file_path "$repo/docker")"
+    om_llama_key_file_write "$file" "$key" || return 1
     printf '%s' "$file"
 }
 
@@ -339,6 +339,7 @@ native_cmd_tunnel_rotate_key() {
     echo "LLAMA_API_KEY=$new_key" >> "$tmp"
     mv "$tmp" "$docker_env"
     chmod 0600 "$docker_env"
+    native_inference_key_file >/dev/null || warn "Could not write the inference key file"
     ok "LLAMA_API_KEY rotated in docker/.env"
 
     # Mirror the key into the agent's default backend key (backend-secrets.json,

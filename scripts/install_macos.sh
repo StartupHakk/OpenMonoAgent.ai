@@ -18,6 +18,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="$(dirname "$SCRIPT_DIR")"  # repo root (parent of scripts/)
 # shellcheck source=lib/log.sh
 source "$SCRIPT_DIR/lib/log.sh"
+# shellcheck source=lib/llama-key.sh
+source "$SCRIPT_DIR/lib/llama-key.sh"
 # shellcheck source=lib/dotnet.sh
 source "$SCRIPT_DIR/lib/dotnet.sh"
 # shellcheck source=lib/prism.sh
@@ -587,6 +589,9 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
         mv "$_env_tmp" "$ENV_FILE"
     fi
     chmod 0600 "$ENV_FILE"
+    # The 0600 key file llama-server (--api-key-file) and the gateway read.
+    om_llama_key_file_write "$(om_llama_key_file_path "$(dirname "$ENV_FILE")")" "$LLAMA_API_KEY" \
+        || warn "Could not write the inference key file $(om_llama_key_file_path "$(dirname "$ENV_FILE")")"
 
     if [ "$(mc_parallel_slots_default)" = "ask" ]; then
         om_choose_parallel_slots 1

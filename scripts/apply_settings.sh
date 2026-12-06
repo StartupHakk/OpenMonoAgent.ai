@@ -45,6 +45,8 @@ source "$SCRIPT_DIR/lib/model-config.sh"
 source "$SCRIPT_DIR/lib/ports.sh"
 # shellcheck source=lib/secrets.sh
 source "$SCRIPT_DIR/lib/secrets.sh"
+# shellcheck source=lib/llama-key.sh
+source "$SCRIPT_DIR/lib/llama-key.sh"
 
 MODE="check"
 QUIET=0
@@ -450,7 +452,10 @@ _check() {
         [[ -n "$want" ]] || return 0
         got="$(_env_get "$key" "$file")"
         if [[ "$got" != "$want" ]]; then
-            echo "  drift: $key=$got (want $want)  [$file]" >&2
+            case "$key" in
+                *KEY*) echo "  drift: $key differs (values not shown)  [$file]" >&2 ;;
+                *)     echo "  drift: $key=$got (want $want)  [$file]" >&2 ;;
+            esac
             drift=1
         fi
     }
@@ -472,6 +477,15 @@ _check() {
     _check_absent "$DOCKER_ENV" LLAMA_PARALLEL
     _check_absent "$DOCKER_ENV" STRATA_PARALLEL
     _check_env "$DOCKER_ENV" LLAMA_API_KEY "$key"
+    if [[ -n "$key" ]]; then
+        local kf kf_key=""
+        kf="$(om_llama_key_file_path "$(dirname "$DOCKER_ENV")")"
+        [[ -r "$kf" ]] && { IFS= read -r kf_key < "$kf" || true; }
+        if [[ "$kf_key" != "$key" ]]; then
+            echo "  drift: the inference key file differs from the local backend's key (values not shown)  [$kf]" >&2
+            drift=1
+        fi
+    fi
     if [[ -z "$key" ]]; then
         echo "  drift: the local backend has no API key, but the inference server needs a bearer key" >&2
         drift=1
@@ -641,6 +655,9 @@ _apply() {
     _env_set LLAMA_UPSTREAM "$upstream" "$DOCKER_ENV"
     if [[ -n "$key" ]]; then
         _env_set LLAMA_API_KEY "$key" "$DOCKER_ENV"
+        # The Docker llama-server, the gateway, Strata and the native server read this file.
+        om_llama_key_file_write "$(om_llama_key_file_path "$(dirname "$DOCKER_ENV")")" "$key" \
+            || warn "could not write the inference key file $(om_llama_key_file_path "$(dirname "$DOCKER_ENV")")"
     fi
     if [[ -n "$ctx" ]]; then
         _env_set CTX_SIZE "$ctx" "$DOCKER_ENV"

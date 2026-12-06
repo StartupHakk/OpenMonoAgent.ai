@@ -20,6 +20,9 @@ source "$SCRIPT_DIR/lib/ports.sh"
 # Shared llama compose fragment + legacy API-key repair (single source of truth).
 # shellcheck source=lib/llama-compose.sh
 source "$SCRIPT_DIR/lib/llama-compose.sh"
+# The inference key file the Docker llama-server and the gateway read.
+# shellcheck source=lib/llama-key.sh
+source "$SCRIPT_DIR/lib/llama-key.sh"
 # Built-in default, used only when the repo catalog is absent.
 FRP_VERSION_DEFAULT="$(vp_catalog_frp)"; FRP_VERSION_DEFAULT="${FRP_VERSION_DEFAULT:-0.71.1}"
 ENV_FILE="$REPO_DIR/docker/.env"
@@ -396,6 +399,9 @@ echo "LLAMA_API_KEY=$LLAMA_API_KEY" >> "$ENV_FILE.tmp"
 mv "$ENV_FILE.tmp" "$ENV_FILE"
 chmod 0600 "$ENV_FILE"
 ok "Wrote LLAMA_API_KEY to $ENV_FILE"
+# ...and the 0600 key file the servers read (never a container env var).
+om_llama_key_file_write "$(om_llama_key_file_path "$REPO_DIR/docker")" "$LLAMA_API_KEY" \
+    || err "Could not write the inference key file $(om_llama_key_file_path "$REPO_DIR/docker")"
 
 # ── Start frpc service ──────────────────────────────────────────────
 
@@ -477,18 +483,16 @@ EOF
     fi
 fi
 
-# ── Patch docker-compose.override.yml if it predates the API key env wiring ──
+# ── Patch docker-compose.override.yml if it predates the key file ──
 # Older installs baked the key into the llama-server command as an --api-key
-# argv flag (visible in `ps`) or omitted it entirely. The fix passes
-# LLAMA_API_KEY to the container as an environment variable instead, which
-# llama-server reads natively. Repair both old shapes via the shared lib
-# (om_llama_repair_legacy_api_key): strip any argv key line, then ensure the
-# env entry exists. Idempotent.
+# argv flag (visible in `ps`) or passed it as a LLAMA_API_KEY environment entry
+# (visible in `docker inspect`). llama-server now reads the key file (the
+# llama_api_key compose secret). Repair the old shapes via the shared lib
+# (om_llama_repair_legacy_api_key). Idempotent.
 
 OVERRIDE_FILE="$REPO_DIR/docker/docker-compose.override.yml"
-if [[ "$NATIVE_INFERENCE" != "true" && -f "$OVERRIDE_FILE" ]] &&
-   { grep -q -- '--api-key' "$OVERRIDE_FILE" || ! grep -q 'LLAMA_API_KEY=' "$OVERRIDE_FILE"; }; then
-    warn "docker-compose.override.yml predates the API key env fix — patching it in"
+if [[ "$NATIVE_INFERENCE" != "true" ]] && om_llama_override_needs_key_repair "$OVERRIDE_FILE"; then
+    warn "docker-compose.override.yml predates the inference key file — patching it"
     om_llama_repair_legacy_api_key "$OVERRIDE_FILE"
     ok "Patched $OVERRIDE_FILE"
 fi
@@ -523,8 +527,9 @@ else
     if command -v docker &>/dev/null && docker compose version &>/dev/null 2>&1; then
         if (cd "$REPO_DIR/docker" && docker compose ps --services 2>/dev/null | grep -q '^llama-server$'); then
             info "Restarting llama-server with new API key..."
-            (cd "$REPO_DIR/docker" && docker compose up -d llama-server) || \
-                warn "Restart failed — run manually: cd ${REPO_DIR}/docker && docker compose up -d llama-server"
+            # Recreate: compose does not notice a changed secret file by itself.
+            (cd "$REPO_DIR/docker" && docker compose up -d --force-recreate llama-server) || \
+                warn "Restart failed — run manually: cd ${REPO_DIR}/docker && docker compose up -d --force-recreate llama-server"
             sleep 2
             _probe_port="$(grep '^INFERENCE_PORT=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- | tr -d '[:space:]' || true)"
             _probe_code=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:${_probe_port:-${INFERENCE_PORT:-7474}}/v1/models" 2>/dev/null || echo "000")

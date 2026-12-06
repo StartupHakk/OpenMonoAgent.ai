@@ -99,9 +99,10 @@ then required: `strata.sh` refuses to start without one). Strata's run config
 (`strata-*.json`) holds the key, so it is rewritten atomically and kept mode
 0600; the key is never passed on a command line, and host-side probes send it
 to curl on stdin (`curl -K -`). Every OpenMono
-inference server runs with a bearer key — llama.cpp reads it from the
-`LLAMA_API_KEY` container env var, Strata reads `api_key` from its run
-config — so the key is not optional on any backend. After upgrading, restart
+inference server runs with a bearer key — llama.cpp and the gateway read it
+from `docker/.llama-api-key` (0600, mounted as a compose secret, never a
+container env var), Strata reads `api_key` from its run config — so the key is
+not optional on any backend. After upgrading, restart
 Strata once (`openmono restart`) so it rebinds to loopback. `apply_settings.sh` creates one on the
 managed local backend (`backend-secrets.json`) when it is missing, and the install and every `openmono start`
 run that apply — so an install made before this existed repairs itself on the

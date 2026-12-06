@@ -39,10 +39,11 @@
 #                               for small-VRAM hosts)
 #   LLAMA_EXTRA_ARGS          appended verbatim (escape hatch)
 #
-# The API key is deliberately NOT a CLI flag anywhere: --api-key would expose
-# the bearer token in `ps`/proc. llama-server reads LLAMA_API_KEY from its own
-# environment instead; an empty value enables no key (llama.cpp arg.cpp skips
-# empty keys).
+# The API key is deliberately NOT a CLI flag or an environment value anywhere:
+# --api-key would expose the bearer token in `ps`/proc, and a LLAMA_API_KEY
+# container env var in `docker inspect`. llama-server reads it from the
+# llama_api_key compose secret instead (LLAMA_ARG_API_KEY_FILE, the environment
+# form of --api-key-file, which holds only the path).
 
 # ── Build gating for newer llama-server flags ──────────────────────────────
 # Some knobs only exist on newer llama.cpp builds; an older or forked image
@@ -198,41 +199,61 @@ EOF
 
 # om_llama_api_key_env_lines
 #
-# Prints the llama-server environment: entry that carries the bearer key into
-# the container without putting it in argv. Empty value = no key enforced.
+# Prints the llama-server environment: entry that points llama-server at the
+# key file (the llama_api_key secret, mounted by docker-compose.yml) without
+# putting the key in argv or the container environment.
 # 6-space indented for the list-style environment: blocks used everywhere.
 om_llama_api_key_env_lines() {
-    printf '      - LLAMA_API_KEY=${LLAMA_API_KEY:-}\n'
+    printf '      - LLAMA_ARG_API_KEY_FILE=/run/secrets/llama_api_key\n'
+}
+
+# A command line carrying the key as argv: --api-key followed by a space, a
+# closing brace or the end of the line (never --api-key-file).
+OM_LLAMA_ARGV_KEY_RE='--api-key([[:space:]}]|$)'
+
+# om_llama_override_needs_key_repair <override-file>
+#
+# True when an override still carries the key as argv or as a LLAMA_API_KEY
+# environment entry, or lacks the key-file entry.
+om_llama_override_needs_key_repair() {
+    local file="$1"
+    [[ -f "$file" ]] || return 1
+    grep -qE -- "$OM_LLAMA_ARGV_KEY_RE" "$file" && return 0
+    grep -qE '^[[:space:]]*-[[:space:]]*LLAMA_API_KEY=' "$file" && return 0
+    grep -q 'LLAMA_ARG_API_KEY_FILE=' "$file" && return 1
+    return 0
 }
 
 # om_llama_repair_legacy_api_key <override-file>
 #
-# Repair an installer-generated docker-compose.override.yml that predates the
-# API key env wiring: older installs baked the key into the llama-server
-# command as an --api-key argv flag (visible in `ps`) or omitted it entirely.
-# Strip any --api-key command line, then ensure the LLAMA_API_KEY environment
-# entry exists — inserted after the first environment: line, or before the
-# first deploy/volumes/ports/healthcheck block when there is no env block.
-# Idempotent. The awk programs are single-quoted so the shell does not expand
-# the ${...}; inside the awk string the placeholder must be written WITHOUT a
-# backslash — "\$" is an unknown escape that makes awk warn on stderr.
+# Repair an installer-generated docker-compose.override.yml from an older
+# install: it baked the key into the llama-server command as an --api-key argv
+# flag (visible in `ps`), passed it as a LLAMA_API_KEY environment entry
+# (visible in `docker inspect`), or had neither. Strip both, then ensure the
+# LLAMA_ARG_API_KEY_FILE entry exists — inserted after the first environment:
+# line, or before the first deploy/volumes/ports/healthcheck block when there
+# is no env block. Idempotent. The awk programs are single-quoted so the shell
+# does not expand anything; inside them no "\$" escapes (awk warns on stderr).
 om_llama_repair_legacy_api_key() {
     local file="$1"
     local tmp="$file.tmp.$$"
+    local entry='      - LLAMA_ARG_API_KEY_FILE=/run/secrets/llama_api_key'
 
-    if grep -q -- '--api-key' "$file"; then
-        grep -v -- '--api-key' "$file" > "$tmp" || { rm -f "$tmp"; return 1; }
-        mv "$tmp" "$file"
+    if grep -qE -- "$OM_LLAMA_ARGV_KEY_RE" "$file" || grep -qE '^[[:space:]]*-[[:space:]]*LLAMA_API_KEY=' "$file"; then
+        grep -vE -- "$OM_LLAMA_ARGV_KEY_RE" "$file" | grep -vE '^[[:space:]]*-[[:space:]]*LLAMA_API_KEY=' > "$tmp" \
+            || true
+        [[ -s "$tmp" ]] || { rm -f "$tmp"; return 1; }
+        cat "$tmp" > "$file" && rm -f "$tmp"
     fi
 
-    grep -q 'LLAMA_API_KEY=' "$file" && return 0
+    grep -q 'LLAMA_ARG_API_KEY_FILE=' "$file" && return 0
 
     if grep -qE '^    environment:' "$file"; then
-        awk '!done && /^    environment:/ { print; print "      - LLAMA_API_KEY=${LLAMA_API_KEY:-}"; done=1; next } { print }' \
+        awk -v e="$entry" '!done && /^    environment:/ { print; print e; done=1; next } { print }' \
             "$file" > "$tmp" || { rm -f "$tmp"; return 1; }
     else
-        awk '!done && /^    (deploy|volumes|ports|healthcheck):/ { print "    environment:"; print "      - LLAMA_API_KEY=${LLAMA_API_KEY:-}"; done=1 } { print }' \
+        awk -v e="$entry" '!done && /^    (deploy|volumes|ports|healthcheck):/ { print "    environment:"; print e; done=1 } { print }' \
             "$file" > "$tmp" || { rm -f "$tmp"; return 1; }
     fi
-    mv "$tmp" "$file"
+    cat "$tmp" > "$file" && rm -f "$tmp"
 }

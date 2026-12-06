@@ -70,8 +70,10 @@ for f in cuda vulkan cpu; do
 done
 
 # ── (i) No --api-key anywhere in generated output ─────────────────────────────
+# (--api-key-file, which takes only a path, is fine; ARGV_KEY matches the key flag.)
+ARGV_KEY='--api-key([[:space:]}]|$)'
 for f in cuda vulkan cpu; do
-    if grep -q -- '--api-key' "$T/$f.yml"; then
+    if grep -qE -- "$ARGV_KEY" "$T/$f.yml"; then
         bad "$f: no --api-key anywhere in generated output"
     else
         ok "$f: no --api-key anywhere in generated output"
@@ -79,32 +81,47 @@ for f in cuda vulkan cpu; do
 done
 # The base compose file too.
 BASE="$REPO_DIR/docker/docker-compose.yml"
-if grep -q -- '--api-key' "$BASE"; then
+if grep -qE -- "$ARGV_KEY" "$BASE"; then
     bad "base docker-compose.yml: no --api-key anywhere"
 else
     ok "base docker-compose.yml: no --api-key anywhere"
 fi
 # ...and install.sh itself, outside comments (the only live emission path is
 # the lib; install.sh must not bake the flag any more).
-if grep -n -- '--api-key' "$REPO_DIR/scripts/install.sh" | grep -vq '^\s*[0-9]*:#'; then
+if grep -nE -- "$ARGV_KEY" "$REPO_DIR/scripts/install.sh" | grep -vq '^\s*[0-9]*:#'; then
     bad "install.sh: no --api-key flag outside comments"
 else
     ok "install.sh: no --api-key flag outside comments"
 fi
 
-# ── (ii) LLAMA_API_KEY env entry present, exactly once per file ──────────────
+# ── (ii) The key comes from the key file, never the container environment ───
 for f in cuda vulkan cpu; do
-    n="$(count_occurrences "$T/$f.yml" 'LLAMA_API_KEY=${LLAMA_API_KEY:-}')"
-    check_eq "$f: LLAMA_API_KEY env entry exactly once" "1" "$n"
+    n="$(count_occurrences "$T/$f.yml" 'LLAMA_ARG_API_KEY_FILE=/run/secrets/llama_api_key')"
+    check_eq "$f: key-file env entry exactly once" "1" "$n"
+    check_eq "$f: no LLAMA_API_KEY env entry" "0" "$(count_occurrences "$T/$f.yml" 'LLAMA_API_KEY=')"
 done
-n="$(count_occurrences "$BASE" 'LLAMA_API_KEY=${LLAMA_API_KEY:-}')"
-if awk 'f && /^  [a-z]+:/ { exit } /llama-server:/ { f = 1 } f' "$BASE" | grep -q 'LLAMA_API_KEY=${LLAMA_API_KEY:-}'; then
-    ok "base compose: llama-server carries LLAMA_API_KEY env entry"
-else
-    bad "base compose: llama-server carries LLAMA_API_KEY env entry"
-fi
-(( n >= 2 )) && ok "base compose: key wired on every service that needs it" \
-             || bad "base compose: key wired on every service that needs it (count=$n)"
+check_eq "base compose: no LLAMA_API_KEY in any environment" "0" \
+    "$(grep -cE '^[[:space:]]*-[[:space:]]*LLAMA_API_KEY=' "$BASE" || true)"
+svc_block() { awk -v s="  $2:" 'f && /^  [a-z][a-z-]*:/ { exit } $0 == s { f = 1 } f' "$1"; }
+svc_block "$BASE" llama-server | grep -q 'LLAMA_ARG_API_KEY_FILE=/run/secrets/llama_api_key' \
+    && ok "base compose: llama-server reads the key file" || bad "base compose: llama-server reads the key file"
+for svc in llama-server caddy llama-key-check; do
+    svc_block "$BASE" "$svc" | grep -qE '^      - llama_api_key$' \
+        && ok "base compose: $svc mounts the llama_api_key secret" \
+        || bad "base compose: $svc mounts the llama_api_key secret"
+done
+for svc in llama-server caddy; do
+    svc_block "$BASE" "$svc" | grep -A2 'depends_on:' | grep -q 'llama-key-check:' \
+        && ok "base compose: $svc waits for llama-key-check" \
+        || bad "base compose: $svc waits for llama-key-check"
+done
+grep -qE '^secrets:' "$BASE" && grep -q 'file: ${OPENMONO_INFERENCE_KEY_FILE:-./.llama-api-key}' "$BASE" \
+    && ok "base compose: llama_api_key secret is the 0600 key file beside docker/.env" \
+    || bad "base compose: llama_api_key secret is the 0600 key file beside docker/.env"
+CADDY="$REPO_DIR/docker/Caddyfile"
+check_eq "Caddyfile: no {\$LLAMA_API_KEY} placeholder" "0" "$(count_occurrences "$CADDY" '{$LLAMA_API_KEY}')"
+check_eq "Caddyfile: bearer read from the secret file on both routes" "2" \
+    "$(count_occurrences "$CADDY" 'Bearer {file./run/secrets/llama_api_key}')"
 
 # ── (iii) Each optional knob appears exactly once as a ${VAR:+...} line ──────
 declare -A KNB=(
@@ -160,7 +177,7 @@ check_eq "base compose: mmproj interpolation block untouched" "0" \
 # compare the remainder as a sorted set — what is left must be byte-identical
 # across CUDA / Vulkan / CPU, which is exactly the shared-lib guarantee.
 norm() {
-    grep -vE 'image:|deploy:|resources:|reservations:|driver:|count:|capabilities:|devices:|shm_size|group_add|/dev/dri|GGML_VULKAN_DEVICE|RADV_PERFTEST|LLAMA_API_KEY|command: >|environment:|^\s*$' "$1" |
+    grep -vE 'image:|deploy:|resources:|reservations:|driver:|count:|capabilities:|devices:|shm_size|group_add|/dev/dri|GGML_VULKAN_DEVICE|RADV_PERFTEST|LLAMA_ARG_API_KEY_FILE|command: >|environment:|^\s*$' "$1" |
         grep -vE -- '--threads|--threads-batch|--n-gpu-layers|-ngl |--no-mmap|--cache-type-k|--cache-type-v|--ctx-size \$\{CTX_SIZE:-|--batch-size|--ubatch-size' |
         sort
 }
@@ -190,11 +207,13 @@ with open(sys.argv[1]) as fh:
     doc = yaml.safe_load(fh)
 svc = doc["services"]["llama-server"]
 cmd = svc.get("command", "")
-assert "--api-key" not in cmd, "api key must not be in command"
+import re
+assert not re.search(r"--api-key(\s|}|$)", cmd), "api key must not be in command"
 if "environment" in svc:
     env = svc["environment"]
-    entries = env.values() if isinstance(env, dict) else env
-    assert any(str(e).startswith("LLAMA_API_KEY=") for e in entries), "env key missing"
+    entries = [f"{k}={v}" for k, v in env.items()] if isinstance(env, dict) else env
+    assert not any(str(e).startswith("LLAMA_API_KEY=") for e in entries), "key must not be in the environment"
+    assert any(str(e).startswith("LLAMA_ARG_API_KEY_FILE=") for e in entries), "key-file entry missing"
 PYEOF
         then ok "YAML parses + llama-server shape valid: $(basename "$f")"
         else bad "YAML parses + llama-server shape valid: $(basename "$f")"
@@ -204,27 +223,28 @@ else
     echo "skip - python3/PyYAML not present (skipping structural YAML validation)"
 fi
 
-# ── (viii) om_llama_repair_legacy_api_key repairs old --api-key overrides ───
-# Runs the repair (now factored into scripts/lib/llama-compose.sh so the
-# tunnel setup script and this test share one implementation) against a
-# synthetic legacy override: --api-key baked into the command, no env entry.
-# Asserts: no --api-key remains, exactly one LLAMA_API_KEY env line, the
-# repair prints nothing to stderr (a bare $ inside the single-quoted awk
-# programs; a \$ there makes awk warn "escape sequence not supported"), and
-# a second run is a no-op.
-repair_legacy_case() { # <name> <with-env-block:0|1>
-    local name="$1" with_env="$2" file err
+# ── (viii) om_llama_repair_legacy_api_key repairs old overrides ─────────────
+# Synthetic legacy overrides: the key baked into the command as --api-key, or
+# passed as a LLAMA_API_KEY environment entry (the previous wiring). Asserts:
+# no argv key and no LLAMA_API_KEY entry remain, exactly one key-file entry,
+# the repair is silent (no awk escape warnings) and a second run is a no-op.
+repair_legacy_case() { # <name> <env-block: none|other|key>
+    local name="$1" env="$2" file err n
     file="$T/legacy-$name.yml"
     {
         printf 'services:\n  llama-server:\n    image: example.test/server-cuda:test\n'
-        if [[ "$with_env" == "1" ]]; then
-            printf '    environment:\n      - GLIBC_TUNABLES=glibc.malloc.tcache_count=0\n'
-        fi
+        case "$env" in
+            other) printf '    environment:\n      - GLIBC_TUNABLES=glibc.malloc.tcache_count=0\n' ;;
+            key)   printf '    environment:\n      - LLAMA_API_KEY=${LLAMA_API_KEY:-}\n      - NVIDIA_VISIBLE_DEVICES=all\n' ;;
+        esac
         printf '    command: >\n'
         printf '      - --model /models/model.gguf\n'
-        printf '      - ${LLAMA_API_KEY:+--api-key ${LLAMA_API_KEY}}\n'
-        [[ "$with_env" == "1" ]] || printf '    volumes:\n      - ./models:/models:ro\n'
+        [[ "$env" == "key" ]] || printf '      - ${LLAMA_API_KEY:+--api-key ${LLAMA_API_KEY}}\n'
+        [[ "$env" != "none" ]] || printf '    volumes:\n      - ./models:/models:ro\n'
     } > "$file"
+
+    om_llama_override_needs_key_repair "$file" && ok "repair($name): detected as needing repair" \
+        || bad "repair($name): detected as needing repair"
 
     err="$(om_llama_repair_legacy_api_key "$file" 2>&1 >/dev/null)" || true
     if [[ -n "$err" ]]; then
@@ -233,31 +253,27 @@ repair_legacy_case() { # <name> <with-env-block:0|1>
         ok "repair($name): silent (no stderr output)"
     fi
 
-    if grep -q -- '--api-key' "$file"; then
-        bad "repair($name): --api-key line stripped"
-    else
-        ok "repair($name): --api-key line stripped"
-    fi
+    grep -qE -- "$ARGV_KEY" "$file" && bad "repair($name): --api-key line stripped" \
+        || ok "repair($name): --api-key line stripped"
+    check_eq "repair($name): no LLAMA_API_KEY env entry" "0" "$(grep -c 'LLAMA_API_KEY=' "$file" || true)"
+    n="$(grep -c '^      - LLAMA_ARG_API_KEY_FILE=/run/secrets/llama_api_key$' "$file" || true)"
+    check_eq "repair($name): key-file entry exactly once" "1" "$n"
+    grep -q -- '--model /models/model.gguf' "$file" && ok "repair($name): command kept" \
+        || bad "repair($name): command kept"
+    [[ "$env" != "key" ]] || { grep -q 'NVIDIA_VISIBLE_DEVICES=all' "$file" && ok "repair($name): other env kept" \
+        || bad "repair($name): other env kept"; }
 
-    local n
-    n="$(grep -c '^      - LLAMA_API_KEY=\${LLAMA_API_KEY:-}$' "$file" || true)"
-    if [[ "$n" == "1" ]]; then
-        ok "repair($name): LLAMA_API_KEY env entry exactly once"
-    else
-        bad "repair($name): LLAMA_API_KEY env entry exactly once (got $n)"
-    fi
-
-    # Idempotent: a second run must not insert a second entry.
+    om_llama_override_needs_key_repair "$file" && bad "repair($name): no longer needs repair" \
+        || ok "repair($name): no longer needs repair"
     om_llama_repair_legacy_api_key "$file"
-    n="$(grep -c '^      - LLAMA_API_KEY=\${LLAMA_API_KEY:-}$' "$file" || true)"
-    if [[ "$n" == "1" ]]; then
-        ok "repair($name): idempotent"
-    else
-        bad "repair($name): idempotent (got $n entries)"
-    fi
+    n="$(grep -c '^      - LLAMA_ARG_API_KEY_FILE=/run/secrets/llama_api_key$' "$file" || true)"
+    check_eq "repair($name): idempotent" "1" "$n"
 }
-repair_legacy_case "no-env" 0
-repair_legacy_case "with-env" 1
+repair_legacy_case "no-env" none
+repair_legacy_case "with-env" other
+repair_legacy_case "env-key" key
+om_llama_override_needs_key_repair "$T/does-not-exist.yml" && bad "repair: a missing override needs nothing" \
+    || ok "repair: a missing override needs nothing"
 
 # ── (ix) Build gating: flags the image build does not support are omitted ───
 GATED=(--spec-type --cache-ram --ctx-checkpoints --checkpoint-min-step --kv-unified)

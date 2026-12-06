@@ -46,6 +46,10 @@ source "$REPO_DIR/scripts/lib/ports.sh"
 source "$REPO_DIR/scripts/lib/secrets.sh"
 # shellcheck source=scripts/lib/curl-key.sh
 source "$REPO_DIR/scripts/lib/curl-key.sh"
+# shellcheck source=scripts/lib/llama-key.sh
+source "$REPO_DIR/scripts/lib/llama-key.sh"
+# shellcheck source=scripts/lib/llama-compose.sh
+source "$REPO_DIR/scripts/lib/llama-compose.sh"
 
 # On macOS Apple Silicon, llama-server runs natively via Homebrew (Metal GPU).
 # It is never started/stopped via Docker on this platform.
@@ -168,6 +172,26 @@ _env_set() {
     printf '%s=%s\n' "$key" "$val" >> "$tmp"
     mv "$tmp" "$env_file"
     chmod 0600 "$env_file"
+    # The servers read the key from its own 0600 file, never a container env var.
+    if [[ "$key" == "LLAMA_API_KEY" && -n "$val" ]]; then
+        om_llama_key_file_write "$(om_llama_key_file_path "$DOCKER_DIR")" "$val" \
+            || warn "Could not write the inference key file $(om_llama_key_file_path "$DOCKER_DIR")"
+    fi
+}
+
+# Before any compose call: mirror docker/.env's LLAMA_API_KEY into the key file
+# the llama_api_key secret mounts, and repair an installer-generated override
+# that still passes the key as argv or a container env var. The compose file's
+# llama-key-check refuses to start llama-server or the gateway on an empty file.
+_llama_key_prepare() {
+    om_llama_key_file_sync "$DOCKER_DIR" \
+        || warn "Could not write the inference key file $(om_llama_key_file_path "$DOCKER_DIR")"
+    local override="$DOCKER_DIR/docker-compose.override.yml"
+    if om_llama_override_needs_key_repair "$override"; then
+        om_llama_repair_legacy_api_key "$override" \
+            && info "Updated docker-compose.override.yml to read the inference key file" \
+            || warn "Could not update $override (llama-server key wiring)"
+    fi
 }
 
 # Effective web gateway port: docker/.env GATEWAY_PORT, else the shared default
@@ -354,14 +378,16 @@ _apply_llama_key_restart() {
             bash "$REPO_DIR/scripts/strata.sh" start || \
                 warn "Restart Strata manually: openmono restart"
         fi
+        # Recreate: compose does not notice a changed secret file by itself.
         if (cd "$DOCKER_DIR" && _compose ps --services 2>/dev/null | grep -q '^caddy$'); then
-            (cd "$DOCKER_DIR" && _compose up -d caddy) || \
+            (cd "$DOCKER_DIR" && _compose up -d --force-recreate caddy) || \
                 warn "Restart gateway manually: openmono restart"
         fi
     else
         _apply_inference_settings
         if (cd "$DOCKER_DIR" && docker compose ps --services 2>/dev/null | grep -q '^llama-server$'); then
             _export_gateway_bind
+            _llama_key_prepare
             (cd "$DOCKER_DIR" && docker compose up -d --force-recreate llama-server) || \
                 warn "Restart manually: cd $DOCKER_DIR && docker compose up -d --force-recreate llama-server"
         fi
@@ -373,6 +399,7 @@ _apply_llama_key_restart() {
 # (host.docker.internal:7474) instead of the llama-server container.
 _compose() {
     _export_gateway_bind
+    _llama_key_prepare
     if [[ "$(_inference_backend)" == "strata" && -f "$DOCKER_DIR/docker-compose.strata.yml" ]]; then
         docker compose -f docker-compose.yml -f docker-compose.strata.yml "$@"
     else
@@ -1054,6 +1081,7 @@ cmd_start() {
     fi
     info "Starting llama-server on port ${INFERENCE_PORT}..."
     _export_gateway_bind
+    _llama_key_prepare
     docker compose up -d llama-server
 
     info "Waiting for llama-server to be healthy (model load can take 1-3 min)..."
@@ -1896,6 +1924,7 @@ cmd_agent_sandbox() {
             fi
             if ! _inference_curl -sf "http://localhost:${_hport}/health" &>/dev/null; then
                 info "llama-server not responding on port ${_hport} — restarting..."
+                _llama_key_prepare
                 docker compose up -d llama-server
                 info "Waiting for llama-server to be healthy (model load can take 1-2 min)..."
                 for i in $(seq 1 36); do
@@ -2487,6 +2516,7 @@ _om_upgrade_refresh_llama() {
     # Point the override at the new image, then recreate so it applies.
     _om_upgrade_set_llama_image_env "$target"
     if (cd "$DOCKER_DIR" && docker compose ps --services 2>/dev/null | grep -q '^llama-server$'); then
+        _llama_key_prepare
         (cd "$DOCKER_DIR" && docker compose up -d --force-recreate llama-server >/dev/null 2>&1) \
             || warn "llama-server recreate failed — run: openmono start"
     fi
@@ -2523,6 +2553,7 @@ _om_upgrade_refresh_image_service() {
         return 1
     fi
     info "Updating ${service} image: ${current_img} → $target"
+    _llama_key_prepare
     if (cd "$DOCKER_DIR" && docker pull "$target" >/dev/null 2>&1) \
         && (cd "$DOCKER_DIR" && docker compose up -d --force-recreate "$service" >/dev/null 2>&1); then
         # Record what actually landed; status (pin vs latest) is preserved.
@@ -3991,6 +4022,8 @@ cmd_tunnel() {
                 echo "LLAMA_API_KEY=$new_key" >> "$tmp"
                 mv "$tmp" "$env_file"
                 chmod 0600 "$env_file"
+                om_llama_key_file_write "$(om_llama_key_file_path "$REPO_DIR/docker")" "$new_key" \
+                    || warn "Could not write the inference key file $(om_llama_key_file_path "$REPO_DIR/docker")"
                 _sync_api_key_to_settings "$new_key"
                 _apply_inference_settings
                 ok "LLAMA_API_KEY rotated in docker/.env (docker/.env + settings.json)"
@@ -4004,10 +4037,10 @@ cmd_tunnel() {
                         bash "$REPO_DIR/scripts/strata.sh" start || \
                             warn "Strata restart failed — run: openmono restart"
                     fi
-                    # Restart Caddy when present so it picks up the new env.
+                    # Recreate Caddy when present so it mounts the new key file.
                     if (cd "$REPO_DIR/docker" && _compose ps --services 2>/dev/null | grep -q '^caddy$'); then
                         info "Restarting Caddy gateway with new API key..."
-                        (cd "$REPO_DIR/docker" && _compose up -d caddy) || \
+                        (cd "$REPO_DIR/docker" && _compose up -d --force-recreate caddy) || \
                             warn "Restart failed — run manually: openmono restart"
                         ok "Gateway restarted"
                     else
@@ -4021,6 +4054,11 @@ cmd_tunnel() {
                         ok "llama-server recreated"
                     else
                         warn "llama-server is not running — start it with: openmono start"
+                    fi
+                    # The gateway checks the same key (read from the key file).
+                    if (cd "$REPO_DIR/docker" && _compose ps --services 2>/dev/null | grep -q '^caddy$'); then
+                        (cd "$REPO_DIR/docker" && _compose up -d --force-recreate caddy) || \
+                            warn "Gateway restart failed — run manually: openmono restart"
                     fi
                 else
                     warn "docker compose not found — restart llama-server manually to enforce the new key"

@@ -3,12 +3,15 @@
 # One front door for every inference-side service. frpc tunnels ONLY this port,
 # so the relay still allocates a single port to the user; Caddy fans requests
 # out by path. SearXNG and Scrapling have no native auth, so Caddy enforces the
-# shared LLAMA_API_KEY (L7 bearer) in front of them. llama-server keeps enforcing
-# its own key (read from the LLAMA_API_KEY env var), so /v1 stays a transparent
+# shared inference key (L7 bearer) in front of them. llama-server keeps enforcing
+# its own key (the same file, via --api-key-file), so /v1 stays a transparent
 # pass-through.
 #
+# The key is read from the llama_api_key compose secret,
+# /run/secrets/llama_api_key (surrounding whitespace trimmed), never from the
+# environment, so it is not visible with `docker inspect`.
+#
 # Substituted at load time from the environment (see docker-compose.yml):
-#   LLAMA_API_KEY       shared bearer token (reused from the inference key)
 #   LLAMA_UPSTREAM      e.g. llama-server:7474 — or host.docker.internal:7474
 #                       for the Strata backend (see docker-compose.strata.yml).
 #                       Despite the legacy name it is a plain OpenAI-compatible
@@ -46,7 +49,7 @@
 
 	# SearXNG — privacy metasearch (backs the agent's WebSearch tool).
 	handle /search* {
-		@noauth not header Authorization "Bearer {$LLAMA_API_KEY}"
+		@noauth not header Authorization "Bearer {file./run/secrets/llama_api_key}"
 		respond @noauth "Unauthorized" 401
 		reverse_proxy {$SEARXNG_UPSTREAM:searxng:8080} {
 			header_up Host {host}
@@ -58,7 +61,7 @@
 
 	# Scrapling — anti-bot web scraping (backs the agent's WebFetch tool).
 	handle /scrape* {
-		@noauth_scrape not header Authorization "Bearer {$LLAMA_API_KEY}"
+		@noauth_scrape not header Authorization "Bearer {file./run/secrets/llama_api_key}"
 		respond @noauth_scrape "Unauthorized" 401
 		reverse_proxy {$SCRAPLING_UPSTREAM:scrapling:5000} {
 			header_up Host {host}
@@ -69,7 +72,7 @@
 	}
 
 	# Everything else → the inference backend (OpenAI-compatible API). The
-	# backend enforces its own API key (llama LLAMA_API_KEY env / Strata --api-key),
+	# backend enforces its own API key (llama --api-key-file / Strata api_key),
 	# so no Caddy auth here. flush_interval -1 disables response
 	# buffering so SSE tokens stream through immediately.
 	handle {

@@ -63,7 +63,7 @@ service is absent.
 | **Gateway** | Caddy 2 · `:47480` |
 | **Search** | SearXNG — backs `WebSearch` |
 | **Scrape** | Scrapling + Camoufox — backs `WebFetch` |
-| **Auth** | shared `LLAMA_API_KEY` bearer on `/search*` and `/scrape*` |
+| **Auth** | shared inference key bearer (`LLAMA_API_KEY`, read from the `llama_api_key` secret file) on `/search*` and `/scrape*` |
 
 ```
                        ┌──────────── inference box ────────────┐

@@ -233,6 +233,13 @@ read_api_key() {
     printf '%s' "$key"
 }
 
+# Keep the 0600 key file the gateway reads (docker/.llama-api-key) in step.
+_write_key_file() {
+    declare -F om_llama_key_file_write >/dev/null || source "$SCRIPT_DIR/lib/llama-key.sh"
+    om_llama_key_file_write "$(om_llama_key_file_path "$(dirname "$DOCKER_ENV")")" "$1" \
+        || warn "Could not write the inference key file $(om_llama_key_file_path "$(dirname "$DOCKER_ENV")")"
+}
+
 # Read LLAMA_API_KEY like the regular install flow does — and when it is
 # missing, GENERATE + PERSIST one (openssl rand, mirroring openmono's
 # _ensure_llama_key) into docker/.env and mirror it into settings.json
@@ -244,6 +251,7 @@ ensure_api_key() {
     local key
     key="$(read_api_key)"
     if [[ -n "$key" ]]; then
+        _write_key_file "$key" >&2
         printf '%s' "$key"
         return 0
     fi
@@ -259,6 +267,7 @@ ensure_api_key() {
         chmod 0600 "$tmp" 2>/dev/null || true
         if mv "$tmp" "$DOCKER_ENV" 2>/dev/null; then
             chmod 0600 "$DOCKER_ENV" 2>/dev/null || true
+            _write_key_file "$key" >&2
         else
             rm -f "$tmp"
             return 0
