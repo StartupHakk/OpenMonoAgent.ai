@@ -170,22 +170,36 @@ public static class DefaultBackendStore
     /// from a relay the user chose), <c>yes</c> always, <c>no</c> never.
     /// </summary>
     public static (ApplyResult Result, string? Error) EnsureManaged(
-        string dataDir, string name, string endpoint, string? model, int? contextSize,
+        string dataDir, string preferredName, string endpoint, string? model, int? contextSize,
         string? key, string makeDefault = "auto")
     {
         var file = BackendsPath(dataDir);
         var root = LoadRoot(file);
         var current = FindDefaultName(root); // before the entry is added: an implicit single entry counts
+
+        // Which entry is this machine's server? The named one when it is a local server; else the
+        // one already flagged managed (its port may have changed); else a local entry at this very
+        // endpoint (a server somebody added by hand); else a new entry. The seeded "default" is never
+        // adopted by endpoint — it is folded in below.
+        bool IsManaged(JsonObject o) => string.Equals(Str(o, "managed"), BackendDefinition.ManagedLocal, StringComparison.OrdinalIgnoreCase);
+        var others = root.Where(kv => kv.Value is JsonObject && !kv.Key.Equals("default", StringComparison.OrdinalIgnoreCase)
+                                       && !kv.Key.Equals(preferredName, StringComparison.Ordinal))
+                         .Select(kv => (kv.Key, Entry: (JsonObject)kv.Value!)).ToList();
+        string name;
+        if (root[preferredName] is JsonObject named
+            && (IsManaged(named) || LoopbackAlias.IsLoopbackEndpoint(Str(named, "endpoint"))))
+            name = preferredName;
+        else if (others.FirstOrDefault(o => IsManaged(o.Entry)).Key is { } managedName)
+            name = managedName;
+        else if (others.FirstOrDefault(o => LoopbackAlias.IsLoopbackEndpoint(Str(o.Entry, "endpoint"))
+                                            && SameEndpoint(Str(o.Entry, "endpoint"), endpoint)).Key is { } sameName)
+            name = sameName;
+        else if (root[preferredName] is JsonObject)
+            return (new ApplyResult(preferredName, false, file),
+                    $"backend '{preferredName}' exists and is not a local server; pick another --name");
+        else
+            name = preferredName;
         var created = root[name] is not JsonObject;
-        if (!created)
-        {
-            var existing = (JsonObject)root[name]!;
-            var adoptable = string.Equals(Str(existing, "managed"), BackendDefinition.ManagedLocal, StringComparison.OrdinalIgnoreCase)
-                            || LoopbackAlias.IsLoopbackEndpoint(Str(existing, "endpoint"));
-            if (!adoptable)
-                return (new ApplyResult(name, false, file),
-                        $"backend '{name}' exists and is not a local server; pick another --name");
-        }
 
         var entry = root[name] as JsonObject ?? new JsonObject();
         root[name] = entry;
@@ -312,6 +326,10 @@ public static class DefaultBackendStore
         if (JsonNode.Parse(File.ReadAllText(p)) is JsonObject root && root["llm"] is JsonObject llm && llm.Remove("api_key"))
             ConfigStore.WriteAtomicPrivate(p, root.ToJsonString(Indented));
     }
+
+    private static bool SameEndpoint(string? a, string? b)
+        => !string.IsNullOrWhiteSpace(a) && !string.IsNullOrWhiteSpace(b)
+           && string.Equals(a!.Trim().TrimEnd('/'), b!.Trim().TrimEnd('/'), StringComparison.OrdinalIgnoreCase);
 
     private static string? Str(JsonObject o, string key)
         => o[key] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;

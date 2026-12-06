@@ -93,6 +93,11 @@ public sealed class BackendConfigConformanceTests : IDisposable
             ["""{ "default": { "name": "default", "endpoint": "http://127.0.0.1:7474", "default_model": "seeded-model", "nickname": "Mine", "is_local": true, "default": true }, "_default_backend": "default" }"""],
             null,
             "backends ensure-managed --endpoint http://127.0.0.1:7474 --key-file {DIR}/server.key");
+        yield return Case("ensure-managed-adopts-a-hand-added-local-server-and-follows-a-port-change",
+            ["""{ "mine": { "name": "mine", "endpoint": "http://127.0.0.1:7474", "is_local": true, "default": true }, "_default_backend": "mine" }"""],
+            null,
+            "backends ensure-managed --endpoint http://127.0.0.1:7474 --model m1",
+            "backends ensure-managed --endpoint http://127.0.0.1:9999 --model m2 --context-size 16384");
         yield return Case("preexisting-default-entry-is-edited-in-place",
             ["""{ "default": { "name": "default", "endpoint": "http://x.example:1", "is_local": false, "default": true }, "_default_backend": "default" }"""],
             null,

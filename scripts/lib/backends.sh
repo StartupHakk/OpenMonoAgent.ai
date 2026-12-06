@@ -33,9 +33,9 @@ om_bk_is_loopback() {
     esac
     host="${host%%:*}"
     case "$host" in
-        localhost|127.*|host.docker.internal) return 0 ;;
+        localhost|host.docker.internal) return 0 ;;
     esac
-    return 1
+    [[ "$host" =~ ^127(\.[0-9]{1,3}){3}$ ]]
 }
 
 # 0 for an absolute http(s) URL with a host.
@@ -224,8 +224,8 @@ om_bk_mirror() { # <dir>
 # written when given, so re-running an installer never rotates it. "auto" makes it the default
 # only when there is no default or the current default is a managed local server.
 om_bk_ensure_managed() {
-    local dir="$1" name="$2" ep="$3" model="$4" ctx="$5" key="$6" mk="${7:-auto}"
-    local f current take=false
+    local dir="$1" pref="$2" ep="$3" model="$4" ctx="$5" key="$6" mk="${7:-auto}"
+    local name="$pref" f current take=false
     f="$(om_bk_file "$dir")"
     mkdir -p "$dir" || return 1
     if [[ -f "$f" ]] && ! jq -e 'type == "object"' "$f" >/dev/null 2>&1; then
@@ -234,12 +234,26 @@ om_bk_ensure_managed() {
     fi
     [[ -f "$f" ]] || ( umask 077; echo '{}' > "$f" )
     current="$(om_bk_default_name "$dir")"
-    if jq -e --arg n "$name" '((.[$n] // empty) | type) == "object"' "$f" >/dev/null 2>&1; then
-        local mg old; mg="$(om_bk_field "$dir" "$name" managed)"; old="$(om_bk_field "$dir" "$name" endpoint)"
-        if [[ "$mg" != local ]] && ! om_bk_is_loopback "$old"; then
-            echo "error: backend '$name' exists and is not a local server; pick another --name" >&2
-            return 1
-        fi
+    # Which entry is this machine's server? The named one when it is a local server; else the one
+    # already flagged managed (its port may have changed); else a local entry at this very endpoint;
+    # else a new entry. The seeded "default" is never adopted by endpoint — it is folded in below.
+    name="$(jq -r --arg p "$pref" --arg ep "$ep" '
+        def loop: (. // "" | ascii_downcase) as $e
+            | ($e | test("^[a-z]+://([^/@]*@)?(localhost|host\\.docker\\.internal|127(\\.[0-9]{1,3}){3}|\\[::1\\])([:/?#]|$)"));
+        def norm: (. // "") | sub("/+$"; "") | ascii_downcase;
+        def managed: (.managed // "") == "local";
+        [to_entries[] | select((.value | type) == "object")] as $e
+        | ($e | map(select((.key | ascii_downcase) != "default" and .key != $p))) as $o
+        | (($e | map(select(.key == $p)) | .[0]) // null) as $named
+        | if $named != null and ($named.value | managed or (.endpoint | loop)) then $p
+          elif ($o | map(select(.value | managed)) | length) > 0 then ($o | map(select(.value | managed)) | .[0].key)
+          elif ($o | map(select((.value.endpoint | loop) and ((.value.endpoint | norm) == ($ep | norm)))) | length) > 0
+               then ($o | map(select((.value.endpoint | loop) and ((.value.endpoint | norm) == ($ep | norm)))) | .[0].key)
+          elif $named != null then "!not-a-local-server!"
+          else $p end' "$f")" || return 1
+    if [[ "$name" == "!not-a-local-server!" ]]; then
+        echo "error: backend '$pref' exists and is not a local server; pick another --name" >&2
+        return 1
     fi
     case "$mk" in
         yes) take=true ;;

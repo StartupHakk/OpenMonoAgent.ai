@@ -48,10 +48,9 @@ public static class LoopbackAlias
     {
         if (string.IsNullOrWhiteSpace(endpoint) || !Uri.TryCreate(endpoint, UriKind.Absolute, out var uri))
             return false;
-        var host = uri.Host;
+        var host = uri.Host.Trim('[', ']');
         return host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
-            || host.StartsWith("127.", StringComparison.Ordinal)
-            || host == "::1" || host == "[::1]"
-            || host.Equals("host.docker.internal", StringComparison.OrdinalIgnoreCase);
+            || host.Equals("host.docker.internal", StringComparison.OrdinalIgnoreCase)
+            || (System.Net.IPAddress.TryParse(host, out var ip) && System.Net.IPAddress.IsLoopback(ip));
     }
 }
