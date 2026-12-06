@@ -1379,14 +1379,18 @@ public sealed class ConversationLoop : IDisposable
                     _ => "",
                 };
                 _output.WriteWarning(budgetMsg);
-                if (_sink is not null) _ = _sink.OnSubAgentLogAsync(budgetMsg);
+                // Awaited so the notice lands in order in the extension, before any reply below.
+                if (_sink is not null) await _sink.OnSubAgentLogAsync(budgetMsg);
 
                 if (budgetAction is ExploreBudgetAction.Finish or ExploreBudgetAction.PostSuccessFinish)
                 {
                     await siblingAbortCts.CancelAsync();
                     _session.AddMessage(new Message { Role = MessageRole.User, Content = budgetMsg });
-                    _journal.FinishTurn(budgetAction == ExploreBudgetAction.Finish
-                        ? "explore_without_act" : "post_success_wander");
+                    var finishReason = budgetAction == ExploreBudgetAction.Finish
+                        ? "explore_without_act" : "post_success_wander";
+                    // One last tool-less model reply so the turn never ends silently.
+                    await WriteGuardStopReplyAsync(options, finishReason, ct);
+                    _journal.FinishTurn(finishReason);
                     await EmitTurnUsageAsync();
                     return;
                 }
@@ -1482,6 +1486,82 @@ public sealed class ConversationLoop : IDisposable
                 await EmitUsageAsync();
             _liveFeedback?.EndTurn();
         }
+    }
+
+    /// <summary>
+    /// After a turn guard stops the turn (the stop notice is already the last User message),
+    /// asks the model once more with no tools offered so it can tell the user what it learned
+    /// and what it needs. The reply streams like any assistant text. If the call fails or
+    /// returns no text, a short fallback reply naming the reason is emitted instead, so the
+    /// frontend always gets a final message.
+    /// </summary>
+    internal async Task WriteGuardStopReplyAsync(LlmOptions options, string reason, CancellationToken ct)
+    {
+        var text = new StringBuilder();
+        string? failure = null;
+        var started = false;
+        try
+        {
+            var window = new List<Message>(_checkpointer.BuildContextWindow(_session));
+            var estimate = TokenEstimate.EstimatePayload(window, null, ActiveModel);
+            if (EffectiveContextSize > 0 && estimate >= EffectiveContextSize)
+                throw new ContextOverflowException(
+                    $"estimated request (~{estimate} tokens) exceeds the context window ({EffectiveContextSize} tokens)");
+
+            var maxTokens = ContextBudget.ClampMaxTokens(EffectiveContextSize, estimate, Math.Min(options.MaxTokens, 1024));
+            var opts = options with { MaxTokens = maxTokens, BeforeRetry = null };
+            await foreach (var chunk in _llm.StreamChatAsync(window, tools: null, opts, ct))
+            {
+                // Tool calls are ignored: none were offered and the turn is over.
+                if (chunk.TextDelta is not { Length: > 0 } delta) continue;
+                if (!started)
+                {
+                    _output.StartAssistantResponse();
+                    started = true;
+                }
+                text.Append(delta);
+                _output.StreamText(delta);
+                if (_sink is not null) await _sink.OnTextDeltaAsync(delta);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            failure = ex.Message;
+            Log.Warn($"[OMA_GUARD] stop reply failed ({reason}): {ex.Message}");
+        }
+
+        if (text.Length == 0)
+        {
+            var fallback = GuardStopFallback(reason, failure);
+            if (!started)
+            {
+                _output.StartAssistantResponse();
+                started = true;
+            }
+            text.Append(fallback);
+            _output.StreamText(fallback);
+            if (_sink is not null) await _sink.OnTextDeltaAsync(fallback);
+        }
+
+        if (started) _output.EndAssistantResponse();
+        _session.AddMessage(new Message { Role = MessageRole.Assistant, Content = text.ToString() });
+    }
+
+    internal static string GuardStopFallback(string reason, string? failure)
+    {
+        var why = reason switch
+        {
+            "explore_without_act" => "too many read/explore tool calls in a row without a change or a plan",
+            "post_success_wander" => "the change already succeeded and the turn kept going past the allowed follow-up calls",
+            _ => reason,
+        };
+        var detail = string.IsNullOrWhiteSpace(failure) ? "" : $" (a summary could not be generated: {failure})";
+        return $"I stopped this turn ({reason}): {why}{detail}. Tell me how you'd like to continue, " +
+               "or send a follow-up message and I'll pick up from here.";
     }
 
     private async Task ReportIterationCapAsync(int maxIterations, List<ToolCall> lastToolCalls, CancellationToken ct)

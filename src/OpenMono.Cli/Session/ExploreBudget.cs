@@ -22,11 +22,14 @@ public enum ExploreBudgetAction
 /// Two adjacent turn guards, evaluated once per tool batch:
 ///
 /// 1. Explore/read budget — counts consecutive non-act tool calls (FileRead/Grep/Glob/
-///    ListDirectory/Bash and anything else that is not an act). An act (FileWrite/FileEdit/
-///    ApplyPatch/CreatePlan/ImplementPlan) resets the streak. After <see cref="NudgeAfter"/>
-///    consecutive non-act calls it nudges the model to start writing/planning (or explain what
-///    it still needs); after <see cref="FinishAfter"/> more it ends the turn instead of letting
-///    an explore-only turn run to the iteration cap.
+///    ListDirectory/ReadOutput, read-only shell commands, and anything else that is not an
+///    act). An act resets the streak: FileWrite/FileEdit/ApplyPatch/CreatePlan/ImplementPlan,
+///    and any Bash/HostExec command that is not plainly read-only (see
+///    <see cref="ReadOnlyCommand"/>: builds, migrations, installs, <c>sed -i</c>, redirections,
+///    container commands and unknown programs all count as acts). After
+///    <see cref="NudgeAfter"/> consecutive non-act calls it nudges the model to start
+///    writing/planning (or explain what it still needs); after <see cref="FinishAfter"/> more it
+///    ends the turn instead of letting an explore-only turn run to the iteration cap.
 ///
 /// 2. Post-success wrap-up — once the turn has a successful write act AND a later passing
 ///    targeted test run (dotnet test / npm test / pytest / ...), further investigation or
@@ -42,6 +45,9 @@ public sealed class ExploreBudgetTracker(AppConfig config)
         ["FileWrite", "FileEdit", "ApplyPatch", "CreatePlan", "ImplementPlan"];
 
     private static readonly string[] WriteToolNames = ["FileWrite", "FileEdit", "ApplyPatch"];
+
+    /// <summary>Shell tools whose calls count as acts unless the command is plainly read-only.</summary>
+    private static readonly string[] ShellToolNames = ["Bash", "HostExec"];
 
     private static readonly string[] TestCommandMarkers =
     [
@@ -105,7 +111,7 @@ public sealed class ExploreBudgetTracker(AppConfig config)
                 }
             }
 
-            if (act)
+            if (act || IsShellAct(call))
             {
                 _consecutiveNonAct = 0;
                 if (IsWriteTool(call.Name) && !result.IsError)
@@ -137,6 +143,15 @@ public sealed class ExploreBudgetTracker(AppConfig config)
 
     private static bool IsAct(string name) =>
         ActToolNames.Contains(name, StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// A Bash/HostExec call that is not plainly read-only. Resets the explore streak only; the
+    /// post-success wrap-up guard keeps treating shell calls as non-act so re-running tests or
+    /// poking at unrelated failures after a successful change still counts as wandering.
+    /// </summary>
+    internal static bool IsShellAct(ToolCall call) =>
+        ShellToolNames.Contains(call.Name, StringComparer.OrdinalIgnoreCase)
+        && !ReadOnlyCommand.IsReadOnly(ArgumentString(call, "command"));
 
     private static bool IsWriteTool(string name) =>
         WriteToolNames.Contains(name, StringComparer.OrdinalIgnoreCase);

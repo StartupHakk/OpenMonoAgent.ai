@@ -36,7 +36,7 @@ public class ExploreBudgetTests : IDisposable
     public async Task ExploreBudget_15NonActTools_InjectsNudge_ToolsStillRun()
     {
         var config = new AppConfig { ExploreNudgeAfter = 15, ExploreFinishAfter = 15, PostSuccessFinishAfter = 0 };
-        var rounds = new List<List<StreamChunk>>();
+        var rounds = new List<List<StreamChunk>?>();
         for (var i = 0; i < 15; i++) rounds.Add(ReadRound(i));
         rounds.Add(TextRound());
 
@@ -54,9 +54,9 @@ public class ExploreBudgetTests : IDisposable
     public async Task ExploreBudget_30NonActTools_FinishesTurn()
     {
         var config = new AppConfig { ExploreNudgeAfter = 15, ExploreFinishAfter = 15, PostSuccessFinishAfter = 0 };
-        var rounds = new List<List<StreamChunk>>();
-        for (var i = 0; i < 31; i++) rounds.Add(ReadRound(i));
-        rounds.Add(TextRound());
+        var rounds = new List<List<StreamChunk>?>();
+        for (var i = 0; i < 30; i++) rounds.Add(ReadRound(i));
+        rounds.Add(TextRound("Here is what I found."));   // the tool-less stop reply
 
         var (session, journal, loop) = Build(config, rounds, ["FileRead", "Bash"]);
         await loop.RunTurnAsync("explore the repo", null, CancellationToken.None);
@@ -65,6 +65,109 @@ public class ExploreBudgetTests : IDisposable
             m.Role == MessageRole.User && m.Content != null && m.Content.Contains("Explore budget"));
         session.Messages.Count(m => m.Role == MessageRole.Tool).Should().Be(30);
         journal.Events.OfType<TurnFinished>().Last().FinishReason.Should().Be("explore_without_act");
+
+        // The turn ends with a final assistant reply, produced with no tools offered.
+        var last = session.Messages[^1];
+        last.Role.Should().Be(MessageRole.Assistant);
+        last.Content.Should().Be("Here is what I found.");
+        last.ToolCalls.Should().BeNull();
+        _llm!.ToolsSeen[^1].Should().BeNull();
+        _llm.ToolsSeen[0].Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task ExploreBudget_Finish_StopReplyFails_EmitsFallbackReply()
+    {
+        var config = new AppConfig { ExploreNudgeAfter = 2, ExploreFinishAfter = 2, PostSuccessFinishAfter = 0 };
+        var rounds = new List<List<StreamChunk>?>();
+        for (var i = 0; i < 4; i++) rounds.Add(ReadRound(i));
+        rounds.Add(null);   // the stop-reply call throws
+
+        var (session, journal, loop) = Build(config, rounds, ["FileRead"]);
+        await loop.RunTurnAsync("explore the repo", null, CancellationToken.None);
+
+        journal.Events.OfType<TurnFinished>().Last().FinishReason.Should().Be("explore_without_act");
+        var last = session.Messages[^1];
+        last.Role.Should().Be(MessageRole.Assistant);
+        last.ToolCalls.Should().BeNull();
+        last.Content.Should().Contain("explore_without_act").And.Contain("server unavailable");
+    }
+
+    [Fact]
+    public async Task ExploreBudget_Finish_StopReplyEmpty_EmitsFallbackReply()
+    {
+        var config = new AppConfig { ExploreNudgeAfter = 2, ExploreFinishAfter = 2, PostSuccessFinishAfter = 0 };
+        var rounds = new List<List<StreamChunk>?>();
+        for (var i = 0; i < 4; i++) rounds.Add(ReadRound(i));
+        rounds.Add(ReadRound(99));   // the model tries a tool call anyway — ignored, no text
+
+        var (session, journal, loop) = Build(config, rounds, ["FileRead"]);
+        await loop.RunTurnAsync("explore the repo", null, CancellationToken.None);
+
+        journal.Events.OfType<TurnFinished>().Last().FinishReason.Should().Be("explore_without_act");
+        session.Messages.Count(m => m.Role == MessageRole.Tool).Should().Be(4);
+        var last = session.Messages[^1];
+        last.Role.Should().Be(MessageRole.Assistant);
+        last.ToolCalls.Should().BeNull();
+        last.Content.Should().StartWith("I stopped this turn (explore_without_act)");
+    }
+
+    [Fact]
+    public async Task ExploreBudget_WritingShellCommands_DoNotTriggerBudget()
+    {
+        // Old thresholds on purpose: 40 writing Bash/HostExec calls must never count as exploring.
+        var config = new AppConfig { ExploreNudgeAfter = 15, ExploreFinishAfter = 15, PostSuccessFinishAfter = 0 };
+        var rounds = new List<List<StreamChunk>?>();
+        for (var i = 0; i < 40; i++)
+        {
+            rounds.Add(i % 2 == 0
+                ? BashRound($"b{i}", $"cd /workspace/server && dotnet ef database update --verbose{i}")
+                : Round($"h{i}", "HostExec", $"{{\"command\":\"sed -i '' s/a/b/ file{i}.env\"}}"));
+        }
+        rounds.Add(TextRound());
+
+        var (session, journal, loop) = Build(config, rounds, ["Bash", "HostExec"]);
+        session.Meta.HostEnabled = true;
+        await loop.RunTurnAsync("set up the database", null, CancellationToken.None);
+
+        session.Messages.Count(m => m.Role == MessageRole.Tool).Should().Be(40);
+        session.Messages.Should().NotContain(m =>
+            m.Role == MessageRole.User && m.Content != null && m.Content.Contains("Explore budget"));
+        journal.Events.OfType<TurnFinished>().Last().FinishReason.Should().Be("text_only");
+    }
+
+    [Fact]
+    public async Task ExploreBudget_ReadOnlyShellCommands_FinishAtDefaultThreshold()
+    {
+        var config = new AppConfig { PostSuccessFinishAfter = 0 };   // defaults: 25 + 25
+        var rounds = new List<List<StreamChunk>?>();
+        for (var i = 0; i < 50; i++)
+            rounds.Add(BashRound($"b{i}", $"grep -rn needle{i} src | head -20"));
+        rounds.Add(TextRound("Summary."));
+
+        var (session, journal, loop) = Build(config, rounds, ["Bash"]);
+        await loop.RunTurnAsync("look around", null, CancellationToken.None);
+
+        session.Messages.Count(m => m.Role == MessageRole.Tool).Should().Be(50);
+        session.Messages.Count(m =>
+            m.Role == MessageRole.User && m.Content != null && m.Content.Contains("Explore budget")).Should().Be(2);
+        journal.Events.OfType<TurnFinished>().Last().FinishReason.Should().Be("explore_without_act");
+        session.Messages[^1].Content.Should().Be("Summary.");
+    }
+
+    [Fact]
+    public async Task ExploreBudget_ReadOnlyShellCommands_49DoNotFinish()
+    {
+        var config = new AppConfig { PostSuccessFinishAfter = 0 };
+        var rounds = new List<List<StreamChunk>?>();
+        for (var i = 0; i < 49; i++)
+            rounds.Add(BashRound($"b{i}", $"git log --oneline -n {i + 1}"));
+        rounds.Add(TextRound());
+
+        var (session, journal, loop) = Build(config, rounds, ["Bash"]);
+        await loop.RunTurnAsync("look around", null, CancellationToken.None);
+
+        journal.Events.OfType<TurnFinished>().Last().FinishReason.Should().Be("text_only");
     }
 
     [Fact]
@@ -73,7 +176,7 @@ public class ExploreBudgetTests : IDisposable
         // Nudge at 3, finish at 3+3=6 consecutive non-act tools. Interleaved successful
         // FileWrites keep the streak at 2 so neither fires.
         var config = new AppConfig { ExploreNudgeAfter = 3, ExploreFinishAfter = 3, PostSuccessFinishAfter = 0 };
-        var rounds = new List<List<StreamChunk>>
+        var rounds = new List<List<StreamChunk>?>
         {
             ReadRound(0), ReadRound(1),
             WriteRound("w1", "/src/a.cs"),
@@ -95,7 +198,7 @@ public class ExploreBudgetTests : IDisposable
     public async Task ExploreBudget_CreatePlanCountsAsAct()
     {
         var config = new AppConfig { ExploreNudgeAfter = 3, ExploreFinishAfter = 3, PostSuccessFinishAfter = 0 };
-        var rounds = new List<List<StreamChunk>>
+        var rounds = new List<List<StreamChunk>?>
         {
             ReadRound(0), ReadRound(1),
             Round("p1", "CreatePlan", "{}"),
@@ -113,8 +216,8 @@ public class ExploreBudgetTests : IDisposable
     public void AppConfig_ExploreBudget_Defaults()
     {
         var config = new AppConfig();
-        config.ExploreNudgeAfterValue.Should().Be(15);
-        config.ExploreFinishAfterValue.Should().Be(15);
+        config.ExploreNudgeAfterValue.Should().Be(25);
+        config.ExploreFinishAfterValue.Should().Be(25);
         config.PostSuccessFinishAfterValue.Should().Be(8);
     }
 
@@ -176,7 +279,7 @@ public class ExploreBudgetTests : IDisposable
         // K=1: first extra non-act call after (act + passing targeted test) nudges,
         // the second finishes the turn.
         var config = new AppConfig { ExploreNudgeAfter = 0, ExploreFinishAfter = 0, PostSuccessFinishAfter = 1 };
-        var rounds = new List<List<StreamChunk>>
+        var rounds = new List<List<StreamChunk>?>
         {
             WriteRound("w1", "/src/a.cs"),
             BashRound("b1", "dotnet test"),          // passes → arms the guard
@@ -198,7 +301,7 @@ public class ExploreBudgetTests : IDisposable
     public async Task PostSuccess_OutOfScopeEditAttempt_CountsAsWander()
     {
         var config = new AppConfig { ExploreNudgeAfter = 0, ExploreFinishAfter = 0, PostSuccessFinishAfter = 1 };
-        var rounds = new List<List<StreamChunk>>
+        var rounds = new List<List<StreamChunk>?>
         {
             WriteRound("w1", "/src/a.cs"),
             BashRound("b1", "dotnet test src/OpenMono.Tests"), // passes → armed
@@ -219,7 +322,7 @@ public class ExploreBudgetTests : IDisposable
     public async Task PostSuccess_DisabledByZero_NoNudgeNoFinish()
     {
         var config = new AppConfig { ExploreNudgeAfter = 0, ExploreFinishAfter = 0, PostSuccessFinishAfter = 0 };
-        var rounds = new List<List<StreamChunk>>
+        var rounds = new List<List<StreamChunk>?>
         {
             WriteRound("w1", "/src/a.cs"),
             BashRound("b1", "dotnet test"),
@@ -239,10 +342,12 @@ public class ExploreBudgetTests : IDisposable
 
     // ─── Harness ────────────────────────────────────────────────────────────────
 
+    private FakeLlmClient? _llm;
+
     private (SessionState session, TurnJournal journal, ConversationLoop loop) Build(
-        AppConfig config, List<List<StreamChunk>> rounds, params string[] toolNames)
+        AppConfig config, List<List<StreamChunk>?> rounds, params string[] toolNames)
     {
-        var llm = new FakeLlmClient([.. rounds]);
+        var llm = _llm = new FakeLlmClient([.. rounds]);
         var tools = new ToolRegistry();
         foreach (var name in toolNames) tools.Register(new NamedTool(name));
 
@@ -276,9 +381,9 @@ public class ExploreBudgetTests : IDisposable
 
     // ─── Round builders ─────────────────────────────────────────────────────────
 
-    private static List<StreamChunk> TextRound() =>
+    private static List<StreamChunk> TextRound(string text = "Done.") =>
     [
-        new() { TextDelta = "Done.", IsComplete = false },
+        new() { TextDelta = text, IsComplete = false },
         new() { IsComplete = true },
     ];
 
@@ -304,10 +409,14 @@ public class ExploreBudgetTests : IDisposable
 
     private sealed class FakeLlmClient : ILlmClient
     {
-        private readonly List<List<StreamChunk>> _rounds;
+        private readonly List<List<StreamChunk>?> _rounds;
         private int _roundIndex;
 
-        public FakeLlmClient(List<List<StreamChunk>> rounds) => _rounds = rounds;
+        /// <summary>The tool definitions passed on each call (null = no tools offered).</summary>
+        public List<JsonElement?> ToolsSeen { get; } = [];
+
+        /// <summary>A null round throws, simulating a failed request.</summary>
+        public FakeLlmClient(List<List<StreamChunk>?> rounds) => _rounds = rounds;
 
         public async IAsyncEnumerable<StreamChunk> StreamChatAsync(
             IReadOnlyList<Message> messages,
@@ -315,10 +424,13 @@ public class ExploreBudgetTests : IDisposable
             LlmOptions options,
             [EnumeratorCancellation] CancellationToken ct)
         {
+            ToolsSeen.Add(tools);
             var chunks = _roundIndex < _rounds.Count
                 ? _rounds[_roundIndex]
                 : [new StreamChunk { TextDelta = "", IsComplete = true }];
             _roundIndex++;
+            if (chunks is null)
+                throw new InvalidOperationException("server unavailable");
 
             foreach (var chunk in chunks)
             {

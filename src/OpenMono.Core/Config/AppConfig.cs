@@ -28,8 +28,11 @@ public sealed class AppConfig
     public int? ExploreNudgeAfter { get; set; }
     public int? ExploreFinishAfter { get; set; }
     public int? PostSuccessFinishAfter { get; set; }
-    public int ExploreNudgeAfterValue => ExploreNudgeAfter ?? 15;
-    public int ExploreFinishAfterValue => ExploreFinishAfter ?? 15;
+    // Defaults: nudge after 25 consecutive explore calls, end the turn after 25 more (50 total).
+    // Settings keys: explore_nudge_after / explore_finish_after (env OPENMONO_EXPLORE_NUDGE_AFTER /
+    // OPENMONO_EXPLORE_FINISH_AFTER).
+    public int ExploreNudgeAfterValue => ExploreNudgeAfter ?? 25;
+    public int ExploreFinishAfterValue => ExploreFinishAfter ?? 25;
     public int PostSuccessFinishAfterValue => PostSuccessFinishAfter ?? 8;
 
     public void MergeFrom(AppConfig source)
