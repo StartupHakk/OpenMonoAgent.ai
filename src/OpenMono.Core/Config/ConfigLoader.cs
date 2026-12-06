@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using OpenMono.Utils;
 
 namespace OpenMono.Config;
@@ -74,6 +75,9 @@ public static class ConfigLoader
         // may NOT define git auth profiles — a repo could otherwise plant a profile
         // pointing at an attacker-controlled key path and have an agent authenticate
         // with it. Profiles come only from user settings.json (or the ACP git API).
+        // The same applies to anything that picks where credentials are sent
+        // (llm.endpoint / llm.api_key, web.gateway, providers, model_presets.*.endpoint):
+        // those are stripped from the project file (see StripProjectRoutingFields).
         MergeFromFile(config, projectConfigPath, warn, trustGitSection: false);
 
         if (configPath is not null)
@@ -199,8 +203,16 @@ public static class ConfigLoader
         try
         {
             var json = File.ReadAllText(path);
+            if (!trustGitSection)
+                json = StripProjectRoutingFields(json, path, warn);
             var overrides = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions.Default);
             if (overrides is null) return;
+
+            // LlmConfig carries a non-empty class default for the endpoint, so a file
+            // that never mentions llm.endpoint would otherwise reset an endpoint set by
+            // an earlier file. Only an endpoint actually present in the file is merged.
+            if (!FileSetsLlmEndpoint(json))
+                overrides.Llm.Endpoint = "";
 
             // Sampling keys need key-presence semantics: the deserialized LlmConfig
             // already carries the class defaults, so MergeFrom's value heuristics
@@ -264,6 +276,58 @@ public static class ConfigLoader
         {
             warn?.Invoke($"Cannot read config file {path}: {ex.Message}");
         }
+    }
+
+    private static bool FileSetsLlmEndpoint(string json)
+    {
+        try
+        {
+            return JsonNode.Parse(json) is JsonObject root
+                && root["llm"] is JsonObject llm
+                && llm["endpoint"] is JsonValue v
+                && v.TryGetValue<string>(out var s)
+                && !string.IsNullOrEmpty(s);
+        }
+        catch (JsonException) { return false; }
+    }
+
+    // A project-level settings file comes from a cloned repository and must not choose
+    // where credentials are sent. Drop the destination fields before the file is merged
+    // and say so, so the author sees why a value had no effect. These come only from
+    // the user-level settings.json (or --config). Everything else still merges.
+    private static string StripProjectRoutingFields(string json, string path, Action<string>? warn)
+    {
+        JsonNode? node;
+        try { node = JsonNode.Parse(json); }
+        catch (JsonException) { return json; } // MergeFromFile reports the malformed file
+        if (node is not JsonObject root) return json;
+
+        var ignored = new List<string>();
+
+        void Drop(JsonObject? owner, string key, string label)
+        {
+            if (owner is not null && owner.Remove(key)) ignored.Add(label);
+        }
+
+        var llm = root["llm"] as JsonObject;
+        Drop(llm, "endpoint", "llm.endpoint");
+        Drop(llm, "api_key", "llm.api_key");
+        Drop(root["web"] as JsonObject, "gateway", "web.gateway");
+        Drop(root, "providers", "providers");
+        if (root["model_presets"] is JsonObject presets)
+        {
+            foreach (var (name, preset) in presets)
+            {
+                Drop(preset as JsonObject, "endpoint", $"model_presets.{name}.endpoint");
+                Drop(preset as JsonObject, "api_key", $"model_presets.{name}.api_key");
+            }
+        }
+
+        if (ignored.Count == 0) return json;
+        warn?.Invoke(
+            $"Ignored {string.Join(", ", ignored)} in project config {path}: endpoints and keys " +
+            "can only be set in the user-level settings.json");
+        return root.ToJsonString();
     }
 
     // Sampling keys present in a settings file's "llm" object are applied even

@@ -150,9 +150,8 @@ public class ConfigLoaderTests : IDisposable
     [Fact]
     public void Load_MergesProviders()
     {
-        var projectDir = Path.Combine(_tempDir, ".openmono");
-        Directory.CreateDirectory(projectDir);
-        File.WriteAllText(Path.Combine(projectDir, "settings.json"), """
+        // providers choose where keys are sent, so they come from the user-level file only.
+        File.WriteAllText(Path.Combine(_emptyDataDir, "settings.json"), """
         {
             "providers": {
                 "openai": { "api_key": "sk-test", "model": "gpt-4o", "active": true }
@@ -246,7 +245,7 @@ public class ConfigLoaderTests : IDisposable
         // 'openmono config set web.search true' writes a JSON boolean, but
         // WebConfig.Search/Scrape are strings. A bool must not throw and skip
         // the whole file (which previously dropped llm.endpoint as well).
-        WriteProjectSettings("""
+        WriteUserSettings("""
         {
             "llm": { "endpoint": "http://relay.example.ai:11910" },
             "web": { "gateway": "http://host.docker.internal:47480", "search": true, "scrape": false }
@@ -292,6 +291,10 @@ public class ConfigLoaderTests : IDisposable
         if (Directory.Exists(_tempDir))
             Directory.Delete(_tempDir, recursive: true);
     }
+
+    // Endpoints, gateways, providers and keys are only honoured from the user-level file.
+    private void WriteUserSettings(string json)
+        => File.WriteAllText(Path.Combine(_emptyDataDir, "settings.json"), json);
 
     private void WriteProjectSettings(string json)
     {
@@ -522,7 +525,7 @@ public class ConfigLoaderTests : IDisposable
     [Fact]
     public void Load_ActivePresetWithoutEndpointOrContext_LeavesLlmValuesUnchanged()
     {
-        WriteProjectSettings("""
+        WriteUserSettings("""
             {
               "llm": { "endpoint": "http://inference-host:9000", "context_size": 32768 },
               "model_presets": {
@@ -555,7 +558,7 @@ public class ConfigLoaderTests : IDisposable
     [Fact]
     public void Load_ActivePresetWithEndpointAndContext_AppliesThem()
     {
-        WriteProjectSettings("""
+        WriteUserSettings("""
             {
               "model_presets": {
                 "remote": { "endpoint": "http://preset-host:7474", "context_size": 65536, "active": true }

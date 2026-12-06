@@ -38,6 +38,8 @@ MARKER="$STATE_DIR/rtx3060-12gb.env"
 STRATA_ENV="$STATE_DIR/strata.env"
 SETTINGS="${OPENMONO_SETTINGS_FILE:-$STATE_DIR/settings.json}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/lib/curl-key.sh
+source "$SCRIPT_DIR/lib/curl-key.sh"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 DOCKER_ENV="$REPO_DIR/docker/.env"
 OC_SRC="$SCRIPT_DIR/rtx3060-oc.py"
@@ -363,13 +365,8 @@ clamp_context() {
 healthy() {
     local port="$1" key code body
     key="$(read_api_key)"
-    if [[ -n "$key" ]]; then
-        code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 -H "Authorization: Bearer $key" "http://127.0.0.1:${port}/health" || true)"
-        body="$(curl -s --max-time 3 -H "Authorization: Bearer $key" "http://127.0.0.1:${port}/v1/models" || true)"
-    else
-        code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:${port}/health" || true)"
-        body="$(curl -s --max-time 3 "http://127.0.0.1:${port}/v1/models" || true)"
-    fi
+    code="$(om_bearer_curl "$key" -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:${port}/health" || true)"
+    body="$(om_bearer_curl "$key" -s --max-time 3 "http://127.0.0.1:${port}/v1/models" || true)"
     [[ "$code" == "200" ]] && return 0
     [[ "$body" == *loaded* || "$body" == *'"id"'* ]]
 }
@@ -405,16 +402,25 @@ cmd_serve() {
         --feed "${STRATA_FEED:-$FEED}"
         --restart --yes --no-tui
     )
+    # The container relay (strata.sh bridge-start) lets the agent container reach a
+    # loopback-bound server, so the default is --access local. Serving other
+    # machines is an explicit opt-in: STRATA_HOST=<address> selects --access lan,
+    # which is only allowed with a key.
     if [[ -n "$key" ]]; then
-        # Regular install flow: LAN-bound with the shared bearer, exactly like
-        # llama.cpp on every other box — the key is generated + persisted when
-        # missing so the server is never left open on the LAN.
+        bash "$SCRIPT_DIR/strata.sh" bridge-start || true
+        # Regular install flow: the key is generated + persisted when missing so
+        # the server is never left without one. It reaches strata through the
+        # environment (--api-key-env), not argv.
         export LLAMA_API_KEY="$key"
-        args+=(--access lan --api-key-env LLAMA_API_KEY)
+        case "${STRATA_HOST:-127.0.0.1}" in
+            127.*|localhost|::1|"") args+=(--access local --api-key-env LLAMA_API_KEY) ;;
+            *)                      args+=(--access lan --api-key-env LLAMA_API_KEY) ;;
+        esac
     else
         # Last-resort fallback (docker/.env not writable AND no key anywhere):
         # never expose an unauthenticated endpoint to the LAN — bind loopback
         # only. The agent container cannot reach it until a key is available.
+        bash "$SCRIPT_DIR/strata.sh" bridge-stop || true
         warn "Could not persist an LLAMA_API_KEY (docker/.env not writable) — binding LOOPBACK only; the agent container cannot reach this server. Fix docker/.env and restart Strata."
         args+=(--access local --no-api-key)
     fi
@@ -432,6 +438,7 @@ cmd_serve() {
 
 cmd_stop() {
     load_marker || true
+    bash "$SCRIPT_DIR/strata.sh" bridge-stop || true
     local bin
     if bin="$(strata_bin)"; then
         "$bin" launch --stop >> "$STATE_DIR/strata-server.log" 2>&1 || true

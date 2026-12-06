@@ -44,6 +44,8 @@ source "$REPO_DIR/scripts/lib/ports.sh"
 # backend-secrets.json helpers (default backend key, web gateway keys).
 # shellcheck source=scripts/lib/secrets.sh
 source "$REPO_DIR/scripts/lib/secrets.sh"
+# shellcheck source=scripts/lib/curl-key.sh
+source "$REPO_DIR/scripts/lib/curl-key.sh"
 
 # On macOS Apple Silicon, llama-server runs natively via Homebrew (Metal GPU).
 # It is never started/stopped via Docker on this platform.
@@ -155,13 +157,7 @@ INFERENCE_PORT="${INFERENCE_PORT:-7474}"
 # /health and /v1/health without one, but /props and /v1/models are gated, and
 # Strata gates more than llama.cpp — so send the key on every call.
 _inference_curl() {
-    local key
-    key="$(_env_get LLAMA_API_KEY)"
-    if [[ -n "$key" ]]; then
-        curl -H "Authorization: Bearer $key" "$@"
-    else
-        curl "$@"
-    fi
+    om_bearer_curl "$(_env_get LLAMA_API_KEY)" "$@"
 }
 
 _env_set() {

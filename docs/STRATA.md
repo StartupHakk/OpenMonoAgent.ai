@@ -89,12 +89,20 @@ openmono start                                 # apply + start
 
 ### Bind address and API key
 
-Strata is bound to `0.0.0.0`, not `127.0.0.1`: on Linux the agent runs in a
-container, and a loopback bind gives it `Connection refused`. Every OpenMono
+Strata binds `127.0.0.1` only, so nothing on the local network can reach it. On
+Linux the agent runs in a container, and `host.docker.internal` there is the
+docker bridge address, not loopback, so `strata.sh` also starts a small relay
+(`scripts/lib/tcp-forward.py`) that listens on that bridge address and forwards
+to Strata (`strata.sh bridge-start|bridge-stop`; `STRATA_BRIDGE_HOST=off`
+disables it). To serve other machines, set `STRATA_HOST=<address>` (a key is
+then required: `strata.sh` refuses to start without one). Strata's run config
+(`strata-*.json`) holds the key, so it is rewritten atomically and kept mode
+0600; the key is never passed on a command line, and host-side probes send it
+to curl on stdin (`curl -K -`). Every OpenMono
 inference server runs with a bearer key — llama.cpp reads it from the
-`LLAMA_API_KEY` container env var, Strata takes `--api-key` and refuses to
-start without it on a non-loopback bind — so the
-key is not optional on any backend. `apply_settings.sh` creates one into
+`LLAMA_API_KEY` container env var, Strata reads `api_key` from its run
+config — so the key is not optional on any backend. After upgrading, restart
+Strata once (`openmono restart`) so it rebinds to loopback. `apply_settings.sh` creates one into
 `llm.api_key` when it is missing, and the install and every `openmono start`
 run that apply — so an install made before this existed repairs itself on the
 next `openmono restart`. An existing key is never rotated.
@@ -161,7 +169,7 @@ Single-box (`docs/config-examples/strata-single-box.settings.json`):
 openmono config set llm.endpoint http://localhost:7474
 openmono config set llm.model Qwen3.8-Flash-Next
 # api_key: the shared key. OpenMono creates it in settings.json (llm.api_key)
-# because Strata is bound to 0.0.0.0 and requires one.
+# because Strata requires one.
 ```
 
 Thinking levels: the agent's `off / low / medium / high` knob maps to Strata's
@@ -233,7 +241,7 @@ and path preserved, while plain `:7474`-style endpoints keep the legacy
 | Download/install interrupted | Re-run the same command — Strata resumes |
 | `prompt exceeds the context` | Re-run setup with a bigger context (`bash scripts/strata.sh install --yes --context N`) |
 | Agent connects but auth fails through the relay | Direct-Strata tunnel needs Strata's own `--api-key`; gateway tunnel needs `LLAMA_API_KEY` |
-| Server starts then dies; `openmono logs` ends with "a non-loopback bind requires an inference API key" | Strata refused the `0.0.0.0` bind because no key was set. `openmono restart` repairs it; by hand: `openssl rand -hex 24 | openmono config set llm.api_key --key-stdin && openmono restart` |
+| Server starts then dies; `openmono logs` ends with "a non-loopback bind requires an inference API key" | Strata refused a non-loopback bind because no key was set. `openmono restart` repairs it; by hand: `openssl rand -hex 24 | openmono config set llm.api_key --key-stdin && openmono restart` |
 | `MapEndpoint` sends the container to the wrong host | Only loopback `/v1*` endpoints map to `host.docker.internal`; relay URLs pass through untouched |
 
 Strata engine detail lives in `~/strata/strata-*.log`; the wrapper log is

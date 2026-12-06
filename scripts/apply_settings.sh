@@ -379,38 +379,8 @@ _apply_strata() {
     fi
 
     if [[ -n "$cfg_path" ]] && command -v python3 >/dev/null 2>&1; then
-        python3 - "$cfg_path" "$port" "$parallel" "$key" "$ctx" "${STRATA_HOST:-0.0.0.0}" <<'PY'
-import json, sys
-path, port, parallel, key, ctx, host = sys.argv[1:7]
-try:
-    with open(path) as f:
-        cfg = json.load(f)
-except Exception:
-    sys.exit(0)
-changed = []
-if host and cfg.get("host") != host:
-    cfg["host"] = host; changed.append("host")
-if key and cfg.get("api_key") != key:
-    cfg["api_key"] = key; changed.append("api_key")
-p = int(port)
-if cfg.get("port") != p:
-    cfg["port"] = p; changed.append("port")
-n = int(parallel)
-if cfg.get("parallel") != n:
-    cfg["parallel"] = n; changed.append("parallel")
-if ctx:
-    args = cfg.get("args") or []
-    for flag in ("--max-context", "--ctx-size"):
-        if flag in args:
-            i = args.index(flag)
-            if i + 1 < len(args) and args[i + 1] != str(ctx):
-                args[i + 1] = str(ctx); changed.append("context")
-            break
-if changed:
-    with open(path, "w") as f:
-        json.dump(cfg, f, indent=1)
-    print("[settings] strata config updated (" + ", ".join(changed) + "): " + path)
-PY
+        OM_STRATA_KEY="$key" python3 "$SCRIPT_DIR/lib/strata-config.py" "$cfg_path" \
+            --host "${STRATA_HOST:-127.0.0.1}" --port "$port" --parallel "$parallel" --ctx "$ctx" --label settings
     elif [[ -n "$cfg_path" ]]; then
         warn "python3 not found — Strata config was not updated."
     fi
