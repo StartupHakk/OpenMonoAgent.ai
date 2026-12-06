@@ -102,8 +102,8 @@ to curl on stdin (`curl -K -`). Every OpenMono
 inference server runs with a bearer key — llama.cpp reads it from the
 `LLAMA_API_KEY` container env var, Strata reads `api_key` from its run
 config — so the key is not optional on any backend. After upgrading, restart
-Strata once (`openmono restart`) so it rebinds to loopback. `apply_settings.sh` creates one into
-`llm.api_key` when it is missing, and the install and every `openmono start`
+Strata once (`openmono restart`) so it rebinds to loopback. `apply_settings.sh` creates one on the
+managed local backend (`backend-secrets.json`) when it is missing, and the install and every `openmono start`
 run that apply — so an install made before this existed repairs itself on the
 next `openmono restart`. An existing key is never rotated.
 

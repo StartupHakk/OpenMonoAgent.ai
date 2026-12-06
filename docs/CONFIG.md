@@ -9,8 +9,9 @@ Commands are grouped by which box they run on.
 | Command | Description |
 |---------|-------------|
 | `openmono setup [--full\|--inference\|--agent] [--gpu\|--cpu] [--model=NAME] [--vision=on\|off] [--options]` | Install and configure a box role |
-| `openmono config <list\|get\|set\|unset> [key] [value]` | Read/write `~/.openmono/settings.json` |
-| `openmono config backends <list\|add\|set\|remove\|set-default\|set-key>` | Read/write `~/.openmono/backends.json` (inference backends). API keys are stored in `~/.openmono/backend-secrets.json` (0600), not in `backends.json` |
+| `openmono config <list\|get\|set\|unset> [key] [value]` | Read/write `~/.openmono/settings.json`. `llm.endpoint`, `llm.model`, `llm.context_size` and `llm.api_key` are the **default backend's** connection: they are read from and written to `backends.json` / `backend-secrets.json` (same code path as `config backends set`), not stored in `settings.json` |
+| `openmono config backends <list\|add\|set\|remove\|set-default\|set-key\|ensure-managed>` | Read/write `~/.openmono/backends.json` (inference backends). API keys are stored in `~/.openmono/backend-secrets.json` (0600), not in `backends.json` |
+| `openmono config migrate [--dry-run\|--rollback]` | Run (or preview, or undo) the one-time move of the connection fields into the backend files; see [One connection model](#one-connection-model) |
 | `openmono config set llm.api_key\|web.gateway_key --key-file PATH\|--key-stdin` | Store a key without putting it on the command line (see [Passing keys](#passing-keys)) |
 | `openmono help` | Show help |
 
@@ -330,12 +331,40 @@ For multiple inference endpoints with runtime switching, see **Backends** in
 [`MODELS.md`](MODELS.md#backends-multiple-inference-endpoints) — configured in
 `~/.openmono/backends.json`, switched per session with `/models`.
 
+#### One connection model
+
+`backends.json` plus `backend-secrets.json` are the source of truth for every connection.
+The **default backend** is the entry flagged `"default": true`; `llm.endpoint`, `llm.model`,
+`llm.context_size` and `llm.api_key` are views of it, so `openmono config set llm.endpoint ...`
+and `openmono config backends set <default> --endpoint ...` do the same thing. With no backend
+yet, the first `config set llm.*` creates one (`local` for a loopback endpoint, else
+`relay-<port>`). The name `default` is only an alias for the flagged default; a real entry named
+`default` wins.
+
+- `settings.json` keeps non-connection settings, plus a compatibility copy of `llm.endpoint` /
+  `llm.model` (and a `default` secret) so older images keep working. It is rewritten only when it differs.
+- A backend flagged `"managed": "local"` is the inference server this machine runs. The
+  installers and `apply_settings.sh` keep its endpoint (follows `inference.port`), model, context
+  cap and key; a relay stays the default and is never rewritten. `openmono config backends
+  ensure-managed` does this idempotently; the key is generated once and never rotated by a re-install.
+- On agent start (and with `openmono config migrate`) a one-time, idempotent migration folds an
+  older layout into this model: it merges or renames the seeded `default` entry (never dropping
+  an endpoint), flags the default and the managed local backend, and copies a global
+  `llm.context_size` to each backend that has none. Before changing anything it backs up
+  `backends.json` and `backend-secrets.json` to `~/.openmono/backups/unified-config-<time>/`
+  (0700; names only in `journal.txt`, never key values) and restores them automatically on any
+  failure. `config migrate --dry-run` prints the plan; `--rollback` restores the latest backup.
+  Where the flagged default and a differing `settings.json` `llm.endpoint` disagreed, the flagged
+  default now wins; the journal notes it.
+- Project-level `.openmono/settings.json` can no longer set `llm.endpoint`, `web.gateway`,
+  `providers` or `model_presets.*.endpoint` (only user-level settings may); they are ignored with a warning.
+
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `endpoint` | string | `http://localhost:7474` | OpenAI-compatible chat endpoint |
-| `model` | string | *(from /props)* | Model name sent in requests |
+| `endpoint` | string | `http://localhost:7474` | OpenAI-compatible chat endpoint. This is the default backend's endpoint (`openmono config set llm.endpoint URL` edits that backend in `backends.json`) |
+| `model` | string | *(from /props)* | Model name sent in requests (the default backend's `default_model`) |
 | `api_key` | string | — | Default backend key. Stored in `backend-secrets.json` (entry `default`, 0600), not in `settings.json`: `openmono config set llm.api_key --key-stdin` (or `--key-file PATH`) writes it there, and a value left in `settings.json` by an older version is moved on the next agent start (a timestamped 0600 backup of `settings.json` is kept; a different key already in the secrets file is reported and left for you to resolve) |
-| `context_size` | int | *(from the server)* | Explicit context size in tokens. Acts as a **cap**: the effective size is `min(server value, context_size)`; used as-is when the server reports nothing. Also `OPENMONO_CONTEXT_SIZE` |
+| `context_size` | int | *(from the server)* | Explicit context size in tokens (the default backend's `context_size`). Acts as a **cap**: the effective size is `min(server value, context_size)`; used as-is when the server reports nothing. Also `OPENMONO_CONTEXT_SIZE` |
 | `max_output_tokens` | int | `16384` | Max tokens per response |
 | `temperature` | float | `0.7` | Sampling temperature |
 | `top_p` | float | `0.8` | Nucleus sampling threshold |
@@ -357,8 +386,10 @@ process-wide number. The size is resolved when the session starts, on every
 2. `llm.context_size` / `OPENMONO_CONTEXT_SIZE` (or an active preset's
    `context_size`) caps that value; with no server value it is used directly
    (source `configured`).
-3. A backend's `context_size` in `~/.openmono/backends.json` is used only when
-   neither of the above gives a number.
+3. A backend's own `context_size` in `~/.openmono/backends.json` is a cap for
+   that backend only (and is used directly when its server reports nothing); a
+   backend without one is never clamped by a value set for the default backend.
+   `llm.context_size` is the default backend's value.
 4. Otherwise the size is `unknown` and model calls are refused until one is
    configured. A built-in default is never applied silently.
 

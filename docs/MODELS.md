@@ -346,7 +346,9 @@ without restarting the agent.**
 Backends live in `~/.openmono/backends.json` (0600). API keys live in `~/.openmono/backend-secrets.json` (0600) and are not written to `backends.json`. **Which backend is the default is a flag
 on the entry itself** — exactly one entry carries `"default": true`, and that is what a new
 session starts on; every other entry is reachable via `/models`. If no entry is flagged, the
-one named `default` (seeded from `llm.endpoint` in `settings.json`) is used.
+legacy `_default_backend` pointer, then a lone entry, is used. (`default` is also accepted as an alias for
+the flagged default; an older seeded entry literally named `default` is merged or renamed by the
+one-time migration, see [`CONFIG.md`](CONFIG.md#one-connection-model).)
 
 ### Config file format
 
@@ -436,17 +438,20 @@ so host and container commands operate on the same files.
 | `openmono config backends …` (container agent binary) | inside the container | yes, immediately | same file, same reload behavior |
 | TUI `/models add`, `/models edit` | inside the running agent | yes, on confirm (same writer as `config backends add/set`) | immediately (same process) |
 | VS Code / Cursor extension | host, via the agent's ACP HTTP API | yes (`SaveToFile` on create) | immediately (same process) |
-| `openmono config set llm.endpoint …` | host (launcher) | mirrors into the `default` entry (see below) | next agent start; ACP read handlers reload on demand |
+| `openmono config set llm.endpoint\|model\|context_size\|api_key …` | host (launcher) or container binary | yes: edits the default backend (same writer as `config backends set`) | the ACP server reloads on its next read; TUI at next start |
 
 
-`openmono config set llm.endpoint <url>` / `openmono config set llm.api_key --key-stdin` address a
-different surface: they rewrite `settings.json`, which seeds the `default` backend when
-`backends.json` has no explicit default. When `backends.json` already exists and its default
-still points at `default`, these commands also **mirror the value into the `default` entry**
-of `backends.json` (printed in the command output), so a stale entry can never shadow the new
-setting. If you moved the default to a named backend (`set-default`), mirroring stops — the
-named entry is authoritative. Named backends are never touched by `config set`; use
-`backends add` to add a second endpoint.
+`openmono config set llm.endpoint <url>` / `llm.model` / `llm.context_size` /
+`openmono config set llm.api_key --key-stdin` are the same operation as
+`openmono config backends set <default-backend> …`: they edit the **flagged default backend** in
+`backends.json` (key in `backend-secrets.json`). With no backend yet, the first one creates it
+(`local` for a loopback endpoint, else `relay-<port>`). `settings.json` keeps only a compatibility
+copy of `llm.endpoint` / `llm.model` for older images. Other backends are never touched by
+`config set llm.*`; use `config backends add` / `set` for them.
+
+A backend with `"managed": "local"` is this machine's own inference server; the installers and
+`openmono upgrade` keep its endpoint and key in step (one key per server, never rotated by a
+re-install) without changing which backend is the default.
 
 ### Two-level model selection
 
