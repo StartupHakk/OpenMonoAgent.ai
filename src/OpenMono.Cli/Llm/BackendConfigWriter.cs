@@ -28,9 +28,15 @@ public static class BackendConfigWriter
         public string? Key { get; set; }
         public string? WebGateway { get; set; }
         public string? WebGatewayKey { get; set; }
+        /// <summary>Context-window cap in tokens; 0 clears it.</summary>
+        public int? ContextSize { get; set; }
+        /// <summary><c>"local"</c> marks the inference server this machine runs; "" clears it.</summary>
+        public string? Managed { get; set; }
+        public bool? IsLocal { get; set; }
 
         public bool IsEmpty => Endpoint is null && Model is null && Nickname is null
-                               && Key is null && WebGateway is null && WebGatewayKey is null;
+                               && Key is null && WebGateway is null && WebGatewayKey is null
+                               && ContextSize is null && Managed is null && IsLocal is null;
     }
 
     /// <summary>
@@ -39,11 +45,29 @@ public static class BackendConfigWriter
     /// </summary>
     public static void Add(string backendsFile, string name, string endpoint, string? model,
         string? nickname, string providerType, bool isLocal, string? key,
-        string? webGateway = null, string? webGatewayKey = null)
+        string? webGateway = null, string? webGatewayKey = null,
+        int? contextSize = null, string? managed = null)
     {
         SaveBackendEntry(backendsFile, name, endpoint, model, nickname, providerType, isLocal, key);
+        // Re-adding a name with a remote endpoint ends its managed-local status.
+        var managedEdit = managed ?? (OpenMono.Utils.LoopbackAlias.IsLoopbackEndpoint(endpoint) ? null : "");
+        if (contextSize is > 0 || managedEdit is not null)
+            Update(backendsFile, name, new Edit { ContextSize = contextSize is > 0 ? contextSize : null, Managed = managedEdit });
         if (webGateway is not null || webGatewayKey is not null)
             SetWebGateway(backendsFile, name, webGateway, webGatewayKey);
+    }
+
+    /// <summary>
+    /// Makes <paramref name="name"/> the only default backend (the <c>"default": true</c> flag plus the
+    /// legacy <c>_default_backend</c> pointer). False when the entry does not exist.
+    /// </summary>
+    public static bool SetDefault(string backendsFile, string name)
+    {
+        var doc = File.Exists(backendsFile) ? JsonNode.Parse(File.ReadAllText(backendsFile)) : null;
+        if (doc is not JsonObject root || root[name] is not JsonObject) return false;
+        DefaultBackendStore.FlagDefault(root, name);
+        WriteAtomic(backendsFile, root.ToJsonString(Indented));
+        return true;
     }
 
     /// <summary>Applies <paramref name="edit"/> to an existing entry; false when the
@@ -63,6 +87,15 @@ public static class BackendConfigWriter
         {
             if (edit.Nickname.Length == 0) entry.Remove("nickname"); else entry["nickname"] = edit.Nickname;
         }
+        if (edit.ContextSize is { } cap)
+        {
+            if (cap > 0) entry["context_size"] = cap; else entry.Remove("context_size");
+        }
+        if (edit.Managed is not null)
+        {
+            if (edit.Managed.Length == 0) entry.Remove("managed"); else entry["managed"] = edit.Managed;
+        }
+        if (edit.IsLocal is { } local) entry["is_local"] = local;
 
         // Secrets first, then the definitions file (never carries a key).
         if (edit.Key is not null)

@@ -300,11 +300,11 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
     // The default backend lives in backends.json / backend-secrets.json: a change there
     // (openmono config set llm.*, config backends ..., the extension) reloads the same way.
     using var backendsReloader = new SettingsReloader(
-        backendsFile, () => ReloadSettingsLlmAsync(routingLlm), _ => { });
+        backendsFile, () => ReloadSettingsLlmAsync(routingLlm, quietWhenUnchanged: true), _ => { });
     using var secretsReloader = new SettingsReloader(
-        BackendSecretsFile.PathFor(backendsFile), () => ReloadSettingsLlmAsync(routingLlm), _ => { });
+        BackendSecretsFile.PathFor(backendsFile), () => ReloadSettingsLlmAsync(routingLlm, quietWhenUnchanged: true), _ => { });
 
-    async Task ReloadSettingsLlmAsync(RoutingLlmClient routing)
+    async Task ReloadSettingsLlmAsync(RoutingLlmClient routing, bool quietWhenUnchanged = false)
     {
         // Re-load the same precedence chain the process started with. On a parse error
         // the loader falls back to the previous in-memory values, so a torn write is
@@ -316,23 +316,26 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
         var apiKeyChanged = newConfig.Llm.ApiKey != config.Llm.ApiKey;
         var modelChanged = !string.IsNullOrEmpty(newConfig.Llm.Model) && newConfig.Llm.Model != config.Llm.Model;
         var contextChanged = newConfig.Llm.ContextSize != config.Llm.ContextSize;
-        // The three watched files are usually rewritten together; only the first reload
-        // sees a difference, the rest have nothing to apply.
-        if (!endpointChanged && !apiKeyChanged && !modelChanged && !contextChanged)
-        {
-            backendRegistry.RefreshFromDisk();
-            return;
-        }
 
         // Sampling params (temperature/top_p/top_k/context) are read live from
         // config.Llm on every turn, so mutating the live object is enough for them.
         config.Llm.MergeFrom(newConfig.Llm);
+
+        // The watched files are usually rewritten together (and settings.json carries a
+        // mirror of the default backend): only the first reload sees a difference.
+        if (quietWhenUnchanged && !endpointChanged && !apiKeyChanged && !modelChanged && !contextChanged)
+        {
+            backendRegistry.RefreshFromDisk();
+            return;
+        }
 
         // Re-sync the "default" backend in the registry so GET /backends, /models and
         // the ACP default-backend path (which resolves through the pool) see the new
         // endpoint/model/key.
         backendRegistry.RefreshFromDisk();
         var def = defaultIsTransient ? backendRegistry.Get(BackendRegistry.DefaultBackendName) : null;
+        if (def is not null && !def.Name.Equals(BackendRegistry.DefaultBackendName, StringComparison.Ordinal))
+            def = null; // a real default backend now exists; the registry already reloaded it
         if (def is not null)
         {
             backendRegistry.Add(def with
@@ -375,6 +378,7 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
                 ownedFallback.Dispose(); // free the HttpClient of the fallback we just replaced
             ownedFallback = rebuilt;
             clientPool.Invalidate(BackendRegistry.DefaultBackendName);
+            clientPool.Invalidate(backendRegistry.DefaultName);
             renderer.WriteInfo($"Applied settings change: {config.Llm.Endpoint} (takes effect on your next message).");
         }
         else

@@ -2946,7 +2946,7 @@ _cmd_config_backends() {
 
     _backends_usage() {
         cat <<'USAGE'
-openmono config backends <list|add|set|remove|set-default|set-key>
+openmono config backends <list|add|set|remove|set-default|set-key|ensure-managed>
 
   list                                  list backends; '*' marks the default (keys: presence only)
   add <name> --endpoint <url>           add or update a backend
@@ -2961,20 +2961,29 @@ openmono config backends <list|add|set|remove|set-default|set-key>
                                         keys are stored in backend-secrets.json (0600)
       [--provider-type <t>]             openai-compat (default) | anthropic
       [--local true|false]              override the loopback-based local flag
+      [--context-size <n>]              cap this backend's context window (tokens)
+      [--managed local]                 mark it as the inference server this machine runs
+      [--default]                       make it the default (the first backend always is)
       [--web-gateway <url>]             web gateway (search/scrape) used while this backend is active
       [--web-gateway-key-file <path>]   its key, stored in backend-secrets.json as <name>@web_gateway
       [--web-gateway-key-stdin]         (or --web-gateway-key <k> inline)
   set <name> [flags]                    change fields of an existing backend (only the flags given):
-                                        --endpoint, --model, --nickname,
+                                        --endpoint, --model, --nickname, --context-size <n|0>,
+                                        --managed <local|none>,
                                         --key-file <path> | --key-stdin | --key <k>,
                                         --web-gateway <url|none>,
                                         --web-gateway-key-file <path> | --web-gateway-key-stdin |
                                         --web-gateway-key <k> ("" clears)
-  remove <name>                         remove a backend (not 'default' while it is the default)
+  remove <name>                         remove a backend (move the default off it first)
   set-default <name>                    make <name> the default for new sessions
   set-key <name> --key-file <path>      persist a backend's API key in backend-secrets.json
   set-key <name> --key-stdin            ... read from stdin (hidden prompt on a terminal)
   set-key <name> <key>                  ... inline (avoid: shell history, ps); "" clears the key
+
+  ensure-managed --endpoint <url> [--name local] [--model <m>] [--context-size <n>]
+                 [--key-file <path> | --key-stdin] [--default auto|yes|no]
+                                        record the inference server this machine runs; idempotent, never
+                                        rotates a key, and (auto) never takes the default from a relay
 
 Only one flag per command can read stdin.
 
@@ -2990,14 +2999,19 @@ Web gateway keys: "<name>@web_gateway" in the same file; the global one is "@web
 USAGE
     }
 
-    # Name the registry treats as default: the entry flagged "default": true,
-    # else the legacy "_default_backend" string, else the seeded name 'default'.
+    # Name the registry treats as default: the entry flagged "default": true, else the
+    # legacy "_default_backend" string, else the only entry; 'default' when none is.
     _backends_active_default() {
-        [[ -f "$backends" ]] || { echo "default"; return 0; }
         local name
-        name="$(jq -r '([to_entries[] | select((.value|type)=="object" and .value.default==true) | .key][0]
-                        // (._default_backend // empty) // "default")' "$backends" 2>/dev/null || echo "default")"
-        echo "$name"
+        name="$(om_bk_default_name "$HOME/.openmono")"
+        echo "${name:-default}"
+    }
+
+    local _bk_dir="$HOME/.openmono"
+    # Number of backend entries in the file.
+    _backends_count() {
+        [[ -f "$backends" ]] || { echo 0; return 0; }
+        jq -r '[to_entries[] | select((.value|type)=="object")] | length' "$backends" 2>/dev/null || echo 0
     }
 
     # True if the file contains a 'default' backend object.
@@ -3159,9 +3173,9 @@ USAGE
                       (if ($v.web_gateway // "") != "" then "  web_gateway=\($v.web_gateway)" + (if (($sec[$e.key + "@web_gateway"] // "") | length) > 0 then " (gateway key=set)" else "" end) else "" end)
                 ' "$backends"
             fi
-            if ! _backends_has_default_entry; then
-                # No 'default' entry in backends.json — show the one implied by
-                # settings.json (llm.endpoint), exactly like the agent does.
+            if [[ "$(_backends_count)" == "0" ]]; then
+                # Not migrated yet: no entries in backends.json — show the one
+                # settings.json (llm.endpoint) describes, like the agent does.
                 local keycol
                 if [[ -n "$def_key" ]]; then keycol="key=set"
                 elif [[ -z "$def_ep" ]]; then keycol="key=NONE"
@@ -3177,6 +3191,7 @@ USAGE
             local name="${1:-}"; shift || true
             local endpoint="" model="" nickname="" key="" provider_type="openai-compat" is_local="false"
             local web_gateway="" web_gateway_key="" gw_given="" gwkey_given=""
+            local ctx_size="" managed="" make_default=""
             while [[ $# -gt 0 ]]; do
                 case "$1" in
                     --web-gateway)     web_gateway="${2:-}"; gw_given=1; shift 2 || true ;;
@@ -3192,6 +3207,9 @@ USAGE
                     --key-file)      key="$(_backends_key_from "${2:-}")" || return 2; shift 2 || true ;;
                     --key-stdin)     _backends_stdin_once || return 2; key="$(_backends_key_from -)" || return 2; shift ;;
                     --provider-type) provider_type="${2:-}"; shift 2 || true ;;
+                    --context-size)  ctx_size="${2:-}"; shift 2 || true ;;
+                    --managed)       managed="${2:-}"; shift 2 || true ;;
+                    --default)       make_default=1; shift ;;
                     --local)         case "${2:-}" in 1|true|yes|TRUE|True) is_local="true" ;; *) is_local="false" ;; esac; shift 2 || true ;;
                     *) err "unknown flag '$1' — see: openmono config backends"; return 2 ;;
                 esac
@@ -3206,6 +3224,12 @@ USAGE
             if [[ -n "$gw_given" ]] && ! web_gateway="$(_backends_gateway_url "$web_gateway")"; then
                 err "--web-gateway must be an absolute http(s) URL"
                 return 2
+            fi
+            if [[ -n "$ctx_size" && ! "$ctx_size" =~ ^[0-9]+$ ]]; then
+                err "--context-size must be a whole number of tokens"; return 2
+            fi
+            if [[ -n "$managed" && "$managed" != "local" ]]; then
+                err "--managed must be 'local'"; return 2
             fi
             # Derive is_local from the endpoint host (same rule ModelsCommand
             # uses) unless --local overrode it.
@@ -3239,6 +3263,16 @@ USAGE
                 return 1
             fi
             _backends_seed
+            # An install that has not been migrated: record the endpoint settings.json holds as
+            # the default first, and pin an implicit default as an explicit flag, so adding a
+            # backend never silently replaces or loses the default.
+            om_bk_ensure_default_from_legacy "$_bk_dir" || return 1
+            local prior_default
+            prior_default="$(om_bk_default_name "$_bk_dir")"
+            if [[ -n "$prior_default" ]]; then
+                ( umask 077; jq --arg n "$prior_default" "$_OM_BK_FLAG" "$backends" > "$backends.tmp" ) \
+                    && mv "$backends.tmp" "$backends" && chmod 0600 "$backends" || { rm -f "$backends.tmp"; err "could not write $backends"; return 1; }
+            fi
             # Secrets first. Without --key, a legacy api_key on an existing entry moves
             # to the secrets file (an existing secrets entry wins) before the rewrite
             # below drops the field.
@@ -3269,9 +3303,22 @@ USAGE
             fi
             mv "$backends.tmp" "$backends"
             chmod 0600 "$backends"
+            # context cap / managed flag; a remote endpoint ends managed-local status.
+            if ! ( umask 077; jq --arg n "$name" --argjson c "${ctx_size:-0}" --arg mg "$managed" --argjson loc "$(om_bk_is_loopback "$endpoint" && echo true || echo false)" '
+                    (if $c > 0 then .[$n].context_size = $c else . end)
+                    | (if $mg != "" then .[$n].managed = $mg elif ($loc | not) then del(.[$n].managed) else . end)
+                ' "$backends" > "$backends.tmp" ); then
+                rm -f "$backends.tmp"; err "could not write $backends"; return 1
+            fi
+            mv "$backends.tmp" "$backends"; chmod 0600 "$backends"
+            if [[ -n "$make_default" || -z "$prior_default" ]]; then
+                ( umask 077; jq --arg n "$name" "$_OM_BK_FLAG" "$backends" > "$backends.tmp" ) \
+                    && mv "$backends.tmp" "$backends" && chmod 0600 "$backends" || { rm -f "$backends.tmp"; err "could not write $backends"; return 1; }
+            fi
             if [[ -n "$gwkey_given" && -n "$web_gateway_key" ]]; then
                 _backends_secret_set "$name@web_gateway" "$web_gateway_key" || return 1
             fi
+            om_bk_mirror "$_bk_dir"
             ok "added backend '$name' -> $endpoint$([[ -n "$key" ]] && echo ' (key persisted)')$([[ -n "$web_gateway" ]] && echo " web_gateway=$web_gateway")$([[ -n "$web_gateway_key" ]] && echo ' (gateway key persisted)')  [$backends]"
             ;;
         set)
@@ -3301,6 +3348,16 @@ USAGE
                     --endpoint) jqargs+=(--arg ep "$2"); filter="$filter | .[\$n].endpoint = \$ep"; changed="$changed endpoint" ;;
                     --model)    jqargs+=(--arg dm "$2"); filter="$filter | (if \$dm == \"\" then del(.[\$n].default_model) else .[\$n].default_model = \$dm end)"; changed="$changed model" ;;
                     --nickname) jqargs+=(--arg nk "$2"); filter="$filter | (if \$nk == \"\" then del(.[\$n].nickname) else .[\$n].nickname = \$nk end)"; changed="$changed nickname" ;;
+                    --context-size)
+                        if [[ ! "$2" =~ ^[0-9]+$ ]]; then err "--context-size must be a whole number of tokens (0 clears it)"; return 2; fi
+                        jqargs+=(--argjson cs "$2"); filter="$filter | (if \$cs > 0 then .[\$n].context_size = \$cs else del(.[\$n].context_size) end)"; changed="$changed context_size" ;;
+                    --managed)
+                        case "$2" in
+                            ""|none|NONE) filter="$filter | del(.[\$n].managed)" ;;
+                            local|LOCAL) filter="$filter | .[\$n].managed = \"local\"" ;;
+                            *) err "--managed must be 'local' or 'none'"; return 2 ;;
+                        esac
+                        changed="$changed managed" ;;
                     --key)      s_key="$2"; s_key_given=1; changed="$changed key"; [[ -n "$2" ]] && _backends_inline_key_hint ;;
                     --web-gateway)
                         if ! v="$(_backends_gateway_url "$2")"; then err "--web-gateway must be an absolute http(s) URL (or none)"; return 2; fi
@@ -3317,6 +3374,7 @@ USAGE
                 rm -f "$backends.tmp"; err "could not write $backends"; return 1
             fi
             mv "$backends.tmp" "$backends"; chmod 0600 "$backends"
+            om_bk_mirror "$_bk_dir"
             ok "updated backend '$name':$changed  [$backends]"
             ;;
         remove)
@@ -3332,8 +3390,8 @@ USAGE
             local active active_l name_l
             active="$(_backends_active_default)"
             active_l="$(_backends_lower "$active")"; name_l="$(_backends_lower "$name")"
-            if [[ "$name_l" == "default" && "$active_l" == "default" ]]; then
-                err "the 'default' backend (from llm.endpoint) cannot be removed while it is the default; move the default first: openmono config backends set-default <name>"
+            if [[ "$name" == "$active" && "$(_backends_count)" -gt 1 ]]; then
+                err "'$name' is the default backend; move the default first: openmono config backends set-default <name>"
                 return 1
             fi
             if ! jq -e --arg n "$name" '((.[$n] // empty) | type) == "object"' "$backends" >/dev/null 2>&1; then
@@ -3349,6 +3407,7 @@ USAGE
             chmod 0600 "$backends"
             _backends_secret_set "$name" "" || true
             _backends_secret_set "$name@web_gateway" "" || true
+            om_bk_mirror "$_bk_dir"
             ok "removed backend '$name'  [$backends]"
             ;;
         set-default)
@@ -3375,6 +3434,7 @@ USAGE
             fi
             mv "$backends.tmp" "$backends"
             chmod 0600 "$backends"
+            om_bk_mirror "$_bk_dir"
             ok "default backend is now '$name'  [$backends]"
             ;;
         set-key)
@@ -3404,11 +3464,45 @@ USAGE
                 rm -f "$backends.tmp"; err "could not write $backends"; return 1
             fi
             mv "$backends.tmp" "$backends"; chmod 0600 "$backends"
+            om_bk_mirror "$_bk_dir"
             if [[ -z "$key" ]]; then
                 ok "cleared key for '$name'  [$secrets]"
             else
                 ok "set key for '$name' (persisted, 0600)  [$secrets]"
             fi
+            ;;
+        ensure-managed)
+            local m_name="local" m_ep="" m_model="" m_ctx="" m_key="" m_def="auto"
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    --key-stdin) _backends_stdin_once || return 2; m_key="$(_backends_key_from -)" || return 2; shift; continue ;;
+                esac
+                [[ $# -ge 2 ]] || { err "missing value for '$1'"; return 2; }
+                case "$1" in
+                    --name)         m_name="$2" ;;
+                    --endpoint)     m_ep="$2" ;;
+                    --model)        m_model="$2" ;;
+                    --context-size)
+                        [[ "$2" =~ ^[0-9]+$ ]] || { err "--context-size must be a whole number of tokens"; return 2; }
+                        m_ctx="$2" ;;
+                    --key-file)     m_key="$(_backends_key_from "$2")" || return 2 ;;
+                    --default)
+                        case "$2" in auto|yes|no) m_def="$2" ;; *) err "--default must be auto, yes or no"; return 2 ;; esac ;;
+                    *) err "unknown flag '$1' — see: openmono config backends"; return 2 ;;
+                esac
+                shift 2
+            done
+            if [[ -z "$m_ep" ]]; then
+                err "usage: openmono config backends ensure-managed --endpoint <url> [--name <n>] [--model <m>] [--context-size <n>] [--key-file <path>|--key-stdin] [--default auto|yes|no]"
+                return 2
+            fi
+            case "$m_name" in *@web_gateway) err "backend name must not end with '@web_gateway'"; return 2 ;; esac
+            _backends_ensure_valid || return 1
+            om_bk_ensure_default_from_legacy "$_bk_dir" || return 1
+            local existed=""
+            [[ -f "$backends" ]] && jq -e --arg n "$m_name" '((.[$n] // empty) | type) == "object"' "$backends" >/dev/null 2>&1 && existed=1
+            om_bk_ensure_managed "$_bk_dir" "$m_name" "$m_ep" "$m_model" "$m_ctx" "$m_key" "$m_def" || return 1
+            ok "$([[ -n "$existed" ]] && echo updated || echo added) managed backend '$m_name' -> $m_ep  [$backends]"
             ;;
         *)
             err "unknown backend subcommand '$sub' — see: openmono config backends"
@@ -3431,6 +3525,8 @@ cmd_config() {
         echo ""
         echo "  get <key>           Read a setting (dotted path, e.g. llm.endpoint)"
         echo "  set <key> <value>   Write a setting (type-aware: number/bool/array)"
+        echo "  set llm.endpoint|model|api_key|context_size <v>"
+        echo "                      Edit the default backend (backends.json / backend-secrets.json)"
         echo "  set llm.api_key --key-file <path> | --key-stdin"
         echo "  set web.gateway_key --key-file <path> | --key-stdin"
         echo "                      Store a key without putting it on the command line"
@@ -3572,6 +3668,18 @@ cmd_config() {
                 web.gateway_key)
                     [[ -n "$(om_secret_get "$(om_secrets_file_for "$settings")" "@web_gateway")" ]] && echo "(masked)"
                     return 0 ;;
+                llm.endpoint|llm.model|llm.context_size)
+                    # The default backend holds these; settings.json is only a mirror
+                    # (and the source on an install that has not been migrated yet).
+                    local _gdir _gname _gfield _gval
+                    _gdir="$(dirname "$settings")"; _gname="$(om_bk_default_name "$_gdir")"
+                    case "$2" in
+                        llm.endpoint) _gfield=endpoint ;;
+                        llm.model) _gfield=default_model ;;
+                        *) _gfield=context_size ;;
+                    esac
+                    [[ -n "$_gname" ]] && _gval="$(om_bk_field "$_gdir" "$_gname" "$_gfield")" || _gval=""
+                    if [[ -n "$_gval" ]]; then echo "$_gval"; return 0; fi ;;
             esac
             local key="$2" target file
             if target="$(_openmono_host_key_to_jq "$key")"; then
@@ -3613,6 +3721,25 @@ cmd_config() {
                     ;;
             esac
             case "$path" in
+                llm.endpoint|llm.model|llm.context_size)
+                    # The default model's connection lives on the default backend
+                    # (backends.json), the same record `config backends set` edits;
+                    # settings.json only keeps a mirror for older agents.
+                    local _ddir _dres
+                    _ddir="$(dirname "$settings")"
+                    case "$path" in
+                        llm.endpoint)
+                            om_bk_valid_endpoint "$value" || { err "llm.endpoint must be an absolute http(s) URL"; return 2; }
+                            _dres="$(om_bk_set_endpoint "$_ddir" "$value")" || { err "failed to update the default backend"; return 1; } ;;
+                        llm.model)
+                            _dres="$(om_bk_set_model "$_ddir" "$value")" || { err "failed to update the default backend"; return 1; } ;;
+                        llm.context_size)
+                            [[ "$value" =~ ^[0-9]+$ ]] || { err "llm.context_size must be a whole number of tokens (0 clears it)"; return 2; }
+                            _dres="$(om_bk_set_context "$_ddir" "$value")" || { err "failed to update the default backend"; return 1; } ;;
+                    esac
+                    om_bk_mirror "$_ddir"
+                    ok "$path = $value  [default backend '$_dres', $(om_bk_file "$_ddir")]"
+                    return 0 ;;
                 llm.api_key)
                     om_default_key_set "$settings" "$value" || { err "failed to store llm.api_key"; return 1; }
                     ok "$path = (masked)  [$(om_secrets_file_for "$settings")]"
@@ -3682,8 +3809,20 @@ cmd_config() {
             local upath="$2"
             case "$upath" in
                 llm.api_key)
-                    om_secret_set "$(om_secrets_file_for "$settings")" default "" && _om_settings_del_api_key "$settings"
+                    om_default_key_set "$settings" "" || { err "failed to clear llm.api_key"; return 1; }
                     ok "unset $upath"; return 0 ;;
+                llm.model|llm.context_size)
+                    local _udir; _udir="$(dirname "$settings")"
+                    if [[ -n "$(om_bk_default_name "$_udir")" ]]; then
+                        if [[ "$upath" == llm.model ]]; then om_bk_set_model "$_udir" "" >/dev/null; else om_bk_set_context "$_udir" 0 >/dev/null; fi \
+                            || { err "failed to update the default backend"; return 1; }
+                        ok "unset $upath"; return 0
+                    fi ;;
+                llm.endpoint)
+                    if [[ -n "$(om_bk_default_name "$(dirname "$settings")")" ]]; then
+                        err "llm.endpoint is the default backend's endpoint; change it with 'config set llm.endpoint <url>' or remove the backend"
+                        return 1
+                    fi ;;
                 web.gateway_key)
                     om_secret_set "$(om_secrets_file_for "$settings")" "@web_gateway" ""
                     ok "unset $upath"; return 0 ;;

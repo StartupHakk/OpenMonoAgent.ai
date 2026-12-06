@@ -60,6 +60,11 @@ public static class ConfigCommand
         if (rest.Length > 1) return ("usage: openmono config get [key]", 2);
 
         var key = rest[0];
+        if (IsDefaultBackendField(key))
+        {
+            var fromBackend = GetDefaultBackendField(key);
+            if (fromBackend is not null) return (fromBackend, 0);
+        }
         if (TryResolve(root, key, out var node))
         {
             if (IsSecretPath(key)) return ($"{key} = (masked)", 0);
@@ -70,7 +75,7 @@ public static class ConfigCommand
         }
         if (key.Equals(DefaultKeyPath, StringComparison.OrdinalIgnoreCase)
             && BackendSecretsFile.Contains(BackendSecretsFile.PathFor(Path.Combine(AppConfigDataDirectory(), "backends.json")), DefaultBackendName))
-            return ($"{key} = (masked)", 0);
+            return ($"{key} = (masked)", 0);   // legacy install, not migrated yet
         if (key.Equals(WebGatewayKeyPath, StringComparison.OrdinalIgnoreCase)
             && BackendSecretsFile.Contains(BackendSecretsFile.PathFor(Path.Combine(AppConfigDataDirectory(), "backends.json")), BackendSecretsFile.WebGatewayKeyName(null)))
             return ($"{key} = (masked)", 0);
@@ -82,29 +87,69 @@ public static class ConfigCommand
 
     internal const string DefaultKeyPath = "llm.api_key";
 
-    private static (string Output, int Code) SetDefaultKey(string settingsPath, JsonNode root, string value)
+    /// <summary>The settings keys that are stored on the default backend, not in settings.json.</summary>
+    private static bool IsDefaultBackendField(string key)
+        => key.ToLowerInvariant() is "llm.endpoint" or "llm.model" or "llm.api_key" or "llm.context_size";
+
+    /// <summary>"key = value" for a default-backend field, or null when the backend has none.</summary>
+    private static string? GetDefaultBackendField(string key)
+    {
+        var conn = OpenMono.Config.DefaultBackendOverlay.Read(AppConfigDataDirectory());
+        if (conn is null) return null;
+        return key.ToLowerInvariant() switch
+        {
+            "llm.endpoint" => $"{key} = {conn.Endpoint}",
+            "llm.model" => string.IsNullOrEmpty(conn.Model) ? null : $"{key} = {conn.Model}",
+            "llm.context_size" => conn.ContextSize is { } c ? $"{key} = {c}" : null,
+            "llm.api_key" => string.IsNullOrEmpty(conn.ApiKey) ? null : $"{key} = (masked)",
+            _ => null,
+        };
+    }
+
+    /// <summary>
+    /// <c>config set llm.endpoint|model|api_key|context_size</c>: edits the default backend in
+    /// backends.json / backend-secrets.json through <see cref="DefaultBackendStore"/> — the
+    /// same path as <c>config backends set</c> — and keeps the compat mirror current.
+    /// </summary>
+    private static (string Output, int Code) SetDefaultBackendField(string key, string value)
     {
         var dataDir = AppConfigDataDirectory();
-        var backendsFile = Path.Combine(dataDir, "backends.json");
-        var secretsPath = BackendSecretsFile.PathFor(backendsFile);
         try
         {
-            BackendSecretsFile.Set(secretsPath, DefaultBackendName, value);
+            DefaultBackendStore.ApplyResult r;
+            var shown = value;
+            switch (key.ToLowerInvariant())
+            {
+                case "llm.endpoint":
+                    if (!Uri.TryCreate(value, UriKind.Absolute, out var u) || u.Scheme is not ("http" or "https"))
+                        return ("error: llm.endpoint must be an absolute http(s) URL", 2);
+                    r = DefaultBackendStore.SetEndpoint(dataDir, value);
+                    break;
+                case "llm.model":
+                    r = DefaultBackendStore.SetModel(dataDir, value);
+                    break;
+                case "llm.context_size":
+                    if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var tokens))
+                        return ("error: llm.context_size must be a whole number of tokens (0 clears it)", 2);
+                    r = DefaultBackendStore.SetContextSize(dataDir, tokens);
+                    break;
+                default: // llm.api_key
+                    r = DefaultBackendStore.SetKey(dataDir, value);
+                    shown = "(masked)";
+                    break;
+            }
+            DefaultBackendStore.SyncCompatMirror(dataDir);
+            var created = r.Created ? $"\ncreated backend '{r.Name}' as the default" : "";
+            return ($"set {key} = {shown}  [default backend '{r.Name}', {r.BackendsFile}]{created}", 0);
         }
-        catch (Exception ex)
+        catch (BackendSecretsUnreadableException ex)
         {
-            return ($"error: could not write {secretsPath}: {ex.Message}", 1);
+            return ($"error: {ex.Message}", 1);
         }
-
-        // Strip the plaintext copy from settings.json and any legacy field on the
-        // 'default' entry of backends.json, now that the key is safely stored.
-        if (root is JsonObject r && r["llm"] is JsonObject llm && llm.Remove("api_key"))
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
         {
-            try { OpenMono.Config.ConfigStore.WriteAtomicPrivate(settingsPath, root.ToJsonString(Indented)); }
-            catch (Exception ex) { return ($"error: key stored in {secretsPath}, but {settingsPath} could not be updated: {ex.Message}", 1); }
+            return ($"error: could not update the default backend in {dataDir}: {ex.Message}", 1);
         }
-        MirrorDefaultBackendKey(dataDir, value);
-        return ($"set {DefaultKeyPath} = (masked)  [{secretsPath}]", 0);
     }
 
     private static (string Output, int Code) Set(string[] rest)
@@ -135,10 +180,10 @@ public static class ConfigCommand
             return ($"set {key} = (masked)  [{secretsPath}]", 0);
         }
 
-        // The default backend key is stored in backend-secrets.json ("default"), not in
-        // settings.json. A copy still in settings.json is removed once the new key is stored.
-        if (key.Equals(DefaultKeyPath, StringComparison.OrdinalIgnoreCase))
-            return SetDefaultKey(path, root, value);
+        // The default model's connection (endpoint, model, context cap, key) lives on the
+        // default backend, not in settings.json.
+        if (IsDefaultBackendField(key))
+            return SetDefaultBackendField(key, value);
 
         if (!TrySet(root, key, ParseValue(value), out var target))
             return ($"error: could not set '{key}' in {path}", 1);
@@ -155,17 +200,6 @@ public static class ConfigCommand
             return ($"error: could not write {path}: {ex.Message}", 1);
         }
 
-        // llm.endpoint / llm.api_key / llm.model seed the 'default' backend. Mirror
-        // the change into backends.json when that file already exists (or when
-        // 'default' is explicitly flagged), so the registry never re-reads a stale
-        // entry and shadows the new settings.json value.
-        var mirrored = key.ToLowerInvariant() switch
-        {
-            "llm.endpoint" => MirrorDefaultBackend(AppConfigDataDirectory(), e => e["endpoint"] = value),
-            "llm.model" => MirrorDefaultBackend(AppConfigDataDirectory(), e => e["default_model"] = value),
-            _ => null,
-        };
-
         var isSecret = IsSecretPath(key);
         // A JSON-object/array value (config set llm '{"api_key":...}') can
         // carry nested secrets: mask the echo, keep the file value real.
@@ -173,106 +207,18 @@ public static class ConfigCommand
             : target is JsonObject or JsonArray ? NodeToText(RedactedClone(target))
             : NodeToText(target);
         var msg = $"set {key} = {echo}  [{path}]";
-        if (mirrored is not null) msg += $"\nmirrored to the 'default' backend  [{mirrored}]";
         return (msg, 0);
     }
 
-    /// <summary>
-    /// Applies <paramref name="mutate"/> to the <c>default</c> entry of backends.json,
-    /// creating the entry/file only when the default pointer still aims at 'default'.
-    /// Returns the file path on success, null when nothing was mirrored.
-    /// </summary>
-    private static string? MirrorDefaultBackend(string dataDir, Action<JsonObject> mutate)
-    {
-        var backendsFile = Path.Combine(dataDir, "backends.json");
-        try
-        {
-            JsonNode doc = File.Exists(backendsFile)
-                ? JsonNode.Parse(File.ReadAllText(backendsFile)) ?? new JsonObject()
-                : new JsonObject();
-            if (doc is not JsonObject root) root = new JsonObject();
-
-            // The user deliberately moved the default to another backend — the
-            // 'default' entry (if any) is inert, so don't keep mirroring into it.
-            var defaultMoved = !DefaultBackendMarker(backendsFile).Equals(DefaultBackendName, StringComparison.OrdinalIgnoreCase);
-            if (defaultMoved) return null;
-
-            var entry = root["default"] as JsonObject;
-
-            if (entry is null)
-            {
-                entry = new JsonObject { ["name"] = "default" };
-                root["default"] = entry;
-            }
-            mutate(entry);
-
-            Directory.CreateDirectory(dataDir);
-            WriteBackendsAtomic(backendsFile, root.ToJsonString(Indented));
-            return backendsFile;
-        }
-        catch (Exception)
-        {
-            // Best-effort mirror — settings.json remains the source of truth.
-            return null;
-        }
-    }
-
-    /// <summary>
-    /// Records the default backend's API key in the secrets file and strips any
-    /// legacy <c>api_key</c> left on the <c>default</c> entry. Returns null when
-    /// the registry default has moved off <c>default</c>.
-    /// </summary>
-    private static string? MirrorDefaultBackendKey(string dataDir, string value)
-    {
-        var backendsFile = Path.Combine(dataDir, "backends.json");
-        try
-        {
-            if (File.Exists(backendsFile)
-                && !DefaultBackendMarker(backendsFile).Equals(DefaultBackendName, StringComparison.OrdinalIgnoreCase))
-                return null;
-
-            // Secrets first: a legacy field is only stripped once the key is safely stored.
-            var secrets = BackendSecretsFile.PathFor(backendsFile);
-            BackendSecretsFile.Set(secrets, DefaultBackendName, value);
-
-            if (File.Exists(backendsFile))
-            {
-                var node = JsonNode.Parse(File.ReadAllText(backendsFile));
-                if (node is JsonObject root && root["default"] is JsonObject entry && entry.ContainsKey("api_key"))
-                {
-                    entry.Remove("api_key");
-                    Directory.CreateDirectory(dataDir);
-                    WriteBackendsAtomic(backendsFile, root.ToJsonString(Indented));
-                }
-            }
-            return secrets;
-        }
-        catch (Exception)
-        {
-            return null;
-        }
-    }
-
-    /// <summary>Name of the backend marked as registry default in backends.json
-    /// (per-entry "default": true flag, else legacy "_default_backend", else 'default').</summary>
+    /// <summary>Name of the default backend in backends.json (flag, legacy pointer, or only entry);
+    /// "default" when the file names none.</summary>
     private static string DefaultBackendMarker(string backendsFile)
     {
         try
         {
-            if (!File.Exists(backendsFile)) return DefaultBackendName;
-            var doc = JsonNode.Parse(File.ReadAllText(backendsFile));
-            if (doc is not JsonObject root) return DefaultBackendName;
-            foreach (var kv in root)
-            {
-                if (kv.Value is JsonObject o
-                    && o.TryGetPropertyValue("default", out var f)
-                    && f is JsonValue fv && fv.TryGetValue(out bool fb) && fb)
-                    return kv.Key;
-            }
-            if (root.TryGetPropertyValue("_default_backend", out var dEl)
-                && dEl is JsonValue dv && dv.TryGetValue(out string? ds)
-                && !string.IsNullOrWhiteSpace(ds))
-                return ds;
+            if (File.Exists(backendsFile) && JsonNode.Parse(File.ReadAllText(backendsFile)) is JsonObject root
+                && DefaultBackendStore.FindDefaultName(root) is { } n)
+                return n;
         }
         catch { /* malformed — treat as no explicit default */ }
         return DefaultBackendName;
@@ -311,9 +257,9 @@ public static class ConfigCommand
             case "list":
             {
                 var entries = LoadBackendEntries(backendsFile);
-                // The "default" backend always exists at runtime (from llm.endpoint);
-                // show it even if it is not in the file.
-                if (!entries.ContainsKey(DefaultBackendName))
+                // Before the first migration the only backend is the one settings.json
+                // describes (llm.endpoint); show it until backends.json has entries.
+                if (entries.Count == 0)
                 {
                     var endpoint = Resolve(root, "llm.endpoint")?.GetValue<string>() ?? "";
                     var model = Resolve(root, "llm.model")?.GetValue<string>() ?? "";
@@ -348,17 +294,23 @@ public static class ConfigCommand
                 string? nickname = null;
                 string? webGateway = null;
                 string? webGatewayKey = null;
+                string? contextSize = null;
+                string? managed = null;
+                var makeDefault = false;
                 var providerType = "openai-compat";
                 var isLocal = false;
 
                 for (var i = 1; i < rest.Length; i++)
                 {
                     var a = rest[i];
+                    if (a.Equals("--default", StringComparison.OrdinalIgnoreCase)) { makeDefault = true; continue; }
                     if (a.StartsWith("--", StringComparison.Ordinal) && i + 1 < rest.Length)
                     {
                         var next = rest[++i];
                         switch (a.ToLowerInvariant())
                         {
+                            case "--context-size": contextSize = next; break;
+                            case "--managed": managed = next; break;
                             case "--endpoint": endpoint = next; break;
                             case "--model": model = next; break;
                             case "--key": key = next; break;
@@ -381,8 +333,27 @@ public static class ConfigCommand
                 if (webGateway is not null && !WebGatewayUrl.TryNormalize(webGateway, out normalizedGateway))
                     return ("--web-gateway must be an absolute http(s) URL", 2);
 
+                if (contextSize is not null && !TryParseContextSize(contextSize, out _))
+                    return ("--context-size must be a whole number of tokens", 2);
+                if (managed is not null && !managed.ToLowerInvariant().Equals("local"))
+                    return ("--managed must be 'local'", 2);
+
+                // Like the shell CLI: a loopback endpoint is local unless told otherwise.
+                isLocal |= OpenMono.Utils.LoopbackAlias.IsLoopbackEndpoint(endpoint);
+
+                DefaultBackendStore.EnsureDefaultFromLegacySettings(dataDir);
+                // Pin an implicit default (single entry / legacy pointer) as an explicit flag, so
+                // adding another backend does not leave the file without a default.
+                var priorDefault = DefaultBackendStore.FindDefaultName(LoadObject(backendsFile));
+                if (priorDefault is not null) DefaultBackendStore.SetDefault(dataDir, priorDefault);
+                int? capTokens = contextSize is not null && TryParseContextSize(contextSize, out var capN) ? capN : null;
                 BackendConfigWriter.Add(backendsFile, name, endpoint, model, nickname, providerType, isLocal, key,
-                    webGateway is null ? null : normalizedGateway ?? "", webGatewayKey);
+                    webGateway is null ? null : normalizedGateway ?? "", webGatewayKey,
+                    capTokens, managed is null ? null : "local");
+                // The first backend of an install (or --default) becomes the default.
+                if (makeDefault || priorDefault is null)
+                    DefaultBackendStore.SetDefault(dataDir, name);
+                DefaultBackendStore.SyncCompatMirror(dataDir);
                 return ($"added backend '{name}' -> {endpoint}{(key is null ? "" : " (key persisted)")}" +
                         $"{(normalizedGateway is null ? "" : $" web_gateway={normalizedGateway}")}" +
                         $"{(string.IsNullOrEmpty(webGatewayKey) ? "" : " (gateway key persisted)")}  [{backendsFile}]", 0);
@@ -411,6 +382,19 @@ public static class ConfigCommand
                         case "--model": edit.Model = next; changed.Add("model"); break;
                         case "--nickname": edit.Nickname = next; changed.Add("nickname"); break;
                         case "--key": edit.Key = next; changed.Add("key"); break;
+                        case "--key-file":
+                            try { edit.Key = File.ReadAllText(next).Trim(); }
+                            catch (Exception ex) { return ($"error: could not read {next}: {ex.Message}", 1); }
+                            changed.Add("key"); break;
+                        case "--context-size":
+                            if (!TryParseContextSize(next, out var cs)) return ("--context-size must be a whole number of tokens (0 clears it)", 2);
+                            edit.ContextSize = cs;
+                            changed.Add("context_size"); break;
+                        case "--managed":
+                            if (next.Length == 0 || next.Equals("none", StringComparison.OrdinalIgnoreCase)) edit.Managed = "";
+                            else if (next.Equals("local", StringComparison.OrdinalIgnoreCase)) edit.Managed = "local";
+                            else return ("--managed must be 'local' or 'none'", 2);
+                            changed.Add("managed"); break;
                         case "--web-gateway":
                             if (!WebGatewayUrl.TryNormalize(next, out var g))
                                 return ("--web-gateway must be an absolute http(s) URL (or none)", 2);
@@ -420,6 +404,7 @@ public static class ConfigCommand
                     }
                 }
                 BackendConfigWriter.Update(backendsFile, name, edit);
+                DefaultBackendStore.SyncCompatMirror(dataDir);
                 return ($"updated backend '{name}': {string.Join(", ", changed)}  [{backendsFile}]", 0);
             }
 
@@ -428,24 +413,9 @@ public static class ConfigCommand
                 var name = rest.Length > 0 ? rest[0] : "";
                 if (name.Length == 0) return ("usage: openmono config backends set-default <name>", 2);
 
-                JsonNode doc = File.Exists(backendsFile)
-                    ? JsonNode.Parse(File.ReadAllText(backendsFile)) ?? new JsonObject()
-                    : new JsonObject();
-                if (doc is not JsonObject broot) broot = new JsonObject();
-                if (!broot.TryGetPropertyValue(name, out var target) || target is not JsonObject tObj)
+                if (!DefaultBackendStore.SetDefault(dataDir, name))
                     return ($"backend '{name}' not found in {backendsFile} — add it first: openmono config backends add {name} --endpoint <url>", 1);
-
-                var flagged = broot
-                    .Where(kv => kv.Value is JsonObject o && o.TryGetPropertyValue("default", out _))
-                    .Select(kv => kv.Key)
-                    .ToList();
-                foreach (var k in flagged)
-                    ((JsonObject)broot[k]!)["default"] = false;
-                tObj["default"] = true;
-                broot["_default_backend"] = name;
-
-                Directory.CreateDirectory(dataDir);
-                WriteBackendsAtomic(backendsFile, broot.ToJsonString(Indented));
+                DefaultBackendStore.SyncCompatMirror(dataDir);
                 return ($"default backend is now '{name}'  [{backendsFile}]", 0);
             }
 
@@ -453,17 +423,21 @@ public static class ConfigCommand
             {
                 var name = rest.Length > 0 ? rest[0] : "";
                 if (name.Length == 0) return ("usage: openmono config backends remove <name>", 2);
-                // The seeded 'default' entry reappears on next startup while it is
-                // still the active default — removing it is pointless until the
-                // default has moved to a named backend.
-                if (name.Equals(DefaultBackendName, StringComparison.OrdinalIgnoreCase)
-                    && DefaultBackendMarker(backendsFile).Equals(DefaultBackendName, StringComparison.OrdinalIgnoreCase))
-                    return ("the 'default' backend (from llm.endpoint) cannot be removed while it is the default; " +
-                            "move the default first: openmono config backends set-default <name>", 1);
+                // The default backend carries the default model's connection: move the default
+                // to another backend first (removing the only backend is allowed).
+                var removeDoc = LoadObject(backendsFile);
+                if (DefaultBackendStore.FindDefaultName(removeDoc) is { } current
+                    && current.Equals(name, StringComparison.Ordinal)
+                    && removeDoc.Count(kv => kv.Value is JsonObject) > 1)
+                    return ($"'{name}' is the default backend; move the default first: " +
+                            "openmono config backends set-default <name>", 1);
 
                 if (BackendConfigWriter.Remove(backendsFile, name, out var keyWarning))
+                {
+                    DefaultBackendStore.SyncCompatMirror(dataDir);
                     return ($"removed backend '{name}'  [{backendsFile}]" +
                             (keyWarning is null ? "" : $"\nwarning: {keyWarning}"), 0);
+                }
                 return ($"backend '{name}' not found.", 1);
             }
 
@@ -473,21 +447,19 @@ public static class ConfigCommand
                 var name = rest[0];
                 var key = string.Join(' ', rest[1..]);
 
-                var fileDoc = File.Exists(backendsFile) ? JsonNode.Parse(File.ReadAllText(backendsFile)) : null;
-                if (fileDoc is not JsonObject o)
-                    o = new JsonObject();
-                if (!o.TryGetPropertyValue(name, out var entry) || entry is not JsonObject e)
+                if (!BackendConfigWriter.Exists(backendsFile, name))
                     return ($"backend '{name}' not found — add it first: openmono config backends add {name} --endpoint <url>", 1);
 
-                // Secrets first: the legacy field is only stripped once the change is stored.
                 var secretsFile = BackendSecretsFile.PathFor(backendsFile);
-                BackendSecretsFile.Set(secretsFile, name, key.Length == 0 ? null : key);
-                if (e.Remove("api_key"))
-                    WriteBackendsAtomic(backendsFile, o.ToJsonString(Indented));
+                BackendConfigWriter.Update(backendsFile, name, new BackendConfigWriter.Edit { Key = key });
+                DefaultBackendStore.SyncCompatMirror(dataDir);
                 return (key.Length == 0
                     ? $"cleared key for '{name}'  [{secretsFile}]"
                     : $"set key for '{name}' (persisted, 0600)  [{secretsFile}]", 0);
             }
+
+            case "ensure-managed":
+                return EnsureManaged(dataDir, rest);
 
             default:
                 return ($"unknown backend subcommand '{sub}' — see: openmono config backends", 2);
@@ -706,11 +678,67 @@ public static class ConfigCommand
         return result;
     }
 
-    /// <summary>Owner-only atomic write: a unique temp file created 0600, then renamed
-    /// over the target, so a crash mid-write never truncates the file and a concurrent
-    /// writer never shares the temp name.</summary>
-    private static void WriteBackendsAtomic(string path, string json)
-        => OpenMono.Config.ConfigStore.WriteAtomicPrivate(path, json);
+    private static bool TryParseContextSize(string s, out int tokens)
+        => int.TryParse(s, NumberStyles.None, CultureInfo.InvariantCulture, out tokens);
+
+    private static JsonObject LoadObject(string path)
+    {
+        try
+        {
+            return File.Exists(path) ? JsonNode.Parse(File.ReadAllText(path)) as JsonObject ?? new JsonObject() : new JsonObject();
+        }
+        catch (JsonException) { return new JsonObject(); }
+    }
+
+    /// <summary>
+    /// <c>backends ensure-managed --endpoint &lt;url&gt; [--name local] [--model m] [--context-size n]
+    /// [--key-file f | --key-stdin] [--default auto|yes|no]</c>: idempotent record of the inference
+    /// server this machine runs. A key is stored only when supplied (re-runs never rotate it).
+    /// </summary>
+    private static (string Output, int Code) EnsureManaged(string dataDir, string[] args)
+    {
+        string name = "local", makeDefault = "auto";
+        string? endpoint = null, model = null, key = null;
+        int? ctx = null;
+        for (var i = 0; i < args.Length; i++)
+        {
+            var a = args[i].ToLowerInvariant();
+            if (a == "--key-stdin")
+            {
+                key = Console.In.ReadToEnd().Trim();
+                continue;
+            }
+            if (!a.StartsWith("--", StringComparison.Ordinal) || i + 1 >= args.Length)
+                return ($"unexpected argument '{args[i]}' — see: openmono config backends", 2);
+            var next = args[++i];
+            switch (a)
+            {
+                case "--name": name = next; break;
+                case "--endpoint": endpoint = next; break;
+                case "--model": model = next; break;
+                case "--context-size":
+                    if (!TryParseContextSize(next, out var n)) return ("--context-size must be a whole number of tokens", 2);
+                    ctx = n; break;
+                case "--key-file":
+                    try { key = File.ReadAllText(next).Trim(); }
+                    catch (Exception ex) { return ($"error: could not read {next}: {ex.Message}", 1); }
+                    break;
+                case "--default":
+                    if (next is not ("auto" or "yes" or "no")) return ("--default must be auto, yes or no", 2);
+                    makeDefault = next; break;
+                default: return ($"unknown flag '{args[i]}' — see: openmono config backends", 2);
+            }
+        }
+        if (string.IsNullOrWhiteSpace(endpoint))
+            return ("usage: openmono config backends ensure-managed --endpoint <url> [--name <n>] [--model <m>] [--context-size <n>] [--key-file <f>|--key-stdin] [--default auto|yes|no]", 2);
+        if (WebGatewayUrl.IsReservedName(name))
+            return ($"backend name must not end with '{BackendSecretsFile.WebGatewaySuffix}'", 2);
+
+        DefaultBackendStore.EnsureDefaultFromLegacySettings(dataDir);
+        var (r, error) = DefaultBackendStore.EnsureManaged(dataDir, name, endpoint, model, ctx, key, makeDefault);
+        if (error is not null) return ($"error: {error}", 1);
+        return ($"{(r.Created ? "added" : "updated")} managed backend '{r.Name}' -> {endpoint}  [{r.BackendsFile}]", 0);
+    }
 
     // ── usage ─────────────────────────────────────────────────────────────────────
 
@@ -720,7 +748,9 @@ openmono config — read and write ~/.openmono settings without starting the age
 
 Usage:
   openmono config get [key]                    print settings.json (or a dotted key, e.g. llm.endpoint)
-  openmono config set <key> <value>            set a dotted key in settings.json (e.g. llm.endpoint)
+  openmono config set <key> <value>            set a dotted key in settings.json (e.g. web.enabled)
+  openmono config set llm.endpoint|model|api_key|context_size <v>
+                                               edit the default backend (backends.json / backend-secrets.json)
   openmono config set web.gateway_key <key>    store the global web gateway key in backend-secrets.json
   openmono config backends                     show backends help
   openmono config backends list                list configured inference backends
@@ -731,7 +761,8 @@ Usage:
 
 Notes:
   - settings.json is edited in place; unknown keys are preserved.
-  - 'default' backend = llm.endpoint / llm.api_key from settings.json (auto-seeded at startup).
+  - the default backend in backends.json holds the default model's endpoint, model, context size and
+    key; 'config set llm.*' edits it. settings.json keeps a mirror of endpoint and model for older agents.
   - backends.json is the persisted backend list the ACP server loads.
   - API keys live in backend-secrets.json (0600), not in backends.json.
   - the agent picks up backends.json on next start (restart the agent to apply).
@@ -749,11 +780,17 @@ openmono config backends <list|add|set|remove|set-default|set-key>
       [--provider-type <t>]             openai-compat (default) | anthropic
       [--local true]                    mark as a local server (a key is still
                                         required whenever the server enforces one)
-  remove <name>                         remove a backend (not 'default')
+  remove <name>                         remove a backend (move the default off it first)
   set-default <name>                    make <name> the default for new sessions
   set-key <name> <key>                  persist (or clear) a backend's API key in backend-secrets.json
   set <name> [flags]                    change fields of an existing backend: --endpoint, --model,
-                                        --nickname, --key, --web-gateway <url|none>, --web-gateway-key <k>
+                                        --nickname, --key, --key-file <f>, --context-size <n|0>,
+                                        --managed <local|none>, --web-gateway <url|none>, --web-gateway-key <k>
+  add ... [--context-size <n>] [--managed local] [--default]
+  ensure-managed --endpoint <url> [--name local] [--model m] [--context-size n] [--key-file f|--key-stdin]
+                 [--default auto|yes|no]
+                                        record the inference server this machine runs; idempotent, never
+                                        rotates a key, never takes the default from a relay (auto)
   add ... [--web-gateway <url>] [--web-gateway-key <k>]
                                         web gateway (search/scrape) used while this backend is active;
                                         its key is stored in backend-secrets.json as <name>@web_gateway

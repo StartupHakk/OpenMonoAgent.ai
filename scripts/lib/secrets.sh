@@ -85,15 +85,6 @@ om_secret_read() {
     printf '%s' "$line"
 }
 
-# om_default_key_get <settings.json>
-# The default backend key: settings.json llm.api_key (not yet migrated) else secrets "default".
-om_default_key_get() {
-    local settings="$1" key=""
-    [[ -f "$settings" ]] && key="$(jq -r '.llm.api_key // empty' "$settings" 2>/dev/null || true)"
-    [[ -n "$key" ]] || key="$(om_secret_get "$(om_secrets_file_for "$settings")" default)"
-    printf '%s' "$key"
-}
-
 # _om_settings_del_api_key <settings.json>  (atomic, 0600)
 _om_settings_del_api_key() {
     local settings="$1" tmp
@@ -106,15 +97,6 @@ _om_settings_del_api_key() {
         rm -f "$tmp"
         return 1
     fi
-}
-
-# om_default_key_set <settings.json> <key>
-# Stores the default backend key in backend-secrets.json and removes any plaintext
-# llm.api_key from settings.json (only after the secrets write succeeded).
-om_default_key_set() {
-    local settings="$1" key="$2"
-    om_secret_set "$(om_secrets_file_for "$settings")" default "$key" || return 1
-    _om_settings_del_api_key "$settings"
 }
 
 # om_migrate_default_key <settings.json>
@@ -139,3 +121,7 @@ om_migrate_default_key() {
     fi
     _om_settings_del_api_key "$settings"
 }
+
+# Default-backend helpers (om_bk_*, om_default_key_get/set) build on the functions above.
+# shellcheck source=scripts/lib/backends.sh
+source "$(dirname "${BASH_SOURCE[0]}")/backends.sh"
