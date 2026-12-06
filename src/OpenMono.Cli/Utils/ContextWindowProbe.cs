@@ -90,8 +90,14 @@ public static class ContextWindowProbe
         if (measured is null)
             return new Refresh(current.Size, current.Size, false);
 
-        var (size, source) = ContextSizeResolver.Resolve(
-            measured, config.Llm.ContextSizeExplicit, config.Llm.ExplicitContextSizeForResolve);
+        var activeName = !string.IsNullOrWhiteSpace(session.ActiveBackend) && registry?.Has(session.ActiveBackend) == true
+            ? session.ActiveBackend!
+            : registry?.DefaultName;
+        var (capExplicit, capValue) = ContextSizeResolver.CapFor(
+            config.Llm,
+            activeName is null ? null : registry!.Get(activeName),
+            registry is null || string.Equals(activeName, registry.DefaultName, StringComparison.OrdinalIgnoreCase));
+        var (size, source) = ContextSizeResolver.Resolve(measured, capExplicit, capValue);
         if (size <= 0)
             return new Refresh(current.Size, current.Size, false);
 

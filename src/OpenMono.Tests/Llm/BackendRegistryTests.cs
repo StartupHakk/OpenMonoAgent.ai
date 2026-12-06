@@ -11,6 +11,26 @@ public class BackendRegistryTests : IDisposable
     public BackendRegistryTests() => Directory.CreateDirectory(_tempDir);
 
     [Fact]
+    public void ManagedFlag_RoundTripsThroughTheFile_AndIsOmittedWhenAbsent()
+    {
+        var path = Path.Combine(_tempDir, "backends.json");
+        var r = new BackendRegistry();
+        r.Add(Def("mine", "http://127.0.0.1:7474") with { Managed = BackendDefinition.ManagedLocal });
+        r.Add(Def("relay", "https://api.example"));
+        r.SetDefault("mine");
+        r.SaveToFile(path);
+
+        var json = File.ReadAllText(path);
+        json.Should().Contain("\"managed\": \"local\"");
+        System.Text.RegularExpressions.Regex.Matches(json, "\"managed\"").Count.Should().Be(1);
+
+        var loaded = new BackendRegistry();
+        loaded.LoadFromFile(path);
+        loaded.Get("mine")!.IsManagedLocal.Should().BeTrue();
+        loaded.Get("relay")!.IsManagedLocal.Should().BeFalse();
+    }
+
+    [Fact]
     public void ResolveEndpoint_ResolvesNamedBackend()
     {
         var r = new BackendRegistry();

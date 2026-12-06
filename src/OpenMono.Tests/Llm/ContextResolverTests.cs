@@ -126,7 +126,7 @@ public class ContextResolverTests
     }
 
     [Fact]
-    public async Task BackendContextSize_UsedOnlyWhenServerReportsNothing()
+    public async Task BackendContextSize_CapsTheServerValue_AndIsTheFallback()
     {
         var withSize = OtherBackend with { ProviderType = "openai-compat", ContextSize = 40_960 };
         var registry = Registry(DefaultBackend, withSize);
@@ -136,10 +136,36 @@ public class ContextResolverTests
         fallback.Size.Should().Be(40_960);
         fallback.Source.Should().Be(ContextSizeSource.Configured);
 
+        // The server reports 65536; the backend's own cap is lower, so it wins.
         var reporting = new ContextResolver(new FakeTimeProvider(), () => new CapturingHandler(Props(PropsBody)));
-        var server = await reporting.ResolveForSessionAsync(new SessionState { ActiveBackend = "remote" }, registry, Config(), CancellationToken.None);
+        var capped = await reporting.ResolveForSessionAsync(new SessionState { ActiveBackend = "remote" }, registry, Config(), CancellationToken.None);
+        capped.Size.Should().Be(40_960);
+        capped.Source.Should().Be(ContextSizeSource.Configured);
+
+        // A cap above what the server reports changes nothing: the server value stands.
+        var roomy = OtherBackend with { ProviderType = "openai-compat", ContextSize = 200_000 };
+        var fresh = new ContextResolver(new FakeTimeProvider(), () => new CapturingHandler(Props(PropsBody)));
+        var server = await fresh.ResolveForSessionAsync(new SessionState { ActiveBackend = "remote" }, Registry(DefaultBackend, roomy), Config(), CancellationToken.None);
         server.Size.Should().Be(65536);
         server.Source.Should().Be(ContextSizeSource.Server);
+    }
+
+    [Fact]
+    public async Task GlobalContextCap_ClampsTheDefaultBackend_ButNotAnotherBackend()
+    {
+        // llm.context_size = 32768 is explicit (set for the default backend). The other
+        // backend has no cap of its own and its server reports 65536: it keeps that.
+        var registry = Registry(DefaultBackend, OtherBackend);
+        var resolver = new ContextResolver(new FakeTimeProvider(), () => new CapturingHandler(Props(PropsBody)));
+        var config = Config(ctx: 32_768, explicitCtx: true);
+
+        var other = await resolver.ResolveForSessionAsync(new SessionState { ActiveBackend = "remote" }, registry, config, CancellationToken.None);
+        other.Size.Should().Be(65536);
+        other.Source.Should().Be(ContextSizeSource.Server);
+
+        var defaulted = await resolver.ResolveForSessionAsync(new SessionState(), registry, config, CancellationToken.None);
+        defaulted.Size.Should().Be(32_768);
+        defaulted.Source.Should().Be(ContextSizeSource.Configured);
     }
 
     [Fact]

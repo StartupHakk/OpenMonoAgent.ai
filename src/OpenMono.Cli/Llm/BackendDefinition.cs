@@ -44,4 +44,17 @@ public sealed record BackendDefinition
     /// <see cref="BackendSecretsFile.WebGatewayKeyName"/>, never in <c>backends.json</c>.</summary>
     [JsonPropertyName("web_gateway")]
     public string? WebGateway { get; init; }
+
+    /// <summary>
+    /// "local" marks the inference server this machine itself runs (installed and kept in
+    /// step by the installer / <c>openmono start</c>): its model, context size and key follow
+    /// the server's run config. Absent for every other backend (relays, third-party APIs).
+    /// </summary>
+    [JsonPropertyName("managed")]
+    public string? Managed { get; init; }
+
+    public const string ManagedLocal = "local";
+
+    [JsonIgnore]
+    public bool IsManagedLocal => string.Equals(Managed, ManagedLocal, StringComparison.OrdinalIgnoreCase);
 }

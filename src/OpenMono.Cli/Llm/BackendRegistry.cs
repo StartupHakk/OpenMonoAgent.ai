@@ -180,6 +180,11 @@ public sealed class BackendRegistry : IDisposable
                         ? cs
                         : null,
                     WebGateway = ReadWebGateway(prop.Value),
+                    Managed = prop.Value.TryGetProperty("managed", out var mgEl)
+                        && mgEl.ValueKind == JsonValueKind.String
+                        && !string.IsNullOrWhiteSpace(mgEl.GetString())
+                        ? mgEl.GetString()
+                        : null,
                 };
 
                 // Capture a legacy key even when the entry is skipped, so a later
@@ -310,6 +315,11 @@ public sealed class BackendRegistry : IDisposable
                         ? cs
                         : null,
                     WebGateway = ReadWebGateway(prop.Value),
+                    Managed = prop.Value.TryGetProperty("managed", out var mgEl)
+                        && mgEl.ValueKind == JsonValueKind.String
+                        && !string.IsNullOrWhiteSpace(mgEl.GetString())
+                        ? mgEl.GetString()
+                        : null,
                 };
 
                 Add(def);
@@ -605,6 +615,9 @@ public sealed class BackendRegistry : IDisposable
         [System.Text.Json.Serialization.JsonPropertyName("web_gateway")]
         public string? WebGateway { get; init; }
 
+        [System.Text.Json.Serialization.JsonPropertyName("managed")]
+        public string? Managed { get; init; }
+
         // Written as true on whichever entry is the registry default; omitted otherwise
         // so the common (non-default) entry shape stays byte-identical to before
         // (nulls are dropped via DefaultIgnoreCondition in SaveToFile).
@@ -621,6 +634,7 @@ public sealed class BackendRegistry : IDisposable
             Nickname = def.Nickname;
             ContextSize = def.ContextSize;
             WebGateway = string.IsNullOrWhiteSpace(def.WebGateway) ? null : def.WebGateway;
+            Managed = string.IsNullOrWhiteSpace(def.Managed) ? null : def.Managed;
             if (isDefault) Default = true;
         }
     }

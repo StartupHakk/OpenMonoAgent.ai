@@ -176,12 +176,10 @@ public sealed class ContextResolver
             Log.Debug($"Context probe failed for {endpoint} ({ex.GetType().Name})");
         }
 
-        var (size, source) = ContextSizeResolver.Resolve(
-            detection?.ContextSize, config.Llm.ContextSizeExplicit, config.Llm.ExplicitContextSizeForResolve);
-
-        // backends.json context_size: only when neither the server nor llm.context_size gave one.
-        if (source == ContextSizeSource.Unknown && ContextSizeResolver.IsPlausible(definition?.ContextSize))
-            (size, source) = (definition!.ContextSize!.Value, ContextSizeSource.Configured);
+        // The backend's own context_size caps it (min with what the server reports) and is
+        // the fallback when the server reports nothing; see ContextSizeResolver.CapFor.
+        var (capExplicit, capValue) = ContextSizeResolver.CapFor(config.Llm, definition, isDefault || registry is null);
+        var (size, source) = ContextSizeResolver.Resolve(detection?.ContextSize, capExplicit, capValue);
 
         return new EffectiveContext(
             size, source, endpoint, model, detection?.TotalSlots,
