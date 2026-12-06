@@ -643,6 +643,15 @@ public sealed class ModelsCommand : ICommand
                            "move the default first: openmono config backends set-default <name>");
             return;
         }
+        // The default backend carries the default model's connection; with others present, move
+        // the default first (same rule as `openmono config backends remove`).
+        if (registry.DefaultName.Equals(registry.Get(name)?.Name ?? name, StringComparison.OrdinalIgnoreCase)
+            && registry.All.Count > 1)
+        {
+            r.WriteWarning($"'{name}' is the default backend; move the default first: " +
+                           "openmono config backends set-default <name>");
+            return;
+        }
         var file = BackendsFile(context);
         if (!BackendConfigWriter.Exists(file, name))
         {

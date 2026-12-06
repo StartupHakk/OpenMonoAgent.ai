@@ -376,6 +376,27 @@ public sealed class ModelsWizardTests : IDisposable
     }
 
     [Fact]
+    public async Task Remove_TheFlaggedDefault_WhileOthersExist_IsRefused_UntilTheDefaultMoves()
+    {
+        BackendConfigWriter.Add(BackendsFile, "main", "http://m.example:1/v1", null, null, "openai-compat", false, Key);
+        BackendConfigWriter.Add(BackendsFile, "spare", "http://s.example:2/v1", null, null, "openai-compat", false, null);
+        BackendConfigWriter.SetDefault(BackendsFile, "main");
+        var before = Snapshot();
+        var registry = LoadedRegistry();
+        var r = new FakeScriptedRenderer();
+
+        await new ModelsCommand().ExecuteAsync(["remove", "main"], Context(r, registry), CancellationToken.None);
+
+        r.Wrote("is the default backend").Should().BeTrue();
+        Snapshot().Should().BeEquivalentTo(before);
+
+        BackendConfigWriter.SetDefault(BackendsFile, "spare");
+        registry = LoadedRegistry();
+        await new ModelsCommand().ExecuteAsync(["remove", "main"], Context(r, registry), CancellationToken.None);
+        registry.Has("main").Should().BeFalse();
+    }
+
+    [Fact]
     public async Task Gateway_Set_SavesUrlAndMaskedKey_ThroughSharedWriter()
     {
         SeedExisting();
