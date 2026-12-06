@@ -78,6 +78,34 @@ else
     ok "compose never publishes the gateway on all interfaces by default"
 fi
 
+# The Docker llama-server publishes on loopback by default, like the gateway.
+check_eq "inference bind defaults to loopback" "127.0.0.1" "$OM_INFERENCE_BIND_DEFAULT"
+check_eq "env without INFERENCE_BIND prints the loopback default" "127.0.0.1" "$(om_inference_bind "$T/env_no_gw")"
+printf 'INFERENCE_BIND=0.0.0.0\n' > "$T/env_inf_all"
+check_eq "INFERENCE_BIND=0.0.0.0 is honored" "0.0.0.0" "$(om_inference_bind "$T/env_inf_all")"
+printf 'INFERENCE_BIND=\n' > "$T/env_inf_empty"
+check_eq "an empty INFERENCE_BIND falls back to loopback" "127.0.0.1" "$(om_inference_bind "$T/env_inf_empty")"
+if grep -qF '"${INFERENCE_BIND:-'"$OM_INFERENCE_BIND_DEFAULT"'}:${INFERENCE_PORT:-7474}:7474"' "$COMPOSE"; then
+    ok "compose publishes llama-server on \${INFERENCE_BIND} with the loopback default"
+else
+    bad "compose llama-server publish does not match ports.sh defaults"
+fi
+if grep -qF '"${INFERENCE_BRIDGE_BIND:-'"$OM_INFERENCE_BIND_DEFAULT"'}:${INFERENCE_PORT:-7474}:7474"' "$COMPOSE"; then
+    ok "compose adds the llama-server bridge publish address with a loopback default"
+else
+    bad "compose llama-server bridge publish missing or mismatched"
+fi
+if grep -nE '^\s*-\s*"\$\{INFERENCE_PORT[^"]*:7474"' "$COMPOSE" >/dev/null; then
+    bad "compose publishes llama-server without a bind address (all interfaces)"
+else
+    ok "compose never publishes llama-server on all interfaces by default"
+fi
+if grep -q 'export INFERENCE_BRIDGE_BIND=' "$REPO_DIR/openmono"; then
+    ok "launcher exports the llama-server bridge publish address"
+else
+    bad "launcher does not export INFERENCE_BRIDGE_BIND"
+fi
+
 # om_host_probe_url follows a non-loopback bind, and defaults to 127.0.0.1.
 check_eq "probe URL uses OM_GATEWAY_PROBE_HOST when the gateway binds one interface" \
     "http://192.0.2.10:47480" "$(OM_GATEWAY_PROBE_HOST=192.0.2.10 om_host_probe_url 'http://host.docker.internal:47480')"

@@ -44,7 +44,15 @@ services:
     volumes:
       - ../models:/models:ro
     ports:
-      - "${INFERENCE_PORT:-7474}:7474"
+      # Loopback by default: the gateway (Caddy) and launcher-started agents reach
+      # llama-server on the compose network, and the relay tunnels from the host's
+      # loopback. INFERENCE_BIND (docker/.env, kept in step with
+      # OM_INFERENCE_BIND_DEFAULT in scripts/lib/ports.sh) = 0.0.0.0 serves other
+      # machines directly. The second address is the docker bridge IP on Linux
+      # (exported by the launcher, never persisted) so `docker run` agents using
+      # host.docker.internal still reach it; elsewhere it equals the first.
+      - "${INFERENCE_BIND:-127.0.0.1}:${INFERENCE_PORT:-7474}:7474"
+      - "${INFERENCE_BRIDGE_BIND:-127.0.0.1}:${INFERENCE_PORT:-7474}:7474"
     restart: always
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:7474/health"]

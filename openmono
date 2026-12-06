@@ -186,6 +186,8 @@ _export_gateway_bind() {
         bridge_ip="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null || true)"
     fi
     export GATEWAY_BRIDGE_BIND="${GATEWAY_BRIDGE_BIND:-$(om_gateway_bridge_bind "$(uname -s)" "$bridge_ip")}"
+    # The Docker llama-server publishes the same way (loopback + Linux bridge IP).
+    export INFERENCE_BRIDGE_BIND="${INFERENCE_BRIDGE_BIND:-$(om_gateway_bridge_bind "$(uname -s)" "$bridge_ip")}"
     case "$bind" in
         127.*|0.0.0.0|"") ;;                          # loopback / all interfaces: probe loopback
         *) export OM_GATEWAY_PROBE_HOST="$bind" ;;    # a specific interface: probe that address
@@ -359,6 +361,7 @@ _apply_llama_key_restart() {
     else
         _apply_inference_settings
         if (cd "$DOCKER_DIR" && docker compose ps --services 2>/dev/null | grep -q '^llama-server$'); then
+            _export_gateway_bind
             (cd "$DOCKER_DIR" && docker compose up -d --force-recreate llama-server) || \
                 warn "Restart manually: cd $DOCKER_DIR && docker compose up -d --force-recreate llama-server"
         fi
@@ -1050,6 +1053,7 @@ cmd_start() {
         exit 1
     fi
     info "Starting llama-server on port ${INFERENCE_PORT}..."
+    _export_gateway_bind
     docker compose up -d llama-server
 
     info "Waiting for llama-server to be healthy (model load can take 1-3 min)..."

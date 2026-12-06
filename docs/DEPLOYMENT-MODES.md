@@ -418,7 +418,12 @@ grep LLAMA_API_KEY docker/.env || openssl rand -hex 24
 openmono restart
 ```
 
-Allow inbound TCP to the llama port (default `7474`) from the agent box only,
+The Docker llama-server publishes on `127.0.0.1` only by default. To let the agent
+box reach it directly, set `INFERENCE_BIND=0.0.0.0` (or the inference box's LAN/VPN
+address) in `docker/.env` and run `openmono restart`. (The relay and the gateway do
+not need this: the relay tunnels from loopback and the gateway uses the compose network.)
+
+Then allow inbound TCP to the llama port (default `7474`) from the agent box only,
 e.g. with `ufw`:
 
 ```bash

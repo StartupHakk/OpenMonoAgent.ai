@@ -18,6 +18,23 @@ OM_GATEWAY_PORT_LEGACY=7480
 # ${GATEWAY_BIND:-127.0.0.1} literal which MUST stay in sync with this value.
 OM_GATEWAY_BIND_DEFAULT=127.0.0.1
 
+# Interface the Docker llama-server publishes on. Loopback by default, like the
+# gateway; INFERENCE_BIND=0.0.0.0 in docker/.env serves other machines directly.
+# docker-compose.yml keeps its own ${INFERENCE_BIND:-127.0.0.1} literal which
+# MUST stay in sync with this value.
+OM_INFERENCE_BIND_DEFAULT=127.0.0.1
+
+# om_inference_bind <env_file> -> INFERENCE_BIND from that env file, else loopback.
+om_inference_bind() {
+    local env_file="${1:-}" val=""
+    if [[ -f "$env_file" ]]; then
+        val="$(sed -n 's/^INFERENCE_BIND=//p' "$env_file" 2>/dev/null | head -1 || true)"
+        val="${val%\"}"; val="${val#\"}"
+    fi
+    printf '%s' "${val:-$OM_INFERENCE_BIND_DEFAULT}"
+    return 0
+}
+
 # om_gateway_bind <env_file> -> GATEWAY_BIND from that env file, else the
 # loopback default. Never prints empty.
 om_gateway_bind() {
