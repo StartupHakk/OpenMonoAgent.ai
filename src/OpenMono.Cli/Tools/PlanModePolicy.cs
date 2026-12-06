@@ -37,13 +37,16 @@ public static partial class PlanModePolicy
         $"Do not claim the action was performed.";
 
     /// <summary>Message returned when a HostExec command is refused because it is not a read-only inspection.</summary>
-    public static string HostBlockedMessage() =>
+    public static string HostBlockedMessage(string? offendingPart = null) =>
         "'HostExec' is allowed in Plan mode for READ-ONLY host inspection only " +
-        "(ls, cat, head, tail, grep, rg, find, stat, df, du, wc, ps, lsof, journalctl, " +
-        "docker ps/logs/inspect/images, git status/log/diff/show/branch, systemctl status, " +
-        "launchctl list, brew list, curl GET, --version checks). " +
-        "The command was not recognized as read-only (or asked for sudo/background), so nothing ran. " +
-        "Issue an inspection command instead, or switch to Build mode for anything that changes state. " +
+        "(ls, cat, head, tail, grep, rg, find, stat, df, du, wc, ps, lsof, journalctl, cd, sleep, " +
+        "docker ps/logs/inspect/images, git status/log/diff/show/branch (git -C <dir> is fine), " +
+        "systemctl status, launchctl list, brew list, curl GET, --version checks). " +
+        (string.IsNullOrWhiteSpace(offendingPart)
+            ? "The command was not recognized as read-only, so nothing ran. "
+            : $"Refused part: `{offendingPart}`, so nothing ran. ") +
+        "Do not retry variants of the same command; they are refused for the same reason. " +
+        "Issue a plain inspection command instead, or ask the user to switch to Build mode for anything that changes state. " +
         "Do not claim the action was performed.";
 
     // Fail-closed classifier for host commands issued while planning. This is a
@@ -58,7 +61,27 @@ public static partial class PlanModePolicy
         "echo", "printf", "which", "whereis", "type", "whoami", "id", "uname",
         "hostname", "uptime", "pgrep", "pidof", "ps", "lsof", "printenv",
         "date", "seq", "sort", "uniq", "cut", "tr", "journalctl", "locale",
+        "sleep", "true",
     };
+
+    // git options that come before the subcommand and only change where/how git
+    // reads (not what it does). The two-token forms take the next token as value.
+    private static readonly HashSet<string> GitGlobalFlags = new(StringComparer.Ordinal)
+    {
+        "--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs", "--no-replace-objects",
+    };
+
+    private static readonly HashSet<string> GitGlobalOptionsWithValue = new(StringComparer.Ordinal)
+    {
+        "-C", "-c", "--git-dir", "--work-tree",
+    };
+
+    // `git -c key=value` can point git at programs it will run (pager, editor,
+    // fsmonitor, ssh, diff/filter drivers). Only display/locating keys pass.
+    private static readonly string[] GitSafeConfigKeyPrefixes =
+    [
+        "color.", "log.", "core.quotepath", "safe.directory", "advice.", "pager.", "column.",
+    ];
 
     private static readonly HashSet<string> DockerReadOnlySubcommands = new(StringComparer.Ordinal)
     {
@@ -89,19 +112,29 @@ public static partial class PlanModePolicy
     /// program, no sudo, no background, no command substitution, no file writes.
     /// Anything unrecognized fails closed.
     /// </summary>
-    public static bool HostCommandAllowedInPlanMode(string? command, bool asRoot, bool background)
+    public static bool HostCommandAllowedInPlanMode(string? command, bool asRoot, bool background) =>
+        CheckHostCommandInPlanMode(command, asRoot, background).Allowed;
+
+    /// <summary>
+    /// Same rule as <see cref="HostCommandAllowedInPlanMode"/>, plus the part of the
+    /// command that was refused (a pipeline segment, or a short description such as
+    /// "sudo" or "command substitution") so the denial can name it.
+    /// </summary>
+    public static (bool Allowed, string? Offending) CheckHostCommandInPlanMode(string? command, bool asRoot, bool background)
     {
-        if (asRoot || background) return false;
-        if (string.IsNullOrWhiteSpace(command) || command.Length > 2000) return false;
+        if (asRoot) return (false, "sudo / as_root");
+        if (background) return (false, "background execution");
+        if (string.IsNullOrWhiteSpace(command)) return (false, null);
+        if (command.Length > 2000) return (false, "command longer than 2000 characters");
 
         // Command/parameter substitution can run arbitrary code we cannot inspect.
         if (command.Contains("$(") || command.Contains("${") || command.Contains('`') ||
             command.Contains("<(") || command.Contains(">("))
-            return false;
+            return (false, "command or process substitution");
 
         // Strip the stream-safe redirects, then any surviving '>' is a write.
         var stripped = SafeRedirects().Replace(command, " ");
-        if (stripped.Contains('>')) return false;
+        if (stripped.Contains('>')) return (false, "output redirection (>)");
 
         var segments = Segments().Split(stripped);
         var sawSegment = false;
@@ -110,10 +143,13 @@ public static partial class PlanModePolicy
             var seg = raw.Trim();
             if (seg.Length == 0) continue;
             sawSegment = true;
-            if (!IsSegmentReadOnly(seg)) return false;
+            if (!IsSegmentReadOnly(seg)) return (false, Shorten(seg));
         }
-        return sawSegment;
+        return (sawSegment, null);
     }
+
+    private static string Shorten(string segment) =>
+        segment.Length <= 120 ? segment : segment[..120] + "…";
 
     private static bool IsSegmentReadOnly(string segment)
     {
@@ -137,18 +173,17 @@ public static partial class PlanModePolicy
             return true;
         }
 
+        // `cd <dir>` only changes the working directory of the rest of the chain.
+        if (prog == "cd")
+            return tokens.Length <= 2;
+
         var sub = tokens.Length > 1 ? tokens[1] : "";
         switch (prog)
         {
             case "docker":
                 return DockerReadOnlySubcommands.Contains(sub);
             case "git":
-                if (sub == "config")
-                    return rest.Contains("--get") || rest.Contains("--list") || rest.Contains(" -l");
-                // Bare `git tag` lists; `git tag v1` writes. `git stash list` reads; push/pop writes.
-                if (sub == "tag") return tokens.Length == 2;
-                if (sub == "stash") return tokens.Length > 2 && tokens[2] == "list";
-                return GitReadOnlySubcommands.Contains(sub);
+                return IsGitReadOnly(tokens, rest);
             case "systemctl":
             case "service":
                 return ServiceReadOnlySubcommands.Contains(sub) || sub == "status";
@@ -170,5 +205,51 @@ public static partial class PlanModePolicy
             default:
                 return false;
         }
+    }
+
+    private static bool IsGitReadOnly(string[] tokens, string rest)
+    {
+        // Skip global options (-C <dir>, --no-pager, -c k=v, --git-dir=…) to find the subcommand.
+        var i = 1;
+        while (i < tokens.Length && tokens[i].StartsWith('-'))
+        {
+            var t = tokens[i];
+            if (GitGlobalFlags.Contains(t)) { i++; continue; }
+            if (t.StartsWith("--git-dir=", StringComparison.Ordinal) ||
+                t.StartsWith("--work-tree=", StringComparison.Ordinal)) { i++; continue; }
+            if (GitGlobalOptionsWithValue.Contains(t) && i + 1 < tokens.Length)
+            {
+                if (t == "-c" && !IsSafeGitConfigOverride(tokens[i + 1])) return false;
+                i += 2;
+                continue;
+            }
+            return false; // unknown option before the subcommand: fail closed
+        }
+        if (i >= tokens.Length) return false;
+
+        // --output writes a file even from read-only subcommands (log/diff/show).
+        if (rest.Contains("--output")) return false;
+
+        var sub = tokens[i];
+        var argCount = tokens.Length - i - 1;
+        if (sub == "config")
+            return rest.Contains("--get") || rest.Contains("--list") || rest.Contains(" -l");
+        // Bare `git tag` lists; `git tag v1` writes. `git stash list` reads; push/pop writes.
+        if (sub == "tag") return argCount == 0;
+        if (sub == "stash") return argCount > 0 && tokens[i + 1] == "list";
+        return GitReadOnlySubcommands.Contains(sub);
+    }
+
+    private static bool IsSafeGitConfigOverride(string keyValue)
+    {
+        var eq = keyValue.IndexOf('=');
+        var key = (eq < 0 ? keyValue : keyValue[..eq]).Trim('"', '\'').ToLowerInvariant();
+        if (key.StartsWith("pager.", StringComparison.Ordinal))
+        {
+            // pager.<cmd>=false / true only; a string value names a program to run.
+            var value = eq < 0 ? "" : keyValue[(eq + 1)..].Trim('"', '\'').ToLowerInvariant();
+            return value is "false" or "true" or "0" or "1";
+        }
+        return GitSafeConfigKeyPrefixes.Any(p => key.StartsWith(p, StringComparison.Ordinal));
     }
 }

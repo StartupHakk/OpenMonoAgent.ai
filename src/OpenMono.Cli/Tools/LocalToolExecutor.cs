@@ -122,14 +122,15 @@ public sealed class LocalToolExecutor : IToolExecutor
             var hostCmd = input.TryGetProperty("command", out var hc) ? hc.GetString() : null;
             var hostRoot = input.TryGetProperty("as_root", out var har) && har.ValueKind == JsonValueKind.True;
             var hostBg = input.TryGetProperty("background", out var hbg) && hbg.ValueKind == JsonValueKind.True;
-            if (PlanModePolicy.HostCommandAllowedInPlanMode(hostCmd, hostRoot, hostBg))
+            var (hostAllowed, offending) = PlanModePolicy.CheckHostCommandInPlanMode(hostCmd, hostRoot, hostBg);
+            if (hostAllowed)
             {
                 planBlocked = false;
                 Log.Info("[OMA_MODE_GATE] HostExec permitted in plan mode (read-only inspection)");
             }
             else
             {
-                planBlockMessage = PlanModePolicy.HostBlockedMessage();
+                planBlockMessage = PlanModePolicy.HostBlockedMessage(offending);
             }
         }
         if (planBlocked)
