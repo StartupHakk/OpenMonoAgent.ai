@@ -161,9 +161,10 @@ services:
       - OPENMONO_HOST_WORKSPACE=${WORKSPACE:-.}
       # No API key here: anything in `environment` is readable with `docker inspect`.
       # The agent reads its keys from backend-secrets.json in the mounted
-      # ~/.openmono (the launcher keeps the default and gateway keys in step with LLAMA_API_KEY).
+      # ~/.openmono (the launcher keeps the local backend's and gateway keys in step with LLAMA_API_KEY).
       - OPENMONO_VISION_ENABLED=${OPENMONO_VISION_ENABLED:-0}
-      - OPENMONO_CONTEXT_SIZE=${CTX_SIZE:-196608}
+      # No global context cap here: the local backend carries its own context_size in
+      # backends.json (a cap would otherwise also clamp every relay / remote backend).
       # TUI in the foreground for the user, ACP server in the background on
       # 7475 so IDE clients and the VS Code extension can connect to the same
       # session. Disable with OPENMONO_ACP_ENABLED=0.

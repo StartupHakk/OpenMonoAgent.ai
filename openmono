@@ -192,17 +192,16 @@ _export_gateway_bind() {
     esac
 }
 
-# Mirror a newly generated LLAMA_API_KEY into the agent's default backend key
-# (backend-secrets.json "default"; formerly settings.json llm.api_key) and the
-# global web gateway key, so the local agent never drifts from the backend's
-# live key. Only touches an existing settings file (a missing one means setup
+# Mirror a newly generated LLAMA_API_KEY into the managed local backend's key
+# (backend-secrets.json; never a relay default's) and the global web gateway
+# key, so the local agent never drifts from the backend's live key. Only touches an existing settings file (a missing one means setup
 # has not run yet — the setup flow writes the key itself).
 _sync_api_key_to_settings() {
     local key="$1"
     local settings="$HOME/.openmono/settings.json"
     [[ -n "$key" && -f "$settings" ]] || return 0
     command -v jq &>/dev/null || return 0
-    cmd_config set llm.api_key "$key" >/dev/null 2>&1 || true
+    om_bk_set_managed_key "$settings" "$key" >/dev/null 2>&1 || true
     cmd_config set web.gateway_key "$key" >/dev/null 2>&1 || true
 }
 
@@ -446,13 +445,22 @@ _sync_agent_web_config() {
         cmd_config set web.scrape false >/dev/null
     fi
     # The gateway checks its own bearer (LLAMA_API_KEY): store it as the global web
-    # gateway key. The default backend key is only seeded when none is set, so a
-    # remote/relay key configured as llm.api_key is not overwritten.
+    # gateway key. The local backend's key is seeded when it has none; a relay default's key
+    # is never touched.
     local key; key="$(_env_get LLAMA_API_KEY)"
     if [[ -n "$key" ]]; then
         cmd_config set web.gateway_key "$key" >/dev/null
-        [[ -n "$(om_default_key_get "$HOME/.openmono/settings.json")" ]] \
-            || cmd_config set llm.api_key "$key" >/dev/null
+        local _bk_dir="$HOME/.openmono"
+        if [[ -n "$(om_bk_managed_name "$_bk_dir")" ]]; then
+            [[ -n "$(om_bk_managed_key "$_bk_dir")" ]] \
+                || om_bk_set_managed_key "$_bk_dir/settings.json" "$key" >/dev/null
+        else
+            local _dn; _dn="$(om_bk_default_name "$_bk_dir")"
+            if [[ -z "$_dn" ]] || om_bk_is_loopback "$(om_bk_field "$_bk_dir" "$_dn" endpoint)"; then
+                [[ -n "$(om_default_key_get "$_bk_dir/settings.json")" ]] \
+                    || cmd_config set llm.api_key "$key" >/dev/null
+            fi
+        fi
     fi
 }
 

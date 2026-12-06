@@ -68,6 +68,8 @@ source "$SCRIPT_DIR/lib/model-catalog.sh"
 source "$SCRIPT_DIR/lib/vision.sh"
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/lib/inference-settings.sh"
+# shellcheck source=lib/secrets.sh
+source "$SCRIPT_DIR/lib/secrets.sh"
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/lib/llama-compose.sh"
 # shellcheck source=/dev/null
@@ -1269,28 +1271,27 @@ fi
 
 fi  # End of Step 6 (skipped on agent role)
 
-# ── Write llm.endpoint to ~/.openmono/settings.json (full + inference) ──
-# The agent container and host-side readers resolve llm.endpoint from this
-# file; the launcher rewrites loopback per-network (to the compose service
-# name on Linux), so storing 127.0.0.1 works everywhere. Only fill it in when
-# missing/empty — never clobber a relay endpoint the user configured.
+# ── Record this machine's inference server as the managed local backend ──
+# The agent container and host-side readers resolve the connection from
+# backends.json / backend-secrets.json (settings.json keeps a compat mirror for older images).
+# The launcher rewrites loopback per-network (to the compose service name on
+# Linux), so storing 127.0.0.1 works everywhere. 'auto' only makes the local server the default
+# when there is no default yet or the default is already a managed local server — a relay the
+# user configured stays the default. The API key is set by apply_settings, once, and never rotated.
 if [ "$OPENMONO_ROLE" != "agent" ]; then
-    SETTINGS_FILE="$HOME/.openmono/settings.json"
-    mkdir -p "$(dirname "$SETTINGS_FILE")"
-    [ -f "$SETTINGS_FILE" ] || echo '{}' > "$SETTINGS_FILE"
+    _om_dir="$HOME/.openmono"
+    mkdir -p "$_om_dir"
     if [ "${INFERENCE_BACKEND:-llama}" = "strata" ]; then
         _ep="http://127.0.0.1:${INFERENCE_PORT:-7474}/v1"
     else
         _ep="http://127.0.0.1:${INFERENCE_PORT:-7474}"
     fi
-    if [ -z "$(jq -r '.llm.endpoint // empty' "$SETTINGS_FILE" 2>/dev/null)" ]; then
-        jq --arg e "$_ep" '.llm = ((.llm // {}) + {endpoint: $e})' "$SETTINGS_FILE" > "$SETTINGS_FILE.tmp" \
-            && mv "$SETTINGS_FILE.tmp" "$SETTINGS_FILE"
-        chmod 0600 "$SETTINGS_FILE" 2>/dev/null || true
-        ok "llm.endpoint written to $SETTINGS_FILE ($_ep)"
+    if om_bk_ensure_managed "$_om_dir" local "$_ep" "${MODEL_ALIAS:-}" "${_CTX:-${CTX_CPU:-}}" "" auto; then
+        ok "Local backend recorded in $_om_dir/backends.json ($_ep)"
     else
-        detail "llm.endpoint already set in $SETTINGS_FILE — left untouched"
+        warn "Could not record the local backend in $_om_dir/backends.json"
     fi
+    unset _om_dir
 fi
 
 # ── Step 7: Build Docker images (role-specific) ───────────────────────────────

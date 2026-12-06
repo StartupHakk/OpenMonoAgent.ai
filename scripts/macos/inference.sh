@@ -347,12 +347,12 @@ native_cmd_tunnel_rotate_key() {
     local settings="$HOME/.openmono/settings.json"
     if [[ -f "$settings" ]] && command -v jq &>/dev/null; then
         # shellcheck source=../lib/secrets.sh
-        declare -F om_default_key_set >/dev/null || source "$(dirname "${BASH_SOURCE[0]}")/../lib/secrets.sh"
-        if om_default_key_set "$settings" "$new_key" \
+        declare -F om_bk_set_managed_key >/dev/null || source "$(dirname "${BASH_SOURCE[0]}")/../lib/secrets.sh"
+        if om_bk_set_managed_key "$settings" "$new_key" \
             && om_secret_set "$(om_secrets_file_for "$settings")" "@web_gateway" "$new_key"; then
-            ok "default backend key updated in backend-secrets.json"
+            ok "local backend key updated in backend-secrets.json"
         else
-            warn "Could not update backend-secrets.json — run: openmono config set llm.api_key <key>"
+            warn "Could not update backend-secrets.json — run: openmono config backends set-key <backend>"
         fi
     fi
 

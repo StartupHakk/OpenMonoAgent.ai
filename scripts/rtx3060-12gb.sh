@@ -218,8 +218,17 @@ read_api_key() {
         key="$(sed -n 's/^LLAMA_API_KEY=//p' "$DOCKER_ENV" | head -1)"
     fi
     if [[ -z "$key" && -f "$SETTINGS" ]] && command -v jq >/dev/null 2>&1; then
-        key="$(jq -r '.llm.api_key // empty' "$SETTINGS" 2>/dev/null || true)"
-        [[ -n "$key" ]] || key="$(jq -r '.default // empty' "$(dirname "$SETTINGS")/backend-secrets.json" 2>/dev/null || true)"
+        # shellcheck source=lib/secrets.sh
+        declare -F om_bk_managed_key >/dev/null || source "$SCRIPT_DIR/lib/secrets.sh"
+        key="$(om_bk_managed_key "$(dirname "$SETTINGS")")"
+        if [[ -z "$key" ]]; then
+            # Older install: the local server's key was the default backend's — but only when that
+            # default is this machine's own (a relay default's key is not the server key).
+            local _bkd _dn; _bkd="$(dirname "$SETTINGS")"; _dn="$(om_bk_default_name "$_bkd")"
+            if [[ -z "$_dn" ]] || om_bk_is_loopback "$(om_bk_field "$_bkd" "$_dn" endpoint)"; then
+                key="$(om_default_key_get "$SETTINGS")"
+            fi
+        fi
     fi
     printf '%s' "$key"
 }
@@ -257,13 +266,13 @@ ensure_api_key() {
     else
         return 0
     fi
-    # Mirror into the agent's default backend key (backend-secrets.json, 0600 —
+    # Mirror into the managed local backend's key (backend-secrets.json, 0600 —
     # never settings.json) only when settings.json already exists (setup writes
     # the key itself when it does not — same rule as openmono).
     if [[ -f "$SETTINGS" ]] && command -v jq >/dev/null 2>&1; then
         # shellcheck source=lib/secrets.sh
         source "$SCRIPT_DIR/lib/secrets.sh"
-        om_default_key_set "$SETTINGS" "$key" || true
+        om_bk_set_managed_key "$SETTINGS" "$key" || true
     fi
     info "Generated LLAMA_API_KEY (shared gateway bearer)"
     printf '%s' "$key"

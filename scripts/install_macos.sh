@@ -28,6 +28,8 @@ source "$SCRIPT_DIR/lib/model-catalog.sh"
 source "$SCRIPT_DIR/lib/vision.sh"
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/lib/inference-settings.sh"
+# shellcheck source=lib/secrets.sh
+source "$SCRIPT_DIR/lib/secrets.sh"
 
 # ── Context size presets (tokens) — edit here to change globally ──────────────
 CTX_48G=196608       # >=48 GB Metal  q8_0 KV
@@ -570,17 +572,20 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
     INFERENCE_PORT="${INFERENCE_PORT:-7474}"
     export INFERENCE_PORT
 
-    # Generate a new API key for this install (stored in docker/.env — single source of truth)
-    LLAMA_API_KEY="$(openssl rand -hex 24)"
+    # One key per server: reuse the one already in docker/.env (or the managed backend's), and
+    # only generate on a first install. Re-running the installer never rotates it, so clients
+    # already configured with it keep working.
     ENV_FILE="$INSTALL_DIR/docker/.env"
     mkdir -p "$(dirname "$ENV_FILE")"
-    if [ ! -f "$ENV_FILE" ]; then
-        touch "$ENV_FILE"
+    [ -f "$ENV_FILE" ] || ( umask 077; : > "$ENV_FILE" )
+    LLAMA_API_KEY="$(sed -n 's/^LLAMA_API_KEY=//p' "$ENV_FILE" | tail -n 1)"
+    [ -n "$LLAMA_API_KEY" ] || LLAMA_API_KEY="$(om_bk_managed_key "$(dirname "$SETTINGS_FILE")")"
+    [ -n "$LLAMA_API_KEY" ] || LLAMA_API_KEY="$(openssl rand -hex 24)"
+    if [ "$(sed -n 's/^LLAMA_API_KEY=//p' "$ENV_FILE" | tail -n 1)" != "$LLAMA_API_KEY" ]; then
+        _env_tmp="$(umask 077; mktemp "$ENV_FILE.XXXXXX")"
+        { grep -v '^LLAMA_API_KEY=' "$ENV_FILE" 2>/dev/null || true; echo "LLAMA_API_KEY=$LLAMA_API_KEY"; } > "$_env_tmp"
+        mv "$_env_tmp" "$ENV_FILE"
     fi
-    # Remove existing LLAMA_API_KEY if present, then add the new one
-    grep -v '^LLAMA_API_KEY=' "$ENV_FILE" > /tmp/env.tmp 2>/dev/null || true
-    echo "LLAMA_API_KEY=$LLAMA_API_KEY" >> /tmp/env.tmp
-    mv /tmp/env.tmp "$ENV_FILE"
     chmod 0600 "$ENV_FILE"
 
     if [ "$(mc_parallel_slots_default)" = "ask" ]; then
@@ -601,41 +606,14 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
         "$MODEL_ALIAS" \
         "$_CTX_SIZE" \
         "$INSTALL_DIR" \
-        "$LLAMA_API_KEY" \
+        "" \
         "${MMPROJ_FILE:-}" \
         "${PRISM_BINARY:-}" \
         "$PARALLEL_SLOTS" <<'PYEOF'
 import json, sys
-path, port, model_name, model_alias, ctx_size, install_dir, api_key, mmproj_path, binary, parallel_slots = sys.argv[1:11]
+path, port, model_name, model_alias, ctx_size, install_dir, _unused, mmproj_path, binary, parallel_slots = sys.argv[1:11]
 with open(path) as f:
     cfg = json.load(f)
-cfg.setdefault("llm", {})["endpoint"] = f"http://127.0.0.1:{port}"
-# The key goes to backend-secrets.json (0600), never settings.json.
-cfg.setdefault("llm", {}).pop("api_key", None)
-if api_key:
-    import os
-    secrets_path = os.path.join(os.path.dirname(path), "backend-secrets.json")
-    try:
-        with open(secrets_path) as sf:
-            secrets = json.load(sf)
-        if not isinstance(secrets, dict):
-            raise ValueError
-    except FileNotFoundError:
-        secrets = {}
-    except Exception:
-        secrets = None  # unreadable: leave it alone
-    if secrets is not None:
-        secrets["default"] = api_key
-        secrets["@web_gateway"] = api_key
-        old = os.umask(0o077)
-        try:
-            tmp = secrets_path + ".tmp"
-            with open(tmp, "w") as sf:
-                json.dump(secrets, sf, indent=2)
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, secrets_path)
-        finally:
-            os.umask(old)
 cfg["inference"] = {
     "mode": "native-metal",
     "model_name": model_name,
@@ -650,6 +628,12 @@ cfg["inference"] = {
 with open(path, "w") as f:
     json.dump(cfg, f, indent=2)
 PYEOF
+    # The connection (endpoint, model, key) lives in backends.json / backend-secrets.json as the
+    # managed local backend; the key reaches om_secret_set through its environment, not argv.
+    om_bk_ensure_managed "$(dirname "$SETTINGS_FILE")" local \
+        "http://127.0.0.1:${INFERENCE_PORT:-7474}" "$MODEL_ALIAS" "${_CTX_SIZE:-}" "$LLAMA_API_KEY" auto \
+        || warn "Could not record the local backend in backends.json"
+    om_secret_set "$(dirname "$SETTINGS_FILE")/backend-secrets.json" "@web_gateway" "$LLAMA_API_KEY" || true
     ok "Inference config written to: $SETTINGS_FILE"
     detail "  model     : $MODEL_NAME"
     detail "  binary    : ${PRISM_BINARY:-$(command -v llama-server)}"

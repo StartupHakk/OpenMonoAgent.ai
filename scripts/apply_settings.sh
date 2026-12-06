@@ -9,11 +9,13 @@ set -euo pipefail
 #
 #   inference.port           -> INFERENCE_PORT (docker/.env, strata.env), Caddy
 #   inference.parallel_slots -> INFERENCE_PARALLEL, Strata config
-#   llm.api_key              -> LLAMA_API_KEY, Strata config api_key
-#                               (generated when missing; never rotated)
+#   server key               -> LLAMA_API_KEY, Strata config api_key. It is the key of the
+#                               managed local backend in backend-secrets.json (generated when
+#                               missing; never rotated)
 #   inference.ctx_size       -> CTX_SIZE (llama/native), Strata --max-context
 #   inference.vision_enabled -> OPENMONO_VISION_ENABLED
-#   llm.endpoint             -> local endpoint (remote/relay endpoints untouched)
+#   managed local backend    -> its endpoint follows inference.port (a relay or other
+#                               default backend is left untouched)
 #
 # Everything else in docker/.env, strata.env, strata-*.json and run-*.sh is
 # install-time state and is deliberately preserved.
@@ -257,11 +259,36 @@ _desired_parallel() {
     printf '%s' "${n:-$DEFAULT_PARALLEL}"
 }
 
+_bk_dir() { dirname "$SETTINGS_FILE"; }
+
+# The server's key is the managed local backend's key — never the default backend's when that is
+# a relay. Before a managed backend exists (older installs): docker/.env, then the default
+# backend's key if that backend is this machine's own (a loopback endpoint).
 _desired_api_key() {
-    local key
-    key="$(om_default_key_get "$SETTINGS_FILE")"
+    local key dir dn
+    dir="$(_bk_dir)"
+    key="$(om_bk_managed_key "$dir")"
     [[ -n "$key" ]] || key="$(_env_get LLAMA_API_KEY "$DOCKER_ENV")"
+    if [[ -z "$key" ]]; then
+        dn="$(om_bk_default_name "$dir")"
+        if [[ -z "$dn" ]] || om_bk_is_loopback "$(om_bk_field "$dir" "$dn" endpoint)"; then
+            key="$(om_default_key_get "$SETTINGS_FILE")"
+        fi
+    fi
     printf '%s' "$key"
+}
+
+# The backend this script manages: the one flagged managed, else the default when it is a
+# loopback endpoint (an older install), else a new one named "local".
+_local_backend_name() {
+    local dir n
+    dir="$(_bk_dir)"
+    n="$(om_bk_managed_name "$dir")"
+    if [[ -z "$n" ]]; then
+        n="$(om_bk_default_name "$dir")"
+        if [[ -z "$n" ]] || ! om_bk_is_loopback "$(om_bk_field "$dir" "$n" endpoint)"; then n=local; fi
+    fi
+    printf '%s' "$n"
 }
 
 _new_api_key() {
@@ -274,20 +301,35 @@ _new_api_key() {
 # Every local inference backend takes a bearer key: llama-server reads it from
 # the LLAMA_API_KEY container env var, and Strata requires one and refuses to
 # start without it on a non-loopback bind. An empty key is an unauthenticated model endpoint on the
-# LAN, so always make one. llm.api_key is the desired state; the docker/.env
-# and Strata config writes below turn it into applied state.
+# LAN, so always make one. The managed backend's key is the desired state; the docker/.env
+# and Strata config writes below turn it into applied state. The key itself is stored by
+# _sync_local_backend.
 _ensure_api_key() {
     local key="$1"
     [[ -z "$key" ]] || { printf '%s' "$key"; return 0; }
     key="$(_new_api_key)"
     if [[ -z "$key" ]]; then
         warn "could not generate an inference API key. Set it with:"
-        warn "  openmono config set llm.api_key <key>"
+        warn "  openmono config backends set-key <backend>"
         printf '%s' ""
         return 0
     fi
-    om_default_key_set "$SETTINGS_FILE" "$key" || true
     printf '%s' "$key"
+}
+
+# Records the local server's endpoint (and key) on its managed backend. Quiet no-op when it is
+# already recorded. 'auto' never takes the default from a relay.
+_sync_local_backend() {
+    local ep="$1" key="$2" dir name cur_ep cur_key
+    dir="$(_bk_dir)"
+    name="$(_local_backend_name)"
+    cur_ep="$(om_bk_field "$dir" "$name" endpoint)"
+    cur_key="$(om_secret_get "$dir/backend-secrets.json" "$name")"
+    if [[ "$cur_ep" == "$ep" && ( -z "$key" || "$cur_key" == "$key" ) \
+          && "$(om_bk_field "$dir" "$name" managed)" == local ]]; then
+        return 0
+    fi
+    om_bk_ensure_managed "$dir" "$name" "$ep" "" "" "$key" auto || warn "could not update the local backend '$name'"
 }
 
 _desired_ctx() {
@@ -314,20 +356,10 @@ _desired_vision() {
     esac
 }
 
+# This machine's inference server is always on loopback at the configured port. (The default
+# backend may be a relay; that one is never rewritten here.)
 _desired_endpoint() {
-    local port="$1" ep
-    ep="$(_settings_get '.llm.endpoint')"
-    case "$ep" in
-        ""|http://localhost|http://localhost:*|http://localhost/*|\
-        http://127.0.0.1|http://127.0.0.1:*|http://127.0.0.1/*|\
-        http://host.docker.internal|http://host.docker.internal:*|http://host.docker.internal/*)
-            # ConfigLoader strips a trailing /v1; keep the base URL canonical.
-            printf 'http://127.0.0.1:%s' "$port"
-            ;;
-        *)
-            printf '%s' "$ep"
-            ;;
-    esac
+    printf 'http://127.0.0.1:%s' "$1"
 }
 
 _caddy_upstream() {
@@ -441,7 +473,7 @@ _check() {
     _check_absent "$DOCKER_ENV" STRATA_PARALLEL
     _check_env "$DOCKER_ENV" LLAMA_API_KEY "$key"
     if [[ -z "$key" ]]; then
-        echo "  drift: llm.api_key is empty, but the inference server needs a bearer key" >&2
+        echo "  drift: the local backend has no API key, but the inference server needs a bearer key" >&2
         drift=1
     fi
     _check_env "$DOCKER_ENV" LLAMA_UPSTREAM "$upstream"
@@ -482,14 +514,21 @@ _check() {
     fi
 
     # The local endpoint is part of the applied state for single-box installs.
-    local cur_ep
-    cur_ep="$(_settings_get '.llm.endpoint')"
+    local cur_ep ck_dir ck_name
+    ck_dir="$(_bk_dir)"
+    ck_name="$(om_bk_managed_name "$ck_dir")"
+    if [[ -n "$ck_name" ]]; then
+        cur_ep="$(om_bk_field "$ck_dir" "$ck_name" endpoint)"
+    else
+        cur_ep="$(om_bk_field "$ck_dir" "$(om_bk_default_name "$ck_dir")" endpoint)"
+        [[ -n "$cur_ep" ]] || cur_ep="$(_settings_get '.llm.endpoint')"
+    fi
     if [[ -n "$cur_ep" && "$cur_ep" != "$ep" ]]; then
         case "$cur_ep" in
             http://localhost|http://localhost:*|http://localhost/*|\
             http://127.0.0.1|http://127.0.0.1:*|http://127.0.0.1/*|\
             http://host.docker.internal|http://host.docker.internal:*|http://host.docker.internal/*)
-                echo "  drift: llm.endpoint=$cur_ep (want $ep)" >&2
+                echo "  drift: local backend endpoint=$cur_ep (want $ep)" >&2
                 drift=1
                 ;;
         esac
@@ -527,14 +566,16 @@ _apply() {
     local wanted_key="$key"
     key="$(_ensure_api_key "$key")"
     if [[ -n "$key" && -z "$wanted_key" ]]; then
-        info "generated an inference API key: llm.api_key"
+        info "generated an inference API key for the local backend"
     fi
 
     # Pin the resolved defaults into settings.json so it is the single source.
     _settings_update '.inference = (.inference // {}) | .inference.port = $p | .inference.parallel_slots = $n' \
         --argjson p "$port" --argjson n "$parallel" || true
-    if [[ -n "$ep" ]]; then
-        _settings_update '.llm = (.llm // {}) | .llm.endpoint = $e' --arg e "$ep" || true
+    # Record the local server on its managed backend (endpoint + key). A relay default is untouched;
+    # settings.json llm.endpoint is only the compat mirror of the default backend.
+    if [[ -n "$ep" ]] && om_bk_is_loopback "$ep"; then
+        _sync_local_backend "$ep" "$key"
     fi
 
     # Model-config migration: pre-unification installs recorded model config

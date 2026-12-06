@@ -292,6 +292,43 @@ om_bk_ensure_managed() {
     om_bk_mirror "$dir"
 }
 
+# om_bk_managed_name <dir> -> the backend flagged managed: "local" (this machine's own server), or
+# nothing. om_bk_managed_key prints that backend's key (never echo it).
+om_bk_managed_name() {
+    local f; f="$(om_bk_file "$1")"
+    [[ -f "$f" ]] || return 0
+    jq -r '[to_entries[] | select((.value | type) == "object" and (.value.managed // "") == "local") | .key][0] // empty' "$f" 2>/dev/null || true
+}
+om_bk_managed_key() {
+    local dir="$1" n
+    n="$(om_bk_managed_name "$dir")"
+    [[ -n "$n" ]] || return 0
+    om_secret_get "$dir/backend-secrets.json" "$n"
+}
+
+# om_bk_set_managed_key <settings.json> <key>
+# Stores this machine's server key (rotation / first generation) on the managed local backend —
+# never on the default backend when that is a relay. With no managed backend yet: a loopback (or
+# absent) default is adopted as the managed one; otherwise a "local" backend is created.
+om_bk_set_managed_key() {
+    local settings="$1" key="$2" dir n dn port
+    dir="$(dirname "$settings")"
+    n="$(om_bk_managed_name "$dir")"
+    if [[ -n "$n" ]]; then
+        om_secret_set "$dir/backend-secrets.json" "$n" "$key" || return 1
+        om_bk_mirror "$dir"
+        return 0
+    fi
+    dn="$(om_bk_default_name "$dir")"
+    if [[ -z "$dn" ]] || om_bk_is_loopback "$(om_bk_field "$dir" "$dn" endpoint)"; then
+        om_default_key_set "$settings" "$key"
+        return
+    fi
+    port=7474
+    [[ -f "$settings" ]] && port="$(jq -r '.inference.port // 7474' "$settings" 2>/dev/null || echo 7474)"
+    om_bk_ensure_managed "$dir" local "http://127.0.0.1:${port}" "" "" "$key" auto
+}
+
 # The default backend's key: its secret, else (pre-migration) settings.json llm.api_key, else
 # the legacy "default" secret. Never printed except by this getter (callers must not echo it).
 om_default_key_get() { # <settings.json>
