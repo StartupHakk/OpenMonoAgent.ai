@@ -179,6 +179,25 @@ public sealed class UnifiedConfigMigrationTests : IDisposable
     }
 
     [Fact]
+    public void TheLoopbackBackendOnTheInferencePort_IsFlaggedManaged_OnlyOne_AndOnlyOnce()
+    {
+        W("settings.json", """{ "inference": { "port": 7474 } }""");
+        W("backends.json", """
+            { "mine":  { "name": "mine",  "endpoint": "http://127.0.0.1:7474", "default": true },
+              "other": { "name": "other", "endpoint": "http://127.0.0.1:9000" },
+              "relay": { "name": "relay", "endpoint": "http://relay.example:7474" } }
+            """);
+
+        UnifiedConfigMigration.Run(_dir).Outcome.Should().Be(UnifiedConfigMigration.Outcome.Migrated);
+
+        var b = Backends();
+        b["mine"]!["managed"]!.GetValue<string>().Should().Be("local");
+        b["other"]!.AsObject().ContainsKey("managed").Should().BeFalse();
+        b["relay"]!.AsObject().ContainsKey("managed").Should().BeFalse("only a loopback endpoint can be this machine's server");
+        UnifiedConfigMigration.Run(_dir).Outcome.Should().Be(UnifiedConfigMigration.Outcome.NothingToDo);
+    }
+
+    [Fact]
     public void Journal_NamesBackends_ButNeverKeysOrEndpoints()
     {
         W("backends.json", """{ "default": { "name": "default", "endpoint": "http://very-private-host.example:4242" } }""");

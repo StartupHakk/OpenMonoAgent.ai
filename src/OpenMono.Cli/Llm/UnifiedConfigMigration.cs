@@ -136,7 +136,7 @@ public static class UnifiedConfigMigration
             return null;
         }
 
-        var (sEndpoint, sModel, sCtx) = ReadLegacySettings(dataDir);
+        var (sEndpoint, sModel, sCtx, sPort) = ReadLegacySettings(dataDir);
         var p = new PlanState { Backends = backends, Secrets = secrets };
 
         var names = () => backends.Where(kv => kv.Value is JsonObject).Select(kv => kv.Key).ToList();
@@ -216,6 +216,26 @@ public static class UnifiedConfigMigration
             p.BackendsChanged = true;
         }
 
+        // The installers record the local inference server's port in settings.json
+        // (inference.port). The loopback backend on that port is the server this machine runs: flag
+        // it managed so the installers and 'openmono start' keep its endpoint, model and key in step.
+        if (sPort is { } infPort
+            && !names().Any(n => IsManagedEntry((JsonObject)backends[n]!)))
+        {
+            var local = names().FirstOrDefault(n =>
+                Str((JsonObject)backends[n]!, "endpoint") is { } e
+                && LoopbackAlias.IsLoopbackEndpoint(e)
+                && Uri.TryCreate(e, UriKind.Absolute, out var u) && u.Port == infPort);
+            if (local is not null)
+            {
+                var e = (JsonObject)backends[local]!;
+                e["managed"] = BackendDefinition.ManagedLocal;
+                e["is_local"] = true;
+                p.BackendsChanged = true;
+                p.Journal.Add($"marked '{local}' as the managed local server (it serves inference.port)");
+            }
+        }
+
         // settings.json used to decide the endpoint of the process-wide client while the registry
         // used the flagged default; when they disagree the default backend wins from now on.
         if (!string.IsNullOrWhiteSpace(sEndpoint)
@@ -247,6 +267,9 @@ public static class UnifiedConfigMigration
         return p;
     }
 
+    private static bool IsManagedEntry(JsonObject o)
+        => string.Equals(Str(o, "managed"), BackendDefinition.ManagedLocal, StringComparison.OrdinalIgnoreCase);
+
     private static bool IsFlagged(JsonObject root, string name)
         => root[name] is JsonObject o && o["default"] is JsonValue v && v.TryGetValue<bool>(out var b) && b;
 
@@ -267,25 +290,27 @@ public static class UnifiedConfigMigration
         if (!keepSource && p.Secrets.Remove(from)) p.SecretsChanged = true;
     }
 
-    private static (string? Endpoint, string? Model, int? Ctx) ReadLegacySettings(string dataDir)
+    private static (string? Endpoint, string? Model, int? Ctx, int? InferencePort) ReadLegacySettings(string dataDir)
     {
         try
         {
             var path = Path.Combine(dataDir, "settings.json");
-            if (!File.Exists(path)) return (null, null, null);
-            if (JsonNode.Parse(File.ReadAllText(path)) is not JsonObject root || root["llm"] is not JsonObject llm)
-                return (null, null, null);
+            if (!File.Exists(path)) return (null, null, null, null);
+            if (JsonNode.Parse(File.ReadAllText(path)) is not JsonObject root)
+                return (null, null, null, null);
+            int? infPort = root["inference"] is JsonObject inf && inf["port"] is JsonValue pv && pv.TryGetValue<int>(out var pi) && pi > 0 ? pi : null;
+            if (root["llm"] is not JsonObject llm) return (null, null, null, infPort);
             int? ctx = null;
             if (llm["context_size"] is JsonValue c)
             {
                 if (c.TryGetValue<int>(out var i) && i > 0) ctx = i;
                 else if (c.TryGetValue<long>(out var l) && l is > 0 and <= int.MaxValue) ctx = (int)l;
             }
-            return (Str(llm, "endpoint") is { Length: > 0 } e ? e : null, Str(llm, "model"), ctx);
+            return (Str(llm, "endpoint") is { Length: > 0 } e ? e : null, Str(llm, "model"), ctx, infPort);
         }
         catch (Exception)
         {
-            return (null, null, null);
+            return (null, null, null, null);
         }
     }
 
