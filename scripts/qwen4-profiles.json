@@ -35,6 +35,13 @@
     "slow_if_rotational": true,
     "slow_mbps_below": 150
   },
+  "disk_budget": {
+    "_comment": "Free-space preflight. Model bytes come from the quant shards. CUDA is added only for a source build whose nvcc is missing.",
+    "cuda_toolkit_bytes": 4294967296,
+    "strata_source_build_bytes": 8589934592,
+    "oma_image_bytes": 3221225472,
+    "caddy_image_bytes": 1073741824
+  },
   "cuda_packages": {
     "cuda12": {
       "min_version": "12.0",

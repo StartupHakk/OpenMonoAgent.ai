@@ -35,7 +35,13 @@ PROFILES="$SCRIPT_DIR/qwen4-profiles.json"
 refresh_paths() {
     STATE_DIR="${OPENMONO_STATE_DIR:-$HOME/.openmono}"
     SETTINGS="${OPENMONO_SETTINGS_FILE:-$STATE_DIR/settings.json}"
-    MODEL_DIR="${QWEN4_MODEL_DIR:-$STATE_DIR/models}"
+    if [[ -n "${OPENMONO_MODELS_DIR:-}" ]]; then
+        MODEL_DIR="$OPENMONO_MODELS_DIR"
+    elif [[ -n "${QWEN4_MODELS_DIR:-}" ]]; then
+        MODEL_DIR="$QWEN4_MODELS_DIR"
+    else
+        MODEL_DIR="${QWEN4_MODEL_DIR:-$STATE_DIR/models}"
+    fi
 }
 refresh_paths
 
@@ -319,6 +325,7 @@ cmd_prepare() {
     local reason
     reason="$(cmd_render)"
     info "$reason"
+    cmd_disk_preflight
     local json="$STATE_DIR/qwen4-server.json"
     local use backend package
     use="$(jq -r '.use_qwen4' "$json")"
@@ -365,10 +372,205 @@ cmd_fetch_package() {
     info "Strata package extracted to $extract"
 }
 
+nvcc_version() {
+    if [[ "${QWEN4_MOCK:-0}" == "1" ]]; then
+        printf '%s' "${QWEN4_MOCK_NVCC_VERSION:-}"
+        return 0
+    fi
+    local nvcc=""
+    if command -v nvcc >/dev/null 2>&1; then
+        nvcc="$(command -v nvcc)"
+    else
+        local candidate
+        for candidate in /usr/local/cuda/bin/nvcc /usr/local/cuda-13*/bin/nvcc /usr/local/cuda-12*/bin/nvcc; do
+            [[ -x "$candidate" ]] && nvcc="$candidate" && break
+        done
+    fi
+    [[ -n "$nvcc" ]] || return 0
+    "$nvcc" --version 2>/dev/null | sed -n 's/.*release \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -1
+}
+
+nvcc_on_path() {
+    local major="$1" bin=""
+    if [[ "${QWEN4_MOCK:-0}" == "1" ]]; then
+        return 0
+    fi
+    local candidate
+    for candidate in "/usr/local/cuda-${major}/bin" /usr/local/cuda/bin; do
+        [[ -x "$candidate/nvcc" ]] || continue
+        bin="$candidate"
+        break
+    done
+    if [[ -n "$bin" ]]; then
+        export PATH="$bin:$PATH"
+        hash -r || true
+    fi
+    command -v nvcc >/dev/null 2>&1
+}
+
+# A Qwen4 source build needs nvcc for the toolkit major the driver can compile
+# (13 on a CUDA 13 driver, 12 when the card or driver stays on cuda12). Prereqs
+# only installs that toolkit for an explicit Flash-Next or Strata request, so
+# an auto-picked no-AVX2 profile must do it here, before cmake.
+cmd_ensure_cuda() {
+    need_jq
+    local decision major have
+    decision="$(cmd_decide)"
+    if [[ "$(jq -r '.package' <<<"$decision")" != "source" ]]; then
+        info "Qwen4 package is not a source build. CUDA toolkit install is not required."
+        return 0
+    fi
+    major="$(jq -r '.cuda_toolkit // empty' <<<"$decision")"
+    if [[ -z "$major" ]]; then
+        die "Qwen4 source build needs a CUDA 12 or 13 toolkit, but the driver CUDA version is too old or unknown. Install the toolkit, put nvcc on PATH, and retry."
+    fi
+    have="$(nvcc_version)"
+    if [[ "$have" == "$major."* || "$have" == "$major" ]]; then
+        info "nvcc ${have} matches CUDA toolkit ${major}."
+        nvcc_on_path "$major"
+        printf 'cuda-ok-%s\n' "$major"
+        return 0
+    fi
+    info "CUDA toolkit ${major} is required for this Qwen4 source build (nvcc ${have:-not found}). Installing it before cmake."
+    if [[ "${QWEN4_MOCK:-0}" == "1" ]]; then
+        if [[ "${QWEN4_MOCK_CUDA_INSTALL_FAIL:-0}" == "1" ]]; then
+            die "CUDA toolkit ${major} could not be installed. nvcc is not on PATH. Install cuda-toolkit-${major} and retry."
+        fi
+        printf 'install-cuda-%s\n' "$major"
+        return 0
+    fi
+    if [[ "$major" == "13" ]]; then
+        bash "$SCRIPT_DIR/strata.sh" update-cuda \
+            || die "CUDA 13 toolkit install failed. nvcc must be on PATH before the Qwen4 source build. Retry: bash scripts/strata.sh update-cuda"
+    else
+        die "CUDA toolkit ${major} is not installed and automatic install covers CUDA 13 only (bash scripts/strata.sh update-cuda). Install cuda-toolkit-${major}, put nvcc on PATH, and retry."
+    fi
+    nvcc_on_path "$major"
+    have="$(nvcc_version)"
+    if [[ "$have" != "$major."* && "$have" != "$major" ]]; then
+        die "CUDA toolkit ${major} install finished but nvcc reports '${have:-not found}'. Add /usr/local/cuda/bin to PATH and retry."
+    fi
+    info "nvcc ${have} is on PATH."
+    printf 'install-cuda-%s\n' "$major"
+}
+
+models_bytes_needed() {
+    local decision="$1" total=0 i count name bytes dest
+    if [[ "${QWEN4_MOCK_MODELS_PRESENT:-0}" == "1" ]]; then
+        printf '0'
+        return 0
+    fi
+    count="$(jq -r '.model_shards | length' <<<"$decision")"
+    [[ "$count" =~ ^[0-9]+$ ]] || count=0
+    for ((i = 0; i < count; i++)); do
+        name="$(jq -r ".model_shards[$i].name" <<<"$decision")"
+        bytes="$(jq -r ".model_shards[$i].bytes" <<<"$decision")"
+        dest="${MODEL_DIR}/${name}"
+        if [[ -f "$dest" && "$bytes" =~ ^[0-9]+$ ]]; then
+            local got
+            got="$(stat -c%s "$dest" 2>/dev/null || echo 0)"
+            [[ "$got" == "$bytes" ]] && continue
+        fi
+        [[ "$bytes" =~ ^[0-9]+$ ]] || bytes=0
+        total=$((total + bytes))
+    done
+    printf '%s' "$total"
+}
+
+free_bytes() {
+    local path="$1"
+    if [[ "${QWEN4_MOCK:-0}" == "1" ]]; then
+        printf '%s' "${QWEN4_MOCK_FREE_BYTES:-99999999999999}"
+        return 0
+    fi
+    mkdir -p "$path" 2>/dev/null || true
+    df -B1 -P "$path" 2>/dev/null | awk 'NR==2 {print $4}'
+}
+
+# Abort before downloads when the filesystem cannot hold the toolkit, the
+# Strata source build, the OpenMonoAgent and Caddy images, and the GGUF.
+cmd_disk_preflight() {
+    need_jq
+    refresh_paths
+    local decision needed=0 cuda=0 strata=0 oma=0 caddy=0 models=0 free path
+    decision="$(cmd_decide)"
+    [[ "$(jq -r '.use_qwen4' <<<"$decision")" == "true" ]] || return 0
+    oma="$(jq -r '.disk_budget.oma_image_bytes' "$PROFILES")"
+    caddy="$(jq -r '.disk_budget.caddy_image_bytes' "$PROFILES")"
+    [[ "$oma" =~ ^[0-9]+$ ]] || oma=0
+    [[ "$caddy" =~ ^[0-9]+$ ]] || caddy=0
+    needed=$((oma + caddy))
+    if [[ "$(jq -r '.package' <<<"$decision")" == "source" ]]; then
+        strata="$(jq -r '.disk_budget.strata_source_build_bytes' "$PROFILES")"
+        [[ "$strata" =~ ^[0-9]+$ ]] || strata=0
+        needed=$((needed + strata))
+        local have major
+        major="$(jq -r '.cuda_toolkit // empty' <<<"$decision")"
+        have="$(nvcc_version)"
+        if [[ -z "$have" || ( -n "$major" && "$have" != "$major."* && "$have" != "$major" ) ]]; then
+            cuda="$(jq -r '.disk_budget.cuda_toolkit_bytes' "$PROFILES")"
+            [[ "$cuda" =~ ^[0-9]+$ ]] || cuda=0
+            needed=$((needed + cuda))
+        fi
+    fi
+    models="$(models_bytes_needed "$decision")"
+    needed=$((needed + models))
+    path="${MODEL_DIR}"
+    [[ -d "$path" ]] || path="${HOME}"
+    free="$(free_bytes "$path")"
+    [[ "$free" =~ ^[0-9]+$ ]] || free=0
+    if [[ "$free" -ge "$needed" ]]; then
+        info "Disk preflight ok: need $((needed / 1024 / 1024 / 1024)) GiB, $((free / 1024 / 1024 / 1024)) GiB free."
+        return 0
+    fi
+    die "Not enough free disk for the Qwen4 install. Need $((needed / 1024 / 1024 / 1024)) GiB, have $((free / 1024 / 1024 / 1024)) GiB free under ${path}. CUDA toolkit $((cuda / 1024 / 1024 / 1024)) GiB, Strata source and build $((strata / 1024 / 1024 / 1024)) GiB, OpenMonoAgent image $((oma / 1024 / 1024 / 1024)) GiB, Caddy image $((caddy / 1024 / 1024 / 1024)) GiB, model download $((models / 1024 / 1024 / 1024)) GiB. Point OPENMONO_MODELS_DIR at an existing models directory (for example \$HOME/qwen4/models) to reuse UD-IQ4_XS GGUFs you already have."
+}
+
+port_busy() {
+    local port="$1"
+    if [[ -n "${QWEN4_MOCK_BUSY_PORTS+x}" ]]; then
+        case ",${QWEN4_MOCK_BUSY_PORTS}," in
+            *,"$port",*) return 0 ;;
+        esac
+        return 1
+    fi
+    if command -v ss >/dev/null 2>&1; then
+        ss -ltnH 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${port}$" && return 0
+    fi
+    return 1
+}
+
+# Default gateway port 7480 is also Strata's control server. If it is busy and
+# the user did not pin a port, use the next free port. A pinned busy port fails.
+cmd_gateway_port() {
+    local explicit="${OPENMONO_GATEWAY_PORT:-}"
+    local desired="${explicit:-${GATEWAY_PORT:-7480}}"
+    local p
+    if ! [[ "$desired" =~ ^[0-9]+$ ]]; then
+        die "Gateway port '${desired}' is not a number. Set OPENMONO_GATEWAY_PORT."
+    fi
+    if ! port_busy "$desired"; then
+        printf '%s\n' "$desired"
+        return 0
+    fi
+    if [[ -n "$explicit" ]]; then
+        die "Gateway port ${desired} is already in use. Set OPENMONO_GATEWAY_PORT to a free port (7480 is often Strata's control server)."
+    fi
+    for ((p = desired + 1; p <= desired + 20; p++)); do
+        if ! port_busy "$p"; then
+            warn "Gateway port ${desired} is already in use. Using ${p}. Set OPENMONO_GATEWAY_PORT to choose one."
+            printf '%s\n' "$p"
+            return 0
+        fi
+    done
+    die "Gateway port ${desired} is already in use and nothing in $((desired + 1))-$((desired + 20)) is free. Set OPENMONO_GATEWAY_PORT."
+}
+
 cmd_build_source() {
     local flags dest
     flags="$(jq -r '.cmake_flags | join(" ")' "$STATE_DIR/qwen4-server.json")"
     info "Source build flags: $flags"
+    cmd_ensure_cuda
     [[ "${QWEN4_SKIP_BUILD:-0}" == "1" ]] && { info "Source build skipped"; return 0; }
     dest="${QWEN4_SRC_DIR:-$STATE_DIR/strata-src}"
     local tag
@@ -672,6 +874,54 @@ cmd_self_test() {
         || die "FAIL server argv must not pass --parallel"
     rm -rf "$dir"
     info "ok render settings"
+
+    # No-AVX2 auto-pick must plan a CUDA toolkit install before cmake.
+    export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3060,12288,8.6"
+    export QWEN4_MOCK_RAM_GIB=14
+    export QWEN4_MOCK_CUDA=13.0
+    export QWEN4_MOCK_CPUFLAGS="avx fma"
+    export QWEN4_MOCK_DISK_ROTATIONAL=0
+    export QWEN4_MOCK_DISK_MBPS=445
+    unset QWEN4_MOCK_NVCC_VERSION OPENMONO_QWEN4_PROFILE || true
+    local cuda_plan
+    cuda_plan="$(cmd_ensure_cuda | tail -n 1)"
+    assert_eq "no-avx2 cuda plan" "$cuda_plan" "install-cuda-13"
+    export QWEN4_MOCK_NVCC_VERSION=13.0
+    cuda_plan="$(cmd_ensure_cuda | tail -n 1)"
+    assert_eq "nvcc already 13" "$cuda_plan" "cuda-ok-13"
+    info "ok cuda toolkit"
+    unset QWEN4_MOCK_NVCC_VERSION
+
+    # Low disk aborts and names the shortfall. Reusing a models dir drops the GGUF.
+    export QWEN4_MOCK_FREE_BYTES=$((5 * 1024 * 1024 * 1024))
+    # Subshell: die() calls exit, which must not abort this self-test.
+    if bash "$0" disk-preflight >/tmp/qwen4-disk.out 2>/tmp/qwen4-disk.err; then
+        die "FAIL low disk should abort"
+    fi
+    grep -q "Not enough free disk" /tmp/qwen4-disk.err || die "FAIL low disk message missing"
+    grep -q "have 5 GiB free" /tmp/qwen4-disk.err || die "FAIL low disk free space not reported"
+    info "ok low disk"
+    export QWEN4_MOCK_MODELS_PRESENT=1
+    export QWEN4_MOCK_FREE_BYTES=$((20 * 1024 * 1024 * 1024))
+    if ! cmd_disk_preflight >/tmp/qwen4-disk.out 2>/tmp/qwen4-disk.err; then
+        die "FAIL reused models should fit: $(cat /tmp/qwen4-disk.err)"
+    fi
+    info "ok reused models"
+    unset QWEN4_MOCK_MODELS_PRESENT QWEN4_MOCK_FREE_BYTES
+
+    # Default gateway port 7480 is busy (Strata control). Pick the next free port.
+    export QWEN4_MOCK_BUSY_PORTS=7480
+    unset OPENMONO_GATEWAY_PORT GATEWAY_PORT || true
+    assert_eq "gateway moves off 7480" "$(cmd_gateway_port 2>/tmp/qwen4-port.err)" "7481"
+    grep -q "7480 is already in use" /tmp/qwen4-port.err || die "FAIL gateway warning missing"
+    export OPENMONO_GATEWAY_PORT=7480
+    if bash "$0" gateway-port >/dev/null 2>/tmp/qwen4-port.err; then
+        die "FAIL pinned busy gateway port should fail"
+    fi
+    grep -q "already in use" /tmp/qwen4-port.err || die "FAIL pinned port message missing"
+    info "ok gateway port"
+    unset OPENMONO_GATEWAY_PORT QWEN4_MOCK_BUSY_PORTS
+
     info "self-test ok"
 }
 
@@ -681,6 +931,9 @@ case "${1:-help}" in
     detect)        shift; cmd_detect "$@" ;;
     render)        shift; cmd_render "$@" ;;
     prepare|install) shift; cmd_prepare "$@" ;;
+    ensure-cuda)   shift; cmd_ensure_cuda "$@" ;;
+    disk-preflight) shift; cmd_disk_preflight "$@" ;;
+    gateway-port)  shift; cmd_gateway_port "$@" ;;
     fetch-weights) shift; cmd_fetch_weights "$@" ;;
     serve|start)   shift; cmd_serve "$@" ;;
     stop)          shift; cmd_stop "$@" ;;

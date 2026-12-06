@@ -297,7 +297,15 @@ openmono setup --qwen4-profile=24gb-ram64
 openmono setup --qwen4-profile=llama
 ```
 
-`llama` keeps llama.cpp. A CPU without AVX2 is built from source (`-DSTRATA_ISA_FLOOR=avx`, `-DSTRATA_GEOMETRY=q4_lite`). Two 32 GB GPUs use Strata `--layer-split auto`. More than two GPUs, or a driver older than CUDA 12, uses llama.cpp tensor split and the install says why. See [Qwen4-35B-A3B](../README.md#qwen4-35b-a3b).
+`llama` keeps llama.cpp. A CPU without AVX2 is built from source (`-DSTRATA_ISA_FLOOR=avx`, `-DSTRATA_GEOMETRY=q4_lite`). That path installs or checks the CUDA toolkit (12 or 13, matching the driver) and requires `nvcc` on PATH before cmake. Two 32 GB GPUs use Strata `--layer-split auto`. More than two GPUs, or a driver older than CUDA 12, uses llama.cpp tensor split and the install says why.
+
+Reuse GGUFs you already have, and move the Caddy gateway off 7480 (Strata's control server often uses that port):
+
+```bash
+openmono setup --model=qwen4 --models-dir "$HOME/qwen4/models" --gateway-port 47480
+```
+
+`OPENMONO_MODELS_DIR` and `OPENMONO_GATEWAY_PORT` are the same switches. If 7480 is busy and you do not pin a port, setup picks the next free port and writes `GATEWAY_PORT` in `docker/.env`. The install checks free disk first (CUDA toolkit about 4 GiB when a source build needs it, Strata source and build, the OpenMonoAgent image, the Caddy image, and about 32 GB for UD-IQ4_XS unless those files are already in the models dir) and stops if there is not enough room. See [Qwen4-35B-A3B](../README.md#qwen4-35b-a3b).
 
 ## RTX 3060 12GB
 

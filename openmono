@@ -369,12 +369,14 @@ _start_web_services() {
     # override on an already-consistent box is never clobbered at start.
     if [[ "$search" == true || "$scrape" == true ]] && [[ "$gateway" != true ]]; then
         _env_set GATEWAY_ENABLED true; gateway=true
-        local gw_port; gw_port="$(_env_get GATEWAY_PORT)"; gw_port="${gw_port:-7480}"
-        _sync_agent_web_config "$gw_port"
     fi
     [[ "$gateway" == true ]] || return 0
 
     _ensure_docker
+    local gw_port
+    gw_port="$(_resolve_gateway_port)" || return 1
+    _env_set GATEWAY_PORT "$gw_port"
+    _sync_agent_web_config "$gw_port"
     local profiles=(--profile server) names=(caddy)
     [[ "$search" == true ]] && { profiles+=(--profile search); names+=(searxng); }
     [[ "$scrape" == true ]] && { profiles+=(--profile scraper); names+=(scrapling); }
@@ -385,11 +387,28 @@ _start_web_services() {
 
 # Install/refresh the Caddy gateway baseline — the single front door the frpc
 # tunnel routes through, whether or not SearXNG/Scrapling are added.
+# 7480 is the launcher default and is also Strata's control port. qwen4.sh
+# gateway-port moves to the next free port unless OPENMONO_GATEWAY_PORT pins one.
+_resolve_gateway_port() {
+    local saved=""
+    saved="$(_env_get GATEWAY_PORT)"
+    if [[ -n "${OPENMONO_GATEWAY_PORT:-}" ]]; then
+        OPENMONO_GATEWAY_PORT="$OPENMONO_GATEWAY_PORT" bash "$REPO_DIR/scripts/qwen4.sh" gateway-port
+    elif [[ -n "$saved" ]]; then
+        OPENMONO_GATEWAY_PORT="$saved" bash "$REPO_DIR/scripts/qwen4.sh" gateway-port
+    else
+        env -u OPENMONO_GATEWAY_PORT -u GATEWAY_PORT bash "$REPO_DIR/scripts/qwen4.sh" gateway-port
+    fi
+}
+
 _setup_gateway() {
     _ensure_docker
     info "Setting up the Caddy gateway..."
     _ensure_llama_key >/dev/null
     _apply_inference_settings
+    local gw_port
+    gw_port="$(_resolve_gateway_port)" || return 1
+    _env_set GATEWAY_PORT "$gw_port"
     _env_set GATEWAY_ENABLED true
     (cd "$DOCKER_DIR" && _compose --profile server up -d caddy) || {
         err "Failed to start the gateway. Check: docker compose ps"; return 1
@@ -455,6 +474,9 @@ cmd_setup_search() {
     _apply_inference_settings
     _env_set WEB_SEARCH_ENABLED true
     _env_set GATEWAY_ENABLED true
+    local gw_port
+    gw_port="$(_resolve_gateway_port)" || return 1
+    _env_set GATEWAY_PORT "$gw_port"
 
     info "Starting SearXNG + gateway..."
     (cd "$DOCKER_DIR" && _compose --profile search up -d searxng caddy) || {
@@ -462,12 +484,10 @@ cmd_setup_search() {
     }
     _apply_llama_key_restart
 
-    # Point a local (full-mode) agent at the gateway; reuse the shared key.
-    local gw_port; gw_port="$(_env_get GATEWAY_PORT)"; gw_port="${gw_port:-7480}"
     _retarget_tunnel_to_gateway "$gw_port"
     _sync_agent_web_config "$gw_port"
 
-    ok "SearXNG installed — WebSearch now routes through the gateway"
+    ok "SearXNG installed. WebSearch routes through the gateway on port ${gw_port}"
 }
 
 cmd_setup_scraper() {
@@ -481,17 +501,19 @@ cmd_setup_scraper() {
     (cd "$DOCKER_DIR" && docker compose --profile scraper build scrapling) || {
         err "Failed to build the Scrapling image."; return 1
     }
+    local gw_port
+    gw_port="$(_resolve_gateway_port)" || return 1
+    _env_set GATEWAY_PORT "$gw_port"
     info "Starting Scrapling + gateway..."
     (cd "$DOCKER_DIR" && _compose --profile scraper up -d scrapling caddy) || {
         err "Failed to start Scrapling. Check: docker compose ps"; return 1
     }
     _apply_llama_key_restart
 
-    local gw_port; gw_port="$(_env_get GATEWAY_PORT)"; gw_port="${gw_port:-7480}"
     _retarget_tunnel_to_gateway "$gw_port"
     _sync_agent_web_config "$gw_port"
 
-    ok "Scrapling installed — WebFetch now routes through the gateway"
+    ok "Scrapling installed. WebFetch routes through the gateway on port ${gw_port}"
 }
 
 # Offered at the end of a fresh full/inference install. Skipped when stdin is
@@ -637,6 +659,8 @@ cmd_setup() {
             --flash-next)   export OPENMONO_MODEL=flash-next ;;
             --qwen4)        export OPENMONO_MODEL=qwen4 ;;
             --qwen4-profile=*) export OPENMONO_QWEN4_PROFILE="${arg#--qwen4-profile=}" ;;
+            --models-dir=*) export OPENMONO_MODELS_DIR="${arg#--models-dir=}" ;;
+            --gateway-port=*) export OPENMONO_GATEWAY_PORT="${arg#--gateway-port=}" ;;
             --options)      export OPENMONO_SETUP_OPTIONS=1 ;;
             --verbose|-v)   export OPENMONO_VERBOSE=1 ;;
             --help|-h)
@@ -667,6 +691,8 @@ cmd_setup() {
                 echo "  --model=qwen4        Qwen4-35B-A3B (Strata 0.2.26, or llama.cpp tensor split on multi-GPU)"
                 echo "  --model=flash-next   Qwen3.8-Flash-Next via Strata (~70GB, Linux + NVIDIA / CUDA 13, 48GB-class RAM+)"
                 echo "  --qwen4-profile=ID   Force a row from scripts/qwen4-profiles.json (or llama)"
+                echo "  --models-dir=PATH    Reuse GGUFs already in PATH (also OPENMONO_MODELS_DIR)"
+                echo "  --gateway-port=PORT  Caddy port (default 7480; also OPENMONO_GATEWAY_PORT)"
                 echo "  --bonsai / --bonsai-ptq1 / --qwen / --qwen4 / --flash-next   shorthands for the above"
                 echo ""
                 echo "GPU mode (applies to --full and --inference):"

@@ -134,6 +134,24 @@ def profile_matches(profile: dict, hw: dict, rows: list[dict]) -> bool:
     return True
 
 
+def toolkit_major(hw: dict, rows: list[dict], package: str) -> str:
+    """CUDA toolkit major a source build must compile with. Empty if the driver is too old."""
+    cuda = str(hw.get("cuda") or "")
+    if package == "cuda12":
+        return "12"
+    if package == "cuda13":
+        return "13"
+    if package != "source":
+        return ""
+    if needs_cuda12(rows):
+        return "12" if version_ge(cuda, "12.0") else ""
+    if version_ge(cuda, "13.0"):
+        return "13"
+    if version_ge(cuda, "12.0"):
+        return "12"
+    return ""
+
+
 def choose_cuda(hw: dict, table: dict, rows: list[dict] | None = None) -> tuple[str | None, str]:
     packages = table.get("cuda_packages") or {}
     cuda = hw.get("cuda") or ""
@@ -424,6 +442,7 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
         "use_qwen4": True,
         "package": package,
         "package_file": package_file,
+        "cuda_toolkit": toolkit_major(hw, rows, package if package in ("cuda12", "cuda13", "source") else ""),
         "package_note": package_note,
         "quant": quant,
         "quant_label": quant_spec.get("label") or quant,
