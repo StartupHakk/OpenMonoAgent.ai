@@ -233,14 +233,18 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
     backendRegistry.LoadFromFile(backendsFile);
     // NOTE: backends.json freshness is handled by BackendRegistry.ReloadIfChanged,
     // called from the ACP read handlers (GET /backends, /models).
-    if (!backendRegistry.Has(BackendRegistry.DefaultBackendName))
+    // A configured install has a real default backend in backends.json ("default" is then
+    // only an alias for it, see BackendRegistry). Only when nothing is configured at all is
+    // an in-memory entry built from the process-wide settings, so a bare agent still runs.
+    var defaultIsTransient = !backendRegistry.Has(BackendRegistry.DefaultBackendName);
+    if (defaultIsTransient)
     {
         backendRegistry.Add(new BackendDefinition
         {
             Name = BackendRegistry.DefaultBackendName,
             Endpoint = config.Llm.Endpoint,
             DefaultModel = config.Llm.Model,
-            IsLocal = true,
+            IsLocal = LoopbackAlias.IsLoopbackEndpoint(config.Llm.Endpoint),
         });
     }
     // Seed the process-wide API key into the registry so has_key probes (/models,
@@ -293,6 +297,12 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
         Path.Combine(config.DataDirectory, "settings.json"),
         () => ReloadSettingsLlmAsync(routingLlm),
         msg => renderer.WriteWarning(msg));
+    // The default backend lives in backends.json / backend-secrets.json: a change there
+    // (openmono config set llm.*, config backends ..., the extension) reloads the same way.
+    using var backendsReloader = new SettingsReloader(
+        backendsFile, () => ReloadSettingsLlmAsync(routingLlm), _ => { });
+    using var secretsReloader = new SettingsReloader(
+        BackendSecretsFile.PathFor(backendsFile), () => ReloadSettingsLlmAsync(routingLlm), _ => { });
 
     async Task ReloadSettingsLlmAsync(RoutingLlmClient routing)
     {
@@ -304,6 +314,15 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
 
         var endpointChanged = newConfig.Llm.Endpoint != config.Llm.Endpoint;
         var apiKeyChanged = newConfig.Llm.ApiKey != config.Llm.ApiKey;
+        var modelChanged = !string.IsNullOrEmpty(newConfig.Llm.Model) && newConfig.Llm.Model != config.Llm.Model;
+        var contextChanged = newConfig.Llm.ContextSize != config.Llm.ContextSize;
+        // The three watched files are usually rewritten together; only the first reload
+        // sees a difference, the rest have nothing to apply.
+        if (!endpointChanged && !apiKeyChanged && !modelChanged && !contextChanged)
+        {
+            backendRegistry.RefreshFromDisk();
+            return;
+        }
 
         // Sampling params (temperature/top_p/top_k/context) are read live from
         // config.Llm on every turn, so mutating the live object is enough for them.
@@ -312,7 +331,8 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
         // Re-sync the "default" backend in the registry so GET /backends, /models and
         // the ACP default-backend path (which resolves through the pool) see the new
         // endpoint/model/key.
-        var def = backendRegistry.Get(BackendRegistry.DefaultBackendName);
+        backendRegistry.RefreshFromDisk();
+        var def = defaultIsTransient ? backendRegistry.Get(BackendRegistry.DefaultBackendName) : null;
         if (def is not null)
         {
             backendRegistry.Add(def with

@@ -39,4 +39,19 @@ public static class LoopbackAlias
         var builder = new UriBuilder(uri) { Host = alias };
         return builder.Uri.ToString().TrimEnd('/');
     }
+
+    /// <summary>
+    /// True when the endpoint's host is this machine: localhost, a 127.x address, ::1 or
+    /// the Docker host alias. The one definition of "local" for endpoint-derived flags.
+    /// </summary>
+    public static bool IsLoopbackEndpoint(string? endpoint)
+    {
+        if (string.IsNullOrWhiteSpace(endpoint) || !Uri.TryCreate(endpoint, UriKind.Absolute, out var uri))
+            return false;
+        var host = uri.Host;
+        return host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+            || host.StartsWith("127.", StringComparison.Ordinal)
+            || host == "::1" || host == "[::1]"
+            || host.Equals("host.docker.internal", StringComparison.OrdinalIgnoreCase);
+    }
 }

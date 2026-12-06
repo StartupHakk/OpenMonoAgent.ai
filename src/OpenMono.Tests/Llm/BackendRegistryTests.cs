@@ -31,6 +31,47 @@ public class BackendRegistryTests : IDisposable
     }
 
     [Fact]
+    public void DefaultAlias_ResolvesToTheFlaggedBackend_WhenNoEntryIsNamedDefault()
+    {
+        var r = new BackendRegistry();
+        r.Add(Def("mine", "http://127.0.0.1:7474"));
+        r.Add(Def("relay", "https://api.example"));
+        r.SetDefault("relay");
+
+        r.Has("default").Should().BeTrue();
+        r.Get("default")!.Name.Should().Be("relay");
+
+        r.SetKey("default", "k1");
+        r.GetKey("relay").Should().Be("k1");
+        r.GetKey("default").Should().Be("k1");
+        r.HasKey("mine").Should().BeFalse();
+
+        r.SetWebGatewayKey("default", "gk");
+        r.GetWebGatewayKey("relay").Should().Be("gk");
+    }
+
+    [Fact]
+    public void DefaultAlias_ARealEntryNamedDefaultWins()
+    {
+        var r = new BackendRegistry();
+        r.Add(Def("default", "http://localhost:7474"));
+        r.Add(Def("relay", "https://api.example"));
+        r.SetDefault("relay");
+
+        r.Get("default")!.Endpoint.Should().Be("http://localhost:7474");
+        r.SetKey("default", "own");
+        r.GetKey("relay").Should().BeNull();
+    }
+
+    [Fact]
+    public void DefaultAlias_IsNotCreatedWhenNothingIsConfigured()
+    {
+        var r = new BackendRegistry();
+        r.Has("default").Should().BeFalse();
+        r.Get("default").Should().BeNull();
+    }
+
+    [Fact]
     public void ResolveEndpoint_ResolvesNamedBackend()
     {
         var r = new BackendRegistry();

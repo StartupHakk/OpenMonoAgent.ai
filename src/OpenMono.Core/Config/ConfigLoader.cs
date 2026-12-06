@@ -70,6 +70,11 @@ public static class ConfigLoader
         userConfigPath = Path.Combine(config.DataDirectory, "settings.json");
         MergeFromFile(config, userConfigPath, warn, trustGitSection: true);
 
+        // The default backend in backends.json is the source of truth for endpoint, model,
+        // context cap and key; whatever settings.json still carries for them is legacy input
+        // (and an older-image mirror) that it overrides. See DefaultBackendOverlay.
+        DefaultBackendOverlay.Apply(config);
+
         var projectConfigPath = Path.Combine(cwd, ".openmono", "settings.json");
         // The project-level file lives inside a cloned (possibly untrusted) repo: it
         // may NOT define git auth profiles — a repo could otherwise plant a profile

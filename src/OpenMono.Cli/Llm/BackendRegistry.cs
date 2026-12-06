@@ -497,9 +497,29 @@ public sealed class BackendRegistry : IDisposable
         }
     }
 
-    public BackendDefinition? Get(string name) => _backends.GetValueOrDefault(name);
+    /// <summary>
+    /// "default" is an alias for the default backend. Older code (and older config) refers to
+    /// the default connection by that literal name; once a real backend is flagged as the
+    /// default there is no entry called "default" any more, so the name resolves to whichever
+    /// backend is flagged. An entry that really is named "default" always wins.
+    /// </summary>
+    private string Canon(string name)
+    {
+        if (!string.Equals(name, DefaultBackendName, StringComparison.OrdinalIgnoreCase)
+            || _backends.ContainsKey(name))
+            return name;
+        lock (_backends)
+        {
+            return !string.Equals(_defaultName, DefaultBackendName, StringComparison.OrdinalIgnoreCase)
+                   && _backends.ContainsKey(_defaultName)
+                ? _defaultName
+                : name;
+        }
+    }
 
-    public bool Has(string name) => _backends.ContainsKey(name);
+    public BackendDefinition? Get(string name) => _backends.GetValueOrDefault(Canon(name));
+
+    public bool Has(string name) => _backends.ContainsKey(Canon(name));
 
     public IReadOnlyCollection<BackendDefinition> All => _backends.Values.ToList();
 
@@ -507,18 +527,20 @@ public sealed class BackendRegistry : IDisposable
 
     public void SetKey(string name, string key)
     {
+        name = Canon(name);
         _keys[name] = key;
         _fileKeys.TryRemove(name, out _);
         _pendingKeyRemovals.TryRemove(name, out _);
     }
 
-    public string? GetKey(string name) => _keys.GetValueOrDefault(name);
+    public string? GetKey(string name) => _keys.GetValueOrDefault(Canon(name));
 
-    public bool HasKey(string name) => _keys.ContainsKey(name);
+    public bool HasKey(string name) => _keys.ContainsKey(Canon(name));
 
     /// <summary>Clears the key in memory; the next <see cref="SaveToFile"/> deletes it on disk.</summary>
     public void RemoveKey(string name)
     {
+        name = Canon(name);
         _keys.TryRemove(name, out _);
         _fileKeys.TryRemove(name, out _);
         _pendingKeyRemovals[name] = 0;
@@ -529,7 +551,7 @@ public sealed class BackendRegistry : IDisposable
     /// <summary>Gateway key for <paramref name="backend"/>'s <c>web_gateway</c>; null backend = the global <c>web.gateway</c> key.</summary>
     public string? GetWebGatewayKey(string? backend)
     {
-        var key = GetKey(BackendSecretsFile.WebGatewayKeyName(backend));
+        var key = GetKey(BackendSecretsFile.WebGatewayKeyName(backend is null ? null : Canon(backend)));
         return string.IsNullOrEmpty(key) ? null : key;
     }
 
@@ -538,7 +560,7 @@ public sealed class BackendRegistry : IDisposable
     /// <summary>Sets (or, with null/empty, clears) a gateway key; persisted by <see cref="SaveToFile"/>.</summary>
     public void SetWebGatewayKey(string? backend, string? key)
     {
-        var name = BackendSecretsFile.WebGatewayKeyName(backend);
+        var name = BackendSecretsFile.WebGatewayKeyName(backend is null ? null : Canon(backend));
         if (string.IsNullOrEmpty(key)) RemoveKey(name);
         else SetKey(name, key);
     }
