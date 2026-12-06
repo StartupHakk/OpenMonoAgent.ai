@@ -32,6 +32,11 @@ public static class ConfigCommand
         var cmd = args.Length > 0 ? args[0].ToLowerInvariant() : "";
         var rest = args.Length > 1 ? args[1..] : [];
 
+        // --key-stdin / --key-file: resolve to the key text before the commands parse it.
+        var (expanded, keyError) = ConfigKeyInput.Expand(cmd, rest);
+        if (keyError is not null) return (keyError, 2);
+        rest = expanded ?? rest;
+
         return cmd switch
         {
             "get" => Get(rest),
