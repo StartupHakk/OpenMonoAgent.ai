@@ -52,6 +52,12 @@ public sealed class ToolContext
     /// <summary>The parent session's effective context window (null until resolved).</summary>
     public EffectiveContext? EffectiveContext { get; init; }
 
+    /// <summary>
+    /// Backend registry used to resolve per-backend web gateway routing for this session.
+    /// Null = use the process-wide registry (<see cref="GatewayCapabilities.SharedRegistry"/>).
+    /// </summary>
+    public OpenMono.Llm.BackendRegistry? Backends { get; init; }
+
     public ToolContext WithAgentDepth(int newDepth) => new()
     {
         ToolRegistry     = this.ToolRegistry,
@@ -75,5 +81,6 @@ public sealed class ToolContext
         AgentDepth       = newDepth,
         LlmClientFactory = this.LlmClientFactory,
         EffectiveContext = this.EffectiveContext,
+        Backends         = this.Backends,
     };
 }

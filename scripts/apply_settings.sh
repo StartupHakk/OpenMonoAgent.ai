@@ -41,6 +41,8 @@ source "$SCRIPT_DIR/lib/model-config.sh"
 # Web gateway port default + helpers (single source of truth for shell callers).
 # shellcheck source=lib/ports.sh
 source "$SCRIPT_DIR/lib/ports.sh"
+# shellcheck source=lib/secrets.sh
+source "$SCRIPT_DIR/lib/secrets.sh"
 
 MODE="check"
 QUIET=0
@@ -257,7 +259,7 @@ _desired_parallel() {
 
 _desired_api_key() {
     local key
-    key="$(_settings_get '.llm.api_key')"
+    key="$(om_default_key_get "$SETTINGS_FILE")"
     [[ -n "$key" ]] || key="$(_env_get LLAMA_API_KEY "$DOCKER_ENV")"
     printf '%s' "$key"
 }
@@ -284,7 +286,7 @@ _ensure_api_key() {
         printf '%s' ""
         return 0
     fi
-    _settings_update '.llm = (.llm // {}) | .llm.api_key = $k' --arg k "$key" || true
+    om_default_key_set "$SETTINGS_FILE" "$key" || true
     printf '%s' "$key"
 }
 

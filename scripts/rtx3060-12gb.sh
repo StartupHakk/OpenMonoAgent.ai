@@ -217,6 +217,7 @@ read_api_key() {
     fi
     if [[ -z "$key" && -f "$SETTINGS" ]] && command -v jq >/dev/null 2>&1; then
         key="$(jq -r '.llm.api_key // empty' "$SETTINGS" 2>/dev/null || true)"
+        [[ -n "$key" ]] || key="$(jq -r '.default // empty' "$(dirname "$SETTINGS")/backend-secrets.json" 2>/dev/null || true)"
     fi
     printf '%s' "$key"
 }
@@ -254,17 +255,13 @@ ensure_api_key() {
     else
         return 0
     fi
-    # Mirror into settings.json only when that file already exists (setup
-    # writes the key itself when it does not — same rule as openmono).
+    # Mirror into the agent's default backend key (backend-secrets.json, 0600 —
+    # never settings.json) only when settings.json already exists (setup writes
+    # the key itself when it does not — same rule as openmono).
     if [[ -f "$SETTINGS" ]] && command -v jq >/dev/null 2>&1; then
-        local stmp="$SETTINGS.tmp"
-        if ( umask 077; jq '.llm = (.llm // {}) | .llm.api_key = '"$(printf '%s' "$key" | jq -Rs .)" \
-                "$SETTINGS" > "$stmp" 2>/dev/null ); then
-            chmod 0600 "$stmp" 2>/dev/null || true
-            mv "$stmp" "$SETTINGS" 2>/dev/null || rm -f "$stmp"
-        else
-            rm -f "$stmp"
-        fi
+        # shellcheck source=lib/secrets.sh
+        source "$SCRIPT_DIR/lib/secrets.sh"
+        om_default_key_set "$SETTINGS" "$key" || true
     fi
     info "Generated LLAMA_API_KEY (shared gateway bearer)"
     printf '%s' "$key"

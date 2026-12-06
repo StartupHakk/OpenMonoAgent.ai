@@ -220,9 +220,24 @@ public sealed class BackendRegistry : IDisposable
         }
     }
 
+    /// <summary>
+    /// Re-reads the file this registry was loaded from (or last reloaded) when it, or its
+    /// secrets file, changed on disk since — e.g. <c>openmono config backends set</c> ran
+    /// in another process. A no-op for registries that never came from a file.
+    /// </summary>
+    public void RefreshFromDisk()
+    {
+        var path = _trackedFile;
+        if (path is not null) ReloadIfChanged(path);
+    }
+
     public void LoadFromFile(string path)
     {
         if (!File.Exists(path)) return;
+        var loadedMtime = File.GetLastWriteTimeUtc(path);
+        var loadedSecretsPath = BackendSecretsFile.PathFor(path);
+        var loadedSecretsMtime = File.Exists(loadedSecretsPath) ? File.GetLastWriteTimeUtc(loadedSecretsPath) : default;
+        var loadedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         string? json;
         try
@@ -298,6 +313,7 @@ public sealed class BackendRegistry : IDisposable
                 };
 
                 Add(def);
+                loadedNames.Add(name);
 
                 // The secrets file wins over a legacy field for the same name.
                 if (prop.Value.TryGetProperty("api_key", out var keyEl)
@@ -317,6 +333,16 @@ public sealed class BackendRegistry : IDisposable
             }
 
             ApplyLoadedKeys(path, secrets, hadLegacyKey, secretsReadable, clearMissing: false);
+
+            // Track the file so RefreshFromDisk only re-reads it after an external edit
+            // (and in-memory edits to these entries are not reset by an unchanged file).
+            lock (_reloadLock)
+            {
+                _trackedFile = path;
+                _trackedMtime = loadedMtime;
+                _trackedSecretsMtime = loadedSecretsMtime;
+                _fileBackends = loadedNames;
+            }
         }
         catch (Exception ex)
         {

@@ -60,6 +60,8 @@ OpenMonoAgent is designed so that:
 
 - The ACP server (port 7475, used by the VS Code / Cursor extension) binds to loopback, requires a per-install bearer token (`~/.openmono/acp.token`, mode 0600), and rejects non-local `Host` / `Origin` headers. POST requests must use `Content-Type: application/json`, as must PUT, PATCH and DELETE requests that carry a body. See [ACP server access control](#acp-server-access-control).
 - Inference backend API keys are stored in `~/.openmono/backend-secrets.json` (0600), not in `backends.json`
+- The web gateway publishes on loopback (`GATEWAY_BIND=127.0.0.1`) by default, so it is not reachable from the local network. Agents started by the launcher reach it as `http://caddy:8080` on the shared network; agents started with plain `docker run` (the editor extension) use `host.docker.internal:<GATEWAY_PORT>`, which Docker Desktop routes to loopback and which, on Linux, resolves to the docker bridge IP — the launcher therefore also publishes on that IP (never on the LAN). Set `GATEWAY_BIND=0.0.0.0` in `docker/.env` only when other machines must reach the gateway directly
+- The API key is never put in a container's environment (where `docker inspect` would show it): the launcher, compose file, host bridge and editor extension start agents without it, and the agent reads `llm.api_key` and the per-backend keys from the bind-mounted `~/.openmono` (`settings.json`, `backend-secrets.json`). An `OPENMONO_API_KEY` set in the environment of a process the agent runs in still works, but spawners no longer forward it
 - The coding agent and project working tree stay under the user's control
 - Destructive or sensitive tool actions should go through permission gates
 - Agent execution prefers Docker sandbox isolation by default

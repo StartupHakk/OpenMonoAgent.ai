@@ -97,6 +97,36 @@ public sealed class AcpClient : IDisposable
     }
 
     /// <summary>
+    /// Turns host mode on/off for a session via <c>POST /api/v1/sessions/{id}/host</c>
+    /// (the same toggle the editor extension uses). Returns whether host mode is now
+    /// enabled and the server's error text when it is not. A request queued behind a
+    /// running turn reports <c>Queued</c>.
+    /// </summary>
+    public async Task<(bool HostEnabled, bool Queued, string? Error)> SetHostAsync(
+        string baseUrl, string sessionId, string action, CancellationToken ct)
+    {
+        EnsureAuth();
+        using var res = await _http.PostAsJsonAsync(
+            $"{baseUrl}/api/v1/sessions/{sessionId}/host", new { action }, ct);
+        var body = await res.Content.ReadAsStringAsync(ct);
+        if (!res.IsSuccessStatusCode)
+            return (false, false, $"HTTP {(int)res.StatusCode}");
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            var enabled = root.TryGetProperty("host_enabled", out var h) && h.ValueKind == JsonValueKind.True;
+            var queued = root.TryGetProperty("queued", out var q) && q.ValueKind == JsonValueKind.True;
+            var error = root.TryGetProperty("error", out var e) && e.ValueKind == JsonValueKind.String ? e.GetString() : null;
+            return (enabled, queued, error);
+        }
+        catch (JsonException)
+        {
+            return (false, false, "unreadable host toggle response");
+        }
+    }
+
+    /// <summary>
     /// POST a turn body ({message} or a pause resume) and stream the SSE reply.
     /// The stream ends at <c>done</c>/<c>error</c>, or stays open-but-idle after
     /// a pause event — the caller resolves the pause with a fresh POST and

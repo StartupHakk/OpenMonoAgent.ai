@@ -610,7 +610,32 @@ path, port, model_name, model_alias, ctx_size, install_dir, api_key, mmproj_path
 with open(path) as f:
     cfg = json.load(f)
 cfg.setdefault("llm", {})["endpoint"] = f"http://127.0.0.1:{port}"
-cfg.setdefault("llm", {})["api_key"] = api_key
+# The key goes to backend-secrets.json (0600), never settings.json.
+cfg.setdefault("llm", {}).pop("api_key", None)
+if api_key:
+    import os
+    secrets_path = os.path.join(os.path.dirname(path), "backend-secrets.json")
+    try:
+        with open(secrets_path) as sf:
+            secrets = json.load(sf)
+        if not isinstance(secrets, dict):
+            raise ValueError
+    except FileNotFoundError:
+        secrets = {}
+    except Exception:
+        secrets = None  # unreadable: leave it alone
+    if secrets is not None:
+        secrets["default"] = api_key
+        secrets["@web_gateway"] = api_key
+        old = os.umask(0o077)
+        try:
+            tmp = secrets_path + ".tmp"
+            with open(tmp, "w") as sf:
+                json.dump(secrets, sf, indent=2)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, secrets_path)
+        finally:
+            os.umask(old)
 cfg["inference"] = {
     "mode": "native-metal",
     "model_name": model_name,

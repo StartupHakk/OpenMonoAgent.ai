@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using System.Linq;
 using OpenMono.Llm;
 using OpenMono.Rendering;
+using OpenMono.Tools;
 
 namespace OpenMono.Commands;
 
@@ -15,6 +16,7 @@ namespace OpenMono.Commands;
 ///   /models add NAME endpoint [--model=NAME] [--nickname=NAME]
 ///   /models remove NAME
 ///   /models set NAME        - switch to NAME (prompts for key if none stored)
+///   /models gateway NAME URL|none - set or clear the web gateway used while NAME is active
 ///   /models NAME            - same as set
 /// </summary>
 public sealed class ModelsCommand : ICommand
@@ -56,6 +58,10 @@ public sealed class ModelsCommand : ICommand
                 await AddBackendAsync(context, registry, rest, ct);
                 return;
 
+            case "gateway":
+                await SetGatewayAsync(context, registry, rest, ct);
+                return;
+
             case "remove":
                 if (string.IsNullOrEmpty(rest))
                 {
@@ -92,7 +98,7 @@ public sealed class ModelsCommand : ICommand
             default:
                 context.Renderer.WriteWarning(
                     "Usage: /models | /models list | /models add NAME endpoint | " +
-                    "/models remove NAME | /models set NAME");
+                    "/models remove NAME | /models set NAME | /models gateway NAME URL|none");
                 return;
         }
     }
@@ -138,7 +144,9 @@ public sealed class ModelsCommand : ICommand
             : probe is { Ok: true, IsMulti: true } ? $"MULTI ({probe.Models.Count})"
             : "(no default model)";
         var keyStatus = reg.HasKey(b.Name) ? " [key]" : "";
-        return $"[{label}] {model}  {b.Endpoint}{keyStatus}";
+        var gateway = string.IsNullOrEmpty(b.WebGateway) ? ""
+            : $"  web_gateway={b.WebGateway}{(reg.HasWebGatewayKey(b.Name) ? " [gateway key]" : "")}";
+        return $"[{label}] {model}  {b.Endpoint}{keyStatus}{gateway}";
     }
 
     private async Task ShowMenuAsync(CommandContext context, BackendRegistry registry, CancellationToken ct)
@@ -181,7 +189,7 @@ public sealed class ModelsCommand : ICommand
         var parts = rest.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length == 0)
         {
-            context.Renderer.WriteWarning("Usage: /models add NAME endpoint [--model=NAME]");
+            context.Renderer.WriteWarning("Usage: /models add NAME endpoint [--model=NAME] [--nickname=N] [--web-gateway=URL]");
             return;
         }
 
@@ -200,13 +208,27 @@ public sealed class ModelsCommand : ICommand
             return;
         }
 
-        string? defaultModel = null, nickname = null;
+        if (WebGatewayUrl.IsReservedName(name))
+        {
+            context.Renderer.WriteWarning($"Backend name must not end with '{BackendSecretsFile.WebGatewaySuffix}'.");
+            return;
+        }
+
+        string? defaultModel = null, nickname = null, webGateway = null;
         foreach (var p in parts.Skip(2))
         {
             if (p.StartsWith("--model=", StringComparison.OrdinalIgnoreCase))
                 defaultModel = p["--model=".Length..].Trim();
             else if (p.StartsWith("--nickname=", StringComparison.OrdinalIgnoreCase))
                 nickname = p["--nickname=".Length..].Trim();
+            else if (p.StartsWith("--web-gateway=", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!WebGatewayUrl.TryNormalize(p["--web-gateway=".Length..], out webGateway))
+                {
+                    context.Renderer.WriteWarning("--web-gateway must be an absolute http(s) URL.");
+                    return;
+                }
+            }
         }
 
         var def = new BackendDefinition
@@ -215,7 +237,8 @@ public sealed class ModelsCommand : ICommand
             Endpoint = endpoint,
             DefaultModel = defaultModel,
             Nickname = string.IsNullOrEmpty(nickname) ? null : nickname,
-            IsLocal = endpoint.StartsWith("http://localhost", StringComparison.OrdinalIgnoreCase)
+            IsLocal = endpoint.StartsWith("http://localhost", StringComparison.OrdinalIgnoreCase),
+            WebGateway = webGateway,
         };
 
         registry.Add(def);
@@ -230,8 +253,59 @@ public sealed class ModelsCommand : ICommand
             }
         }
 
+        if (webGateway is not null)
+            await PromptForGatewayKeyAsync(context, registry, name, ct);
+
         context.Renderer.WriteInfo($"Backend '{name}' added: {endpoint}");
         context.Renderer.WriteInfo($"Default model: {def.DefaultModel ?? "(none)"}");
+        if (webGateway is not null)
+            context.Renderer.WriteInfo($"Web gateway: {webGateway}");
+    }
+
+    /// <summary>
+    /// "/models gateway NAME URL|none": sets or clears the web gateway used while NAME is the
+    /// active backend. Same validation and key naming as the CLI and the ACP API; the key is
+    /// asked for with a masked prompt and never shown. Like other /models edits this changes
+    /// the running registry only; persist with <c>openmono config backends set</c>.
+    /// </summary>
+    internal async Task SetGatewayAsync(CommandContext context, BackendRegistry registry, string rest, CancellationToken ct)
+    {
+        var parts = rest.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length < 2)
+        {
+            context.Renderer.WriteWarning("Usage: /models gateway NAME URL|none");
+            return;
+        }
+        var resolved = registry.Resolve(parts[0]);
+        if (resolved is null)
+        {
+            context.Renderer.WriteWarning($"Unknown backend '{parts[0]}'.");
+            return;
+        }
+        if (!WebGatewayUrl.TryNormalize(parts[1], out var url))
+        {
+            context.Renderer.WriteWarning("The web gateway must be an absolute http(s) URL (or none).");
+            return;
+        }
+        registry.Add(resolved with { WebGateway = url });
+        GatewayCapabilities.ResetCache();
+        if (url is null)
+        {
+            registry.SetWebGatewayKey(resolved.Name, null);
+            context.Renderer.WriteInfo($"Web gateway cleared for '{resolved.Name}' (web tools use the global gateway).");
+            return;
+        }
+        await PromptForGatewayKeyAsync(context, registry, resolved.Name, ct);
+        context.Renderer.WriteInfo($"Web gateway for '{resolved.Name}': {url}");
+    }
+
+    private async Task PromptForGatewayKeyAsync(CommandContext context, BackendRegistry registry, string name, CancellationToken ct)
+    {
+        var key = await PromptForKeyAsync(context, name, ct, $"Web gateway key for '{name}' (Enter = use the backend key):");
+        if (string.IsNullOrEmpty(key)) return;
+        registry.SetWebGatewayKey(name, key);
+        context.Renderer.WriteInfo($"Gateway key stored in memory for '{name}' (lost on restart; " +
+                                   "persist with: openmono config backends set NAME --web-gateway-key ...).");
     }
 
     private async Task SwitchBackendAsync(CommandContext context, BackendRegistry registry, string name, CancellationToken ct)
@@ -315,11 +389,12 @@ public sealed class ModelsCommand : ICommand
         context.Renderer.WriteInfo("  Takes effect on your next message.");
     }
 
-    private async Task<string> PromptForKeyAsync(CommandContext context, string name, CancellationToken ct)
+    private async Task<string> PromptForKeyAsync(CommandContext context, string name, CancellationToken ct, string? prompt = null)
     {
+        prompt ??= $"API key for backend '{name}':";
         if (context.Renderer is AnsiTuiRenderer tui)
         {
-            var secret = await tui.AskSecretAsync($"API key for backend '{name}':", ct);
+            var secret = await tui.AskSecretAsync(prompt, ct);
             if (secret is null) return "";
             var value = new string(secret);
             Array.Clear(secret, 0, secret.Length);
@@ -328,7 +403,7 @@ public sealed class ModelsCommand : ICommand
 
         context.Renderer.WriteWarning("Terminal mode: API key will be visible in the terminal. " +
             "Consider using /models in TUI mode or the ACP API for secure key entry.");
-        var key = await context.Renderer.AskUserAsync($"API key for backend '{name}':", ct);
+        var key = await context.Renderer.AskUserAsync(prompt, ct);
         return key;
     }
 }

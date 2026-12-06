@@ -317,11 +317,33 @@ try
         Console.Error.WriteLine($"[bridge] WARNING: could not set session mode ({ex.Message}); continuing read-only.");
     }
 
+    // Host mode must be ON in the agent session itself, or the agent hides its host
+    // tool and tells the model host is off. Turn it on through the same ACP toggle the
+    // editor extension uses (pairing with the host daemon), and fail loudly when it
+    // cannot be enabled instead of printing HOST:ON over a sandboxed session.
+    var hostEnabled = false;
+    if (!options.NoHost)
+    {
+        Console.Error.WriteLine(
+            $"[bridge] enabling host mode on {sessionId} (needs the host daemon: openmono host start). " +
+            $"If it queues a pair request, approve it with: openmono host approve {sessionId}");
+        var (enabled, error) = await HostModeEnabler.EnableAsync(acp, baseUrl, sessionId, options.HostTimeoutSeconds, cts.Token);
+        if (!enabled)
+        {
+            Console.Error.WriteLine(
+                $"[bridge] ERROR: host mode could not be enabled for session {sessionId}: {error}. " +
+                "Start the host daemon (openmono host start) and approve the pairing " +
+                $"(openmono host approve {sessionId}), or pass --no-host for a sandboxed session.");
+            return 2;
+        }
+        hostEnabled = true;
+    }
+
     // Standing orders for fresh sessions: container tools see only the
-    // workspace — all host work goes through HOST_EXEC as the run-as user.
+    // workspace — all host work goes through the HostExec tool as the run-as user.
     // Attached sessions already have them; never repeat mid-conversation.
-    var preamble = freshSession
-        ? OperatorPreamble.Build(workDir, identity.RunAsUser, HostLogDirFor(identity.RunAsUser), identity.Sudo)
+    var preamble = freshSession && hostEnabled
+        ? OperatorPreamble.Build(workDir, identity.RunAsUser, HostLogDirFor(identity.RunAsUser), identity.Sudo, hostTool: true)
         : "";
 
     Console.Error.WriteLine($"[bridge] session {sessionId} on {baseUrl} (workdir {workDir})");
@@ -329,7 +351,8 @@ try
     if (string.IsNullOrWhiteSpace(endpointHint))
         endpointHint = "llm endpoint (see ~/.openmono/settings.json)";
     var sudoMode = identity.Sudo.ToString().ToLowerInvariant();
-    var statusLine = $"host session · {workDir} · run as {identity.RunAsUser} · sudo={sudoMode} · {(buildMode ? "BUILD" : "PLAN")} · HOST:ON · {endpointHint}";
+    var hostTag = hostEnabled ? "HOST:ON" : "HOST:OFF (sandboxed)";
+    var statusLine = $"host session · {workDir} · run as {identity.RunAsUser} · sudo={sudoMode} · {(buildMode ? "BUILD" : "PLAN")} · {hostTag} · {endpointHint}";
     if (options.Verbose)
     {
         Console.Error.WriteLine(
@@ -506,7 +529,7 @@ static int RunRepl(Bridge bridge, string baseUrl, string sessionId, string pream
             continue;
         if (line.Trim() is "/host" or "/host status")
         {
-            Console.Error.WriteLine("[bridge] HOST:ON — whole-machine session (HOST_EXEC audited + policy-gated).");
+            Console.Error.WriteLine("[bridge] HOST:ON — whole-machine session (host commands audited + policy-gated).");
             Console.Error.WriteLine("           Sandboxed instead: exit and run: openmono agent");
             continue;
         }

@@ -37,6 +37,51 @@ check_eq "env with GATEWAY_PORT=9999 prints 9999" "9999" "$(om_gateway_port "$T/
 check_eq "missing env file prints the shared default" \
     "$OM_GATEWAY_PORT_DEFAULT" "$(om_gateway_port "$T/does_not_exist")"
 
+# ── gateway bind address ────────────────────────────────────────────────────
+check_eq "gateway bind defaults to loopback" "127.0.0.1" "$OM_GATEWAY_BIND_DEFAULT"
+check_eq "env without GATEWAY_BIND prints the loopback default" \
+    "127.0.0.1" "$(om_gateway_bind "$T/env_no_gw")"
+check_eq "missing env file prints the loopback default" \
+    "127.0.0.1" "$(om_gateway_bind "$T/does_not_exist")"
+printf 'GATEWAY_BIND=0.0.0.0\n' > "$T/env_bind_all"
+check_eq "GATEWAY_BIND=0.0.0.0 is honored" "0.0.0.0" "$(om_gateway_bind "$T/env_bind_all")"
+printf 'GATEWAY_BIND="192.0.2.10"\n' > "$T/env_bind_q"
+check_eq "a quoted GATEWAY_BIND is unquoted" "192.0.2.10" "$(om_gateway_bind "$T/env_bind_q")"
+printf 'GATEWAY_BIND=\n' > "$T/env_bind_empty"
+check_eq "an empty GATEWAY_BIND falls back to loopback" "127.0.0.1" "$(om_gateway_bind "$T/env_bind_empty")"
+
+check_eq "Linux publishes on the docker bridge gateway IP too" \
+    "172.17.0.1" "$(om_gateway_bridge_bind Linux 172.17.0.1)"
+check_eq "Docker Desktop (Darwin) needs no bridge publish" \
+    "127.0.0.1" "$(om_gateway_bridge_bind Darwin 192.168.65.1)"
+check_eq "Linux without a bridge IP falls back to loopback" \
+    "127.0.0.1" "$(om_gateway_bridge_bind Linux '')"
+check_eq "a malformed bridge IP is ignored" \
+    "127.0.0.1" "$(om_gateway_bridge_bind Linux 'not-an-ip;rm')"
+
+# docker-compose.yml must keep the same literals as ports.sh and publish only on
+# the bind variables (never a bare "<port>:8080", which binds every interface).
+COMPOSE="$REPO_DIR/docker/docker-compose.yml"
+if grep -qF '"${GATEWAY_BIND:-'"$OM_GATEWAY_BIND_DEFAULT"'}:${GATEWAY_PORT:-'"$OM_GATEWAY_PORT_DEFAULT"'}:8080"' "$COMPOSE"; then
+    ok "compose publishes the gateway on \${GATEWAY_BIND} with the shared defaults"
+else
+    bad "compose gateway publish does not match ports.sh defaults"
+fi
+if grep -qF '"${GATEWAY_BRIDGE_BIND:-'"$OM_GATEWAY_BIND_DEFAULT"'}:${GATEWAY_PORT:-'"$OM_GATEWAY_PORT_DEFAULT"'}:8080"' "$COMPOSE"; then
+    ok "compose adds the bridge publish address with a loopback default"
+else
+    bad "compose bridge publish address missing or mismatched"
+fi
+if grep -nE '^\s*-\s*"\$\{GATEWAY_PORT[^"]*:8080"' "$COMPOSE" >/dev/null; then
+    bad "compose publishes the gateway without a bind address (all interfaces)"
+else
+    ok "compose never publishes the gateway on all interfaces by default"
+fi
+
+# om_host_probe_url follows a non-loopback bind, and defaults to 127.0.0.1.
+check_eq "probe URL uses OM_GATEWAY_PROBE_HOST when the gateway binds one interface" \
+    "http://192.0.2.10:47480" "$(OM_GATEWAY_PROBE_HOST=192.0.2.10 om_host_probe_url 'http://host.docker.internal:47480')"
+
 if ! command -v jq >/dev/null 2>&1; then
     echo "SKIP - jq not installed; skipping migration cases"
     echo "pass=$pass fail=$fail"

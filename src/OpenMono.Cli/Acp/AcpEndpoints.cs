@@ -113,19 +113,18 @@ public static class AcpEndpoints
             return Results.BadRequest(new { error = "invalid_json", detail = ex.Message });
         }
 
-        var session = store.Create(body?.Model, config, backendName: body?.Backend);
-        await store.EnsureBackendSyncedAsync(session, ctx.RequestAborted);
-
         // A new session with no explicit backend follows the registry default, so
-        // "set default" in the extension actually changes what new sessions use.
-        if (string.IsNullOrWhiteSpace(session.State.ActiveBackend)
+        // "set default" in the extension actually changes what new sessions use. The
+        // backend is fixed BEFORE the session is created and synced, so its model and
+        // window come from that backend (not the process default endpoint) — also when
+        // the backend cannot be probed (e.g. it rejects the key).
+        var backendName = body?.Backend;
+        if (string.IsNullOrWhiteSpace(backendName)
             && !registry.DefaultName.Equals(BackendRegistry.DefaultBackendName, StringComparison.OrdinalIgnoreCase))
-        {
-            session.State.ActiveBackend = registry.DefaultName;
-            if (string.IsNullOrWhiteSpace(session.State.Model))
-                session.State.Model = registry.Get(registry.DefaultName)?.DefaultModel ?? config.Llm.Model;
-            store.Save(session);
-        }
+            backendName = registry.DefaultName;
+
+        var session = store.Create(body?.Model, config, backendName: backendName);
+        await store.EnsureBackendSyncedAsync(session, ctx.RequestAborted);
 
         return Results.Ok(new
         {
@@ -1194,12 +1193,17 @@ public static class AcpEndpoints
                 provider_type = b.ProviderType,
                 is_local = b.IsLocal,
                 has_key = registry.HasKey(b.Name),
+                // Per-backend web gateway: URL only; the key is write-only.
+                web_gateway = b.WebGateway,
+                has_web_gateway_key = registry.HasWebGatewayKey(b.Name),
             })
             .ToList();
 
         return Results.Ok(new
         {
             backends = list,
+            web_gateway = string.IsNullOrWhiteSpace(config.Web.Gateway) ? null : config.Web.Gateway,
+            has_web_gateway_key = registry.HasWebGatewayKey(null),
             default_backend = registry.DefaultName,
             default_model = registry.Get(registry.DefaultName)?.DefaultModel ?? config.Llm.Model,
         });
@@ -1372,6 +1376,21 @@ public static class AcpEndpoints
                 return Results.BadRequest(new { error = "invalid_name", detail = "name is required" });
             if (string.IsNullOrWhiteSpace(endpoint))
                 return Results.BadRequest(new { error = "invalid_endpoint", detail = "endpoint is required" });
+            if (BackendSecretsFile.IsWebGatewayKeyName(name, out _))
+                return Results.BadRequest(new { error = "invalid_name", detail = $"name must not end with '{BackendSecretsFile.WebGatewaySuffix}'" });
+
+            // web_gateway / web_gateway_key: absent = keep what is stored (older clients
+            // that do not know the fields must not wipe them); "" or null = clear.
+            var existing = registry.Get(name);
+            var webGateway = existing?.WebGateway;
+            if (root.TryGetProperty("web_gateway", out var wgEl))
+            {
+                var raw = wgEl.ValueKind == JsonValueKind.String ? wgEl.GetString() : null;
+                if (!WebGatewayUrl.TryNormalize(raw, out webGateway))
+                    return Results.BadRequest(new { error = "invalid_web_gateway", detail = "web_gateway must be an absolute http(s) URL" });
+            }
+            var gatewayKeyPresent = root.TryGetProperty("web_gateway_key", out var wkEl);
+            var gatewayKey = gatewayKeyPresent && wkEl.ValueKind == JsonValueKind.String ? wkEl.GetString() : null;
 
             registry.Add(new BackendDefinition
             {
@@ -1382,12 +1401,15 @@ public static class AcpEndpoints
                 IsLocal = isLocal,
                 Nickname = string.IsNullOrEmpty(nickname) ? null : nickname,
                 ContextSize = contextSize,
+                WebGateway = webGateway,
             });
 
             if (!string.IsNullOrEmpty(apiKey))
             {
                 registry.SetKey(name, apiKey);
             }
+            if (gatewayKeyPresent)
+                registry.SetWebGatewayKey(name, gatewayKey);
 
             // Invalidate any cached client so the new config takes effect on the next turn.
             clientPool.Invalidate(name);
@@ -1401,6 +1423,8 @@ public static class AcpEndpoints
                 name = name,
                 endpoint = endpoint,
                 has_key = registry.HasKey(name),
+                web_gateway = webGateway,
+                has_web_gateway_key = registry.HasWebGatewayKey(name),
             });
         }
         catch (JsonException ex)
@@ -1562,21 +1586,31 @@ public static class AcpEndpoints
         // revision, write-throughs, and broadcasts state_changed to the live stream.
         var settings = session.Settings ?? AcpSettings(session, store);
 
-        // An explicit model from the request wins (extension model picker); otherwise
-        // adopt the backend's default model only if the session has no explicit model.
-        var newModel = !string.IsNullOrWhiteSpace(requestedModel)
-            ? requestedModel
-            : (string.IsNullOrWhiteSpace(session.State.Model) ? def.DefaultModel : session.State.Model);
-
-        // Re-probe reasoning capabilities for the new (endpoint, model) BEFORE the
-        // switch so the pipeline's clamp step sees fresh data. Best-effort: a dead
-        // endpoint just leaves the heuristic profile in place.
         // With a per-backend key the server is remote: never send the default
         // backend's key there. (The probe itself has no model context, so the
         // config key is only ever appropriate for the default backend.)
         var isDefaultBackend = string.Equals(name, registry.DefaultName, StringComparison.OrdinalIgnoreCase);
         var apiKey2 = registry.GetKey(name)
             ?? (isDefaultBackend ? config.Llm.ApiKey : null);
+
+        // An explicit model from the request wins (extension model picker). Staying on
+        // the same backend keeps the session's model. Moving to another backend adopts
+        // what that backend serves (its default_model when served, else the first model
+        // it advertises, else its configured default_model) — never the previous
+        // backend's model, which would be reported and sent to the wrong server.
+        var currentBackend = string.IsNullOrWhiteSpace(session.State.ActiveBackend)
+            ? registry.DefaultName
+            : session.State.ActiveBackend;
+        var sameBackend = string.Equals(currentBackend, name, StringComparison.OrdinalIgnoreCase);
+        var newModel = !string.IsNullOrWhiteSpace(requestedModel)
+            ? requestedModel
+            : sameBackend && !string.IsNullOrWhiteSpace(session.State.Model)
+                ? session.State.Model
+                : await SessionBackendSync.PickServedModelAsync(def.Endpoint, apiKey2, def.DefaultModel, ct);
+
+        // Re-probe reasoning capabilities for the new (endpoint, model) BEFORE the
+        // switch so the pipeline's clamp step sees fresh data. Best-effort: a dead
+        // endpoint just leaves the heuristic profile in place.
         var info = await ReasoningCapabilityCache.ProbeAsync(def.Endpoint, apiKey2, ct);
         if (info is not null)
             config.Capabilities.Set(def.Endpoint, newModel, info);

@@ -253,6 +253,15 @@ public sealed class WebConfig
 {
     public string? Gateway { get; set; }
 
+    // When Gateway is unset, llm.endpoint is tried as the web gateway (the bundled stack
+    // serves the model and the web services behind one proxy). Default on for backward
+    // compatibility; set false to go straight to the direct providers instead.
+    // The gateway's own key is never stored here: it lives in backend-secrets.json.
+    [JsonConverter(typeof(FlexibleBoolToStringConverter))]
+    public string? EndpointAsGateway { get; set; }
+
+    public bool EndpointAsGatewayEnabled => Truthy(EndpointAsGateway) ?? true;
+
     // The launcher (openmono config set web.search true) writes JSON booleans,
     // but this model is string-based (Truthy()). Read either form so a boolean
     // never throws and skips the whole settings file.

@@ -6,6 +6,27 @@ namespace OpenMono.Config;
 
 public static class ConfigLoader
 {
+    /// <summary>Default backend key from <c>backend-secrets.json</c>, or null.</summary>
+    internal static string? ReadDefaultKeyFromSecrets(string dataDirectory)
+    {
+        var path = Path.Combine(dataDirectory, "backend-secrets.json");
+        try
+        {
+            if (!File.Exists(path)) return null;
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
+            return doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object
+                   && doc.RootElement.TryGetProperty("default", out var el)
+                   && el.ValueKind == System.Text.Json.JsonValueKind.String
+                   && !string.IsNullOrEmpty(el.GetString())
+                ? el.GetString()
+                : null;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
     public static AppConfig Load(
         string? workingDirectory = null,
         string? configPath = null,
@@ -57,6 +78,12 @@ public static class ConfigLoader
 
         if (configPath is not null)
             MergeFromFile(config, configPath, warn, trustGitSection: true);
+
+        // The default backend key lives in backend-secrets.json ("default") once it has
+        // been migrated out of settings.json; a value still in settings.json wins (it is
+        // migrated on the next start).
+        if (string.IsNullOrEmpty(config.Llm.ApiKey))
+            config.Llm.ApiKey = ReadDefaultKeyFromSecrets(config.DataDirectory);
 
         ApplyEnvironmentOverrides(config);
         config.ResolveVision();

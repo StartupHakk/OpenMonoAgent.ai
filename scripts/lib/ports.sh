@@ -12,6 +12,42 @@
 OM_GATEWAY_PORT_DEFAULT=47480
 OM_GATEWAY_PORT_LEGACY=7480
 
+# Interface the gateway publishes on. Loopback by default: the gateway is not
+# reachable from the LAN unless GATEWAY_BIND is set (e.g. 0.0.0.0 for a box that
+# serves other machines directly). docker-compose.yml keeps its own
+# ${GATEWAY_BIND:-127.0.0.1} literal which MUST stay in sync with this value.
+OM_GATEWAY_BIND_DEFAULT=127.0.0.1
+
+# om_gateway_bind <env_file> -> GATEWAY_BIND from that env file, else the
+# loopback default. Never prints empty.
+om_gateway_bind() {
+    local env_file="${1:-}" val=""
+    if [[ -f "$env_file" ]]; then
+        val="$(sed -n 's/^GATEWAY_BIND=//p' "$env_file" 2>/dev/null | head -1 || true)"
+        val="${val%\"}"; val="${val#\"}"
+    fi
+    printf '%s' "${val:-$OM_GATEWAY_BIND_DEFAULT}"
+    return 0
+}
+
+# om_gateway_bridge_bind <os> <bridge_gateway_ip> -> second publish address.
+# Containers started with plain `docker run` (the editor extension) reach the
+# gateway as host.docker.internal:<port>. Docker Desktop (macOS/Windows) routes
+# that name to the host's loopback, so the loopback publish is enough. On Linux
+# the name resolves to the docker bridge gateway IP, which a loopback-only
+# publish does not serve — so Linux also publishes on that IP (still not the
+# LAN). Prints the loopback default (a duplicate publish compose collapses)
+# when no usable Linux bridge IP is given.
+om_gateway_bridge_bind() {
+    local os="${1:-}" ip="${2:-}"
+    if [[ "$os" == "Linux" && "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        printf '%s' "$ip"
+    else
+        printf '%s' "$OM_GATEWAY_BIND_DEFAULT"
+    fi
+    return 0
+}
+
 # Print the raw GATEWAY_PORT value from an env file, or empty when the file is
 # missing or the key is absent. Values may be quoted (strata.env style).
 om_env_gateway_port_raw() {
@@ -46,7 +82,7 @@ om_host_probe_url() {
     fi
     if [[ "$rest" == */* ]]; then path="/${rest#*/}"; rest="${rest%%/*}"; fi
     if [[ "$rest" == *:* ]]; then host="${rest%:*}"; port="${rest##*:}"; else host="$rest"; fi
-    [[ "$host" == "host.docker.internal" ]] && host="127.0.0.1"
+    [[ "$host" == "host.docker.internal" ]] && host="${OM_GATEWAY_PROBE_HOST:-127.0.0.1}"
     printf '%s' "${scheme:+$scheme://}${host}${port:+:$port}${path:+$path}"
     return 0
 }

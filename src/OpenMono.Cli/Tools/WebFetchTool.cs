@@ -96,23 +96,20 @@ public sealed partial class WebFetchTool : ToolBase
             (uri.Scheme != "http" && uri.Scheme != "https"))
             return ToolResult.Error($"Invalid URL: {url}");
 
-        var canScrape = await GatewayCapabilities.IsEnabledAsync(context.Config, GatewayCapabilities.WebService.Scrape, ct);
+        // Scrape routes come from the session's active backend (backend web_gateway →
+        // global web.gateway → legacy llm.endpoint), resolved per call.
+        var routes = await GatewayCapabilities.EnabledRoutesAsync(context, GatewayCapabilities.WebService.Scrape, ct);
+        var canScrape = routes.Count > 0;
 
         // Explicit render=true with a browser available: go straight to Scrapling
         // (the caller already asked for a browser) and fall back to plain HTTP on error.
         if (render && canScrape)
         {
-            var gw = GatewayCapabilities.ResolveGateway(context.Config)!;
-            try
-            {
-                return await ScraplingFetchAsync(gw, context.Config.Llm.ApiKey, url, maxLength, render, headless, ct);
-            }
-            catch (Exception ex)
-            {
-                if (ct.IsCancellationRequested) throw;
-                context.OnDebug?.Invoke($"WebFetch: Scrapling gateway unavailable ({ex.Message}); falling back to direct fetch");
-                return await DirectFetchAsync(uri, url, input, maxLength, ct);
-            }
+            var viaGateway = await TryScraplingRoutesAsync(routes, url, maxLength, render, headless, context, ct);
+            if (viaGateway is not null)
+                return viaGateway;
+            context.OnDebug?.Invoke("WebFetch: no Scrapling gateway route answered; falling back to direct fetch");
+            return await DirectFetchAsync(uri, url, input, maxLength, ct);
         }
 
         // Plain HTTP first (fast path). When it fails and a Scrapling browser is
@@ -123,18 +120,31 @@ public sealed partial class WebFetchTool : ToolBase
         if (direct.Class == ResultClass.Success || !canScrape)
             return direct;
 
-        var gateway = GatewayCapabilities.ResolveGateway(context.Config)!;
-        try
+        context.OnDebug?.Invoke($"WebFetch: plain fetch failed ({direct.ModelPreview.Split('\n')[0]}); retrying via Scrapling browser");
+        var retried = await TryScraplingRoutesAsync(routes, url, maxLength, render, headless, context, ct);
+        if (retried is not null)
+            return retried;
+        context.OnDebug?.Invoke("WebFetch: Scrapling retry failed on every route; returning plain-fetch result");
+        return direct;
+    }
+
+    private static async Task<ToolResult?> TryScraplingRoutesAsync(
+        IReadOnlyList<WebGatewayRoute> routes, string url, int maxLength, bool render, bool headless,
+        ToolContext context, CancellationToken ct)
+    {
+        foreach (var route in routes)
         {
-            context.OnDebug?.Invoke($"WebFetch: plain fetch failed ({direct.ModelPreview.Split('\n')[0]}); retrying via Scrapling browser");
-            return await ScraplingFetchAsync(gateway, context.Config.Llm.ApiKey, url, maxLength, render, headless, ct);
+            try
+            {
+                return await ScraplingFetchAsync(route.Url, route.ApiKey, url, maxLength, render, headless, ct);
+            }
+            catch (Exception ex)
+            {
+                if (ct.IsCancellationRequested) throw;
+                context.OnDebug?.Invoke($"WebFetch: Scrapling gateway {route} unavailable ({ex.Message})");
+            }
         }
-        catch (Exception ex)
-        {
-            if (ct.IsCancellationRequested) throw;
-            context.OnDebug?.Invoke($"WebFetch: Scrapling retry failed ({ex.Message}); returning plain-fetch result");
-            return direct;
-        }
+        return null;
     }
 
     private static async Task<ToolResult> ScraplingFetchAsync(

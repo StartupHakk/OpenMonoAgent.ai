@@ -27,6 +27,11 @@ native_load_config() {
     LLAMA_INSTALL_DIR=$(jq -r '.inference.install_dir // empty' "$settings" 2>/dev/null)
     LLAMA_MMPROJ_PATH=$(jq -r '.inference.mmproj_path // empty' "$settings" 2>/dev/null)
     LLAMA_BINARY=$(jq -r '.inference.binary // empty' "$settings" 2>/dev/null)
+    # Bind address: loopback unless inference.host (or OPENMONO_INFERENCE_HOST) says
+    # otherwise. Agent containers reach a loopback server through Docker Desktop's
+    # host.docker.internal; set 0.0.0.0 only to serve other machines on the LAN.
+    LLAMA_NATIVE_HOST="${OPENMONO_INFERENCE_HOST:-$(jq -r '.inference.host // empty' "$settings" 2>/dev/null)}"
+    LLAMA_NATIVE_HOST="${LLAMA_NATIVE_HOST:-127.0.0.1}"
     LLAMA_INSTALL_DIR="${LLAMA_INSTALL_DIR:-$HOME/openmono.ai}"
     if [[ -z "$MODEL_NAME" ]]; then
         err "inference config not found in $settings"; err "Re-run: openmono setup"; return 1
@@ -38,6 +43,23 @@ native_inference_key() {
     local docker_env="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}/docker/.env"
     [[ -f "$docker_env" ]] || return 0
     grep '^LLAMA_API_KEY=' "$docker_env" 2>/dev/null | cut -d= -f2- | tr -d '[:space:]' || true
+}
+
+# Write the key to a 0600 file for llama-server --api-key-file, so it never
+# appears on the command line (ps / /proc/<pid>/cmdline). Prints the path, or
+# nothing when there is no key. It sits beside docker/.env (which already holds
+# the key) rather than in ~/.openmono, which agent containers mount.
+native_inference_key_file() {
+    local key file dir tmp
+    key="$(native_inference_key)"
+    [[ -n "$key" ]] || return 0
+    file="${OPENMONO_INFERENCE_KEY_FILE:-${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}/docker/.llama-api-key}"
+    dir="$(dirname "$file")"
+    mkdir -p "$dir" || return 1
+    tmp="$(umask 077; mktemp "$dir/.llama-api-key.XXXXXX")" || return 1
+    ( umask 077; printf '%s\n' "$key" > "$tmp" ) && chmod 0600 "$tmp" && mv "$tmp" "$file" && chmod 0600 "$file" \
+        || { rm -f "$tmp"; return 1; }
+    printf '%s' "$file"
 }
 
 # curl the local llama-server with that key. llama.cpp serves /health without
@@ -88,22 +110,28 @@ native_start_llama() {
     local cpu_threads
     cpu_threads=$(sysctl -n hw.physicalcpu 2>/dev/null || echo 4)
 
-    # Read API key from docker/.env (single source of truth)
-    local api_key
-    api_key="$(native_inference_key)"
+    # API key from docker/.env (single source of truth), handed over as a 0600
+    # file so it is not visible in the process list.
+    local key_file
+    key_file="$(native_inference_key_file)" || { err "could not write the llama-server key file"; return 1; }
+    local bind_host="${LLAMA_NATIVE_HOST:-127.0.0.1}"
+    if [[ "$bind_host" != 127.* && "$bind_host" != "localhost" && "$bind_host" != "::1" ]]; then
+        warn "llama-server will listen on ${bind_host} (reachable from other machines)."
+        [[ -n "$key_file" ]] || { err "refusing to serve ${bind_host} without an API key (set LLAMA_API_KEY in docker/.env)"; return 1; }
+    fi
 
     info "Starting llama-server (Metal) — model: $MODEL_NAME"
     info "Binary: $server_bin"
     nohup "$server_bin" \
         --model "$model_file" --alias "${MODEL_ALIAS:-${MODEL_NAME%.gguf}}" \
-        --host 0.0.0.0 --port "${LLAMA_NATIVE_PORT:-7474}" \
+        --host "$bind_host" --port "${LLAMA_NATIVE_PORT:-7474}" \
         --n-gpu-layers 99 \
         --ctx-size "$LLAMA_CTX_SIZE" \
         --threads "$cpu_threads" --batch-size 2048 --ubatch-size 512 \
         --flash-attn on \
         --cache-type-k q8_0 --cache-type-v q8_0 \
         --parallel "${INFERENCE_PARALLEL:-1}" --jinja --reasoning off --metrics \
-        ${api_key:+--api-key "${api_key}"} \
+        ${key_file:+--api-key-file "${key_file}"} \
         ${LLAMA_MMPROJ_PATH:+--mmproj "${LLAMA_MMPROJ_PATH}" --image-min-tokens 1024 --image-max-tokens 1280} \
         > "$log_file" 2>&1 &
     local pid=$!
@@ -308,19 +336,18 @@ native_cmd_tunnel_rotate_key() {
     chmod 0600 "$docker_env"
     ok "LLAMA_API_KEY rotated in docker/.env"
 
-    # Mirror the key into settings.json so this machine's agent never dials
-    # with a stale key after a rotation (native llama-server starts from
-    # docker/.env; the agent reads llm.api_key from settings.json).
+    # Mirror the key into the agent's default backend key (backend-secrets.json,
+    # 0600; never settings.json) and the global web gateway key, so this machine's
+    # agent never dials with a stale key after a rotation.
     local settings="$HOME/.openmono/settings.json"
     if [[ -f "$settings" ]] && command -v jq &>/dev/null; then
-        local stmp
-        stmp="$(mktemp)"
-        if jq --arg k "$new_key" '.llm = (.llm // {}) | .llm.api_key = $k' "$settings" > "$stmp" 2>/dev/null; then
-            mv "$stmp" "$settings"
-            ok "llm.api_key updated in settings.json"
+        # shellcheck source=../lib/secrets.sh
+        declare -F om_default_key_set >/dev/null || source "$(dirname "${BASH_SOURCE[0]}")/../lib/secrets.sh"
+        if om_default_key_set "$settings" "$new_key" \
+            && om_secret_set "$(om_secrets_file_for "$settings")" "@web_gateway" "$new_key"; then
+            ok "default backend key updated in backend-secrets.json"
         else
-            rm -f "$stmp"
-            warn "Could not update settings.json — run: openmono config set llm.api_key $new_key"
+            warn "Could not update backend-secrets.json — run: openmono config set llm.api_key <key>"
         fi
     fi
 

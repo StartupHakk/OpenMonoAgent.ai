@@ -56,6 +56,27 @@ public sealed class AgentContainer
         }
     }
 
+    /// <summary>
+    /// Environment flags derived from settings.json. The API key is deliberately NOT among them:
+    /// anything passed with <c>-e</c> (value or name) is stored in the container config and is
+    /// readable with <c>docker inspect</c>. The agent reads its keys from <c>backend-secrets.json</c>
+    /// in the bind-mounted data directory instead.
+    /// </summary>
+    internal static string BuildSettingsEnvArgs(LlmSettings settings, string endpoint, string gateway)
+    {
+        var args = new StringBuilder();
+        args.Append($"-e OPENMONO_ENDPOINT={endpoint} ");
+        if (!string.IsNullOrWhiteSpace(gateway))
+            args.Append($"-e OPENMONO_WEB_GATEWAY={gateway} ");
+        if (!string.IsNullOrWhiteSpace(settings.Search))
+            args.Append($"-e OPENMONO_WEB_SEARCH={settings.Search} ");
+        if (!string.IsNullOrWhiteSpace(settings.Scrape))
+            args.Append($"-e OPENMONO_WEB_SCRAPE={settings.Scrape} ");
+        if (!string.IsNullOrWhiteSpace(settings.WikipediaAnchor))
+            args.Append($"-e OPENMONO_WEB_WIKI_ANCHOR={settings.WikipediaAnchor} ");
+        return args.ToString();
+    }
+
     public async Task<string> EnsureAsync(int hostPort, bool fresh, CancellationToken ct)
     {
         RequireDocker();
@@ -75,7 +96,7 @@ public sealed class AgentContainer
             throw new InvalidOperationException(
                 "No LLM endpoint configured in ~/.openmono/settings.json. " +
                 "Run: openmono config set llm.endpoint http://<relay-host>:<port> " +
-                "(and llm.api_key), then retry.");
+                "(and openmono config set llm.api_key <key>), then retry.");
 
         var endpoint = MapEndpoint(settings.Endpoint);
         var gateway = MapGateway(settings.Gateway);
@@ -89,24 +110,7 @@ public sealed class AgentContainer
         AppendGitMounts(args, home);
         args.Append("-e HOME=/home/agent ");
         args.Append($"-e WORKSPACE=\"{_workDir}\" ");
-        args.Append($"-e OPENMONO_ENDPOINT={endpoint} ");
-        string? apiKeyValue = null;
-        if (!string.IsNullOrWhiteSpace(settings.ApiKey))
-        {
-            // Pass the key via the child process environment (-e NAME with the
-            // value in process env), never on the docker command line where
-            // it would be visible in ps output.
-            args.Append("-e OPENMONO_API_KEY ");
-            apiKeyValue = settings.ApiKey;
-        }
-        if (!string.IsNullOrWhiteSpace(gateway))
-            args.Append($"-e OPENMONO_WEB_GATEWAY={gateway} ");
-        if (!string.IsNullOrWhiteSpace(settings.Search))
-            args.Append($"-e OPENMONO_WEB_SEARCH={settings.Search} ");
-        if (!string.IsNullOrWhiteSpace(settings.Scrape))
-            args.Append($"-e OPENMONO_WEB_SCRAPE={settings.Scrape} ");
-        if (!string.IsNullOrWhiteSpace(settings.WikipediaAnchor))
-            args.Append($"-e OPENMONO_WEB_WIKI_ANCHOR={settings.WikipediaAnchor} ");
+        args.Append(BuildSettingsEnvArgs(settings, endpoint, gateway));
         args.Append($"-e HOST_ACP_PORT={hostPort} ");
         args.Append($"-e OPENMONO_HOST_OS={(OperatingSystem.IsMacOS() ? "Darwin" : "Linux")} ");
         args.Append("-e GIT_TERMINAL_PROMPT=0 ");
@@ -121,7 +125,7 @@ public sealed class AgentContainer
         args.Append("agent --acp-only --acp-port 7475");
 
         _log.WriteLine("[bridge] starting ACP agent container...");
-        var rc = await RunDockerAsync(args.ToString(), ct, apiKeyValue);
+        var rc = await RunDockerAsync(args.ToString(), ct);
         if (rc != 0)
             throw new InvalidOperationException("docker compose run failed — is the Docker daemon running?");
         return $"http://127.0.0.1:{hostPort}";
@@ -189,7 +193,7 @@ public sealed class AgentContainer
         }
     }
 
-    private async Task<int> RunDockerAsync(string args, CancellationToken ct, string? apiKeyValue = null)
+    private async Task<int> RunDockerAsync(string args, CancellationToken ct)
     {
         var psi = new ProcessStartInfo("docker", args)
         {
@@ -199,8 +203,6 @@ public sealed class AgentContainer
             CreateNoWindow = true,
             WorkingDirectory = _workDir,
         };
-        if (!string.IsNullOrEmpty(apiKeyValue))
-            psi.Environment["OPENMONO_API_KEY"] = apiKeyValue;
         using var process = Process.Start(psi)
             ?? throw new InvalidOperationException("failed to start docker");
         var stdout = await process.StandardOutput.ReadToEndAsync(ct);

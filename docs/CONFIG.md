@@ -306,7 +306,7 @@ For multiple inference endpoints with runtime switching, see **Backends** in
 |-----|------|---------|-------------|
 | `endpoint` | string | `http://localhost:7474` | OpenAI-compatible chat endpoint |
 | `model` | string | *(from /props)* | Model name sent in requests |
-| `api_key` | string | — | API key for cloud providers |
+| `api_key` | string | — | Default backend key. Stored in `backend-secrets.json` (entry `default`, 0600), not in `settings.json`: `openmono config set llm.api_key <key>` writes it there, and a value left in `settings.json` by an older version is moved on the next agent start (a timestamped 0600 backup of `settings.json` is kept; a different key already in the secrets file is reported and left for you to resolve) |
 | `context_size` | int | *(from the server)* | Explicit context size in tokens. Acts as a **cap**: the effective size is `min(server value, context_size)`; used as-is when the server reports nothing. Also `OPENMONO_CONTEXT_SIZE` |
 | `max_output_tokens` | int | `16384` | Max tokens per response |
 | `temperature` | float | `0.7` | Sampling temperature |
@@ -523,8 +523,33 @@ Controls the self-hosted web search and scraping gateway. Services are auto-dete
 | `gateway` | string | *(same as `llm.endpoint`)* | Caddy gateway base URL (`:47480`) |
 | `search` | bool | *(auto-detected)* | Force-enable/disable SearXNG routing for `WebSearch` |
 | `scrape` | bool | *(auto-detected)* | Force-enable/disable Scrapling routing for `WebFetch` |
+| `endpoint_as_gateway` | bool | `true` | When `gateway` is unset, try `llm.endpoint` as the gateway (the bundled stack serves the model and the web services behind one proxy). Set `false` to use the direct providers instead. |
 
 Override via env vars: `OPENMONO_WEB_SEARCH=1` / `OPENMONO_WEB_SCRAPE=1` (truthy: `1/true/yes/on`).
+
+### Gateway routing and keys
+
+`WebSearch` and `WebFetch` resolve the gateway on every call from the session's **active backend**, so sessions on different backends route independently:
+
+1. The backend's own `web_gateway` (set per entry in `backends.json`, or through the ACP backends API / extension). Its key is the backend's gateway key, or the backend's model key when no separate gateway key is stored.
+2. The global `web.gateway`, with the global gateway key. Without one, the default backend key (`llm.api_key`) is sent, as in earlier versions.
+3. `llm.endpoint`, only when `web.gateway` is unset and `endpoint_as_gateway` is not `false` (logged once).
+4. The direct providers (DuckDuckGo, Mojeek, Brave, plain HTTP fetch).
+
+Inside the agent container a `localhost`/`127.0.0.1` gateway URL is sent to the Docker host (`host.docker.internal`), the same as loopback LLM endpoints; the stored value is left as written. A route that rejects the request (for example `401`) falls through to the next one. Capabilities (`GET /services`) are probed once per gateway URL and cached; a probe that found nothing is retried after a minute.
+
+Gateway keys never go into `settings.json` or `backends.json`. They are stored in `backend-secrets.json` (0600): `<backend>@web_gateway` for a backend's gateway and `@web_gateway` for the global one. Set the global key with `openmono config set web.gateway_key <key>`; set a backend's with `POST /api/v1/backends` (`web_gateway`, `web_gateway_key`). `GET /api/v1/backends` returns the URL and `has_web_gateway_key`, never the key.
+
+Every way of creating or editing a backend takes the same two fields, validates the URL the same way (absolute `http(s)`; `none` or empty clears it) and stores the key only in `backend-secrets.json`:
+
+| Path | URL | Key |
+|---|---|---|
+| `openmono config backends add NAME --endpoint URL` | `--web-gateway URL` | `--web-gateway-key KEY` |
+| `openmono config backends set NAME` | `--web-gateway URL\|none` | `--web-gateway-key KEY` (`""` clears) |
+| ACP `POST /api/v1/backends` / VS Code extension | `web_gateway` | `web_gateway_key` (write-only) |
+| TUI `/models add NAME URL --web-gateway=URL`, `/models gateway NAME URL\|none` | as shown | masked prompt; kept in memory for the running session, like other `/models` keys |
+
+`openmono config backends list`, `/models list` and `GET /api/v1/backends` show the gateway URL and whether a gateway key is stored, never the key. `openmono config backends remove NAME` also deletes `NAME@web_gateway`. A running agent picks up these edits on its next web tool call (it re-reads `backends.json` / `backend-secrets.json` when their modification time changed).
 
 → [Web services architecture](ARCHITECTURE.md#inference-side-web-services-caddy-gateway)
 
@@ -568,7 +593,11 @@ revokes it mid-session). The daemon listens on `127.0.0.1:7476` plus — on Linu
 the docker bridge gateway (`docker0`/`br-*`) so the agent container reaches it
 via `host.docker.internal`; on macOS Docker Desktop forwards that name to the
 host loopback natively. It never binds `0.0.0.0` or any LAN interface. The pair
-secret is read from the bind-mounted `~/.openmono/host-bridge.json`.
+secret stays host-side: compose, `docker/openmono-wrapper.sh` and the VS Code
+extension all mount `/dev/null` over `~/.openmono/host-bridge.json` in the agent
+container, so a sandbox pairs through a launcher invite or an approved pair
+request (`openmono host requests` / `openmono host approve <session>`; the
+extension approves the session you turned host on for).
 
 ### Policy keys
 

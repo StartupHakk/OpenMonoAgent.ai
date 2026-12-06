@@ -137,6 +137,13 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
     var hostWorkspace = Environment.GetEnvironmentVariable("OPENMONO_HOST_WORKSPACE");
     if (!string.IsNullOrWhiteSpace(hostWorkspace))
         LoopbackAlias.Set("host.docker.internal");
+    // Move a plaintext llm.api_key out of settings.json into backend-secrets.json
+    // (idempotent; backs settings.json up first). ConfigLoader reads it from there.
+    DefaultKeyMigration.Run(
+        Environment.GetEnvironmentVariable("OPENMONO_DATA_DIR") is { Length: > 0 } dataDirEnv
+            ? dataDirEnv
+            : new AppConfig().DataDirectory,
+        msg => renderer.WriteWarning(msg));
     var config = ConfigLoader.Load(workdir, configPath, warn: msg => renderer.WriteWarning(msg));
     if (endpoint is not null) config.Llm.Endpoint = endpoint;
 
@@ -244,6 +251,12 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
         ?? Environment.GetEnvironmentVariable("OPENMONO_API_KEY");
     if (!string.IsNullOrWhiteSpace(defaultBackendKey))
         backendRegistry.SetKey(BackendRegistry.DefaultBackendName, defaultBackendKey!);
+    // The global web gateway key ("@web_gateway") is loaded with backends.json; when that
+    // file does not exist yet, read it straight from the secrets file.
+    if (!backendRegistry.HasWebGatewayKey(null)
+        && BackendSecretsFile.Load(BackendSecretsFile.PathFor(backendsFile))
+            .TryGetValue(BackendSecretsFile.WebGatewayKeyName(null), out var globalGatewayKey))
+        backendRegistry.SetWebGatewayKey(null, globalGatewayKey);
     foreach (var (providerName, ps) in config.Providers)
     {
         if (string.IsNullOrWhiteSpace(ps.Endpoint)) continue;
@@ -679,7 +692,7 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
     if (!await IsServerWarmAsync(config.Llm.Endpoint, config.Llm.ApiKey))
     {
         renderer.WriteInfo("Warming KV cache in background — first response will be slower.");
-        warmupTask = SendWarmupAsync(config.Llm.Endpoint, systemPrompt, tools.BuildToolDefinitions(), config.Llm.Model);
+        warmupTask = SendWarmupAsync(config.Llm.Endpoint, systemPrompt, tools.BuildToolDefinitions(), config.Llm.Model, config.Llm.ApiKey);
     }
 
     var lastCtrlCExitTime = DateTime.MinValue;
@@ -978,10 +991,11 @@ static async Task<bool> IsServerWarmAsync(string endpoint, string? apiKey)
     return false;
 }
 
-static async Task SendWarmupAsync(string endpoint, string systemPrompt, System.Text.Json.JsonElement toolDefs, string model)
+static async Task SendWarmupAsync(string endpoint, string systemPrompt, System.Text.Json.JsonElement toolDefs, string model, string? configuredApiKey = null)
 {
     var baseUrl = LoopbackAlias.Apply(endpoint);
-    var apiKey = Environment.GetEnvironmentVariable("OPENMONO_API_KEY")
+    var apiKey = (string.IsNullOrEmpty(configuredApiKey) ? null : configuredApiKey)
+               ?? Environment.GetEnvironmentVariable("OPENMONO_API_KEY")
                ?? Environment.GetEnvironmentVariable("LLAMA_API_KEY")
                ?? "";
 

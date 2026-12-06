@@ -68,7 +68,43 @@ public static class ConfigCommand
             if (node is JsonObject or JsonArray) node = RedactedClone(node);
             return (NodeToText(node), 0);
         }
+        if (key.Equals(DefaultKeyPath, StringComparison.OrdinalIgnoreCase)
+            && BackendSecretsFile.Contains(BackendSecretsFile.PathFor(Path.Combine(AppConfigDataDirectory(), "backends.json")), DefaultBackendName))
+            return ($"{key} = (masked)", 0);
+        if (key.Equals(WebGatewayKeyPath, StringComparison.OrdinalIgnoreCase)
+            && BackendSecretsFile.Contains(BackendSecretsFile.PathFor(Path.Combine(AppConfigDataDirectory(), "backends.json")), BackendSecretsFile.WebGatewayKeyName(null)))
+            return ($"{key} = (masked)", 0);
         return ($"{key} = (not set)", 1);
+    }
+
+    /// <summary>Pseudo-key for the global web gateway key (stored in the secrets file).</summary>
+    internal const string WebGatewayKeyPath = "web.gateway_key";
+
+    internal const string DefaultKeyPath = "llm.api_key";
+
+    private static (string Output, int Code) SetDefaultKey(string settingsPath, JsonNode root, string value)
+    {
+        var dataDir = AppConfigDataDirectory();
+        var backendsFile = Path.Combine(dataDir, "backends.json");
+        var secretsPath = BackendSecretsFile.PathFor(backendsFile);
+        try
+        {
+            BackendSecretsFile.Set(secretsPath, DefaultBackendName, value);
+        }
+        catch (Exception ex)
+        {
+            return ($"error: could not write {secretsPath}: {ex.Message}", 1);
+        }
+
+        // Strip the plaintext copy from settings.json and any legacy field on the
+        // 'default' entry of backends.json, now that the key is safely stored.
+        if (root is JsonObject r && r["llm"] is JsonObject llm && llm.Remove("api_key"))
+        {
+            try { OpenMono.Config.ConfigStore.WriteAtomicPrivate(settingsPath, root.ToJsonString(Indented)); }
+            catch (Exception ex) { return ($"error: key stored in {secretsPath}, but {settingsPath} could not be updated: {ex.Message}", 1); }
+        }
+        MirrorDefaultBackendKey(dataDir, value);
+        return ($"set {DefaultKeyPath} = (masked)  [{secretsPath}]", 0);
     }
 
     private static (string Output, int Code) Set(string[] rest)
@@ -81,6 +117,28 @@ public static class ConfigCommand
 
         var key = rest[0];
         var value = rest.Length == 2 ? rest[1] : string.Join(' ', rest[1..]);
+
+        // The global web gateway key never goes into settings.json: it is stored in
+        // backend-secrets.json as "@web_gateway" (per-backend gateway keys are set
+        // through the ACP backends API as "<name>@web_gateway").
+        if (key.Equals(WebGatewayKeyPath, StringComparison.OrdinalIgnoreCase))
+        {
+            var secretsPath = BackendSecretsFile.PathFor(Path.Combine(AppConfigDataDirectory(), "backends.json"));
+            try
+            {
+                BackendSecretsFile.Set(secretsPath, BackendSecretsFile.WebGatewayKeyName(null), value);
+            }
+            catch (Exception ex)
+            {
+                return ($"error: could not write {secretsPath}: {ex.Message}", 1);
+            }
+            return ($"set {key} = (masked)  [{secretsPath}]", 0);
+        }
+
+        // The default backend key is stored in backend-secrets.json ("default"), not in
+        // settings.json. A copy still in settings.json is removed once the new key is stored.
+        if (key.Equals(DefaultKeyPath, StringComparison.OrdinalIgnoreCase))
+            return SetDefaultKey(path, root, value);
 
         if (!TrySet(root, key, ParseValue(value), out var target))
             return ($"error: could not set '{key}' in {path}", 1);
@@ -104,7 +162,6 @@ public static class ConfigCommand
         var mirrored = key.ToLowerInvariant() switch
         {
             "llm.endpoint" => MirrorDefaultBackend(AppConfigDataDirectory(), e => e["endpoint"] = value),
-            "llm.api_key" => MirrorDefaultBackend(AppConfigDataDirectory(), e => e["api_key"] = value),
             "llm.model" => MirrorDefaultBackend(AppConfigDataDirectory(), e => e["default_model"] = value),
             _ => null,
         };
@@ -260,19 +317,23 @@ public static class ConfigCommand
                 {
                     var endpoint = Resolve(root, "llm.endpoint")?.GetValue<string>() ?? "";
                     var model = Resolve(root, "llm.model")?.GetValue<string>() ?? "";
-                    var hasKey = HasValue(root, "llm.api_key");
+                    var hasKey = HasValue(root, "llm.api_key")
+                        || BackendSecretsFile.Contains(BackendSecretsFile.PathFor(backendsFile), DefaultBackendName);
                     entries[DefaultBackendName] = (endpoint, model, "openai-compat",
                         string.IsNullOrEmpty(endpoint) ? false : true, hasKey, null);
                 }
 
                 var activeDefault = DefaultBackendMarker(backendsFile);
+                var gateways = LoadWebGateways(backendsFile);
                 var lines = new List<string> { "Backend (inference endpoint):" };
                 foreach (var (name, e) in entries.OrderBy(kv => kv.Key, StringComparer.Ordinal))
                 {
                     var isDefault = name.Equals(activeDefault, StringComparison.OrdinalIgnoreCase);
                     var label = string.IsNullOrEmpty(e.Nickname) ? name : $"{name} \"{e.Nickname}\"";
+                    var (gw, gwKey) = gateways.GetValueOrDefault(name);
                     lines.Add($"  {(isDefault ? "*" : " ")} {label,-27} endpoint={e.Endpoint,-40} model={OrDash(e.Model)}" +
-                               (e.HasKey ? "  key=set" : (e.IsLocal ? "  (local)" : "  key=NONE")));
+                               (e.HasKey ? "  key=set" : (e.IsLocal ? "  (local)" : "  key=NONE")) +
+                               (string.IsNullOrEmpty(gw) ? "" : $"  web_gateway={gw}{(gwKey ? " (gateway key=set)" : "")}"));
                 }
                 lines.Add($"\nfile: {backendsFile}");
                 return (string.Join("\n", lines), 0);
@@ -285,6 +346,8 @@ public static class ConfigCommand
                 string? model = null;
                 string? key = null;
                 string? nickname = null;
+                string? webGateway = null;
+                string? webGatewayKey = null;
                 var providerType = "openai-compat";
                 var isLocal = false;
 
@@ -302,6 +365,8 @@ public static class ConfigCommand
                             case "--provider-type": providerType = next; break;
                             case "--nickname": nickname = next; break;
                             case "--local": isLocal = next.ToLowerInvariant() is "1" or "true" or "yes"; break;
+                            case "--web-gateway": webGateway = next; break;
+                            case "--web-gateway-key": webGatewayKey = next; break;
                             default: return ($"unknown flag '{a}' — see: openmono config backends", 2);
                         }
                     }
@@ -310,8 +375,65 @@ public static class ConfigCommand
                 if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(endpoint))
                     return ("usage: openmono config backends add <name> --endpoint <url> [--model <m>] [--nickname <n>] [--key <k>] [--provider-type <t>] [--local true]", 2);
 
+                if (WebGatewayUrl.IsReservedName(name))
+                    return ($"backend name must not end with '{BackendSecretsFile.WebGatewaySuffix}'", 2);
+                string? normalizedGateway = null;
+                if (webGateway is not null && !WebGatewayUrl.TryNormalize(webGateway, out normalizedGateway))
+                    return ("--web-gateway must be an absolute http(s) URL", 2);
+
                 SaveBackendEntry(backendsFile, name, endpoint, model, nickname, providerType, isLocal, key);
-                return ($"added backend '{name}' -> {endpoint}{(key is null ? "" : " (key persisted)")}  [{backendsFile}]", 0);
+                if (webGateway is not null || webGatewayKey is not null)
+                    SetWebGateway(backendsFile, name, webGateway is null ? null : normalizedGateway ?? "", webGatewayKey);
+                return ($"added backend '{name}' -> {endpoint}{(key is null ? "" : " (key persisted)")}" +
+                        $"{(normalizedGateway is null ? "" : $" web_gateway={normalizedGateway}")}" +
+                        $"{(string.IsNullOrEmpty(webGatewayKey) ? "" : " (gateway key persisted)")}  [{backendsFile}]", 0);
+            }
+
+            case "set":
+            {
+                // Edit fields of an existing backend; only the flags given change.
+                var name = rest.Length > 0 ? rest[0] : "";
+                if (name.Length == 0 || rest.Length < 3)
+                    return ("usage: openmono config backends set <name> [--endpoint <url>] [--model <m>] [--nickname <n>] [--key <k>] [--web-gateway <url|none>] [--web-gateway-key <k>]", 2);
+                var fileDoc = File.Exists(backendsFile) ? JsonNode.Parse(File.ReadAllText(backendsFile)) : null;
+                if (fileDoc is not JsonObject broot || broot[name] is not JsonObject entry)
+                    return ($"backend '{name}' not found — add it first: openmono config backends add {name} --endpoint <url>", 1);
+
+                string? setKey = null, setGw = null, setGwKey = null;
+                var changed = new List<string>();
+                for (var i = 1; i < rest.Length; i++)
+                {
+                    var a = rest[i];
+                    if (!a.StartsWith("--", StringComparison.Ordinal) || i + 1 >= rest.Length)
+                        return ($"unexpected argument '{a}' — see: openmono config backends", 2);
+                    var next = rest[++i];
+                    switch (a.ToLowerInvariant())
+                    {
+                        case "--endpoint": entry["endpoint"] = next; changed.Add("endpoint"); break;
+                        case "--model":
+                            if (next.Length == 0) entry.Remove("default_model"); else entry["default_model"] = next;
+                            changed.Add("model"); break;
+                        case "--nickname":
+                            if (next.Length == 0) entry.Remove("nickname"); else entry["nickname"] = next;
+                            changed.Add("nickname"); break;
+                        case "--key": setKey = next; changed.Add("key"); break;
+                        case "--web-gateway":
+                            if (!WebGatewayUrl.TryNormalize(next, out var g))
+                                return ("--web-gateway must be an absolute http(s) URL (or none)", 2);
+                            setGw = g ?? ""; changed.Add("web_gateway"); break;
+                        case "--web-gateway-key": setGwKey = next; changed.Add("web gateway key"); break;
+                        default: return ($"unknown flag '{a}' — see: openmono config backends", 2);
+                    }
+                }
+                // Secrets first, then the definitions file (never carries a key).
+                var secretsFile = BackendSecretsFile.PathFor(backendsFile);
+                if (setKey is not null)
+                    BackendSecretsFile.Set(secretsFile, name, setKey.Length == 0 ? null : setKey);
+                entry.Remove("api_key");
+                WriteBackendsAtomic(backendsFile, broot.ToJsonString(Indented));
+                if (setGw is not null || setGwKey is not null)
+                    SetWebGateway(backendsFile, name, setGw, setGwKey);
+                return ($"updated backend '{name}': {string.Join(", ", changed)}  [{backendsFile}]", 0);
             }
 
             case "set-default":
@@ -358,7 +480,14 @@ public static class ConfigCommand
                     o.Remove(name);
                     WriteBackendsAtomic(backendsFile, o.ToJsonString(Indented));
                     var keyNote = "";
-                    try { BackendSecretsFile.Set(BackendSecretsFile.PathFor(backendsFile), name, null); }
+                    try
+                    {
+                        BackendSecretsFile.Update(BackendSecretsFile.PathFor(backendsFile), all =>
+                        {
+                            all.Remove(name);
+                            all.Remove(BackendSecretsFile.WebGatewayKeyName(name));
+                        });
+                    }
                     catch (BackendSecretsUnreadableException ex) { keyNote = $"\nwarning: its key was not removed: {ex.Message}"; }
                     catch (Exception) { /* the registry entry is already gone */ }
                     return ($"removed backend '{name}'  [{backendsFile}]{keyNote}", 0);
@@ -585,6 +714,42 @@ public static class ConfigCommand
         return result;
     }
 
+    /// <summary>
+    /// Sets (url non-null; "" clears) a backend's web_gateway and/or (key non-null; "" clears)
+    /// its gateway key. The key goes to backend-secrets.json as "&lt;name&gt;@web_gateway" only.
+    /// </summary>
+    private static void SetWebGateway(string backendsFile, string name, string? url, string? key)
+    {
+        if (key is not null)
+            BackendSecretsFile.Set(BackendSecretsFile.PathFor(backendsFile), BackendSecretsFile.WebGatewayKeyName(name),
+                key.Length == 0 ? null : key);
+        if (url is null) return;
+        var doc = JsonNode.Parse(File.ReadAllText(backendsFile));
+        if (doc is not JsonObject root || root[name] is not JsonObject entry) return;
+        if (url.Length == 0) entry.Remove("web_gateway"); else entry["web_gateway"] = url;
+        WriteBackendsAtomic(backendsFile, root.ToJsonString(Indented));
+    }
+
+    /// <summary>name → (web_gateway, gateway key stored?) for list output (never the key).</summary>
+    private static Dictionary<string, (string? Url, bool HasKey)> LoadWebGateways(string backendsFile)
+    {
+        var result = new Dictionary<string, (string?, bool)>(StringComparer.OrdinalIgnoreCase);
+        if (!File.Exists(backendsFile)) return result;
+        var secrets = BackendSecretsFile.Load(BackendSecretsFile.PathFor(backendsFile));
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(backendsFile));
+            foreach (var prop in doc.RootElement.EnumerateObject())
+            {
+                if (prop.Value.ValueKind != JsonValueKind.Object) continue;
+                var url = prop.Value.TryGetProperty("web_gateway", out var w) && w.ValueKind == JsonValueKind.String ? w.GetString() : null;
+                result[prop.Name] = (url, secrets.ContainsKey(BackendSecretsFile.WebGatewayKeyName(prop.Name)));
+            }
+        }
+        catch (Exception) { }
+        return result;
+    }
+
     private static void SaveBackendEntry(string path, string name, string endpoint, string? model,
         string? nickname, string providerType, bool isLocal, string? key)
     {
@@ -631,12 +796,14 @@ openmono config — read and write ~/.openmono settings without starting the age
 
 Usage:
   openmono config get [key]                    print settings.json (or a dotted key, e.g. llm.endpoint)
-  openmono config set <key> <value>            set a dotted key in settings.json (e.g. llm.api_key)
+  openmono config set <key> <value>            set a dotted key in settings.json (e.g. llm.endpoint)
+  openmono config set web.gateway_key <key>    store the global web gateway key in backend-secrets.json
   openmono config backends                     show backends help
   openmono config backends list                list configured inference backends
   openmono config backends add <name> --endpoint <url> [--model <m>] [--key <k>] [--provider-type <t>] [--local true]
   openmono config backends remove <name>       remove a backend
   openmono config backends set-key <name> <key>   persist (or clear, with empty key) a backend's API key
+  openmono config backends set <name> [--web-gateway <url|none>] [--web-gateway-key <k>] [--endpoint ..] [--model ..]
 
 Notes:
   - settings.json is edited in place; unknown keys are preserved.
@@ -648,7 +815,7 @@ Notes:
 
     private static string BackendsUsage() =>
 """
-openmono config backends <list|add|remove|set-default|set-key>
+openmono config backends <list|add|set|remove|set-default|set-key>
 
   list                                  list backends; '*' marks the default
   add <name> --endpoint <url>           add a backend
@@ -661,6 +828,11 @@ openmono config backends <list|add|remove|set-default|set-key>
   remove <name>                         remove a backend (not 'default')
   set-default <name>                    make <name> the default for new sessions
   set-key <name> <key>                  persist (or clear) a backend's API key in backend-secrets.json
+  set <name> [flags]                    change fields of an existing backend: --endpoint, --model,
+                                        --nickname, --key, --web-gateway <url|none>, --web-gateway-key <k>
+  add ... [--web-gateway <url>] [--web-gateway-key <k>]
+                                        web gateway (search/scrape) used while this backend is active;
+                                        its key is stored in backend-secrets.json as <name>@web_gateway
 
 Examples:
   openmono config backends add local --endpoint http://localhost:7474 --model Ternary-Bonsai-2-27B-PQ2_0 --local true

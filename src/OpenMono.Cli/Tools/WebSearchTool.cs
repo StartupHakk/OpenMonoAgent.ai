@@ -75,28 +75,38 @@ public sealed partial class WebSearchTool : ToolBase
         var query = input.GetProperty("query").GetString()!;
         var maxResults = input.TryGetProperty("max_results", out var mr) ? Math.Min(mr.GetInt32(), 20) : 8;
 
-        if (await GatewayCapabilities.IsEnabledAsync(context.Config, GatewayCapabilities.WebService.Search, ct))
+        // Gateway routes are resolved per call from the session's active backend
+        // (backend web_gateway → global web.gateway → legacy llm.endpoint). Each route
+        // is tried in order; when none answers, the direct providers run as before.
+        var routes = await GatewayCapabilities.EnabledRoutesAsync(context, GatewayCapabilities.WebService.Search, ct);
+        if (routes.Count > 0)
         {
-            var gateway = GatewayCapabilities.ResolveGateway(context.Config)!;
-            try
+            string? lastError = null;
+            foreach (var route in routes)
             {
-                var hits = await SearxngFetchHitsAsync(gateway, context.Config.Llm.ApiKey, query, maxResults, ct);
-                var weakReason = ClassifySearxngWeakness(hits, query, context.Config.Web);
-                if (weakReason is null)
+                try
                 {
-                    context.OnDebug?.Invoke("WebSearch: SearXNG returned a good answer; fallback not triggered.");
-                    return RenderWithProvenance(query, hits, ["SearXNG"], fallbackRan: false, reason: null);
-                }
+                    var hits = await SearxngFetchHitsAsync(route.Url, route.ApiKey, query, maxResults, ct);
+                    var weakReason = ClassifySearxngWeakness(hits, query, context.Config.Web);
+                    if (weakReason is null)
+                    {
+                        context.OnDebug?.Invoke($"WebSearch: SearXNG via {route} returned a good answer; fallback not triggered.");
+                        return RenderWithProvenance(query, hits, ["SearXNG"], fallbackRan: false, reason: null);
+                    }
 
-                context.OnDebug?.Invoke($"WebSearch: SearXNG answer weak ({weakReason}); running fallback chain.");
-                return await FallbackMergeFromSearxngAsync(query, maxResults, context, ct, hits, weakReason);
+                    context.OnDebug?.Invoke($"WebSearch: SearXNG via {route} answer weak ({weakReason}); running fallback chain.");
+                    return await FallbackMergeFromSearxngAsync(query, maxResults, context, ct, hits, weakReason);
+                }
+                catch (Exception ex)
+                {
+                    if (ct.IsCancellationRequested) throw;
+                    lastError = ex.Message;
+                    context.OnDebug?.Invoke($"WebSearch: SearXNG gateway {route} unavailable ({ex.Message}); trying next route");
+                }
             }
-            catch (Exception ex)
-            {
-                if (ct.IsCancellationRequested) throw;
-                context.OnDebug?.Invoke($"WebSearch: SearXNG gateway unavailable ({ex.Message}); falling back to DuckDuckGo");
-                return await FallbackMergeFromSearxngAsync(query, maxResults, context, ct, [], "gateway error");
-            }
+
+            context.OnDebug?.Invoke($"WebSearch: no gateway route answered ({lastError}); falling back to DuckDuckGo");
+            return await FallbackMergeFromSearxngAsync(query, maxResults, context, ct, [], "gateway error");
         }
 
         return await FallbackWithWikipediaAnchorAsync(query, maxResults, context, ct);

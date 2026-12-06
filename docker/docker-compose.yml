@@ -73,7 +73,16 @@ services:
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
     ports:
-      - "${GATEWAY_PORT:-47480}:8080"
+      # Compose cannot source shell, so the default literal here must stay in
+      # sync with OM_GATEWAY_PORT_DEFAULT in scripts/lib/ports.sh (the single
+      # source of truth for the shell side), as must the GATEWAY_BIND literal.
+      - "${GATEWAY_BIND:-127.0.0.1}:${GATEWAY_PORT:-47480}:8080"
+      # Second publish address. Equal to the first (collapsed by compose) except
+      # on Linux, where the launcher sets it to the docker bridge gateway IP so
+      # `docker run` agents using host.docker.internal reach the gateway without
+      # exposing it on the LAN. Agents started by this compose project use
+      # http://caddy:8080 on the shared network and need neither.
+      - "${GATEWAY_BRIDGE_BIND:-127.0.0.1}:${GATEWAY_PORT:-47480}:8080"
     environment:
       - LLAMA_API_KEY=${LLAMA_API_KEY:-}
       - LLAMA_UPSTREAM=${LLAMA_UPSTREAM:-llama-server:7474}
@@ -150,7 +159,9 @@ services:
       - OPENMONO_ENDPOINT=${OPENMONO_ENDPOINT:-http://llama-server:7474}
       - OPENMONO_WORKSPACE=/workspace
       - OPENMONO_HOST_WORKSPACE=${WORKSPACE:-.}
-      - OPENMONO_API_KEY=${OPENMONO_API_KEY:-${LLAMA_API_KEY:-}}
+      # No API key here: anything in `environment` is readable with `docker inspect`.
+      # The agent reads its keys from backend-secrets.json in the mounted
+      # ~/.openmono (the launcher keeps the default and gateway keys in step with LLAMA_API_KEY).
       - OPENMONO_VISION_ENABLED=${OPENMONO_VISION_ENABLED:-0}
       - OPENMONO_CONTEXT_SIZE=${CTX_SIZE:-196608}
       # TUI in the foreground for the user, ACP server in the background on

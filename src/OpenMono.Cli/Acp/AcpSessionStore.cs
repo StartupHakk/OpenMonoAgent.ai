@@ -76,13 +76,27 @@ public sealed class AcpSessionStore : IDisposable
         return state switch { VisionState.Yes => true, VisionState.No => false, _ => null };
     }
 
+    /// <summary>
+    /// Model for a new session with no explicit model: cfg.Llm.Model describes the default
+    /// endpoint only, so a session on another backend starts from that backend's
+    /// default_model (null when it has none; the backend sync then adopts what it serves).
+    /// </summary>
+    private string? InitialModel(AppConfig cfg, string? backendName)
+    {
+        if (_backends is null || string.IsNullOrWhiteSpace(backendName)
+            || backendName.Equals(OpenMono.Llm.BackendRegistry.DefaultBackendName, StringComparison.OrdinalIgnoreCase))
+            return cfg.Llm.Model;
+        var def = _backends.Resolve(backendName);
+        return def is null ? cfg.Llm.Model : def.DefaultModel;
+    }
+
     public AcpSession Create(string? model, AppConfig cfg, string? backendName = null)
     {
         var now = DateTime.UtcNow;
         var state = new SessionState
         {
             Id = NewSessionId(),
-            Model = model ?? cfg.Llm.Model,
+            Model = model ?? InitialModel(cfg, backendName),
             ActiveBackend = backendName,
         };
         state.Meta.TokenTracker ??= new TokenTracker();

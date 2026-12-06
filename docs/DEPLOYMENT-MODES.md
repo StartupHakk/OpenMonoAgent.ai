@@ -99,10 +99,13 @@ Project layout (`src/OpenMono.HostBridge/`, .NET 10, references the CLI project 
 - **Pairing on demand (`/host on`).** Even a plain `openmono agent` (no
   `--host`) can gain host access at any point in a session: run
   `openmono host daemon` on the machine, then `/host on` inside the agent —
-  it pairs with the running daemon over the same secret and injects the
-  standing orders (`/host off` revokes it mid-session). From inside the
-  container the daemon is reached via `host.docker.internal`; the pair
-  secret is read from the bind-mounted `~/.openmono/host-bridge.json`.
+  it pairs with the running daemon and injects the standing orders
+  (`/host off` revokes it mid-session). From inside the container the daemon
+  is reached via `host.docker.internal`. The container never sees
+  `~/.openmono/host-bridge.json` (every launch path mounts `/dev/null` over
+  it), so pairing uses a launcher invite or the approval lane:
+  `openmono host approve <session>`, or the VS Code extension approving the
+  session you turned host on for.
   On macOS the daemon binds loopback plus the vmnet bridge (`bridge1xx` —
   Colima/Lima's gateway), and the sandbox is told the host OS via
   `OPENMONO_HOST_OS` so it dials the right route on either Docker Desktop

@@ -374,6 +374,57 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
         secrets.Should().Contain("sk-should-not-be-in-backends");
     }
 
+    [Fact]
+    public async Task PostBackend_web_gateway_url_is_listed_but_its_key_is_write_only()
+    {
+        var res = await _client.PostAsJsonAsync("/api/v1/backends", new
+        {
+            name = "relay-gw",
+            endpoint = "https://example.invalid/v1",
+            web_gateway = "https://gw.example.invalid/",
+            web_gateway_key = "gw-key-should-stay-secret",
+        });
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        var postBody = await res.Content.ReadAsStringAsync();
+        postBody.Should().NotContain("gw-key-should-stay-secret");
+
+        var list = await _client.GetStringAsync("/api/v1/backends");
+        list.Should().NotContain("gw-key-should-stay-secret");
+        using (var doc = System.Text.Json.JsonDocument.Parse(list))
+        {
+            var entry = doc.RootElement.GetProperty("backends").EnumerateArray()
+                .Single(b => b.GetProperty("name").GetString() == "relay-gw");
+            entry.GetProperty("web_gateway").GetString().Should().Be("https://gw.example.invalid");
+            entry.GetProperty("has_web_gateway_key").GetBoolean().Should().BeTrue();
+        }
+
+        var backends = File.ReadAllText(Path.Combine(_tempDir, "backends.json"));
+        backends.Should().Contain("https://gw.example.invalid").And.NotContain("gw-key-should-stay-secret");
+        File.ReadAllText(Path.Combine(_tempDir, "backend-secrets.json"))
+            .Should().Contain("relay-gw@web_gateway").And.Contain("gw-key-should-stay-secret");
+
+        // An update that omits the fields keeps them; an explicit empty value clears them.
+        (await _client.PostAsJsonAsync("/api/v1/backends", new { name = "relay-gw", endpoint = "https://example.invalid/v2" }))
+            .StatusCode.Should().Be(HttpStatusCode.OK);
+        File.ReadAllText(Path.Combine(_tempDir, "backends.json")).Should().Contain("https://gw.example.invalid");
+        (await _client.PostAsJsonAsync("/api/v1/backends", new { name = "relay-gw", endpoint = "https://example.invalid/v2", web_gateway = "", web_gateway_key = "" }))
+            .StatusCode.Should().Be(HttpStatusCode.OK);
+        File.ReadAllText(Path.Combine(_tempDir, "backends.json")).Should().NotContain("gw.example.invalid");
+        File.ReadAllText(Path.Combine(_tempDir, "backend-secrets.json")).Should().NotContain("relay-gw@web_gateway");
+    }
+
+    [Fact]
+    public async Task PostBackend_rejects_a_non_http_web_gateway()
+    {
+        var res = await _client.PostAsJsonAsync("/api/v1/backends", new
+        {
+            name = "bad-gw",
+            endpoint = "https://example.invalid/v1",
+            web_gateway = "file:///etc/passwd",
+        });
+        res.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+    }
+
     private static void AssertLoopbackListeners(int port)
     {
         var portHex = port.ToString("X4");

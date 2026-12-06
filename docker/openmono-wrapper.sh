@@ -10,6 +10,12 @@ CONFIG_DIR="${HOME}/.openmono"
 # Ensure config dir and subdirs exist so the mount doesn't create them as
 # root inside the container (which causes UnauthorizedAccessException).
 mkdir -p "${CONFIG_DIR}" "${CONFIG_DIR}/sessions" "${CONFIG_DIR}/memory" "${CONFIG_DIR}/artifacts"
+# The host-bridge config (daemon pair secret + host-exec policy) is shadowed
+# below, as in docker-compose.yml. Seed it as {} (0600) when missing so Docker
+# does not create an empty file in its place.
+if [[ ! -e "${CONFIG_DIR}/host-bridge.json" ]]; then
+  ( umask 077; printf '{}\n' > "${CONFIG_DIR}/host-bridge.json" ) 2>/dev/null || true
+fi
 
 # Base flags always needed.
 # Run as the invoking host user so files the agent creates in the
@@ -22,6 +28,9 @@ DOCKER_ARGS=(
   --user "$(id -u):$(id -g)"
   -v "${WORKSPACE}:/workspace"
   -v "${CONFIG_DIR}:/home/agent/.openmono"
+  # Host-bridge authority stays host-side: the sandbox can neither read the pair
+  # secret (and pair itself without approval) nor rewrite the host-exec policy.
+  -v "/dev/null:/home/agent/.openmono/host-bridge.json:ro"
   -e "HOME=/home/agent"
   -e "OPENMONO_DATA_DIR=/home/agent/.openmono"
   -e "OPENMONO_IN_CONTAINER=1"

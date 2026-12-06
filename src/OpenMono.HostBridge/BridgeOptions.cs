@@ -49,6 +49,12 @@ public sealed class BridgeOptions
     /// <summary>Leave the session in Plan mode instead of defaulting to Build.</summary>
     public bool Plan { get; private set; }
 
+    /// <summary>Skip enabling host mode on the ACP session (sandboxed session).</summary>
+    public bool NoHost { get; private set; }
+
+    /// <summary>Seconds to wait for the host toggle (pairing may wait for operator approval).</summary>
+    public int HostTimeoutSeconds { get; private set; } = 300;
+
     /// <summary>Run as the bare-metal host daemon (sandbox sessions pair in). Sibling of operator mode.</summary>
     public bool Daemon { get; private set; }
 
@@ -97,6 +103,8 @@ public sealed class BridgeOptions
                 case "--tui": options.ForceTui = true; break;
                 case "--classic": options.Classic = true; break;
                 case "--plan": options.Plan = true; break;
+                case "--no-host": options.NoHost = true; break;
+                case "--host-timeout" when int.TryParse(Next(), out var hts) && hts > 0: options.HostTimeoutSeconds = hts; break;
                 case "--daemon": options.Daemon = true; break;
                 case "--daemon-bind":
                     options.Daemon = true;
@@ -160,6 +168,8 @@ public sealed class BridgeOptions
         Console.WriteLine("  --tui               Force the full-screen agent TUI (default on a TTY)");
         Console.WriteLine("  --classic           Force the plain line interface (no full-screen TUI)");
         Console.WriteLine("  --plan              Leave the session in Plan mode (default is Build so it can act)");
+        Console.WriteLine("  --no-host           Do not enable host mode on the session (sandboxed; no host commands)");
+        Console.WriteLine("  --host-timeout <s>  Wait this long for host mode / pairing approval (default 300)");
         Console.WriteLine("  --init              Configure run-as user + sudo opt-in, save, and exit");
         Console.WriteLine("  --run-as <user>     Run host commands as this user (saved to config; not a secret)");
         Console.WriteLine("  --password-file <p> Read the sudo password from this file (0600, memory-only)");

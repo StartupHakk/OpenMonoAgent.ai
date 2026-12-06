@@ -280,6 +280,11 @@ public sealed class SessionSettings
         var backendChanged = !string.Equals(_session.ActiveBackend, targetBackend, StringComparison.OrdinalIgnoreCase);
         var modelChanged = !string.IsNullOrWhiteSpace(model) &&
             !string.Equals(_session.Model, model, StringComparison.OrdinalIgnoreCase);
+        // A model name belongs to the backend that served it: switching backend without
+        // naming a model clears it (blank = the new backend's own default) instead of
+        // reporting and sending the previous backend's model.
+        var clearModel = backendChanged && string.IsNullOrWhiteSpace(model)
+            && !string.IsNullOrWhiteSpace(_session.Model);
         if (!backendChanged && !modelChanged)
             return null;
 
@@ -298,6 +303,13 @@ public sealed class SessionSettings
             Commit();
             await PersistAsync(ct);
             Raise(StateChangeKind.Model, new { model });
+        }
+        else if (clearModel)
+        {
+            _session.Model = null;
+            Commit();
+            await PersistAsync(ct);
+            Raise(StateChangeKind.Model, new { model = (string?)null });
         }
 
         if (clampThinking is not null)
