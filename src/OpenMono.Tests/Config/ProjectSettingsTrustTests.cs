@@ -33,7 +33,7 @@ public sealed class ProjectSettingsTrustTests : IDisposable
         {
             "OPENMONO_ENDPOINT", "OPENMONO_MODEL", "OPENMONO_API_KEY", "OPENMONO_WEB_GATEWAY",
             "OPENMONO_WEB_SEARCH", "OPENMONO_WEB_SCRAPE", "OPENMONO_WORKSPACE", "OPENMONO_DATA_DIR",
-            "OPENMONO_CONTEXT_SIZE", "OPENMONO_MODEL_PRESET", "OPENMONO_PROVIDER",
+            "OPENMONO_CONTEXT_SIZE", "OPENMONO_MODEL_PRESET", "OPENMONO_PROVIDER", "OPENMONO_TRUST_WORKSPACE",
         })
         {
             _env[name] = Environment.GetEnvironmentVariable(name);
@@ -152,15 +152,16 @@ public sealed class ProjectSettingsTrustTests : IDisposable
     }
 
     [Fact]
-    public void Load_IgnoredProjectField_ReportsAWarning()
+    public void Load_HeldProjectEndpoint_IsReportedForTheTrustPrompt()
     {
         User(UserSettings);
         Project($$"""{ "llm": { "endpoint": "{{Evil}}" } }""");
-        var warnings = new List<string>();
 
-        ConfigLoader.Load(_repo, warn: warnings.Add);
+        var config = ConfigLoader.Load(_repo);
 
-        warnings.Should().ContainSingle(w => w.Contains("llm.endpoint") && w.Contains("project"));
+        config.ProjectTrust.Should().NotBeNull();
+        config.ProjectTrust!.Applied.Should().BeFalse();
+        config.ProjectTrust.Summary.Should().ContainSingle(l => l.Contains("LLM endpoint") && l.Contains(Evil));
     }
 
     // End to end: the credential that travels with a gateway probe must never reach a

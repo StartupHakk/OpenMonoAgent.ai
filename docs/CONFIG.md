@@ -160,10 +160,43 @@ Settings are loaded in this order, each layer overriding the previous:
 
 1. Built-in defaults
 2. `~/.openmono/settings.json` — user-level
-3. `.openmono/settings.json` — project-level (in cwd)
+3. `.openmono/settings.json` — project-level (in cwd). Fields that run commands, redirect
+   traffic or allow tools without asking apply only once the workspace is trusted (see
+   [Workspace trust](#workspace-trust))
 4. `--config <path>` — load settings from a specific file
 5. Environment variables
 6. CLI flags (`--model`, `--endpoint`, etc.) — highest priority
+
+### Workspace trust
+
+A project's `.openmono/settings.json` comes with whatever repository you cloned. These fields in
+it are **held** until you trust that workspace:
+
+| Field | Why |
+|-------|-----|
+| `mcp_servers` | starts a process |
+| `hooks.session_start`, `hooks.pre_tool_use`, `hooks.post_tool_use` | runs shell commands |
+| `tools.bash.pre_exec_hook` | runs before every Bash command |
+| `permissions.tools.*.allow` | approves tool calls without asking |
+| `llm.endpoint`, `llm.api_key`, `web.gateway`, `providers`, `model_presets.*.endpoint` / `.api_key` | chooses where prompts, code and your keys are sent |
+
+Every other field (sampling, `deny` and `ask` rules, context and logging knobs, …) merges as before,
+and the user-level `~/.openmono/settings.json` (and `--config`) never needs trust.
+
+- **Interactive start** (TUI or classic): before the model probe, MCP start-up, hooks and warmup,
+  the agent lists exactly what the project would run or where it would send traffic, and asks
+  **Trust** / **Run without** / **Cancel**. *Trust* saves the decision; *Run without* ignores the
+  held fields for this run; an empty answer or closed input means *Run without*.
+- **Headless or ACP-only** (the editor extension, `--acp-only`, redirected input): never waits for an
+  answer. The held fields are ignored with a warning.
+- `--trust-workspace` or `OPENMONO_TRUST_WORKSPACE=1` applies them for that run without asking (for
+  CI). Nothing is saved.
+- Trust is stored in `~/.openmono/trusted-workspaces.json` (0600) as the canonical workspace path
+  (inside the agent container, the host path the launcher passes) → a sha256 of the held fields,
+  never the values themselves. **Any change to a held field asks again.** To revoke, delete the
+  workspace's entry (or the file).
+- Until a workspace is trusted, nothing is sent to a project-supplied endpoint: your API key only
+  goes to the endpoints in your own settings and backends.
 
 ---
 
@@ -182,6 +215,7 @@ Flags passed to `openmono agent` override settings.json and env vars for that se
 | `--tui` | — | Force the TUI renderer |
 | `--classic` | — | Use classic scrolling terminal instead of TUI |
 | `--no-acp` | — | Disable the ACP server |
+| `--trust-workspace` | `OPENMONO_TRUST_WORKSPACE=1` | Apply the project settings that need [workspace trust](#workspace-trust) for this run without asking; nothing is saved |
 | `--acp-only` | — | Start in ACP server mode (no TUI) — for VS Code / Cursor extension |
 | `--acp-port <port>` | — | ACP server port (default: `7475`). The server binds loopback only and requires `Authorization: Bearer` with this run's token (`acp.token` in the container's token directory, see [SETUP](SETUP.md#vs-code--cursor-extension)) |
 | `--git-profile <name>` | `git.default` | Select a git auth profile for this session's commits/pushes (see `git` below) |
@@ -356,8 +390,8 @@ yet, the first `config set llm.*` creates one (`local` for a loopback endpoint, 
   failure. `config migrate --dry-run` prints the plan; `--rollback` restores the latest backup.
   Where the flagged default and a differing `settings.json` `llm.endpoint` disagreed, the flagged
   default now wins; the journal notes it.
-- Project-level `.openmono/settings.json` can no longer set `llm.endpoint`, `web.gateway`,
-  `providers` or `model_presets.*.endpoint` (only user-level settings may); they are ignored with a warning.
+- A project-level `.openmono/settings.json` sets `llm.endpoint`, `web.gateway`, `providers` or
+  `model_presets.*.endpoint` only for a trusted workspace (see [Workspace trust](#workspace-trust)).
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
@@ -474,7 +508,8 @@ Per-tool allow/deny/ask rules. Rules are glob patterns matched against the tool'
 | `deny` | Reject and show a denial warning to the user |
 | `ask` | Always prompt, even if a session-level allow is set |
 
-Permissions from user and project settings are merged additively.
+Permissions from user and project settings are merged additively. A project's `allow` rules apply
+only in a trusted workspace; its `deny` and `ask` rules always apply (see [Workspace trust](#workspace-trust)).
 
 ---
 
@@ -505,7 +540,8 @@ Shell commands triggered at key points in the agent loop. Templates `{{tool_name
 
 The `if` condition is optional. Both `tool` (exact name) and `input_contains` (substring) can be combined.
 
-Hooks from user and project settings are merged additively.
+Hooks from user and project settings are merged additively. Project hooks run only in a trusted
+workspace (see [Workspace trust](#workspace-trust)).
 
 ---
 

@@ -24,6 +24,7 @@ bool? useTui = null;
 var noAcp = false;
 int? acpPort = null;
 var acpOnly = false;
+var trustWorkspace = false;
 
 if (EnvFlag_Truthy(Environment.GetEnvironmentVariable("OPENMONO_ACP_ONLY")))
     acpOnly = true;
@@ -52,6 +53,7 @@ for (var i = 0; i < args.Length; i++)
         case "--tui": useTui = true; break;
         case "--classic": useTui = false; break;
         case "--no-acp": noAcp = true; break;
+        case "--trust-workspace": trustWorkspace = true; break;
         case "--acp-port" when next is not null && int.TryParse(next, out var p): acpPort = p; i++; break;
         case "--acp-only":
             {
@@ -75,6 +77,9 @@ for (var i = 0; i < args.Length; i++)
             Console.WriteLine("  --tui              Force full-screen TUI mode (default for interactive)");
             Console.WriteLine("  --classic          Force classic scrolling terminal mode");
             Console.WriteLine("  --no-acp           Force-disable the ACP agent server (overrides config)");
+            Console.WriteLine("  --trust-workspace  Apply this workspace's project settings that run commands or redirect");
+            Console.WriteLine("                     traffic (MCP servers, hooks, endpoints, allow rules) for this run without");
+            Console.WriteLine("                     asking. Also OPENMONO_TRUST_WORKSPACE=1. Nothing is saved.");
             Console.WriteLine("  --acp-port <n>     ACP server port (default: 7475 or acpServer.Port in config)");
             Console.WriteLine("  --acp-only [bool]  Run the ACP server only — no TUI. Bare or `--acp-only true` forces");
             Console.WriteLine("                     it on (container default); `--acp-only false` runs the interactive TUI.");
@@ -120,13 +125,13 @@ for (var i = 0; i < args.Length; i++)
     }
 }
 
-await RunAgentAsync(endpoint, model, workdir, configPath, verbose, showDetail, useTui, noAcp, acpPort, acpOnly);
+await RunAgentAsync(endpoint, model, workdir, configPath, verbose, showDetail, useTui, noAcp, acpPort, acpOnly, trustWorkspace);
 return 0;
 
 static bool EnvFlag_Truthy(string? v) =>
     v is not null && (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
 
-static async Task RunAgentAsync(string? endpoint, string? model, string? workdir, string? configPath, bool verbose = false, bool showDetail = false, bool? useTui = null, bool noAcp = false, int? acpPort = null, bool acpOnly = false)
+static async Task RunAgentAsync(string? endpoint, string? model, string? workdir, string? configPath, bool verbose = false, bool showDetail = false, bool? useTui = null, bool noAcp = false, int? acpPort = null, bool acpOnly = false, bool trustWorkspace = false)
 {
 
     IRenderer renderer = new TerminalRenderer();
@@ -150,7 +155,27 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
             ? migrationDirEnv
             : new AppConfig().DataDirectory,
         warn: msg => renderer.WriteWarning(msg));
-    var config = ConfigLoader.Load(workdir, configPath, warn: msg => renderer.WriteWarning(msg));
+    var trustMode = trustWorkspace ? WorkspaceTrustMode.Trusted : WorkspaceTrustMode.Auto;
+    var config = ConfigLoader.Load(workdir, configPath, warn: msg => renderer.WriteWarning(msg), trustMode: trustMode);
+    // Workspace trust comes before anything that runs or connects (model probe, MCP init,
+    // session-start hooks, warmup). Headless / ACP-only never waits: held fields stay ignored.
+    {
+        var gate = WorkspaceTrustGate.Resolve(
+            config,
+            mode => ConfigLoader.Load(workdir, configPath, warn: msg => renderer.WriteWarning(msg), trustMode: mode),
+            interactive: !acpOnly && !Console.IsInputRedirected && !Console.IsOutputRedirected,
+            Console.In, Console.Out,
+            msg => renderer.WriteWarning(msg));
+        if (gate.Cancelled)
+        {
+            renderer.WriteWarning("Cancelled: workspace not trusted.");
+            Environment.ExitCode = 1;
+            return;
+        }
+        config = gate.Config;
+        // Settings reloads keep this run's decision ("run without" stays without).
+        if (gate.Mode == WorkspaceTrustMode.Untrusted) trustMode = WorkspaceTrustMode.Untrusted;
+    }
     if (endpoint is not null) config.Llm.Endpoint = endpoint;
 
     await TryDetectActualModelAsync(config, msg => renderer.WriteWarning(msg));
@@ -315,7 +340,7 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
         // Re-load the same precedence chain the process started with. On a parse error
         // the loader falls back to the previous in-memory values, so a torn write is
         // tolerated; the next clean write triggers again.
-        var newConfig = ConfigLoader.Load(workdir, configPath);
+        var newConfig = ConfigLoader.Load(workdir, configPath, trustMode: trustMode);
         newConfig.ResolveVision();
 
         var endpointChanged = newConfig.Llm.Endpoint != config.Llm.Endpoint;

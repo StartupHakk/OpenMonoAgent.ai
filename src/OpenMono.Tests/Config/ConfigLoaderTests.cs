@@ -20,7 +20,7 @@ public class ConfigLoaderTests : IDisposable
         "OPENMONO_TOP_K", "OPENMONO_PRESENCE_PENALTY", "OPENMONO_MIN_P", "OPENMONO_REPETITION_PENALTY",
         "OPENMONO_NONTHINKING_PRESENCE_PENALTY", "OPENMONO_THINKING_PRESENCE_PENALTY",
         "OPENMONO_MODEL_PRESET", "OPENMONO_PROVIDER", "OPENMONO_VISION_ENABLED",
-        "OPENMONO_BASH_PREEXEC_HOOK",
+        "OPENMONO_BASH_PREEXEC_HOOK", "OPENMONO_TRUST_WORKSPACE",
         "OPENMONO_TOOL_LOG", "OPENMONO_TOOL_LOG_PREVIEW_BYTES", "OPENMONO_TOOL_LOG_FULL_OUTPUT",
         "OPENMONO_TOOL_LOG_MAX_BYTES_PER_SESSION", "OPENMONO_TOOL_LOG_MAX_BYTES_PER_CALL",
         "OPENMONO_REASONING_EFFORT",
@@ -178,7 +178,8 @@ public class ConfigLoaderTests : IDisposable
         }
         """);
 
-        var config = ConfigLoader.Load(_tempDir);
+        // A trusted workspace merges these as before (see WorkspaceTrustTests for the gate).
+        var config = ConfigLoader.Load(_tempDir, trustMode: WorkspaceTrustMode.Trusted);
         config.McpServers.Should().ContainKey("my-tools");
         config.McpServers["my-tools"].Command.Should().Be("npx");
         config.McpServers["my-tools"].Enabled.Should().BeTrue();
@@ -277,7 +278,8 @@ public class ConfigLoaderTests : IDisposable
         }
         """);
 
-        var config = ConfigLoader.Load(_tempDir);
+        // A trusted workspace merges these as before (see WorkspaceTrustTests for the gate).
+        var config = ConfigLoader.Load(_tempDir, trustMode: WorkspaceTrustMode.Trusted);
         config.Permissions.Tools.Should().ContainKey("Bash");
         config.Permissions.Tools["Bash"].Allow.Should().Contain("git *");
         config.Permissions.Tools["Bash"].Deny.Should().Contain("rm -rf /");
@@ -422,7 +424,8 @@ public class ConfigLoaderTests : IDisposable
     {
         WriteProjectSettings("{ \"tools\": { \"bash\": { \"pre_exec_hook\": \"/opt/policy/bash-hook\" } } }");
 
-        var config = ConfigLoader.Load(_tempDir);
+        // A trusted workspace merges these as before (see WorkspaceTrustTests for the gate).
+        var config = ConfigLoader.Load(_tempDir, trustMode: WorkspaceTrustMode.Trusted);
 
         config.Tools.Bash.PreExecHook.Should().Be("/opt/policy/bash-hook");
     }

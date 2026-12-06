@@ -44,6 +44,9 @@ public sealed class AppConfig
     public Dictionary<string, ModelPresetSettings> ModelPresets { get; set; } = [];
     public Dictionary<string, McpServerSettings> McpServers { get; set; } = [];
     public AcpServerSettings? AcpServer { get; set; }
+    /// <summary>Set by ConfigLoader when the project settings file holds fields that need workspace trust.</summary>
+    [JsonIgnore]
+    public ProjectTrustStatus? ProjectTrust { get; set; }
     public InferenceConfig Inference { get; set; } = new();
     public GitConfig Git { get; set; } = new();
     public IdenticalOutputConfig IdenticalOutput { get; set; } = new();

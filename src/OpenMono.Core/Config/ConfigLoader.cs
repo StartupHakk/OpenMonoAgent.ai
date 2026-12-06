@@ -31,7 +31,8 @@ public static class ConfigLoader
     public static AppConfig Load(
         string? workingDirectory = null,
         string? configPath = null,
-        Action<string>? warn = null)
+        Action<string>? warn = null,
+        WorkspaceTrustMode trustMode = WorkspaceTrustMode.Auto)
     {
         var config = new AppConfig();
         var defaultContextSize = config.Llm.ContextSize;
@@ -80,10 +81,11 @@ public static class ConfigLoader
         // may NOT define git auth profiles — a repo could otherwise plant a profile
         // pointing at an attacker-controlled key path and have an agent authenticate
         // with it. Profiles come only from user settings.json (or the ACP git API).
-        // The same applies to anything that picks where credentials are sent
-        // (llm.endpoint / llm.api_key, web.gateway, providers, model_presets.*.endpoint):
-        // those are stripped from the project file (see StripProjectRoutingFields).
-        MergeFromFile(config, projectConfigPath, warn, trustGitSection: false);
+        // Everything that runs a command, redirects traffic or loosens permissions
+        // (mcp_servers, hooks, tools.bash.pre_exec_hook, permission allow rules,
+        // llm.endpoint / llm.api_key, web.gateway, providers, model_presets.*.endpoint)
+        // is held until the workspace is trusted (see WorkspaceTrust, config.ProjectTrust).
+        MergeFromFile(config, projectConfigPath, warn, trustGitSection: false, projectTrust: trustMode);
 
         if (configPath is not null)
             MergeFromFile(config, configPath, warn, trustGitSection: true);
@@ -201,15 +203,14 @@ public static class ConfigLoader
         File.Delete(probe);
     }
 
-    private static void MergeFromFile(AppConfig config, string path, Action<string>? warn, bool trustGitSection)
+    private static void MergeFromFile(AppConfig config, string path, Action<string>? warn, bool trustGitSection,
+        WorkspaceTrustMode? projectTrust = null)
     {
         if (!File.Exists(path)) return;
 
         try
         {
             var json = File.ReadAllText(path);
-            if (!trustGitSection)
-                json = StripProjectRoutingFields(json, path, warn);
             var overrides = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions.Default);
             if (overrides is null) return;
 
@@ -218,6 +219,35 @@ public static class ConfigLoader
             // an earlier file. Only an endpoint actually present in the file is merged.
             if (!FileSetsLlmEndpoint(json))
                 overrides.Llm.Endpoint = "";
+
+            // Project file: the held fields are taken from the deserialized object (the very
+            // values that would be merged), so no JSON spelling, casing or duplicate key can
+            // slip one past the gate.
+            if (projectTrust is { } mode)
+            {
+                var (held, summary) = ProjectHeldFields.Extract(overrides);
+                if (summary.Count > 0)
+                {
+                    var workspace = WorkspaceTrust.WorkspaceKey(config.WorkingDirectory);
+                    var digest = WorkspaceTrust.DigestOf(held);
+                    var applied = mode switch
+                    {
+                        WorkspaceTrustMode.Trusted => true,
+                        WorkspaceTrustMode.Untrusted => false,
+                        _ => WorkspaceTrust.EnvTrusts() || WorkspaceTrust.IsTrusted(config.DataDirectory, workspace, digest),
+                    };
+                    if (!applied)
+                        ProjectHeldFields.Clear(overrides);
+                    config.ProjectTrust = new ProjectTrustStatus
+                    {
+                        WorkspacePath = workspace,
+                        SettingsPath = path,
+                        Digest = digest,
+                        Summary = summary,
+                        Applied = applied,
+                    };
+                }
+            }
 
             // Sampling keys need key-presence semantics: the deserialized LlmConfig
             // already carries the class defaults, so MergeFrom's value heuristics
@@ -294,45 +324,6 @@ public static class ConfigLoader
                 && !string.IsNullOrEmpty(s);
         }
         catch (JsonException) { return false; }
-    }
-
-    // A project-level settings file comes from a cloned repository and must not choose
-    // where credentials are sent. Drop the destination fields before the file is merged
-    // and say so, so the author sees why a value had no effect. These come only from
-    // the user-level settings.json (or --config). Everything else still merges.
-    private static string StripProjectRoutingFields(string json, string path, Action<string>? warn)
-    {
-        JsonNode? node;
-        try { node = JsonNode.Parse(json); }
-        catch (JsonException) { return json; } // MergeFromFile reports the malformed file
-        if (node is not JsonObject root) return json;
-
-        var ignored = new List<string>();
-
-        void Drop(JsonObject? owner, string key, string label)
-        {
-            if (owner is not null && owner.Remove(key)) ignored.Add(label);
-        }
-
-        var llm = root["llm"] as JsonObject;
-        Drop(llm, "endpoint", "llm.endpoint");
-        Drop(llm, "api_key", "llm.api_key");
-        Drop(root["web"] as JsonObject, "gateway", "web.gateway");
-        Drop(root, "providers", "providers");
-        if (root["model_presets"] is JsonObject presets)
-        {
-            foreach (var (name, preset) in presets)
-            {
-                Drop(preset as JsonObject, "endpoint", $"model_presets.{name}.endpoint");
-                Drop(preset as JsonObject, "api_key", $"model_presets.{name}.api_key");
-            }
-        }
-
-        if (ignored.Count == 0) return json;
-        warn?.Invoke(
-            $"Ignored {string.Join(", ", ignored)} in project config {path}: endpoints and keys " +
-            "can only be set in the user-level settings.json");
-        return root.ToJsonString();
     }
 
     // Sampling keys present in a settings file's "llm" object are applied even
