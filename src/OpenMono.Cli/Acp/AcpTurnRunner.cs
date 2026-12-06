@@ -1262,7 +1262,7 @@ public sealed class AcpTurnRunner : IAcpEventSink
         {
             kind = "compaction",
             status = "started",
-            title = "Compacting context…",
+            title = "Compacting context",
             reason = reason,
             prompt_tokens = promptTokens,
         });
@@ -1297,7 +1297,7 @@ public sealed class AcpTurnRunner : IAcpEventSink
         {
             kind = "checkpoint",
             status = "started",
-            title = "Checkpointing context…",
+            title = "Checkpointing context",
             trigger = trigger,
             prompt_tokens = promptTokens,
         });
