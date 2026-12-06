@@ -397,7 +397,8 @@ one named `default` (seeded from `llm.endpoint` in `settings.json`) is used.
 | `/models add` | Wizard: name, endpoint, API key (masked), default model, nickname, web gateway and its key (masked), then confirm. Saved to `backends.json` (key in `backend-secrets.json`, 0600) — the same writer as `openmono config backends add`. A single **Ctrl+C** at any step cancels, saves nothing and returns to the TUI. |
 | `/models add NAME endpoint [--model=X] [--nickname=N] [--web-gateway=URL]` | One-line add; prompts for the key with a masked prompt and saves like the wizard. |
 | `/models edit NAME` | Wizard over a saved backend's fields (Enter keeps a value, `-` clears it); saves only what changed, like `openmono config backends set`. Ctrl+C cancels without saving. |
-| `/models remove NAME` | Remove a backend from the running registry (not from `backends.json`; use `openmono config backends remove`). |
+| `/models remove NAME` | Delete a saved backend from `backends.json` and its keys from `backend-secrets.json` (same writer as `openmono config backends remove`), then from the running registry. |
+| `/models gateway NAME URL\|none` | Set (masked prompt for its key; Ctrl+C cancels, saves nothing) or clear a saved backend's web gateway; saved like `openmono config backends set --web-gateway`. |
 
 Switching is **session-scoped**: other sessions keep their own backend. The active backend's
 default model is adopted automatically (you can still override the model name with `/model`).
@@ -485,7 +486,7 @@ timeout per backend, in parallel); the extension can do the same to badge dead r
 - `has_key` is advisory: a key in `backend-secrets.json` loads at startup. A legacy
   `api_key` in `backends.json` is moved into that file on load. A key supplied via
   `POST /api/v1/backends` is persisted to the secrets file.
-- Every ACP request needs `Authorization: Bearer` with the token from `~/.openmono/acp.token`.
+- Every ACP request needs `Authorization: Bearer` with the container's current token (see [SETUP](SETUP.md#vs-code--cursor-extension)).
   `POST` / `PUT` / `PATCH` / `DELETE` also need `Content-Type: application/json`.
 
 ### Key handling

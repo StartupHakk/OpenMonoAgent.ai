@@ -37,10 +37,16 @@ fi
 PORT="${ACP_PORT:-$(python3 -c 'import socket; s=socket.socket(); s.bind(("",0)); print(s.getsockname()[1]); s.close()')}"
 NAME="openmono_smoke_$$"
 VOLUME_NAME="openmono-sessions-smoke-$$"
+# This container's own ACP token directory (per published port, outside the
+# shared ~/.openmono). The agent writes a fresh token there on every start.
+TOKEN_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/openmono/acp/port-$PORT"
+( umask 077; mkdir -p "$TOKEN_DIR" ); chmod 700 "$TOKEN_DIR"; rm -f "$TOKEN_DIR/acp.token"
+AUTH_CFG="$(mktemp)"; chmod 600 "$AUTH_CFG"
 
 cleanup() {
   docker stop "$NAME" >/dev/null 2>&1 || true
   docker volume rm "$VOLUME_NAME" >/dev/null 2>&1 || true
+  rm -f "$AUTH_CFG"
   rm -f "$WORKSPACE/.openmono/agent.lock"
   rmdir "$WORKSPACE/.openmono" 2>/dev/null || true
 }
@@ -50,6 +56,8 @@ echo ">> docker run on port $PORT"
 docker run -d --rm --name "$NAME" \
   -v "$WORKSPACE:/workspace" \
   -v "$VOLUME_NAME:/data" \
+  -v "$TOKEN_DIR:/run/openmono/acp" \
+  -e OPENMONO_ACP_TOKEN_DIR=/run/openmono/acp \
   -p "127.0.0.1:$PORT:7475" \
   -e HOST_ACP_PORT="$PORT" \
   -e HOST_WORKSPACE_PATH="$WORKSPACE" \
@@ -58,7 +66,8 @@ docker run -d --rm --name "$NAME" \
 echo ">> waiting for the ACP auth token"
 TOKEN=""
 for _ in $(seq 1 60); do
-  TOKEN="$(docker exec "$NAME" sh -c 'tr -d "[:space:]" < "${OPENMONO_DATA_DIR:-$HOME/.openmono}/acp.token"' 2>/dev/null || true)"
+  # Read through the container (the file may be owned by the container user).
+  TOKEN="$(docker exec "$NAME" sh -c 'tr -d "[:space:]" < /run/openmono/acp/acp.token' 2>/dev/null || true)"
   if [[ -n "$TOKEN" ]]; then break; fi
   sleep 0.5
 done
@@ -66,7 +75,10 @@ if [[ -z "$TOKEN" ]]; then
   echo "ACP auth token was not written" >&2
   exit 1
 fi
-AUTH=(-H "Authorization: Bearer $TOKEN")
+# Header via a 0600 curl config file: the token never appears in argv.
+printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" > "$AUTH_CFG"
+unset TOKEN
+AUTH=(-K "$AUTH_CFG")
 
 echo ">> waiting for /api/v1/discovery"
 for _ in $(seq 1 60); do

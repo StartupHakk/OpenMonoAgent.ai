@@ -53,6 +53,7 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
             SessionTtlHours = 1,
             AllowedHosts = ["oma-endpoint-test"],
             SessionsDirectory = Path.Combine(_tempDir, "acp-sessions"),
+            TokenDirectory = _tempDir,
         };
 
         var services = new ServiceCollection();

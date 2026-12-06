@@ -18,9 +18,9 @@ namespace OpenMono.Commands;
 ///   /models add             - wizard: add a backend and save it
 ///   /models add NAME endpoint [--model=NAME] [--nickname=NAME] [--web-gateway=URL]
 ///   /models edit NAME       - wizard: edit a saved backend
-///   /models remove NAME
+///   /models remove NAME     - delete a saved backend and its keys
 ///   /models set NAME        - switch to NAME (prompts for key if none stored)
-///   /models gateway NAME URL|none - set or clear the web gateway used while NAME is active
+///   /models gateway NAME URL|none - set or clear (and save) the web gateway used while NAME is active
 ///   /models NAME            - same as set
 /// </summary>
 public sealed class ModelsCommand : ICommand
@@ -32,7 +32,6 @@ public sealed class ModelsCommand : ICommand
     public async Task ExecuteAsync(string[] args, CommandContext context, CancellationToken ct)
     {
         var registry = context.BackendRegistry;
-        var pool = context.LlmClientPool;
 
         if (registry is null)
         {
@@ -76,14 +75,7 @@ public sealed class ModelsCommand : ICommand
                     context.Renderer.WriteWarning("Usage: /models remove NAME");
                     return;
                 }
-                if (!registry.Has(rest))
-                {
-                    context.Renderer.WriteWarning($"Unknown backend '{rest}'.");
-                    return;
-                }
-                registry.Remove(rest);
-                pool?.Invalidate(rest);
-                context.Renderer.WriteInfo($"Backend '{rest}' removed.");
+                RemoveBackend(context, registry, rest);
                 return;
 
             case "set":
@@ -369,8 +361,7 @@ public sealed class ModelsCommand : ICommand
         {
             r.WriteWarning(current is null
                 ? $"Unknown backend '{rest.Trim()}'."
-                : $"'{current.Name}' is not a saved backend (it comes from settings or the environment); " +
-                  "add it with /models add to manage it here.");
+                : NotSavedMessage(current.Name));
             return;
         }
         var name = current.Name;
@@ -568,8 +559,8 @@ public sealed class ModelsCommand : ICommand
     /// <summary>
     /// "/models gateway NAME URL|none": sets or clears the web gateway used while NAME is the
     /// active backend. Same validation and key naming as the CLI and the ACP API; the key is
-    /// asked for with a masked prompt and never shown. Like other /models edits this changes
-    /// the running registry only; persist with <c>openmono config backends set</c>.
+    /// asked for with a masked prompt and never shown. Saved through the same writer as
+    /// <c>openmono config backends set --web-gateway</c>; only saved backends can change.
     /// </summary>
     internal async Task SetGatewayAsync(CommandContext context, BackendRegistry registry, string rest, CancellationToken ct)
     {
@@ -590,26 +581,97 @@ public sealed class ModelsCommand : ICommand
             context.Renderer.WriteWarning("The web gateway must be an absolute http(s) URL (or none).");
             return;
         }
-        registry.Add(resolved with { WebGateway = url });
-        GatewayCapabilities.ResetCache();
-        if (url is null)
+        var file = BackendsFile(context);
+        if (!BackendConfigWriter.Exists(file, resolved.Name))
         {
-            registry.SetWebGatewayKey(resolved.Name, null);
-            context.Renderer.WriteInfo($"Web gateway cleared for '{resolved.Name}' (web tools use the global gateway).");
+            context.Renderer.WriteWarning(NotSavedMessage(resolved.Name));
             return;
         }
-        await PromptForGatewayKeyAsync(context, registry, resolved.Name, ct);
-        context.Renderer.WriteInfo($"Web gateway for '{resolved.Name}': {url}");
+
+        // The gateway key is asked before anything is written; a single Ctrl+C (or Esc)
+        // abandons the change. Enter keeps the stored gateway key (or none: the backend key).
+        string? gwKey = null;
+        if (url is not null)
+        {
+            using var scope = context.Renderer.BeginCancellablePrompts();
+            try
+            {
+                var k = await AskKeyAsync(context, $"Web gateway key for '{resolved.Name}' (Enter = keep / use the backend key):", ct);
+                if (k is null) { Cancelled(context); return; }
+                if (k.Length > 0) gwKey = k;
+            }
+            catch (PromptCancelledException) { Cancelled(context); return; }
+        }
+
+        // Disk first (same writer as `openmono config backends set --web-gateway`), then memory.
+        try
+        {
+            BackendConfigWriter.SetWebGateway(file, resolved.Name, url ?? "", url is null ? "" : gwKey);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            context.Renderer.WriteError($"Could not save to {file}: {ex.Message}");
+            return;
+        }
+        registry.Add(resolved with { WebGateway = url });
+        if (url is null) registry.SetWebGatewayKey(resolved.Name, null);
+        else if (gwKey is not null) registry.SetWebGatewayKey(resolved.Name, gwKey);
+        GatewayCapabilities.ResetCache();
+        context.Renderer.WriteInfo(url is null
+            ? $"Web gateway cleared for '{resolved.Name}' (web tools use the global gateway); saved to {file}."
+            : $"Web gateway for '{resolved.Name}': {url}{(gwKey is null ? "" : " (gateway key set)")}; saved to {file}.");
     }
 
-    private async Task PromptForGatewayKeyAsync(CommandContext context, BackendRegistry registry, string name, CancellationToken ct)
+    /// <summary>
+    /// "/models remove NAME": deletes the saved entry and its keys through the same writer
+    /// as `openmono config backends remove`, then drops it from the running registry.
+    /// Backends that come from settings or the environment are not removable here (they
+    /// would come back on the next start).
+    /// </summary>
+    private static void RemoveBackend(CommandContext context, BackendRegistry registry, string name)
     {
-        var key = await PromptForKeyAsync(context, name, ct, $"Web gateway key for '{name}' (Enter = use the backend key):");
-        if (string.IsNullOrEmpty(key)) return;
-        registry.SetWebGatewayKey(name, key);
-        context.Renderer.WriteInfo($"Gateway key stored in memory for '{name}' (lost on restart; " +
-                                   "persist with: openmono config backends set NAME --web-gateway-key ...).");
+        var r = context.Renderer;
+        if (!registry.Has(name))
+        {
+            r.WriteWarning($"Unknown backend '{name}'.");
+            return;
+        }
+        if (name.Equals(BackendRegistry.DefaultBackendName, StringComparison.OrdinalIgnoreCase)
+            && registry.DefaultName.Equals(BackendRegistry.DefaultBackendName, StringComparison.OrdinalIgnoreCase))
+        {
+            r.WriteWarning("The 'default' backend (from llm.endpoint) cannot be removed while it is the default; " +
+                           "move the default first: openmono config backends set-default <name>");
+            return;
+        }
+        var file = BackendsFile(context);
+        if (!BackendConfigWriter.Exists(file, name))
+        {
+            r.WriteWarning(NotSavedMessage(name));
+            return;
+        }
+        string? keyWarning;
+        try
+        {
+            if (!BackendConfigWriter.Remove(file, name, out keyWarning))
+            {
+                r.WriteWarning($"'{name}' is no longer in {file}; nothing removed.");
+                return;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            r.WriteError($"Could not save to {file}: {ex.Message}");
+            return;
+        }
+        registry.Remove(name);
+        context.LlmClientPool?.Invalidate(name);
+        r.WriteInfo($"Backend '{name}' removed from {file}.");
+        if (keyWarning is not null) r.WriteWarning(keyWarning);
     }
+
+    private static string NotSavedMessage(string name)
+        => $"'{name}' is not a saved backend (it comes from settings or the environment); " +
+           "add it with /models add to manage it here.";
 
     private async Task SwitchBackendAsync(CommandContext context, BackendRegistry registry, string name, CancellationToken ct)
     {

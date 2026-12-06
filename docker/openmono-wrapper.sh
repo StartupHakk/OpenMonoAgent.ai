@@ -36,6 +36,13 @@ DOCKER_ARGS=(
   -e "OPENMONO_IN_CONTAINER=1"
 )
 
+# The shared ACP token from before per-container tokens (~/.openmono/acp.token) is
+# no longer used but is left on disk for the user. Hide it from the sandbox the same
+# way as host-bridge.json — only when it exists, so Docker never creates it.
+if [[ -e "${CONFIG_DIR}/acp.token" ]]; then
+  DOCKER_ARGS+=(-v "/dev/null:/home/agent/.openmono/acp.token:ro")
+fi
+
 # Docker socket is opt-in only: the default agent must NOT get the host daemon.
 # Set OPENMONO_DOCKER_SOCK=1 when the task actually needs docker against the
 # host. OPENMONO_NO_DOCKER_SOCK=1 remains supported as an explicit veto.

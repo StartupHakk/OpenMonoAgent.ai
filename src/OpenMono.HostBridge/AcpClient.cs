@@ -22,12 +22,16 @@ public sealed class AcpClient : IDisposable
 {
     private readonly HttpClient _http;
     private readonly string? _explicitToken;
+    private readonly Lock _authLock = new();
+    private string? _currentToken;
     private bool _disposed;
 
     /// <param name="bearerToken">
-    /// Token to send. When omitted, the client reads <c>~/.openmono/acp.token</c>
-    /// (or <c>OPENMONO_ACP_TOKEN</c>) on each call until one is available, so a
-    /// client constructed before the agent process creates the file still works.
+    /// Token to send. When omitted, the client reads the token of the agent it talks to
+    /// from that agent's own per-container token file
+    /// (<see cref="AcpAuthToken.TryReadForEndpoint"/>, keyed by the ACP port) and keeps it
+    /// in memory. The file is re-read on every call, so a client created before the agent
+    /// wrote it works, and a restarted agent's new token is picked up.
     /// </param>
     public AcpClient(string? bearerToken = null)
     {
@@ -39,19 +43,23 @@ public sealed class AcpClient : IDisposable
         };
     }
 
-    private void EnsureAuth()
+    private void EnsureAuth(string baseUrl)
     {
-        if (_http.DefaultRequestHeaders.Authorization is not null)
-            return;
-        var token = _explicitToken ?? AcpAuthToken.TryReadInstalled();
+        var token = _explicitToken ?? AcpAuthToken.TryReadForEndpoint(baseUrl);
         if (string.IsNullOrEmpty(token))
             return;
-        _http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        lock (_authLock)
+        {
+            if (string.Equals(token, _currentToken, StringComparison.Ordinal))
+                return;
+            _currentToken = token;
+            _http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        }
     }
 
     public async Task<JsonElement> GetDiscoveryAsync(string baseUrl, CancellationToken ct)
     {
-        EnsureAuth();
+        EnsureAuth(baseUrl);
         using var res = await _http.GetAsync($"{baseUrl}/api/v1/discovery", ct);
         res.EnsureSuccessStatusCode();
         var doc = await res.Content.ReadFromJsonAsync<JsonDocument>(cancellationToken: ct);
@@ -60,7 +68,7 @@ public sealed class AcpClient : IDisposable
 
     public async Task<string> CreateSessionAsync(string baseUrl, string? model, CancellationToken ct)
     {
-        EnsureAuth();
+        EnsureAuth(baseUrl);
         using var res = await _http.PostAsJsonAsync(
             $"{baseUrl}/api/v1/sessions", new { model }, ct);
         res.EnsureSuccessStatusCode();
@@ -72,7 +80,7 @@ public sealed class AcpClient : IDisposable
 
     public async Task EnsureSessionAsync(string baseUrl, string sessionId, CancellationToken ct)
     {
-        EnsureAuth();
+        EnsureAuth(baseUrl);
         using var res = await _http.GetAsync($"{baseUrl}/api/v1/sessions/{sessionId}", ct);
         if (res.StatusCode == System.Net.HttpStatusCode.NotFound)
             throw new InvalidOperationException($"ACP session not found: {sessionId}");
@@ -87,7 +95,7 @@ public sealed class AcpClient : IDisposable
     /// </summary>
     public async Task<string> SetModeAsync(string baseUrl, string sessionId, string mode, CancellationToken ct)
     {
-        EnsureAuth();
+        EnsureAuth(baseUrl);
         using var res = await _http.PostAsJsonAsync(
             $"{baseUrl}/api/v1/sessions/{sessionId}/turn", new { mode }, ct);
         res.EnsureSuccessStatusCode();
@@ -105,7 +113,7 @@ public sealed class AcpClient : IDisposable
     public async Task<(bool HostEnabled, bool Queued, string? Error)> SetHostAsync(
         string baseUrl, string sessionId, string action, CancellationToken ct)
     {
-        EnsureAuth();
+        EnsureAuth(baseUrl);
         using var res = await _http.PostAsJsonAsync(
             $"{baseUrl}/api/v1/sessions/{sessionId}/host", new { action }, ct);
         var body = await res.Content.ReadAsStringAsync(ct);
@@ -138,7 +146,7 @@ public sealed class AcpClient : IDisposable
         object payload,
         [EnumeratorCancellation] CancellationToken ct)
     {
-        EnsureAuth();
+        EnsureAuth(baseUrl);
         var json = JsonSerializer.Serialize(payload, BridgeConfig.WebOptions());
         using var content = new StringContent(json, Encoding.UTF8, "application/json");
         using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/v1/sessions/{sessionId}/turn")

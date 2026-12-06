@@ -15,7 +15,7 @@ public sealed class AcpRequestGuardTests : IDisposable
     {
         _dir = Path.Combine(Path.GetTempPath(), $"openmono-guard-{Guid.NewGuid():N}");
         Directory.CreateDirectory(_dir);
-        _token = AcpAuthToken.LoadOrCreate(_dir);
+        _token = AcpAuthToken.CreateForRun(Port, _dir);
     }
 
     public void Dispose()

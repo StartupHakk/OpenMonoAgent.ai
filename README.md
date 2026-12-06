@@ -211,7 +211,7 @@ Self-hosted search via SearXNG — your queries never leave the machine. Anti-bo
 <td valign="top">
 
 <strong style="color:#A3FF66;">12</strong> · **VS Code extension**  
-The full agent loop in your editor sidebar — streaming responses, live Markdown, file edits, bash, and permission prompts without leaving VS Code. Connects to the local agent over ACP on port `7475`. The server binds to loopback and requires the per-install bearer token in `~/.openmono/acp.token`. Also works in Cursor.
+The full agent loop in your editor sidebar — streaming responses, live Markdown, file edits, bash, and permission prompts without leaving VS Code. Connects to the local agent over ACP on port `7475`. The server binds to loopback and requires a bearer token that each container generates on start and shares only through its own token directory. Also works in Cursor.
 
 `code --install-extension StartupHakk.openmono-agent`
 

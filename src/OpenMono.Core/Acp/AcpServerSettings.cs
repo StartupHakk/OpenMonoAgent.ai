@@ -39,6 +39,14 @@ public sealed class AcpServerSettings
 
     public string SessionsDirectory { get; set; } = "/data/acp-sessions";
 
+    /// <summary>
+    /// Directory for this run's ACP token file. Empty = <c>OPENMONO_ACP_TOKEN_DIR</c> (the
+    /// per-container mount set by launchers), else a per-port directory under the XDG state
+    /// dir. See <see cref="AcpAuthToken"/>.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? TokenDirectory { get; set; }
+
     public TimeSpan PendingUserResponseTimeout => TimeSpan.FromMinutes(PendingUserResponseTimeoutMinutes);
 }
 

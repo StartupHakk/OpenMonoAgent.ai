@@ -77,6 +77,18 @@ public sealed class AgentContainer
         return args.ToString();
     }
 
+    /// <summary>
+    /// This container's own ACP token directory: a fresh owner-only host directory keyed
+    /// by the published ACP port, mounted only into this container. The agent writes a new
+    /// token there on every start; only the directory path is passed in the environment.
+    /// </summary>
+    internal static string BuildAcpTokenMountArgs(int hostPort)
+    {
+        var dir = OpenMono.Acp.AcpAuthToken.PrepareHostDirForPort(hostPort);
+        return $"-v \"{dir}:{OpenMono.Acp.AcpAuthToken.ContainerMountPath}\" " +
+               $"-e {OpenMono.Acp.AcpAuthToken.DirEnvVar}={OpenMono.Acp.AcpAuthToken.ContainerMountPath} ";
+    }
+
     public async Task<string> EnsureAsync(int hostPort, bool fresh, CancellationToken ct)
     {
         RequireDocker();
@@ -107,6 +119,7 @@ public sealed class AgentContainer
         args.Append($"-p 127.0.0.1:{hostPort}:{ContainerAcpPort} ");
         args.Append($"-v \"{_workDir}:/workspace\" ");
         args.Append($"-v \"{home}/.openmono:/home/agent/.openmono\" ");
+        args.Append(BuildAcpTokenMountArgs(hostPort));
         AppendGitMounts(args, home);
         args.Append("-e HOME=/home/agent ");
         args.Append($"-e WORKSPACE=\"{_workDir}\" ");

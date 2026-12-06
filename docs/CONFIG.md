@@ -182,7 +182,7 @@ Flags passed to `openmono agent` override settings.json and env vars for that se
 | `--classic` | — | Use classic scrolling terminal instead of TUI |
 | `--no-acp` | — | Disable the ACP server |
 | `--acp-only` | — | Start in ACP server mode (no TUI) — for VS Code / Cursor extension |
-| `--acp-port <port>` | — | ACP server port (default: `7475`). The server binds loopback only and requires `Authorization: Bearer` with the token in `~/.openmono/acp.token` |
+| `--acp-port <port>` | — | ACP server port (default: `7475`). The server binds loopback only and requires `Authorization: Bearer` with this run's token (`acp.token` in the container's token directory, see [SETUP](SETUP.md#vs-code--cursor-extension)) |
 | `--git-profile <name>` | `git.default` | Select a git auth profile for this session's commits/pushes (see `git` below) |
 
 ---
@@ -576,7 +576,7 @@ Every way of creating or editing a backend takes the same two fields, validates 
 | `openmono config backends set NAME` | `--web-gateway URL\|none` | `--web-gateway-key-file PATH`, `--web-gateway-key-stdin` (or `--web-gateway-key KEY`; `""` clears) |
 | ACP `POST /api/v1/backends` / VS Code extension | `web_gateway` | `web_gateway_key` (write-only) |
 | TUI `/models add` / `/models edit NAME` (wizards), `/models add NAME URL --web-gateway=URL` | prompted / as shown | masked prompt; saved to `backend-secrets.json` on confirm |
-| TUI `/models gateway NAME URL\|none` | as shown | masked prompt; kept in memory for the running session |
+| TUI `/models gateway NAME URL\|none` | as shown | masked prompt; saved to backends.json / backend-secrets.json (saved backends only) |
 
 `openmono config backends list`, `/models list` and `GET /api/v1/backends` show the gateway URL and whether a gateway key is stored, never the key. `openmono config backends remove NAME` also deletes `NAME@web_gateway`. A running agent picks up these edits on its next web tool call (it re-reads `backends.json` / `backend-secrets.json` when their modification time changed).
 
@@ -682,7 +682,7 @@ The ACP server is configured mostly through CLI flags (see above). One key is re
 
 Request rules (see [SECURITY.md](SECURITY.md#acp-server-access-control) for why):
 
-- Every request needs `Authorization: Bearer <token>` with the value from `~/.openmono/acp.token`.
+- Every request needs `Authorization: Bearer <token>` with this container's token (`~/.local/state/openmono/acp/port-<port>/acp.token` on the host; new on every start).
 - POST needs `Content-Type: application/json`, even with no body (send `{}`).
 - PUT, PATCH and DELETE need `Content-Type: application/json` only when they carry a body.
 - The token protects against other local users, web pages and the network. It does not protect against code running inside the agent's own container, which can read the token.
@@ -763,5 +763,5 @@ none.
 | `OPENMONO_TOOL_LOG_MAX_BYTES_PER_SESSION` | `logging.tool_results.max_bytes_per_session` |
 | `OPENMONO_TOOL_LOG_MAX_BYTES_PER_CALL` | `logging.tool_results.max_bytes_per_call` |
 | `OPENMONO_ACP_ALLOWED_HOSTS` | `acp_server.allowed_hosts` — comma-separated; merged with the settings list |
-| `OPENMONO_ACP_TOKEN` | Seeds `acp.token` only when the file does not exist yet; an existing file wins (a mismatch logs a warning without either value) |
+| `OPENMONO_ACP_TOKEN_DIR` | Directory (not the token) where this run writes `acp.token`; launchers point it at the container's own mount `/run/openmono/acp`. `OPENMONO_ACP_TOKEN` is retired and ignored (with a warning) |
 | `OPENMONO_IN_CONTAINER` | Set to `1` to run the ACP container port relay when `/.dockerenv` and `/run/.containerenv` are both absent |

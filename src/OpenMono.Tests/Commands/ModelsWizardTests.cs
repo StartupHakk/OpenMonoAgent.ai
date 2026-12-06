@@ -14,7 +14,7 @@ using Xunit;
 namespace OpenMono.Tests.Commands;
 
 /// <summary>
-/// /models add and /models edit wizards: a completed wizard persists through the same
+/// /models add, edit, remove and gateway: a completed wizard persists through the same
 /// writer as `openmono config backends add/set` (backends.json + backend-secrets.json,
 /// both owner-only); a single Ctrl+C at any step writes nothing and leaves the TUI running.
 /// </summary>
@@ -319,6 +319,138 @@ public sealed class ModelsWizardTests : IDisposable
 
         r.Wrote("not a saved backend").Should().BeTrue();
         File.Exists(BackendsFile).Should().BeFalse();
+    }
+
+    // ── remove / gateway ────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task Remove_SavedBackend_DeletesEntryAndKeysOnDisk_ThenFromRegistry()
+    {
+        SeedExisting();
+        BackendConfigWriter.SetWebGateway(BackendsFile, "existing", "http://gw.example:47480", GwKey);
+        BackendConfigWriter.Add(BackendsFile, "other", "http://other.example:1/v1", null, null, "openai-compat", false, NewKey);
+        var registry = LoadedRegistry();
+        var r = new FakeScriptedRenderer();
+
+        await new ModelsCommand().ExecuteAsync(["remove", "existing"], Context(r, registry), CancellationToken.None);
+
+        BackendConfigWriter.Exists(BackendsFile, "existing").Should().BeFalse();
+        BackendConfigWriter.Exists(BackendsFile, "other").Should().BeTrue();
+        var secrets = BackendSecretsFile.Load(SecretsFile);
+        secrets.Should().NotContainKey("existing");
+        secrets.Should().NotContainKey(BackendSecretsFile.WebGatewayKeyName("existing"));
+        secrets["other"].Should().Be(NewKey);
+        registry.Has("existing").Should().BeFalse();
+        LoadedRegistry().Has("existing").Should().BeFalse("the removal survives a restart");
+        AssertNoSecretsIn(r, Key, GwKey, NewKey);
+    }
+
+    [Fact]
+    public async Task Remove_UnsavedBackend_IsRefused_AndNothingChanges()
+    {
+        SeedExisting();
+        var before = Snapshot();
+        var registry = LoadedRegistry();
+        registry.Add(new BackendDefinition { Name = "envonly", Endpoint = "http://env.example:1/v1" });
+        var r = new FakeScriptedRenderer();
+
+        await new ModelsCommand().ExecuteAsync(["remove", "envonly"], Context(r, registry), CancellationToken.None);
+
+        r.Wrote("not a saved backend").Should().BeTrue();
+        registry.Has("envonly").Should().BeTrue();
+        Snapshot().Should().BeEquivalentTo(before);
+    }
+
+    [Fact]
+    public async Task Remove_DefaultWhileDefault_IsRefused()
+    {
+        BackendConfigWriter.Add(BackendsFile, "default", "http://d.example:1/v1", null, null, "openai-compat", false, Key);
+        var before = Snapshot();
+        var registry = LoadedRegistry();
+        var r = new FakeScriptedRenderer();
+
+        await new ModelsCommand().ExecuteAsync(["remove", "default"], Context(r, registry), CancellationToken.None);
+
+        r.Wrote("cannot be removed while it is the default").Should().BeTrue();
+        Snapshot().Should().BeEquivalentTo(before);
+    }
+
+    [Fact]
+    public async Task Gateway_Set_SavesUrlAndMaskedKey_ThroughSharedWriter()
+    {
+        SeedExisting();
+        var registry = LoadedRegistry();
+        var r = new FakeScriptedRenderer();
+        r.EnqueueSecret(GwKey);
+
+        await new ModelsCommand().ExecuteAsync(["gateway", "existing", "http://gw.example:47480"],
+            Context(r, registry), CancellationToken.None);
+
+        Entry(BackendsFile, "existing")["web_gateway"]!.GetValue<string>().Should().Be("http://gw.example:47480");
+        File.ReadAllText(BackendsFile).Should().NotContain(GwKey);
+        BackendSecretsFile.Load(SecretsFile)[BackendSecretsFile.WebGatewayKeyName("existing")].Should().Be(GwKey);
+        if (!OperatingSystem.IsWindows())
+            File.GetUnixFileMode(SecretsFile).Should().Be(UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        registry.Get("existing")!.WebGateway.Should().Be("http://gw.example:47480");
+        registry.GetWebGatewayKey("existing").Should().Be(GwKey);
+        var reloaded = LoadedRegistry();
+        reloaded.Get("existing")!.WebGateway.Should().Be("http://gw.example:47480");
+        reloaded.GetWebGatewayKey("existing").Should().Be(GwKey);
+        AssertNoSecretsIn(r, Key, GwKey);
+        r.OpenCancelScopes.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Gateway_None_ClearsUrlAndKeyOnDisk()
+    {
+        SeedExisting();
+        BackendConfigWriter.SetWebGateway(BackendsFile, "existing", "http://gw.example:47480", GwKey);
+        var registry = LoadedRegistry();
+        var r = new FakeScriptedRenderer();
+
+        await new ModelsCommand().ExecuteAsync(["gateway", "existing", "none"], Context(r, registry), CancellationToken.None);
+
+        Entry(BackendsFile, "existing").ContainsKey("web_gateway").Should().BeFalse();
+        BackendSecretsFile.Load(SecretsFile).Should().NotContainKey(BackendSecretsFile.WebGatewayKeyName("existing"));
+        BackendSecretsFile.Load(SecretsFile)["existing"].Should().Be(Key, "the backend key itself stays");
+        registry.Get("existing")!.WebGateway.Should().BeNull();
+        registry.GetWebGatewayKey("existing").Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Gateway_CtrlCOrEscAtKeyPrompt_WritesNothing(bool ctrlC)
+    {
+        SeedExisting();
+        var before = Snapshot();
+        var registry = LoadedRegistry();
+        var r = new FakeScriptedRenderer();
+        if (ctrlC) r.EnqueueSecret(FakeScriptedRenderer.CtrlC); else r.EnqueueSecret((string?)null);
+
+        var act = () => new ModelsCommand().ExecuteAsync(["gateway", "existing", "http://gw.example:47480"],
+            Context(r, registry), CancellationToken.None);
+        await act.Should().NotThrowAsync();
+
+        Snapshot().Should().BeEquivalentTo(before);
+        registry.Get("existing")!.WebGateway.Should().BeNull();
+        r.Wrote("Cancelled — nothing saved.").Should().BeTrue();
+        r.OpenCancelScopes.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Gateway_UnsavedBackend_IsRefused()
+    {
+        var registry = new BackendRegistry();
+        registry.Add(new BackendDefinition { Name = "envonly", Endpoint = "http://env.example:1/v1" });
+        var r = new FakeScriptedRenderer();
+
+        await new ModelsCommand().ExecuteAsync(["gateway", "envonly", "http://gw.example:47480"],
+            Context(r, registry), CancellationToken.None);
+
+        r.Wrote("not a saved backend").Should().BeTrue();
+        File.Exists(BackendsFile).Should().BeFalse();
+        registry.Get("envonly")!.WebGateway.Should().BeNull();
     }
 
     // ── the real TUI reader ─────────────────────────────────────────────────

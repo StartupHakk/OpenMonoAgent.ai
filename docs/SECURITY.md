@@ -58,7 +58,7 @@ We prefer coordinated disclosure. Please do not publish exploit details until we
 
 OpenMonoAgent is designed so that:
 
-- The ACP server (port 7475, used by the VS Code / Cursor extension) binds to loopback, requires a per-install bearer token (`~/.openmono/acp.token`, mode 0600), and rejects non-local `Host` / `Origin` headers. POST requests must use `Content-Type: application/json`, as must PUT, PATCH and DELETE requests that carry a body. See [ACP server access control](#acp-server-access-control).
+- The ACP server (port 7475, used by the VS Code / Cursor extension) binds to loopback, requires a per-container bearer token (new on every start, mode 0600, see below), and rejects non-local `Host` / `Origin` headers. POST requests must use `Content-Type: application/json`, as must PUT, PATCH and DELETE requests that carry a body. See [ACP server access control](#acp-server-access-control).
 - Inference backend API keys are stored in `~/.openmono/backend-secrets.json` (0600), not in `backends.json`
 - The web gateway publishes on loopback (`GATEWAY_BIND=127.0.0.1`) by default, so it is not reachable from the local network. Agents started by the launcher reach it as `http://caddy:8080` on the shared network; agents started with plain `docker run` (the editor extension) use `host.docker.internal:<GATEWAY_PORT>`, which Docker Desktop routes to loopback and which, on Linux, resolves to the docker bridge IP — the launcher therefore also publishes on that IP (never on the LAN). Set `GATEWAY_BIND=0.0.0.0` in `docker/.env` only when other machines must reach the gateway directly
 - The API key is never put in a container's environment (where `docker inspect` would show it): the launcher, compose file, host bridge and editor extension start agents without it, and the agent reads `llm.api_key` and the per-backend keys from the bind-mounted `~/.openmono` (`settings.json`, `backend-secrets.json`). An `OPENMONO_API_KEY` set in the environment of a process the agent runs in still works, but spawners no longer forward it
@@ -73,7 +73,7 @@ Threat modeling and hardening of these boundaries is ongoing. Security reports h
 
 This is security hardening for the agent-control API the editor extension uses.
 
-**What the token protects against.** Every `/api/v1/*` request must send `Authorization: Bearer <token>` with the value from `acp.token`. Together with the `Host`, `Origin` and content-type checks, this keeps out:
+**What the token protects against.** Every `/api/v1/*` request must send `Authorization: Bearer <token>` with the value from that container's `acp.token`. Together with the `Host`, `Origin` and content-type checks, this keeps out:
 
 - other local users, and local processes that cannot read your `~/.openmono` directory
 - web pages open in your browser, including DNS-rebinding pages that resolve their own name to `127.0.0.1`
@@ -85,7 +85,7 @@ This is security hardening for the agent-control API the editor extension uses.
 
 **Content type.** A browser can send a cross-site POST with a simple content type such as `text/plain` without asking the server first (no CORS preflight), so every POST must be `application/json`, including POSTs with no body (send `{}`). Cross-site PUT, PATCH and DELETE always trigger a preflight, so they need `application/json` only when they carry a body (`Content-Length` above zero or a chunked body). A bodyless `DELETE /api/v1/sessions/{id}` or `PUT /api/v1/backends/{name}/default` needs only the token.
 
-**Token file precedence.** An existing `acp.token` always wins. `OPENMONO_ACP_TOKEN` only seeds the file when it does not exist yet; if the variable is set and differs from the file, the agent logs a warning (never either value) and uses the file.
+**Per-container tokens.** Each agent start generates a new token and writes it (`0600`) only to that container's own token directory (`~/.local/state/openmono/acp/port-<port>/` on the host, mounted at `/run/openmono/acp` in that one container) — never to the shared `~/.openmono` that every container mounts, and never to the environment, where `docker inspect` would show it. Clients keep it in memory. A restart rotates it, and one container's token is rejected by every other container. The old shared `~/.openmono/acp.token` and `OPENMONO_ACP_TOKEN` are no longer used; an existing file is left untouched on the host, and the wrapper and the VS Code extension hide it from the container with a read-only `/dev/null` mount (as they do for `host-bridge.json`). Delete it whenever you like.
 
 **Backend keys.** API keys live in `backend-secrets.json` (0600) beside `backends.json`. Writes go to a 0600 temp file that is renamed into place, and they merge rather than replace: entries the writer did not load are kept. A secrets file that cannot be parsed is never overwritten; a one-time `backend-secrets.json.bak` copy is kept and saves fail with an error until the file is fixed or moved aside. During migration from an older `backends.json`, an existing secrets entry wins over a legacy `api_key`, and the legacy field is removed only after the key is stored.
 

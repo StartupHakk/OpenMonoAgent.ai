@@ -75,6 +75,34 @@ public static class BackendConfigWriter
         return true;
     }
 
+    /// <summary>
+    /// Removes a backend entry from backends.json, then its key and gateway key from
+    /// backend-secrets.json. False when the entry is not in the file (nothing written).
+    /// <paramref name="keyWarning"/> is set when the definition went but the secrets file
+    /// could not be updated (it never contains a key).
+    /// </summary>
+    public static bool Remove(string backendsFile, string name, out string? keyWarning)
+    {
+        keyWarning = null;
+        var doc = File.Exists(backendsFile) ? JsonNode.Parse(File.ReadAllText(backendsFile)) : null;
+        if (doc is not JsonObject root || !root.ContainsKey(name))
+            return false;
+
+        root.Remove(name);
+        WriteAtomic(backendsFile, root.ToJsonString(Indented));
+        try
+        {
+            BackendSecretsFile.Update(BackendSecretsFile.PathFor(backendsFile), all =>
+            {
+                all.Remove(name);
+                all.Remove(BackendSecretsFile.WebGatewayKeyName(name));
+            });
+        }
+        catch (BackendSecretsUnreadableException ex) { keyWarning = $"its key was not removed: {ex.Message}"; }
+        catch (Exception) { /* the definition is already gone */ }
+        return true;
+    }
+
     /// <summary>True when <paramref name="name"/> has an entry in backends.json.</summary>
     public static bool Exists(string backendsFile, string name)
     {

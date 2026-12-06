@@ -461,24 +461,9 @@ public static class ConfigCommand
                     return ("the 'default' backend (from llm.endpoint) cannot be removed while it is the default; " +
                             "move the default first: openmono config backends set-default <name>", 1);
 
-                var fileDoc = File.Exists(backendsFile) ? JsonNode.Parse(File.ReadAllText(backendsFile)) : null;
-                if (fileDoc is JsonObject o && o.TryGetPropertyValue(name, out _))
-                {
-                    o.Remove(name);
-                    WriteBackendsAtomic(backendsFile, o.ToJsonString(Indented));
-                    var keyNote = "";
-                    try
-                    {
-                        BackendSecretsFile.Update(BackendSecretsFile.PathFor(backendsFile), all =>
-                        {
-                            all.Remove(name);
-                            all.Remove(BackendSecretsFile.WebGatewayKeyName(name));
-                        });
-                    }
-                    catch (BackendSecretsUnreadableException ex) { keyNote = $"\nwarning: its key was not removed: {ex.Message}"; }
-                    catch (Exception) { /* the registry entry is already gone */ }
-                    return ($"removed backend '{name}'  [{backendsFile}]{keyNote}", 0);
-                }
+                if (BackendConfigWriter.Remove(backendsFile, name, out var keyWarning))
+                    return ($"removed backend '{name}'  [{backendsFile}]" +
+                            (keyWarning is null ? "" : $"\nwarning: {keyWarning}"), 0);
                 return ($"backend '{name}' not found.", 1);
             }
 

@@ -10,6 +10,10 @@ All notable changes to OpenMono.ai are documented here.
 
 - **Backend gateway fields everywhere** — `openmono config backends add` takes `--web-gateway` / `--web-gateway-key`, the new `openmono config backends set NAME` edits any field of an existing backend, `list` shows the gateway URL and key presence, and `remove` drops the gateway key. The TUI gains `/models add … --web-gateway=URL` and `/models gateway NAME URL|none`. All paths share one URL check and keep keys in `backend-secrets.json` only.
 
+### Changed
+
+- **Per-container ACP token** — the ACP server now generates a fresh token on every start and writes it (0600) only to that container's own token directory (`~/.local/state/openmono/acp/port-<port>/`, mounted at `/run/openmono/acp`; `OPENMONO_ACP_TOKEN_DIR` names the directory, never the token). The extension, the host bridge and `acp-smoke.sh` read it into memory for the port they connect to. A restart rotates it and one container's token is rejected by another. The shared `~/.openmono/acp.token` and `OPENMONO_ACP_TOKEN` are retired: no longer read or written, and an existing file is left in place (the wrapper and the extension hide it from the container with a read-only `/dev/null` mount).
+
 ### Fixed
 
 - **macOS Prism build embeds the right web UI** — without npm, the fork's UI step asked the HF bucket for `b<commit count>` (`b1` in our shallow clone, `b10772` in a full one; neither exists) and fell back to `latest`, whose layout changed upstream at b12538 (2026-11-19) and fails the fork's `llama-ui-embed` check ("missing bundle[hash].js"). The installer now pins the UI build the fork actually carries (upstream `b10615`, its merge base) with its sha256 next to the fork ref, fetches and verifies it, and places it in `tools/ui/dist`, which the fork embeds first. Only if it cannot be fetched (or a custom `OPENMONO_PRISM_REF` has no `OPENMONO_PRISM_UI_VERSION`) does it build API-only, with a warning.

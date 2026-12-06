@@ -47,7 +47,10 @@ public static class AcpServer
 
         builder.Services.AddSingleton(settings);
 
-        var token = AcpAuthToken.LoadOrCreate(ResolveDataDirectory(services));
+        // Fresh token every start, in this container's own token directory (never the
+        // shared data dir): a restart rotates it, and other containers never see it.
+        var token = AcpAuthToken.CreateForRun(settings.Port, settings.TokenDirectory,
+            ResolveDataDirectory(services), OpenMono.Utils.Log.Info, OpenMono.Utils.Log.Warn);
         builder.Services.AddSingleton(token);
 
         var allowedPorts = new HashSet<int> { settings.Port, listenPort };

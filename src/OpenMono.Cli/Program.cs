@@ -530,7 +530,8 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
         {
             await acpHost.StartAsync(acpCts.Token);
             renderer.WriteInfo($"ACP server listening on http://127.0.0.1:{acp.Port}");
-            renderer.WriteInfo($"ACP auth token file: {AcpAuthToken.PathFor(config.DataDirectory)} (0600). Send it as Authorization: Bearer.");
+            renderer.WriteInfo($"ACP auth token file: {System.IO.Path.Combine(AcpAuthToken.ResolveDirectory(acp.Port, acp.TokenDirectory), AcpAuthToken.FileName)} " +
+                               "(0600, new each start). Send it as Authorization: Bearer.");
             renderer.WriteInfo($"Lock file: {lockFileWriter.LockFilePath}");
         }
         catch (Exception ex)
