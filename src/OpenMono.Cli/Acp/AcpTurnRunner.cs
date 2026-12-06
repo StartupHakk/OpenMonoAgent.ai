@@ -1194,8 +1194,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
     public Task OnToolStatusAsync(string callId, string status)
         => _writer.WriteEventAsync("tool_status", new { id = callId, status });
 
-    public Task OnToolEndAsync(string callId, string name, bool ok, double durationMs, string? reason = null, string? errorCode = null)
-        => _writer.WriteEventAsync("tool_end", new { id = callId, name, ok, duration_ms = durationMs, reason, error_code = errorCode });
+    public Task OnToolEndAsync(string callId, string name, bool ok, double durationMs, string? reason = null, string? errorCode = null, int? exitCode = null)
+        => _writer.WriteEventAsync("tool_end", new { id = callId, name, ok, duration_ms = durationMs, reason, error_code = errorCode, exit_code = exitCode });
 
     public Task OnToolResultPreviewAsync(string callId, string preview, string? artifactId)
         => _writer.WriteEventAsync("tool_result_preview", new

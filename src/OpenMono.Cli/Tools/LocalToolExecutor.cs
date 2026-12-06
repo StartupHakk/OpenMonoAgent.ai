@@ -142,9 +142,10 @@ public sealed class LocalToolExecutor : IToolExecutor
             if (_sink is not null)
             {
                 // OnToolStartAsync already called above, just send end
-                await _sink.OnToolEndAsync(call.Id, call.Name, ok: false, durationMs: 0.0);
+                await _sink.OnToolEndAsync(call.Id, call.Name, ok: false, durationMs: 0.0,
+                    reason: TruncateReason(planModeError), errorCode: ToolEndCodes.PlanModeBlocked);
             }
-            return ToolResult.Error(planModeError);
+            return ToolResult.Failure(planModeError, ToolEndCodes.PlanModeBlocked);
         }
 
         // HARD host-mode gate for HostExec. The tool definitions already hide
@@ -163,9 +164,10 @@ public sealed class LocalToolExecutor : IToolExecutor
             Log.Info($"Tool '{call.Name}' blocked: Host mode is off");
             if (_sink is not null)
             {
-                await _sink.OnToolEndAsync(call.Id, call.Name, ok: false, durationMs: 0.0);
+                await _sink.OnToolEndAsync(call.Id, call.Name, ok: false, durationMs: 0.0,
+                    reason: TruncateReason(hostOffError), errorCode: ToolEndCodes.CapabilityBlocked);
             }
-            return ToolResult.Error(hostOffError);
+            return ToolResult.Failure(hostOffError, ToolEndCodes.CapabilityBlocked);
         }
 
         var capabilities = tool.RequiredCapabilities(input);
@@ -214,9 +216,19 @@ public sealed class LocalToolExecutor : IToolExecutor
             _journal.RecordPermissionDecided(call.Id, false, reason);
             _output.WriteToolDenied(call.Name, reason ?? "Permission denied");
             Log.Info($"Tool denied: {call.Name} — {reason ?? "User denied"}");
-            return ToolResult.Error(
+            var denialCode = PermissionEngine.DenialCode(reason);
+            if (_sink is not null)
+            {
+                // tool_start was sent before the permission check; resolve the row
+                // so the client does not leave it pending.
+                await _sink.OnToolStatusAsync(call.Id, "failed");
+                await _sink.OnToolEndAsync(call.Id, call.Name, ok: false, durationMs: 0.0,
+                    reason: TruncateReason(reason ?? "User denied"), errorCode: denialCode);
+            }
+            return ToolResult.Failure(
                 $"Permission denied for {call.Name}: {reason ?? "User denied"}. " +
-                $"Do not retry this tool call. Ask the user how to proceed instead.");
+                $"Do not retry this tool call. Ask the user how to proceed instead.",
+                denialCode);
         }
         _journal.RecordPermissionDecided(call.Id, true);
 
@@ -411,10 +423,11 @@ public sealed class LocalToolExecutor : IToolExecutor
             // Send status before tool_end. Failures carry the machine-readable
             // error code plus a truncated reason so ACP consumers (SHS worker)
             // can react without parsing tool output text.
+            var endInfo = ToolEndInfo.FromResult(result);
             await _sink.OnToolStatusAsync(call.Id, result.IsError ? "failed" : "success");
             await _sink.OnToolEndAsync(call.Id, call.Name, ok: !result.IsError, durationMs: stopwatch.Elapsed.TotalMilliseconds,
                 reason: result.IsError ? TruncateReason(result.ErrorMessage) : null,
-                errorCode: result.ErrorCode);
+                errorCode: endInfo.ErrorCode, exitCode: endInfo.ExitCode);
         }
 
         await EmitLiveContextUsageAsync(force: true);
