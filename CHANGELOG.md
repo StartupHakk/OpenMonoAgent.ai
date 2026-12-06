@@ -20,10 +20,12 @@ All notable changes to OpenMono.ai are documented here.
 
 ### Security
 
+- **Keys without the command line** — `openmono config backends add|set|set-key` take `--key-file PATH` / `--key-stdin` (and `--web-gateway-key-file` / `--web-gateway-key-stdin`), and `openmono config set llm.api_key|web.gateway_key` take `--key-file` / `--key-stdin` (hidden prompt on a terminal), so keys stay out of shell history and the process list. The launcher now passes keys to `jq` via the environment and to `curl` via a config on stdin instead of argv. Help, setup hints and docs recommend the new forms; inline keys still work and print a reminder.
+
 - **Pair secret hidden from the sandbox in every launch path** — `docker/openmono-wrapper.sh` now mounts `/dev/null` over `~/.openmono/host-bridge.json` like docker-compose.yml (host-bridge's `compose run` already inherited it), and seeds a missing file as `{}` so Docker does not create an empty one. `tests/scripts/test-host-bridge-shadow.sh` guards all paths.
 
 - **Default key moves to the secrets file** — `llm.api_key` is migrated from `settings.json` into `backend-secrets.json` (`default`, 0600) on agent start, idempotently and after a timestamped 0600 backup; a conflicting key already in the secrets file is reported, not overwritten. `openmono config set llm.api_key` and every launcher/installer writer now store it there. Setting up the gateway stores its bearer as the global gateway key (`web.gateway_key`) and no longer overwrites an existing default key.
-- **Native llama-server binds loopback** — the macOS native launcher starts llama-server on `127.0.0.1` by default (override with `inference.host` or `OPENMONO_INFERENCE_HOST`; a non-loopback bind warns and requires a key) and passes the key with `--api-key-file` (0600, beside `docker/.env`) instead of `--api-key` on the command line.
+- **Native llama-server binds loopback** — the macOS native launcher starts llama-server on `127.0.0.1` by default (override with `inference.host` or `OPENMONO_INFERENCE_HOST`; a non-loopback bind warns and requires a key) and passes the key with `--api-key-file` (0600, beside `docker/.env`) instead of `--api-key` on the command line. Its health checks send the key through a curl config on stdin rather than `-H` on the command line, and a `LLAMA_API_KEY` exported in the calling shell is no longer inherited by the server as an extra accepted key.
 
 ## [1.10.1] - 2026-12-05
 

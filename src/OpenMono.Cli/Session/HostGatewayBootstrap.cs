@@ -108,6 +108,30 @@ public static class HostGatewayBootstrap
     public static Task<(HostGateway? Gateway, string? Error)> TryPairAsync(SessionState session, CancellationToken ct = default) =>
         PairCoreAsync(session, ct);
 
+    /// <summary>
+    /// One /ping against the daemon this session would pair with, bounded to a few
+    /// seconds so a black-holed route cannot stall a prompt. Never pairs.
+    /// </summary>
+    public static async Task<OpenMono.HostBridge.PingResponse> PingDaemonAsync(CancellationToken ct = default)
+    {
+        using var client = new OpenMono.HostBridge.HostDaemonClient(ResolveBaseUrl());
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(TimeSpan.FromSeconds(3));
+        return await client.PingAsync(cts.Token);
+    }
+
+    /// <summary>
+    /// The exact host-side command that starts the daemon this sandbox expects:
+    /// <c>openmono host daemon</c>, prefixed with the port when it is not the default.
+    /// </summary>
+    public static string StartDaemonCommand(string? baseUrl = null)
+    {
+        baseUrl ??= ResolveBaseUrl();
+        return Uri.TryCreate(baseUrl, UriKind.Absolute, out var u) && u.Port > 0 && u.Port.ToString(System.Globalization.CultureInfo.InvariantCulture) != DefaultPort
+            ? $"OPENMONO_HOST_DAEMON_PORT={u.Port} openmono host daemon"
+            : "openmono host daemon";
+    }
+
     private static async Task<HostGateway?> CreateCoreAsync(SessionState session, bool force, CancellationToken ct)
     {
         var existing = HostGatewayRegistry.Get(session.Id);

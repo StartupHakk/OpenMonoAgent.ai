@@ -9,11 +9,15 @@ namespace OpenMono.Commands;
 /// <summary>
 /// Lists configured inference backends and switches the active backend for the current
 /// session. The selected backend's endpoint + model become the target for all subsequent
-/// turns. API keys are stored in-memory only (never written to disk).
+/// turns. Backends added or edited here are saved through the same writer as
+/// <c>openmono config backends add/set</c> (backends.json; keys in backend-secrets.json,
+/// 0600). Keys are only ever read from masked prompts — never argv, logs or the transcript.
 ///
 ///   /models                 - interactive menu (TUI: numbered keys; terminal: numbered prompt)
 ///   /models list            - non-interactive listing of all backends
-///   /models add NAME endpoint [--model=NAME] [--nickname=NAME]
+///   /models add             - wizard: add a backend and save it
+///   /models add NAME endpoint [--model=NAME] [--nickname=NAME] [--web-gateway=URL]
+///   /models edit NAME       - wizard: edit a saved backend
 ///   /models remove NAME
 ///   /models set NAME        - switch to NAME (prompts for key if none stored)
 ///   /models gateway NAME URL|none - set or clear the web gateway used while NAME is active
@@ -58,6 +62,10 @@ public sealed class ModelsCommand : ICommand
                 await AddBackendAsync(context, registry, rest, ct);
                 return;
 
+            case "edit":
+                await RunEditWizardAsync(context, registry, rest, ct);
+                return;
+
             case "gateway":
                 await SetGatewayAsync(context, registry, rest, ct);
                 return;
@@ -97,7 +105,7 @@ public sealed class ModelsCommand : ICommand
 
             default:
                 context.Renderer.WriteWarning(
-                    "Usage: /models | /models list | /models add NAME endpoint | " +
+                    "Usage: /models | /models list | /models add [NAME endpoint] | /models edit NAME | " +
                     "/models remove NAME | /models set NAME | /models gateway NAME URL|none");
                 return;
         }
@@ -108,7 +116,7 @@ public sealed class ModelsCommand : ICommand
         var backends = registry.All;
         if (backends.Count == 0)
         {
-            context.Renderer.WriteWarning("No backends configured. Use /models add NAME endpoint to add one.");
+            context.Renderer.WriteWarning("No backends configured. Use /models add to add one.");
             return;
         }
 
@@ -154,7 +162,7 @@ public sealed class ModelsCommand : ICommand
         var backends = registry.All.ToList();
         if (backends.Count == 0)
         {
-            context.Renderer.WriteWarning("No backends configured. Use /models add NAME endpoint to add one.");
+            context.Renderer.WriteWarning("No backends configured. Use /models add to add one.");
             return;
         }
 
@@ -189,7 +197,7 @@ public sealed class ModelsCommand : ICommand
         var parts = rest.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length == 0)
         {
-            context.Renderer.WriteWarning("Usage: /models add NAME endpoint [--model=NAME] [--nickname=N] [--web-gateway=URL]");
+            await RunAddWizardAsync(context, registry, ct);
             return;
         }
 
@@ -198,19 +206,18 @@ public sealed class ModelsCommand : ICommand
 
         if (string.IsNullOrEmpty(endpoint))
         {
-            context.Renderer.WriteWarning("Usage: /models add NAME endpoint [--model=NAME]");
+            context.Renderer.WriteWarning("Usage: /models add NAME endpoint [--model=NAME]  (or just /models add for the wizard)");
             return;
         }
 
-        if (registry.Has(name))
+        if (ValidateNewName(registry, name) is { } nameError)
         {
-            context.Renderer.WriteWarning($"Backend '{name}' already exists. Use /models set NAME to switch.");
+            context.Renderer.WriteWarning(nameError);
             return;
         }
-
-        if (WebGatewayUrl.IsReservedName(name))
+        if (!IsHttpUrl(endpoint))
         {
-            context.Renderer.WriteWarning($"Backend name must not end with '{BackendSecretsFile.WebGatewaySuffix}'.");
+            context.Renderer.WriteWarning("The endpoint must be an absolute http(s) URL.");
             return;
         }
 
@@ -231,36 +238,332 @@ public sealed class ModelsCommand : ICommand
             }
         }
 
-        var def = new BackendDefinition
+        var spec = new NewBackend(name, endpoint, NullIfEmpty(defaultModel), NullIfEmpty(nickname), IsLoopback(endpoint), webGateway);
+        using var scope = context.Renderer.BeginCancellablePrompts();
+        try
         {
-            Name = name,
-            Endpoint = endpoint,
-            DefaultModel = defaultModel,
-            Nickname = string.IsNullOrEmpty(nickname) ? null : nickname,
-            IsLocal = endpoint.StartsWith("http://localhost", StringComparison.OrdinalIgnoreCase),
-            WebGateway = webGateway,
-        };
-
-        registry.Add(def);
-
-        if (!def.IsLocal)
-        {
-            var key = await PromptForKeyAsync(context, name, ct);
-            if (!string.IsNullOrEmpty(key))
+            if (!spec.IsLocal)
             {
-                registry.SetKey(name, key);
-                context.Renderer.WriteInfo($"Key stored in memory for '{name}' (lost on restart).");
+                var key = await AskKeyAsync(context, $"API key for backend '{name}' (Enter = none):", ct);
+                if (key is null) { Cancelled(context); return; }
+                spec.Key = key;
+            }
+            if (webGateway is not null)
+            {
+                var gwKey = await AskKeyAsync(context, $"Web gateway key for '{name}' (Enter = use the backend key):", ct);
+                if (gwKey is null) { Cancelled(context); return; }
+                spec.WebGatewayKey = gwKey;
             }
         }
+        catch (PromptCancelledException) { Cancelled(context); return; }
 
-        if (webGateway is not null)
-            await PromptForGatewayKeyAsync(context, registry, name, ct);
-
-        context.Renderer.WriteInfo($"Backend '{name}' added: {endpoint}");
-        context.Renderer.WriteInfo($"Default model: {def.DefaultModel ?? "(none)"}");
-        if (webGateway is not null)
-            context.Renderer.WriteInfo($"Web gateway: {webGateway}");
+        SaveNewBackend(context, registry, spec);
     }
+
+    // ── wizards ──────────────────────────────────────────────────────────────
+
+    /// <summary>A backend collected by /models add; keys stay in memory until saved.</summary>
+    private sealed record NewBackend(string Name, string Endpoint, string? Model, string? Nickname,
+        bool IsLocal, string? WebGateway)
+    {
+        public string? Key { get; set; }
+        public string? WebGatewayKey { get; set; }
+    }
+
+    private static string BackendsFile(CommandContext context)
+        => Path.Combine(context.Config.DataDirectory, "backends.json");
+
+    /// <summary>
+    /// "/models add" with no arguments: name → endpoint → API key (masked) → default model →
+    /// nickname → web gateway → gateway key (masked) → confirm. Nothing is written until the
+    /// final confirmation; a single Ctrl+C (or Esc on a masked prompt) at any step abandons
+    /// the add and returns to the TUI.
+    /// </summary>
+    internal async Task RunAddWizardAsync(CommandContext context, BackendRegistry registry, CancellationToken ct)
+    {
+        var r = context.Renderer;
+        if (!r.Interactive)
+        {
+            r.WriteWarning("The /models add wizard needs the interactive TUI. Use " +
+                           "/models add NAME endpoint, or: openmono config backends add NAME --endpoint URL --key-stdin");
+            return;
+        }
+
+        using var scope = r.BeginCancellablePrompts();
+        try
+        {
+            r.WriteInfo("Add a backend — press Ctrl+C at any step to cancel; nothing is saved until you confirm.");
+
+            var name = await AskValidatedAsync(context, "Backend name", ValidateNewName(registry), ct);
+            if (name is null) { Cancelled(context); return; }
+
+            var endpoint = await AskValidatedAsync(context, "Endpoint URL (e.g. http://host:8080/v1)",
+                v => IsHttpUrl(v) ? null : "The endpoint must be an absolute http(s) URL.", ct);
+            if (endpoint is null) { Cancelled(context); return; }
+            var isLocal = IsLoopback(endpoint);
+
+            var key = await AskKeyAsync(context,
+                $"API key for '{name}' (Enter = {(isLocal ? "none, local server" : "none")}):", ct);
+            if (key is null) { Cancelled(context); return; }
+
+            ct.ThrowIfCancellationRequested();
+            var model = (await r.AskUserAsync("Default model (Enter = none; the server's own default)", ct)).Trim();
+            ct.ThrowIfCancellationRequested();
+            var nickname = (await r.AskUserAsync("Nickname shown in menus (Enter = none)", ct)).Trim();
+
+            string? gateway = null;
+            var gatewayAnswer = await AskValidatedAsync(context, "Web gateway URL (Enter = none)",
+                v => v.Length == 0 || WebGatewayUrl.TryNormalize(v, out _) ? null
+                    : "The web gateway must be an absolute http(s) URL.", ct, allowEmpty: true);
+            if (gatewayAnswer is null) { Cancelled(context); return; }
+            if (gatewayAnswer.Length > 0) WebGatewayUrl.TryNormalize(gatewayAnswer, out gateway);
+
+            string gwKey = "";
+            if (gateway is not null)
+            {
+                var k = await AskKeyAsync(context, $"Web gateway key for '{name}' (Enter = use the backend key):", ct);
+                if (k is null) { Cancelled(context); return; }
+                gwKey = k;
+            }
+
+            var spec = new NewBackend(name, endpoint, NullIfEmpty(model), NullIfEmpty(nickname), isLocal, gateway)
+            {
+                Key = key,
+                WebGatewayKey = gwKey,
+            };
+
+            r.WriteInfo($"  name:        {name}{(spec.Nickname is null ? "" : $"  (\"{spec.Nickname}\")")}");
+            r.WriteInfo($"  endpoint:    {endpoint}{(isLocal ? "  (local)" : "")}");
+            r.WriteInfo($"  model:       {spec.Model ?? "(server default)"}");
+            r.WriteInfo($"  API key:     {(key.Length > 0 ? "set" : "none")}");
+            if (gateway is not null)
+                r.WriteInfo($"  web gateway: {gateway}{(gwKey.Length > 0 ? "  (gateway key set)" : "")}");
+            if (!await ConfirmAsync(context, $"Save backend '{name}'? [Y/n]", ct)) { Cancelled(context); return; }
+
+            SaveNewBackend(context, registry, spec);
+        }
+        catch (PromptCancelledException) { Cancelled(context); }
+    }
+
+    /// <summary>
+    /// "/models edit NAME": walks the saved fields of a backend (Enter keeps each one) and
+    /// saves only what changed, through the same writer as <c>config backends set</c>.
+    /// A single Ctrl+C at any step abandons the edit; nothing is written.
+    /// </summary>
+    internal async Task RunEditWizardAsync(CommandContext context, BackendRegistry registry, string rest, CancellationToken ct)
+    {
+        var r = context.Renderer;
+        if (string.IsNullOrWhiteSpace(rest))
+        {
+            r.WriteWarning("Usage: /models edit NAME");
+            return;
+        }
+        if (!r.Interactive)
+        {
+            r.WriteWarning("The /models edit wizard needs the interactive TUI. Use: openmono config backends set NAME ...");
+            return;
+        }
+        var current = registry.Resolve(rest.Trim());
+        var file = BackendsFile(context);
+        if (current is null || !BackendConfigWriter.Exists(file, current.Name))
+        {
+            r.WriteWarning(current is null
+                ? $"Unknown backend '{rest.Trim()}'."
+                : $"'{current.Name}' is not a saved backend (it comes from settings or the environment); " +
+                  "add it with /models add to manage it here.");
+            return;
+        }
+        var name = current.Name;
+
+        using var scope = r.BeginCancellablePrompts();
+        try
+        {
+            r.WriteInfo($"Edit backend '{name}' — Enter keeps a value, '-' clears it; Ctrl+C cancels without saving.");
+            var edit = new BackendConfigWriter.Edit();
+            var changes = new List<string>();
+
+            var endpoint = await AskValidatedAsync(context, $"Endpoint [{current.Endpoint}]",
+                v => v.Length == 0 || IsHttpUrl(v) ? null : "The endpoint must be an absolute http(s) URL.", ct, allowEmpty: true);
+            if (endpoint is null) { Cancelled(context); return; }
+            if (endpoint.Length > 0 && endpoint != current.Endpoint) { edit.Endpoint = endpoint; changes.Add("endpoint"); }
+
+            ct.ThrowIfCancellationRequested();
+            var model = (await r.AskUserAsync($"Default model [{current.DefaultModel ?? "none"}]", ct)).Trim();
+            if (model == "-" && current.DefaultModel is not null) { edit.Model = ""; changes.Add("model (cleared)"); }
+            else if (model.Length > 0 && model != "-" && model != current.DefaultModel) { edit.Model = model; changes.Add("model"); }
+
+            ct.ThrowIfCancellationRequested();
+            var nick = (await r.AskUserAsync($"Nickname [{current.Nickname ?? "none"}]", ct)).Trim();
+            if (nick == "-" && current.Nickname is not null) { edit.Nickname = ""; changes.Add("nickname (cleared)"); }
+            else if (nick.Length > 0 && nick != "-" && nick != current.Nickname) { edit.Nickname = nick; changes.Add("nickname"); }
+
+            var key = await AskKeyAsync(context,
+                $"API key [{(registry.HasKey(name) ? "set" : "none")}] (Enter = keep, '-' = remove):", ct);
+            if (key is null) { Cancelled(context); return; }
+            if (key == "-") { edit.Key = ""; changes.Add("API key (removed)"); }
+            else if (key.Length > 0) { edit.Key = key; changes.Add("API key"); }
+
+            var gwAnswer = await AskValidatedAsync(context, $"Web gateway [{current.WebGateway ?? "none"}] (none = clear)",
+                v => v.Length == 0 || WebGatewayUrl.TryNormalize(v, out _) ? null
+                    : "The web gateway must be an absolute http(s) URL (or none).", ct, allowEmpty: true);
+            if (gwAnswer is null) { Cancelled(context); return; }
+            var gateway = current.WebGateway;
+            if (gwAnswer.Length > 0)
+            {
+                WebGatewayUrl.TryNormalize(gwAnswer, out var g);
+                if (g != current.WebGateway)
+                {
+                    edit.WebGateway = g ?? "";
+                    changes.Add(g is null ? "web gateway (cleared)" : "web gateway");
+                    if (g is null) edit.WebGatewayKey = "";
+                }
+                gateway = g;
+            }
+            if (gateway is not null)
+            {
+                var gk = await AskKeyAsync(context,
+                    $"Web gateway key [{(registry.HasWebGatewayKey(name) ? "set" : "none")}] (Enter = keep, '-' = remove):", ct);
+                if (gk is null) { Cancelled(context); return; }
+                if (gk == "-") { edit.WebGatewayKey = ""; changes.Add("gateway key (removed)"); }
+                else if (gk.Length > 0) { edit.WebGatewayKey = gk; changes.Add("gateway key"); }
+            }
+
+            if (edit.IsEmpty)
+            {
+                r.WriteInfo("No changes — nothing saved.");
+                return;
+            }
+            r.WriteInfo($"  changes: {string.Join(", ", changes)}");
+            if (!await ConfirmAsync(context, $"Save changes to '{name}'? [Y/n]", ct)) { Cancelled(context); return; }
+
+            if (!BackendConfigWriter.Update(file, name, edit))
+            {
+                r.WriteWarning($"'{name}' is no longer in {file}; nothing saved.");
+                return;
+            }
+
+            registry.Add(current with
+            {
+                Endpoint = edit.Endpoint ?? current.Endpoint,
+                DefaultModel = edit.Model is null ? current.DefaultModel : NullIfEmpty(edit.Model),
+                Nickname = edit.Nickname is null ? current.Nickname : NullIfEmpty(edit.Nickname),
+                WebGateway = edit.WebGateway is null ? current.WebGateway : NullIfEmpty(edit.WebGateway),
+                IsLocal = edit.Endpoint is null ? current.IsLocal : IsLoopback(edit.Endpoint),
+            });
+            if (edit.Key is { Length: 0 }) registry.RemoveKey(name);
+            else if (edit.Key is not null) registry.SetKey(name, edit.Key);
+            if (edit.WebGatewayKey is not null) registry.SetWebGatewayKey(name, NullIfEmpty(edit.WebGatewayKey));
+            if (edit.WebGateway is not null) GatewayCapabilities.ResetCache();
+            context.LlmClientPool?.Invalidate(name);
+            r.WriteInfo($"Backend '{name}' updated ({string.Join(", ", changes)}) and saved to {file}.");
+        }
+        catch (PromptCancelledException) { Cancelled(context); }
+    }
+
+    /// <summary>Persists a new backend (same writer as the CLI), then applies it to the
+    /// running registry. Disk first: if the write fails nothing changes in memory.</summary>
+    private static void SaveNewBackend(CommandContext context, BackendRegistry registry, NewBackend spec)
+    {
+        var file = BackendsFile(context);
+        try
+        {
+            BackendConfigWriter.Add(file, spec.Name, spec.Endpoint, spec.Model, spec.Nickname,
+                "openai-compat", spec.IsLocal, NullIfEmpty(spec.Key),
+                spec.WebGateway, NullIfEmpty(spec.WebGatewayKey));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            context.Renderer.WriteError($"Could not save backend '{spec.Name}': {ex.GetType().Name}. Nothing was changed.");
+            return;
+        }
+
+        registry.Add(new BackendDefinition
+        {
+            Name = spec.Name,
+            Endpoint = spec.Endpoint,
+            DefaultModel = spec.Model,
+            Nickname = spec.Nickname,
+            IsLocal = spec.IsLocal,
+            WebGateway = spec.WebGateway,
+        });
+        if (!string.IsNullOrEmpty(spec.Key)) registry.SetKey(spec.Name, spec.Key);
+        if (!string.IsNullOrEmpty(spec.WebGatewayKey)) registry.SetWebGatewayKey(spec.Name, spec.WebGatewayKey);
+        if (spec.WebGateway is not null) GatewayCapabilities.ResetCache();
+        context.LlmClientPool?.Invalidate(spec.Name);
+
+        var r = context.Renderer;
+        r.WriteInfo($"Backend '{spec.Name}' added: {spec.Endpoint}  (saved to {file}" +
+                    $"{(string.IsNullOrEmpty(spec.Key) ? "" : "; key in backend-secrets.json")})");
+        r.WriteInfo($"Default model: {spec.Model ?? "(none)"}");
+        if (spec.WebGateway is not null)
+            r.WriteInfo($"Web gateway: {spec.WebGateway}");
+        r.WriteInfo($"Switch with: /models set {spec.Name}");
+    }
+
+    private static void Cancelled(CommandContext context)
+        => context.Renderer.WriteInfo("Cancelled — nothing saved.");
+
+    private static Func<string, string?> ValidateNewName(BackendRegistry registry)
+        => v => ValidateNewName(registry, v);
+
+    private static string? ValidateNewName(BackendRegistry registry, string name)
+    {
+        if (name.Length == 0) return "A backend name is required.";
+        if (name.Any(char.IsWhiteSpace)) return "Backend names cannot contain spaces.";
+        if (WebGatewayUrl.IsReservedName(name)) return $"Backend name must not end with '{BackendSecretsFile.WebGatewaySuffix}'.";
+        if (registry.Has(name)) return $"Backend '{name}' already exists. Use /models edit {name} to change it.";
+        return null;
+    }
+
+    /// <summary>Asks until <paramref name="validate"/> passes (null = ok). Three bad answers
+    /// in a row end the wizard (returns null) rather than looping forever.</summary>
+    private static async Task<string?> AskValidatedAsync(CommandContext context, string question,
+        Func<string, string?> validate, CancellationToken ct, bool allowEmpty = false)
+    {
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var answer = (await context.Renderer.AskUserAsync(question, ct)).Trim();
+            if (answer.Length == 0 && allowEmpty) return answer;
+            var error = validate(answer);
+            if (error is null) return answer;
+            context.Renderer.WriteWarning(error);
+        }
+        return null;
+    }
+
+    private static async Task<bool> ConfirmAsync(CommandContext context, string question, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var a = (await context.Renderer.AskUserAsync(question, ct)).Trim();
+        return a.Length == 0 || a.StartsWith("y", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Masked key prompt. "" = none; null = cancelled (Esc). Never echoed or
+    /// written to the transcript. Without a masking TUI the wizard refuses to read keys.</summary>
+    private static async Task<string?> AskKeyAsync(CommandContext context, string prompt, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (!context.Renderer.Interactive)
+        {
+            context.Renderer.WriteWarning("Keys can only be entered in the TUI's masked prompt; skipped. " +
+                                          "Use: openmono config backends set-key NAME --key-stdin");
+            return "";
+        }
+        var secret = await context.Renderer.AskSecretAsync(prompt, ct);
+        if (secret is null) return null;
+        try { return new string(secret).Trim(); }
+        finally { Array.Clear(secret); }
+    }
+
+    private static bool IsHttpUrl(string value)
+        => Uri.TryCreate(value, UriKind.Absolute, out var u) && (u.Scheme == Uri.UriSchemeHttp || u.Scheme == Uri.UriSchemeHttps);
+
+    internal static bool IsLoopback(string endpoint)
+        => Uri.TryCreate(endpoint, UriKind.Absolute, out var u)
+           && (u.IsLoopback || string.Equals(u.Host, "localhost", StringComparison.OrdinalIgnoreCase));
+
+    private static string? NullIfEmpty(string? s) => string.IsNullOrWhiteSpace(s) ? null : s;
 
     /// <summary>
     /// "/models gateway NAME URL|none": sets or clears the web gateway used while NAME is the

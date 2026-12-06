@@ -359,6 +359,10 @@ public sealed class TerminalRenderer : IRenderer
 
     public bool Interactive => !IsNonInteractive;
 
+    /// <summary>Terminal mode reads prompts with a blocking line editor, so Ctrl+C stays
+    /// the OS interrupt here; the cancellable-prompt scope is a TUI feature.</summary>
+    public IDisposable BeginCancellablePrompts() => PromptCancelScope.None;
+
     public Task<string> AskUserAsync(string question, CancellationToken ct)
     {
         if (IsNonInteractive)

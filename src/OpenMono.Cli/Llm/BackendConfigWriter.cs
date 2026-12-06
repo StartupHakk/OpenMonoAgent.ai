@@ -1,0 +1,143 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace OpenMono.Llm;
+
+/// <summary>
+/// The one persistence path for backend definitions and their keys, shared by
+/// <c>openmono config backends add/set</c> and the TUI <c>/models</c> wizard.
+/// Definitions go to backends.json (owner-only atomic write, never carrying a key);
+/// keys go to backend-secrets.json (0600) under the backend name and
+/// "&lt;name&gt;@web_gateway". Keys arrive as in-memory strings only — callers never
+/// pass them on a command line — and nothing here logs or echoes them.
+/// </summary>
+public static class BackendConfigWriter
+{
+    private static readonly JsonSerializerOptions Indented = new() { WriteIndented = true };
+
+    /// <summary>
+    /// Field changes for <see cref="Update"/>. <c>null</c> leaves a field alone; an empty
+    /// string clears it (model, nickname, key, web gateway, gateway key). WebGateway must
+    /// already be normalized (see <see cref="WebGatewayUrl.TryNormalize"/>).
+    /// </summary>
+    public sealed class Edit
+    {
+        public string? Endpoint { get; set; }
+        public string? Model { get; set; }
+        public string? Nickname { get; set; }
+        public string? Key { get; set; }
+        public string? WebGateway { get; set; }
+        public string? WebGatewayKey { get; set; }
+
+        public bool IsEmpty => Endpoint is null && Model is null && Nickname is null
+                               && Key is null && WebGateway is null && WebGatewayKey is null;
+    }
+
+    /// <summary>
+    /// Adds (or overwrites) a backend entry. <paramref name="key"/>: null keeps any stored
+    /// key, "" clears it. <paramref name="webGateway"/>: null leaves it, "" clears it.
+    /// </summary>
+    public static void Add(string backendsFile, string name, string endpoint, string? model,
+        string? nickname, string providerType, bool isLocal, string? key,
+        string? webGateway = null, string? webGatewayKey = null)
+    {
+        SaveBackendEntry(backendsFile, name, endpoint, model, nickname, providerType, isLocal, key);
+        if (webGateway is not null || webGatewayKey is not null)
+            SetWebGateway(backendsFile, name, webGateway, webGatewayKey);
+    }
+
+    /// <summary>Applies <paramref name="edit"/> to an existing entry; false when the
+    /// backend is not in <paramref name="backendsFile"/> (nothing is written then).</summary>
+    public static bool Update(string backendsFile, string name, Edit edit)
+    {
+        var doc = File.Exists(backendsFile) ? JsonNode.Parse(File.ReadAllText(backendsFile)) : null;
+        if (doc is not JsonObject root || root[name] is not JsonObject entry)
+            return false;
+
+        if (edit.Endpoint is not null) entry["endpoint"] = edit.Endpoint;
+        if (edit.Model is not null)
+        {
+            if (edit.Model.Length == 0) entry.Remove("default_model"); else entry["default_model"] = edit.Model;
+        }
+        if (edit.Nickname is not null)
+        {
+            if (edit.Nickname.Length == 0) entry.Remove("nickname"); else entry["nickname"] = edit.Nickname;
+        }
+
+        // Secrets first, then the definitions file (never carries a key).
+        if (edit.Key is not null)
+            BackendSecretsFile.Set(BackendSecretsFile.PathFor(backendsFile), name,
+                edit.Key.Length == 0 ? null : edit.Key);
+        entry.Remove("api_key");
+        WriteAtomic(backendsFile, root.ToJsonString(Indented));
+        if (edit.WebGateway is not null || edit.WebGatewayKey is not null)
+            SetWebGateway(backendsFile, name, edit.WebGateway, edit.WebGatewayKey);
+        return true;
+    }
+
+    /// <summary>True when <paramref name="name"/> has an entry in backends.json.</summary>
+    public static bool Exists(string backendsFile, string name)
+    {
+        try
+        {
+            return File.Exists(backendsFile)
+                   && JsonNode.Parse(File.ReadAllText(backendsFile)) is JsonObject root
+                   && root[name] is JsonObject;
+        }
+        catch (JsonException) { return false; }
+    }
+
+    /// <summary>
+    /// Sets (url non-null; "" clears) a backend's web_gateway and/or (key non-null; "" clears)
+    /// its gateway key. The key goes to backend-secrets.json as "&lt;name&gt;@web_gateway" only.
+    /// </summary>
+    public static void SetWebGateway(string backendsFile, string name, string? url, string? key)
+    {
+        if (key is not null)
+            BackendSecretsFile.Set(BackendSecretsFile.PathFor(backendsFile), BackendSecretsFile.WebGatewayKeyName(name),
+                key.Length == 0 ? null : key);
+        if (url is null) return;
+        var doc = JsonNode.Parse(File.ReadAllText(backendsFile));
+        if (doc is not JsonObject root || root[name] is not JsonObject entry) return;
+        if (url.Length == 0) entry.Remove("web_gateway"); else entry["web_gateway"] = url;
+        WriteAtomic(backendsFile, root.ToJsonString(Indented));
+    }
+
+    private static void SaveBackendEntry(string path, string name, string endpoint, string? model,
+        string? nickname, string providerType, bool isLocal, string? key)
+    {
+        JsonNode doc = File.Exists(path)
+            ? JsonNode.Parse(File.ReadAllText(path))!
+            : new JsonObject();
+        if (doc is not JsonObject root)
+            root = new JsonObject();
+
+        var entry = root[name] as JsonObject ?? new JsonObject();
+        root[name] = entry; // attach freshly-created entries (indexer set is a no-op for existing)
+        entry["name"] = name;
+        entry["endpoint"] = endpoint;
+        if (model is not null && model.Length > 0) entry["default_model"] = model;
+        if (nickname is not null && nickname.Length > 0) entry["nickname"] = nickname;
+        entry["provider_type"] = providerType;
+        entry["is_local"] = isLocal;
+
+        // Secrets first. A legacy api_key on an existing entry moves to the secrets
+        // file (an existing secrets entry wins) before the field is stripped.
+        var legacyKey = entry["api_key"] is JsonValue lv && lv.TryGetValue<string>(out var lk) && lk.Length > 0 ? lk : null;
+        var secretsPath = BackendSecretsFile.PathFor(path);
+        Directory.CreateDirectory(Path.GetDirectoryName(path) ?? ".");
+        if (key is not null)
+            BackendSecretsFile.Set(secretsPath, name, key.Length > 0 ? key : null);
+        else if (legacyKey is not null)
+            BackendSecretsFile.Update(secretsPath, all => all.TryAdd(name, legacyKey));
+        entry.Remove("api_key");
+
+        WriteAtomic(path, root.ToJsonString(Indented));
+    }
+
+    /// <summary>Owner-only atomic write: a unique temp file created 0600, then renamed
+    /// over the target, so a crash mid-write never truncates the file and a concurrent
+    /// writer never shares the temp name.</summary>
+    internal static void WriteAtomic(string path, string json)
+        => OpenMono.Config.ConfigStore.WriteAtomicPrivate(path, json);
+}

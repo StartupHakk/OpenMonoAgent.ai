@@ -17,6 +17,7 @@ touch "$T/inst/models/m.gguf"
 cat > "$T/stub-server" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$@" > "$STUB_ARGS"
+printf '%s' "${LLAMA_API_KEY-<unset>}" > "$STUB_ARGS.env"
 sleep 3
 STUB
 chmod +x "$T/stub-server"
@@ -54,6 +55,26 @@ kf="$(grep -A1 -x -- '--api-key-file' <<<"$args" | tail -1)"
 [[ -n "$kf" ]] && [[ "$(mode "$kf")" == "600" ]] && ok "key file 0600" || bad "key file mode"
 [[ -n "$kf" ]] && [[ "$(tr -d '\n' < "$kf")" == "test-key-123" ]] && ok "key file content" || bad "key file content"
 [[ "$kf" != "$HOME/.openmono/"* ]] && ok "key file outside the agent-mounted data dir" || bad "key file under ~/.openmono"
+
+# a LLAMA_API_KEY exported in the caller's shell does not reach llama-server
+# (it would be accepted as an extra key next to --api-key-file)
+export LLAMA_API_KEY="stray-shell-key"
+run
+[[ "$(cat "$STUB_ARGS.env" 2>/dev/null)" == "<unset>" ]] && ok "exported LLAMA_API_KEY not inherited by the server" || bad "server env LLAMA_API_KEY=$(cat "$STUB_ARGS.env" 2>/dev/null)"
+unset LLAMA_API_KEY
+
+# health/props curls send the key via a curl config on stdin, not argv
+mkdir -p "$T/shim"
+cat > "$T/shim/curl" <<'SHIM'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$CURL_ARGS"
+[[ " $* " == *" -K - "* ]] && cat > "$CURL_ARGS.stdin"
+exit 0
+SHIM
+chmod +x "$T/shim/curl"; export CURL_ARGS="$T/curl-args"
+PATH="$T/shim:$PATH" native_inference_curl -sf "http://localhost:17474/health"
+grep -q "test-key-123" "$CURL_ARGS" && bad "key on curl argv" || ok "key not on curl argv"
+grep -q 'Authorization: Bearer test-key-123' "$CURL_ARGS.stdin" 2>/dev/null && ok "key sent as a header via curl config on stdin" || bad "no auth header via stdin"
 
 # override via settings
 echo '{"inference":{"model_name":"m.gguf","host":"0.0.0.0"}}' > "$HOME/.openmono/settings.json"

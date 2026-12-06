@@ -29,15 +29,60 @@ om_secret_set() {
         return 1
     fi
     tmp="$(umask 077; mktemp "$dir/.backend-secrets.json.tmp.XXXXXX")" || return 1
+    # The value reaches jq through its environment, not argv: the process list
+    # (ps, /proc/<pid>/cmdline) is readable by every user, the environment is not.
     if ( umask 077
          if [[ -f "$file" ]]; then cat "$file"; else echo '{}'; fi \
-           | jq --arg n "$name" --arg v "$value" 'if $v == "" then del(.[$n]) else .[$n] = $v end'
+           | OM_SECRET_VALUE="$value" jq --arg n "$name" \
+               '(env.OM_SECRET_VALUE // "") as $v | if $v == "" then del(.[$n]) else .[$n] = $v end'
        ) > "$tmp"; then
         chmod 0600 "$tmp" && mv "$tmp" "$file" && chmod 0600 "$file"
     else
         rm -f "$tmp"
         return 1
     fi
+}
+
+# om_secret_read <path|->
+# Print a key read from a file, or from stdin with "-" (hidden prompt on a
+# terminal). Only the first line is used; a trailing CR and surrounding
+# whitespace are dropped. An empty key is an error (clear a key explicitly with
+# an empty argument instead). Warns when the file is readable by other users.
+# Lets `openmono config` take keys without putting them on the command line,
+# where they would land in shell history and the process list.
+om_secret_read() {
+    local src="${1:-}" line="" m
+    if [[ -z "$src" ]]; then
+        echo "error: missing key file path" >&2
+        return 1
+    fi
+    if [[ "$src" == "-" ]]; then
+        if [[ -t 0 ]]; then
+            printf 'Key (input hidden): ' >&2
+            IFS= read -rs line || true
+            echo "" >&2
+        else
+            IFS= read -r line || true
+        fi
+    else
+        if [[ ! -f "$src" || ! -r "$src" ]]; then
+            echo "error: key file not found or not readable: $src" >&2
+            return 1
+        fi
+        m="$(stat -c '%a' "$src" 2>/dev/null || stat -f '%Lp' "$src" 2>/dev/null || echo 600)"
+        if [[ "${m: -2}" != "00" ]]; then
+            echo "warning: $src is readable by other users (mode $m) — chmod 600 it" >&2
+        fi
+        IFS= read -r line < "$src" || true
+    fi
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    if [[ -z "$line" ]]; then
+        echo "error: no key read from $([[ "$src" == "-" ]] && echo stdin || echo "$src")" >&2
+        return 1
+    fi
+    printf '%s' "$line"
 }
 
 # om_default_key_get <settings.json>

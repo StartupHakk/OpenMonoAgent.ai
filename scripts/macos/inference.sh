@@ -28,8 +28,9 @@ native_load_config() {
     LLAMA_MMPROJ_PATH=$(jq -r '.inference.mmproj_path // empty' "$settings" 2>/dev/null)
     LLAMA_BINARY=$(jq -r '.inference.binary // empty' "$settings" 2>/dev/null)
     # Bind address: loopback unless inference.host (or OPENMONO_INFERENCE_HOST) says
-    # otherwise. Agent containers reach a loopback server through Docker Desktop's
-    # host.docker.internal; set 0.0.0.0 only to serve other machines on the LAN.
+    # otherwise. Agent and gateway containers reach a loopback server through
+    # host.docker.internal (Docker Desktop and colima forward it to the Mac's
+    # loopback); set 0.0.0.0 only to serve other machines on the LAN.
     LLAMA_NATIVE_HOST="${OPENMONO_INFERENCE_HOST:-$(jq -r '.inference.host // empty' "$settings" 2>/dev/null)}"
     LLAMA_NATIVE_HOST="${LLAMA_NATIVE_HOST:-127.0.0.1}"
     LLAMA_INSTALL_DIR="${LLAMA_INSTALL_DIR:-$HOME/openmono.ai}"
@@ -68,7 +69,9 @@ native_inference_curl() {
     local key
     key="$(native_inference_key)"
     if [[ -n "$key" ]]; then
-        curl -H "Authorization: Bearer $key" "$@"
+        # Header via a curl config on stdin, not argv (ps shows argv to everyone).
+        key="${key//\\/\\\\}"; key="${key//\"/\\\"}"
+        printf 'header = "Authorization: Bearer %s"\n' "$key" | curl -K - "$@"
     else
         curl "$@"
     fi
@@ -122,7 +125,9 @@ native_start_llama() {
 
     info "Starting llama-server (Metal) — model: $MODEL_NAME"
     info "Binary: $server_bin"
-    nohup "$server_bin" \
+    # env -u: a LLAMA_API_KEY exported in the caller's shell would otherwise be
+    # accepted by llama-server as an extra key next to --api-key-file.
+    nohup env -u LLAMA_API_KEY "$server_bin" \
         --model "$model_file" --alias "${MODEL_ALIAS:-${MODEL_NAME%.gguf}}" \
         --host "$bind_host" --port "${LLAMA_NATIVE_PORT:-7474}" \
         --n-gpu-layers 99 \

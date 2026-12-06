@@ -384,7 +384,7 @@ one named `default` (seeded from `llm.endpoint` in `settings.json`) is used.
 | `default_model` | no | Model adopted when you switch to this backend. Leave unset and the backend's own `/v1/models` response is the truth. |
 | `is_local` | no | `true` for on-box servers (endpoint reachable via loopback on the host). A key is still required whenever the server enforces one. |
 | `default` | no | `true` marks this entry as the default backend new sessions start on. Only one entry should carry it; the first one wins. Written by the extension's "make default" control or `openmono config backends set-default`. |
-| `api_key` | no | Persisted in the 0600 file so the backend survives restarts. Can also be supplied at runtime (kept in memory only). |
+| `api_key` | no | Not stored in this file. `openmono config backends set-key` / `--key-file` / `--key-stdin` and the ACP create endpoint write it to `backend-secrets.json` (0600). A legacy `api_key` left in `backends.json` is moved there the next time the agent loads the file. |
 
 ### Runtime commands (TUI / terminal)
 
@@ -394,8 +394,10 @@ one named `default` (seeded from `llm.endpoint` in `settings.json`) is used.
 | `/models list` | Non-interactive listing, same offline annotation. |
 | `/models set NAME` | Switch the current session to `NAME` (name or nickname). Takes effect on the next message. |
 | `/models NAME` | Shorthand for `set`. |
-| `/models add NAME endpoint [--model=X] [--nickname=N]` | Add a backend (prompts for the API key, stored in memory). |
-| `/models remove NAME` | Remove a backend from the registry. |
+| `/models add` | Wizard: name, endpoint, API key (masked), default model, nickname, web gateway and its key (masked), then confirm. Saved to `backends.json` (key in `backend-secrets.json`, 0600) — the same writer as `openmono config backends add`. A single **Ctrl+C** at any step cancels, saves nothing and returns to the TUI. |
+| `/models add NAME endpoint [--model=X] [--nickname=N] [--web-gateway=URL]` | One-line add; prompts for the key with a masked prompt and saves like the wizard. |
+| `/models edit NAME` | Wizard over a saved backend's fields (Enter keeps a value, `-` clears it); saves only what changed, like `openmono config backends set`. Ctrl+C cancels without saving. |
+| `/models remove NAME` | Remove a backend from the running registry (not from `backends.json`; use `openmono config backends remove`). |
 
 Switching is **session-scoped**: other sessions keep their own backend. The active backend's
 default model is adopted automatically (you can still override the model name with `/model`).
@@ -408,10 +410,10 @@ one; both paths edit the identical shared file.
 
 ```
 openmono config backends list
-openmono config backends add <name> --endpoint <url> [--model <m>] [--nickname <n>] [--key <k>] [--local true|false]
+openmono config backends add <name> --endpoint <url> [--model <m>] [--nickname <n>] [--key-file <path> | --key-stdin] [--local true|false]
 openmono config backends remove <name>
 openmono config backends set-default <name>   # make it the default for new sessions
-openmono config backends set-key <name> <key>     # pass an empty <key> to clear
+openmono config backends set-key <name> --key-file <path>   # or --key-stdin; set-key <name> "" clears
 ```
 
 With `--model` omitted, `add` probes `<endpoint>/v1/models`: a **single** advertised model is
@@ -431,21 +433,12 @@ so host and container commands operate on the same files.
 |------|---------|--------------------------|--------------------------------|
 | `openmono config backends …` (launcher) | host (bash + jq) | yes, immediately | the ACP server reloads on its next `/backends` or `/models` read; TUI sees it at next start |
 | `openmono config backends …` (container agent binary) | inside the container | yes, immediately | same file, same reload behavior |
-| TUI `/models add` | inside the running agent | **no** — in-memory only | already active; lost on restart unless also added via CLI/extension |
+| TUI `/models add`, `/models edit` | inside the running agent | yes, on confirm (same writer as `config backends add/set`) | immediately (same process) |
 | VS Code / Cursor extension | host, via the agent's ACP HTTP API | yes (`SaveToFile` on create) | immediately (same process) |
 | `openmono config set llm.endpoint …` | host (launcher) | mirrors into the `default` entry (see below) | next agent start; ACP read handlers reload on demand |
 
 
-`openmono config set llm.endpoint <url>` / `openmono config set llm.api_key <key>` address a
-different surface: they rewrite `settings.json`, which seeds the `default` backend when
-`backends.json` has no explicit default. When `backends.json` already exists and its default
-still points at `default`, these commands also **mirror the value into the `default` entry**
-of `backends.json` (printed in the command output), so a stale entry can never shadow the new
-setting. If you moved the default to a named backend (`set-default`), mirroring stops — the
-named entry is authoritative. Named backends are never touched by `config set`; use
-`backends add` to add a second endpoint.
-
-`openmono config set llm.endpoint <url>` / `openmono config set llm.api_key <key>` address a
+`openmono config set llm.endpoint <url>` / `openmono config set llm.api_key --key-stdin` address a
 different surface: they rewrite `settings.json`, which seeds the `default` backend when
 `backends.json` has no explicit default. When `backends.json` already exists and its default
 still points at `default`, these commands also **mirror the value into the `default` entry**
@@ -499,9 +492,10 @@ timeout per backend, in parallel); the extension can do the same to badge dead r
 
 - Keys are kept **in memory** while the process runs and persisted to
   `~/.openmono/backend-secrets.json` (0600). `backends.json` does not contain them.
-- `/models add` and the TUI prompt store the key in memory for the session lifetime;
-  re-entering it after a restart is only needed if it was never persisted
-  (`openmono config backends set-key`, or the ACP create endpoint).
+- `/models add` and `/models edit` read keys only from a masked prompt and persist them to
+  `backend-secrets.json`; they never appear on a command line, in logs or in the transcript.
+  The key prompt shown by `/models set` for a backend with no stored key keeps that key in
+  memory for the session only.
 - Keys are never logged and never returned by `GET /api/v1/backends` (only `has_key`).
 
 ---

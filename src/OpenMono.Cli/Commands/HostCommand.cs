@@ -8,10 +8,23 @@ namespace OpenMono.Commands;
 /// relayed to a host-bridge daemon). When the launcher started a daemon for
 /// this run, the session is already paired and <c>on</c> is a no-op; otherwise
 /// <c>on</c> pairs against a running daemon. The HOST:ON/OFF status-bar chip
-/// (AnsiPainter) is the always-visible counterpart.
+/// (AnsiPainter) is the always-visible counterpart; clicking it runs /host on|off.
+/// In the interactive TUI, <c>on</c> always asks first (see ConfirmHostOnAsync).
 /// </summary>
 public sealed class HostCommand : ICommand
 {
+    // Seams for tests: the daemon probe and the pairing call. Production uses the
+    // real daemon client; tests script both so no daemon or pairing is needed.
+    internal Func<CancellationToken, Task<OpenMono.HostBridge.PingResponse>> PingDaemon { get; init; }
+        = HostGatewayBootstrap.PingDaemonAsync;
+    internal Func<SessionState, CancellationToken, Task<(HostGateway? Gateway, string? Error)>> Pair { get; init; }
+        = HostGatewayBootstrap.TryPairAsync;
+    internal Func<string> DaemonUrl { get; init; } = HostGatewayBootstrap.ResolveBaseUrl;
+
+    public const string TurnOnOption = "Turn Host On";
+    public const string RetryOption = "Retry";
+    public const string CancelOption = "Cancel";
+
     public string Name => "host";
     public string Description => "Show or switch host scope (sandboxed vs whole-machine)";
     public CommandType Type => CommandType.Local;
@@ -56,7 +69,15 @@ public sealed class HostCommand : ICommand
                     HostGatewayRegistry.Unregister(context.Session.Id);
                     gateway.Dispose();
                 }
-                context.Renderer.WriteInfo($"Pairing with host daemon at {HostGatewayBootstrap.ResolveBaseUrl()} ...");
+                // Turning Host On always goes through a prompt in the interactive
+                // TUI (typed /host on or a click on the HOST chip): confirm when the
+                // daemon is up, or explain how to start it and offer a retry.
+                if (context.Renderer.Interactive && !await ConfirmHostOnAsync(context, ct))
+                {
+                    context.Renderer.WriteInfo("HOST:OFF — unchanged.");
+                    break;
+                }
+                context.Renderer.WriteInfo($"Pairing with host daemon at {DaemonUrl()} ...");
                 if (!HostGatewayBootstrap.HasCredential())
                 {
                     // Request mode: pairing now waits for a host-side
@@ -67,7 +88,7 @@ public sealed class HostCommand : ICommand
                         $"pair *request*. On the host machine run: openmono host approve {context.Session.Id} " +
                         "(or: openmono host requests to see pending ones).");
                 }
-                var (paired, error) = await HostGatewayBootstrap.TryPairAsync(context.Session, ct);
+                var (paired, error) = await Pair(context.Session, ct);
                 if (paired is null)
                 {
                     context.Renderer.WriteError("Could not pair: " + (error ?? "unknown error"));
@@ -95,6 +116,57 @@ public sealed class HostCommand : ICommand
             default:
                 context.Renderer.WriteInfo("Usage: /host [status|on|off]");
                 break;
+        }
+    }
+
+    /// <summary>
+    /// The Host On prompt. Daemon running: confirm, then the caller pairs (the
+    /// host may still have to approve the pair request). Daemon not running: say
+    /// so, give the exact host-side start command (a sandbox cannot start a host
+    /// process) and offer Retry; a retry that finds the daemon goes on to pairing.
+    /// Cancel, Esc or a single Ctrl+C declines and Host stays Off.
+    /// </summary>
+    internal async Task<bool> ConfirmHostOnAsync(CommandContext context, CancellationToken ct)
+    {
+        var r = context.Renderer;
+        var url = DaemonUrl();
+        using var scope = r.BeginCancellablePrompts();
+        try
+        {
+            var retried = false;
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                var ping = await PingDaemon(ct);
+                if (ping.Daemon)
+                {
+                    if (retried)
+                    {
+                        r.WriteInfo($"Host daemon is up at {url}.");
+                        return true;
+                    }
+                    var pick = await r.SelectOptionAsync(
+                        $"Turn Host On? The host daemon is running at {url}. This session will pair with it " +
+                        "(the host may ask you to approve the pairing), and every host command still asks " +
+                        "for your approval first.",
+                        [TurnOnOption, CancelOption], 0, ct);
+                    return pick == TurnOnOption;
+                }
+
+                var why = ping.Reachable
+                    ? $"Something answers at {url}, but it is not the host daemon (wrong port or another service)."
+                    : $"The host daemon isn't running at {url}.";
+                var again = await r.SelectOptionAsync(
+                    $"{why} It can't be started from inside this sandbox — on the host machine run: " +
+                    $"{HostGatewayBootstrap.StartDaemonCommand(url)}  then choose Retry.",
+                    [RetryOption, CancelOption], 0, ct);
+                if (again != RetryOption) return false;
+                retried = true;
+            }
+        }
+        catch (OpenMono.Rendering.PromptCancelledException)
+        {
+            return false;
         }
     }
 

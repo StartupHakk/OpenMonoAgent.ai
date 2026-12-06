@@ -783,7 +783,7 @@ cmd_setup() {
                 echo "                 openmono tunnel setup"
                 echo "  Agent box:     openmono setup --agent"
                 echo "                 openmono config set llm.endpoint http://<frpsAddress>:<remotePort>"
-                echo "                 openmono config set llm.api_key <llama_api_key>"
+                echo "                 openmono config set llm.api_key --key-stdin   # paste the llama API key"
                 echo "                 openmono agent"
                 return 0
                 ;;
@@ -958,7 +958,7 @@ EOF
             echo "  That prints the endpoint + API key to use here. Configure this box with:"
             echo ""
             echo -e "    ${BOLD}openmono config set llm.endpoint  http://relay.openmonoagent.ai:<port>${NC}"
-            echo -e "    ${BOLD}openmono config set llm.api_key   <key from tunnel setup>${NC}"
+            echo -e "    ${BOLD}openmono config set llm.api_key   --key-stdin${NC}   # paste the key from tunnel setup"
             echo ""
             echo "  Then run the agent:"
             echo -e "    ${BOLD}cd your-project/${NC}"
@@ -1693,7 +1693,7 @@ cmd_agent_host() {
         err "Point at local inference or your relay:"
         err "  openmono config set llm.endpoint http://localhost:7474      # local inference (Strata / llama.cpp)"
         err "  openmono config set llm.endpoint http://<relay-host>:<remotePort>"
-        err "  openmono config set llm.api_key <token>"
+        err "  openmono config set llm.api_key --key-stdin                # paste the token (not echoed)"
         exit 1
     fi
 
@@ -2959,26 +2959,38 @@ openmono config backends <list|add|set|remove|set-default|set-key>
                                         (single-model servers only; multi-model
                                         servers and offline ones stay blank)
       [--nickname <n>]                  display label shown in menus
-      [--key <k>]                       persist the API key in backend-secrets.json (0600)
+      [--key-file <path>]               read the API key from a file (first line) — recommended
+      [--key-stdin]                     read the API key from stdin (hidden prompt on a terminal)
+      [--key <k>]                       the key inline (lands in shell history and ps — avoid)
+                                        keys are stored in backend-secrets.json (0600)
       [--provider-type <t>]             openai-compat (default) | anthropic
       [--local true|false]              override the loopback-based local flag
       [--web-gateway <url>]             web gateway (search/scrape) used while this backend is active
-      [--web-gateway-key <k>]           its key, stored in backend-secrets.json as <name>@web_gateway
+      [--web-gateway-key-file <path>]   its key, stored in backend-secrets.json as <name>@web_gateway
+      [--web-gateway-key-stdin]         (or --web-gateway-key <k> inline)
   set <name> [flags]                    change fields of an existing backend (only the flags given):
-                                        --endpoint, --model, --nickname, --key,
-                                        --web-gateway <url|none>, --web-gateway-key <k> ("" clears)
+                                        --endpoint, --model, --nickname,
+                                        --key-file <path> | --key-stdin | --key <k>,
+                                        --web-gateway <url|none>,
+                                        --web-gateway-key-file <path> | --web-gateway-key-stdin |
+                                        --web-gateway-key <k> ("" clears)
   remove <name>                         remove a backend (not 'default' while it is the default)
   set-default <name>                    make <name> the default for new sessions
-  set-key <name> <key>                  persist (or clear, with an empty key) a backend's API key in backend-secrets.json
+  set-key <name> --key-file <path>      persist a backend's API key in backend-secrets.json
+  set-key <name> --key-stdin            ... read from stdin (hidden prompt on a terminal)
+  set-key <name> <key>                  ... inline (avoid: shell history, ps); "" clears the key
+
+Only one flag per command can read stdin.
 
 Examples:
   openmono config backends add local --endpoint http://localhost:7474
-  openmono config backends add relay --endpoint http://relay.openmonoagent.ai:10422 --key <key>
+  openmono config backends add relay --endpoint http://relay.openmonoagent.ai:10422 --key-stdin
+  openmono config backends set-key relay --key-file ~/relay.key
 
 File: ~/.openmono/backends.json — shared with the agent and the extension.
 Keys: ~/.openmono/backend-secrets.json (0600). backends.json does not store API keys.
 Web gateway keys: "<name>@web_gateway" in the same file; the global one is "@web_gateway"
-(openmono config set web.gateway_key <k>).
+(openmono config set web.gateway_key --key-stdin).
 USAGE
     }
 
@@ -3047,9 +3059,11 @@ USAGE
                 return 1
             fi
         else
-            local filter='.[$n] = $k'
-            [[ "$mode" == keep ]] && filter='if (.[$n] // "") != "" then . else .[$n] = $k end'
-            if ! ( umask 077; jq --arg n "$name" --arg k "$key" "$filter" "$secrets" > "$tmp" ); then
+            # The key reaches jq through its environment, never argv (the
+            # process list is readable by every user).
+            local filter='(env.OM_SECRET_VALUE) as $k | .[$n] = $k'
+            [[ "$mode" == keep ]] && filter='(env.OM_SECRET_VALUE) as $k | if (.[$n] // "") != "" then . else .[$n] = $k end'
+            if ! ( umask 077; OM_SECRET_VALUE="$key" jq --arg n "$name" "$filter" "$secrets" > "$tmp" ); then
                 rm -f "$tmp"
                 err "could not write $secrets"
                 return 1
@@ -3067,7 +3081,10 @@ USAGE
     _backends_probe_models() {
         local ep="${1%/}" key="${2:-}" json="" ids=""
         if [[ -n "$key" ]]; then
-            json="$(curl -sf --max-time 4 -H "Authorization: Bearer $key" "$ep/v1/models" 2>/dev/null || true)"
+            # Header through a curl config on stdin, not argv (process list).
+            local hk="${key//\\/\\\\}"; hk="${hk//\"/\\\"}"
+            json="$(printf 'header = "Authorization: Bearer %s"\n' "$hk" \
+                | curl -sf --max-time 4 -K - "$ep/v1/models" 2>/dev/null || true)"
         else
             json="$(curl -sf --max-time 4 "$ep/v1/models" 2>/dev/null || true)"
         fi
@@ -3075,6 +3092,21 @@ USAGE
         ids="$(printf '%s' "$json" | jq -r '[.data[]? | .id // empty] | .[]' 2>/dev/null || true)"
         [[ -n "$ids" ]] || return 1
         printf '%s\n' "$ids"
+    }
+
+    # Keys from --*-file / --*-stdin (stdin can be read only once per command).
+    local _stdin_taken=""
+    # Runs in the parent shell (not inside $(...)) so the flag sticks.
+    _backends_stdin_once() {
+        if [[ -n "$_stdin_taken" ]]; then
+            err "only one key can be read from stdin per command"; return 1
+        fi
+        _stdin_taken=1
+    }
+    _backends_key_from() { om_secret_read "$1"; }
+    _backends_inline_key_hint() {
+        [[ -n "${_om_from_cli:-}" ]] || return 0
+        echo "  tip: --key-file <path> or --key-stdin keep the key out of shell history and the process list" >&2
     }
 
     local sub="${1:-help}"
@@ -3152,18 +3184,24 @@ USAGE
             while [[ $# -gt 0 ]]; do
                 case "$1" in
                     --web-gateway)     web_gateway="${2:-}"; gw_given=1; shift 2 || true ;;
-                    --web-gateway-key) web_gateway_key="${2:-}"; gwkey_given=1; shift 2 || true ;;
+                    --web-gateway-key) web_gateway_key="${2:-}"; gwkey_given=1; _backends_inline_key_hint; shift 2 || true ;;
+                    --web-gateway-key-file)
+                        web_gateway_key="$(_backends_key_from "${2:-}")" || return 2; gwkey_given=1; shift 2 || true ;;
+                    --web-gateway-key-stdin)
+                        _backends_stdin_once || return 2; web_gateway_key="$(_backends_key_from -)" || return 2; gwkey_given=1; shift ;;
                     --endpoint)      endpoint="${2:-}"; shift 2 || true ;;
                     --model)         model="${2:-}"; shift 2 || true ;;
                     --nickname)      nickname="${2:-}"; shift 2 || true ;;
-                    --key)           key="${2:-}"; shift 2 || true ;;
+                    --key)           key="${2:-}"; _backends_inline_key_hint; shift 2 || true ;;
+                    --key-file)      key="$(_backends_key_from "${2:-}")" || return 2; shift 2 || true ;;
+                    --key-stdin)     _backends_stdin_once || return 2; key="$(_backends_key_from -)" || return 2; shift ;;
                     --provider-type) provider_type="${2:-}"; shift 2 || true ;;
                     --local)         case "${2:-}" in 1|true|yes|TRUE|True) is_local="true" ;; *) is_local="false" ;; esac; shift 2 || true ;;
                     *) err "unknown flag '$1' — see: openmono config backends"; return 2 ;;
                 esac
             done
             if [[ -z "$name" || -z "$endpoint" ]]; then
-                err "usage: openmono config backends add <name> --endpoint <url> [--model <m>] [--nickname <n>] [--key <k>] [--provider-type <t>] [--local true|false]"
+                err "usage: openmono config backends add <name> --endpoint <url> [--model <m>] [--nickname <n>] [--key-file <path>|--key-stdin|--key <k>] [--provider-type <t>] [--local true|false]"
                 return 2
             fi
             case "$name" in *@web_gateway)
@@ -3242,8 +3280,8 @@ USAGE
             ;;
         set)
             local name="${1:-}"; shift || true
-            if [[ -z "$name" || $# -lt 2 ]]; then
-                err "usage: openmono config backends set <name> [--endpoint <url>] [--model <m>] [--nickname <n>] [--key <k>] [--web-gateway <url|none>] [--web-gateway-key <k>]"
+            if [[ -z "$name" || $# -lt 1 ]]; then
+                err "usage: openmono config backends set <name> [--endpoint <url>] [--model <m>] [--nickname <n>] [--key-file <path>|--key-stdin|--key <k>] [--web-gateway <url|none>] [--web-gateway-key-file <path>|--web-gateway-key-stdin|--web-gateway-key <k>]"
                 return 2
             fi
             if [[ ! -f "$backends" ]] || ! jq -e --arg n "$name" '((.[$n] // empty) | type) == "object"' "$backends" >/dev/null 2>&1; then
@@ -3254,16 +3292,24 @@ USAGE
             local filter='.' changed="" s_key="" s_key_given="" s_gwkey="" s_gwkey_given="" v
             local -a jqargs=()
             while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    --key-stdin)
+                        _backends_stdin_once || return 2; s_key="$(_backends_key_from -)" || return 2; s_key_given=1; changed="$changed key"; shift; continue ;;
+                    --web-gateway-key-stdin)
+                        _backends_stdin_once || return 2; s_gwkey="$(_backends_key_from -)" || return 2; s_gwkey_given=1; changed="$changed web-gateway-key"; shift; continue ;;
+                esac
                 [[ $# -ge 2 ]] || { err "missing value for '$1'"; return 2; }
                 case "$1" in
+                    --key-file) s_key="$(_backends_key_from "$2")" || return 2; s_key_given=1; changed="$changed key" ;;
+                    --web-gateway-key-file) s_gwkey="$(_backends_key_from "$2")" || return 2; s_gwkey_given=1; changed="$changed web-gateway-key" ;;
                     --endpoint) jqargs+=(--arg ep "$2"); filter="$filter | .[\$n].endpoint = \$ep"; changed="$changed endpoint" ;;
                     --model)    jqargs+=(--arg dm "$2"); filter="$filter | (if \$dm == \"\" then del(.[\$n].default_model) else .[\$n].default_model = \$dm end)"; changed="$changed model" ;;
                     --nickname) jqargs+=(--arg nk "$2"); filter="$filter | (if \$nk == \"\" then del(.[\$n].nickname) else .[\$n].nickname = \$nk end)"; changed="$changed nickname" ;;
-                    --key)      s_key="$2"; s_key_given=1; changed="$changed key" ;;
+                    --key)      s_key="$2"; s_key_given=1; changed="$changed key"; [[ -n "$2" ]] && _backends_inline_key_hint ;;
                     --web-gateway)
                         if ! v="$(_backends_gateway_url "$2")"; then err "--web-gateway must be an absolute http(s) URL (or none)"; return 2; fi
                         jqargs+=(--arg gw "$v"); filter="$filter | (if \$gw == \"\" then del(.[\$n].web_gateway) else .[\$n].web_gateway = \$gw end)"; changed="$changed web_gateway" ;;
-                    --web-gateway-key) s_gwkey="$2"; s_gwkey_given=1; changed="$changed web-gateway-key" ;;
+                    --web-gateway-key) s_gwkey="$2"; s_gwkey_given=1; changed="$changed web-gateway-key"; [[ -n "$2" ]] && _backends_inline_key_hint ;;
                     *) err "unknown flag '$1' — see: openmono config backends"; return 2 ;;
                 esac
                 shift 2
@@ -3337,11 +3383,16 @@ USAGE
             ;;
         set-key)
             local name="${1:-}"; shift || true
-            local key="${*:-}"
-            if [[ -z "$name" || $# -eq 0 && -z "$key" ]]; then
-                err "usage: openmono config backends set-key <name> <key>"
+            local key
+            if [[ -z "$name" || $# -eq 0 ]]; then
+                err "usage: openmono config backends set-key <name> --key-file <path> | --key-stdin | <key>"
                 return 2
             fi
+            case "$1" in
+                --key-file)  key="$(_backends_key_from "${2:-}")" || return 2 ;;
+                --key-stdin) _backends_stdin_once || return 2; key="$(_backends_key_from -)" || return 2 ;;
+                *)           key="${*:-}"; [[ -n "$key" ]] && _backends_inline_key_hint ;;
+            esac
             if [[ ! -f "$backends" ]] || ! jq -e --arg n "$name" '((.[$n] // empty) | type) == "object"' "$backends" >/dev/null 2>&1; then
                 err "backend '$name' not found — add it first: openmono config backends add $name --endpoint <url>"
                 return 1
@@ -3372,6 +3423,10 @@ USAGE
 
 cmd_config() {
     local settings="$HOME/.openmono/settings.json"
+    # Inline-key tips are for keys typed on the command line, not for internal
+    # callers (they pass keys between shell functions, never through argv).
+    local _om_from_cli=""
+    [[ "${FUNCNAME[1]:-main}" == "main" ]] && _om_from_cli=1
     local bridgecfg="$HOME/.openmono/host-bridge.json"
 
     # Help works even without jq installed
@@ -3380,9 +3435,13 @@ cmd_config() {
         echo ""
         echo "  get <key>           Read a setting (dotted path, e.g. llm.endpoint)"
         echo "  set <key> <value>   Write a setting (type-aware: number/bool/array)"
+        echo "  set llm.api_key --key-file <path> | --key-stdin"
+        echo "  set web.gateway_key --key-file <path> | --key-stdin"
+        echo "                      Store a key without putting it on the command line"
+        echo "                      (--key-stdin prompts without echo on a terminal)"
         echo "  unset <key>         Remove a setting"
         echo "  list                Print the whole settings file (default)"
-        echo "  backends <sub>      Manage inference backends (list|add|remove|set-default|set-key)"
+        echo "  backends <sub>      Manage inference backends (list|add|set|remove|set-default|set-key)"
         echo ""
         echo "Settings file:  ~/.openmono/settings.json  (get/set/unset/list)"
         echo "Backend file:   ~/.openmono/backends.json  (backends; shared with the"
@@ -3404,6 +3463,8 @@ cmd_config() {
         echo "  openmono config set inference.port 7474             # local inference port"
         echo "  openmono config set inference.parallel_slots 2      # concurrent slots"
         echo "  openmono config set frp.version 0.71.1              # frp client version (tunnel setup)"
+        echo "  openmono config set llm.api_key --key-stdin            # prompts; key not echoed"
+        echo "  openmono config set web.gateway_key --key-file ~/gw.key"
         echo "  openmono config get llm.endpoint"
         echo "  openmono config set host.sudo_policy allow"
         echo "  openmono config set host.exec_default ask"
@@ -3534,6 +3595,27 @@ cmd_config() {
             local path="$2" value="$3"
             # Secrets never go into settings.json: the default backend key and the
             # global web gateway key are stored in backend-secrets.json (0600).
+            # --key-file <path> / --key-stdin read them without putting the key
+            # on the command line (shell history, process list).
+            case "$value" in
+                --key-file|--key-stdin)
+                    case "$path" in
+                        llm.api_key|web.gateway_key) ;;
+                        *) err "$value is only for llm.api_key and web.gateway_key"; return 1 ;;
+                    esac
+                    if [[ "$value" == "--key-file" ]]; then
+                        value="$(om_secret_read "${4:-}")" || return 1
+                    else
+                        value="$(om_secret_read -)" || return 1
+                    fi
+                    ;;
+                *)
+                    case "$path" in
+                        llm.api_key|web.gateway_key)
+                            [[ -n "$_om_from_cli" ]] && echo "  tip: openmono config set $path --key-file <path> | --key-stdin keeps the key out of shell history and the process list" >&2 ;;
+                    esac
+                    ;;
+            esac
             case "$path" in
                 llm.api_key)
                     om_default_key_set "$settings" "$value" || { err "failed to store llm.api_key"; return 1; }
@@ -3814,7 +3896,8 @@ cmd_tunnel() {
                 echo ""
                 [[ -n "$endpoint" ]] && \
                     printf "    ${BOLD}openmono config set llm.endpoint  %s${NC}\n" "$endpoint"
-                printf "    ${BOLD}openmono config set llm.api_key   %s${NC}\n" "$new_key"
+                printf "    ${BOLD}openmono config set llm.api_key   --key-stdin${NC}   # then paste the new key:\n"
+                printf "    %s\n" "$new_key"
                 [[ -f "$HOME/.openmono/settings.json" ]] && \
                     echo "  (this machine's settings.json was updated automatically; the lines above are for other agent boxes)"
                 echo ""

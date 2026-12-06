@@ -83,7 +83,7 @@ copied into settings.json.
 openmono stop                                  # stop with the old applied state
 openmono config set inference.port 7474
 openmono config set inference.parallel_slots 2
-openmono config set llm.api_key "$(openssl rand -hex 24)"
+openssl rand -hex 24 | openmono config set llm.api_key --key-stdin
 openmono start                                 # apply + start
 ```
 
@@ -205,7 +205,7 @@ rotates the gateway key and restarts Caddy on this backend.
 ```bash
 openmono setup --agent
 openmono config set llm.endpoint http://<relay-host>:<remotePort>
-openmono config set llm.api_key  <key-from-inference-box>
+openmono config set llm.api_key --key-stdin   # paste the key from the inference box
 openmono agent
 ```
 
@@ -233,7 +233,7 @@ and path preserved, while plain `:7474`-style endpoints keep the legacy
 | Download/install interrupted | Re-run the same command — Strata resumes |
 | `prompt exceeds the context` | Re-run setup with a bigger context (`bash scripts/strata.sh install --yes --context N`) |
 | Agent connects but auth fails through the relay | Direct-Strata tunnel needs Strata's own `--api-key`; gateway tunnel needs `LLAMA_API_KEY` |
-| Server starts then dies; `openmono logs` ends with "a non-loopback bind requires an inference API key" | Strata refused the `0.0.0.0` bind because no key was set. `openmono restart` repairs it; by hand: `openmono config set llm.api_key "$(openssl rand -hex 24)" && openmono restart` |
+| Server starts then dies; `openmono logs` ends with "a non-loopback bind requires an inference API key" | Strata refused the `0.0.0.0` bind because no key was set. `openmono restart` repairs it; by hand: `openssl rand -hex 24 | openmono config set llm.api_key --key-stdin && openmono restart` |
 | `MapEndpoint` sends the container to the wrong host | Only loopback `/v1*` endpoints map to `host.docker.internal`; relay URLs pass through untouched |
 
 Strata engine detail lives in `~/strata/strata-*.log`; the wrapper log is

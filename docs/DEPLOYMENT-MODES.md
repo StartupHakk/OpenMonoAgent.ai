@@ -106,6 +106,14 @@ Project layout (`src/OpenMono.HostBridge/`, .NET 10, references the CLI project 
   it), so pairing uses a launcher invite or the approval lane:
   `openmono host approve <session>`, or the VS Code extension approving the
   session you turned host on for.
+- **The Host On prompt.** In the TUI, `/host on` — or a click on the
+  `HOST:OFF` chip in the status bar — always asks first. With the daemon
+  running it confirms, then pairs as above. With no daemon it says so, prints
+  the exact host-side command (`openmono host daemon`, with
+  `OPENMONO_HOST_DAEMON_PORT=<port>` for a non-default port) and offers
+  Retry; a retry that finds the daemon goes on to pairing. Cancel, Esc or a
+  single Ctrl+C leaves Host Off. The VS Code extension's Host button shows
+  the same choice and can start the daemon itself.
   On macOS the daemon binds loopback plus the vmnet bridge (`bridge1xx` —
   Colima/Lima's gateway), and the sandbox is told the host OS via
   `OPENMONO_HOST_OS` so it dials the right route on either Docker Desktop
@@ -426,7 +434,7 @@ web services, and the agent auto-detects them via `/services`.
 ```bash
 openmono setup --agent
 openmono config set llm.endpoint http://<INFERENCE_HOST>:7474
-openmono config set llm.api_key <LLAMA_API_KEY>
+openmono config set llm.api_key --key-stdin   # paste LLAMA_API_KEY; not echoed
 ```
 
 (`docs/config-examples/split-agent-box.settings.json` shows the same two keys as a
@@ -456,7 +464,7 @@ box, forward the remote llama port to localhost and keep `llm.endpoint` local:
 ```bash
 ssh -N -L 7474:localhost:7474 <user>@<INFERENCE_HOST>
 openmono config set llm.endpoint http://localhost:7474
-openmono config set llm.api_key <LLAMA_API_KEY>
+openmono config set llm.api_key --key-stdin   # paste LLAMA_API_KEY; not echoed
 ```
 
 ### Option B2 - relay (internet, no port forwarding)

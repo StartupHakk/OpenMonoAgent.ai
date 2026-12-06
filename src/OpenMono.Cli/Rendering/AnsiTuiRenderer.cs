@@ -38,6 +38,8 @@ public sealed class AnsiTuiRenderer : IRenderer
 
     public char ReadMenuKey(params char[] allowed) => _inputReader.ReadMenuKey(allowed);
 
+    public IDisposable BeginCancellablePrompts() => _inputReader.BeginCancellablePrompts();
+
     public void OnTokensUpdated() => _painter.OnTokensUpdated();
 
     /// <summary>Enables the <c>/models</c> overlay to complete to a configured backend name.</summary>

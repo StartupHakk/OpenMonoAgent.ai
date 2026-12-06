@@ -10,7 +10,8 @@ Commands are grouped by which box they run on.
 |---------|-------------|
 | `openmono setup [--full\|--inference\|--agent] [--gpu\|--cpu] [--model=NAME] [--vision=on\|off] [--options]` | Install and configure a box role |
 | `openmono config <list\|get\|set\|unset> [key] [value]` | Read/write `~/.openmono/settings.json` |
-| `openmono config backends <list\|add\|remove\|set-default\|set-key>` | Read/write `~/.openmono/backends.json` (inference backends). API keys are stored in `~/.openmono/backend-secrets.json` (0600), not in `backends.json` |
+| `openmono config backends <list\|add\|set\|remove\|set-default\|set-key>` | Read/write `~/.openmono/backends.json` (inference backends). API keys are stored in `~/.openmono/backend-secrets.json` (0600), not in `backends.json` |
+| `openmono config set llm.api_key\|web.gateway_key --key-file PATH\|--key-stdin` | Store a key without putting it on the command line (see [Passing keys](#passing-keys)) |
 | `openmono help` | Show help |
 
 ### Agent box
@@ -204,6 +205,33 @@ These always write to `~/.openmono/settings.json`. Project-level `.openmono/sett
 alike. Writes that touch a secret path flip `settings.json` to `0600` (atomic
 temp-file + rename), so a pasted PAT or API key is never left world-readable.
 
+### Passing keys
+
+A key typed as a command argument ends up in your shell history and, while the
+command runs, in the process list that every user on the machine can read. Pass
+keys from a file or from stdin instead:
+
+```bash
+openmono config set llm.api_key --key-stdin                 # prompts; input is not echoed
+openmono config set web.gateway_key --key-file ~/gw.key     # first line of the file
+openmono config backends add relay --endpoint https://relay.example.com/v1 --key-stdin
+openmono config backends set relay --web-gateway-key-file ~/gw.key
+openmono config backends set-key relay --key-file ~/relay.key
+openssl rand -hex 24 | openmono config set llm.api_key --key-stdin
+```
+
+- `--key-file PATH` / `--key-stdin` work for `backends add`, `backends set` and
+  `backends set-key`; `--web-gateway-key-file` / `--web-gateway-key-stdin` set a
+  backend's gateway key; `config set llm.api_key|web.gateway_key` take both.
+- Only the first line is used; a trailing newline/CR and surrounding spaces are
+  dropped. An empty key is an error (clear a key with `set-key NAME ""` or
+  `config unset`). A key file readable by other users gets a warning — keep it `0600`.
+- Only one key per command can come from stdin.
+- The launcher hands keys to `jq` through its environment and to `curl` through
+  a config on stdin, so they never appear on a child process's command line.
+- The inline forms (`--key KEY`, `config set llm.api_key KEY`) still work and
+  print a reminder.
+
 ---
 
 ## Full example
@@ -306,7 +334,7 @@ For multiple inference endpoints with runtime switching, see **Backends** in
 |-----|------|---------|-------------|
 | `endpoint` | string | `http://localhost:7474` | OpenAI-compatible chat endpoint |
 | `model` | string | *(from /props)* | Model name sent in requests |
-| `api_key` | string | — | Default backend key. Stored in `backend-secrets.json` (entry `default`, 0600), not in `settings.json`: `openmono config set llm.api_key <key>` writes it there, and a value left in `settings.json` by an older version is moved on the next agent start (a timestamped 0600 backup of `settings.json` is kept; a different key already in the secrets file is reported and left for you to resolve) |
+| `api_key` | string | — | Default backend key. Stored in `backend-secrets.json` (entry `default`, 0600), not in `settings.json`: `openmono config set llm.api_key --key-stdin` (or `--key-file PATH`) writes it there, and a value left in `settings.json` by an older version is moved on the next agent start (a timestamped 0600 backup of `settings.json` is kept; a different key already in the secrets file is reported and left for you to resolve) |
 | `context_size` | int | *(from the server)* | Explicit context size in tokens. Acts as a **cap**: the effective size is `min(server value, context_size)`; used as-is when the server reports nothing. Also `OPENMONO_CONTEXT_SIZE` |
 | `max_output_tokens` | int | `16384` | Max tokens per response |
 | `temperature` | float | `0.7` | Sampling temperature |
@@ -538,16 +566,17 @@ Override via env vars: `OPENMONO_WEB_SEARCH=1` / `OPENMONO_WEB_SCRAPE=1` (truthy
 
 Inside the agent container a `localhost`/`127.0.0.1` gateway URL is sent to the Docker host (`host.docker.internal`), the same as loopback LLM endpoints; the stored value is left as written. A route that rejects the request (for example `401`) falls through to the next one. Capabilities (`GET /services`) are probed once per gateway URL and cached; a probe that found nothing is retried after a minute.
 
-Gateway keys never go into `settings.json` or `backends.json`. They are stored in `backend-secrets.json` (0600): `<backend>@web_gateway` for a backend's gateway and `@web_gateway` for the global one. Set the global key with `openmono config set web.gateway_key <key>`; set a backend's with `POST /api/v1/backends` (`web_gateway`, `web_gateway_key`). `GET /api/v1/backends` returns the URL and `has_web_gateway_key`, never the key.
+Gateway keys never go into `settings.json` or `backends.json`. They are stored in `backend-secrets.json` (0600): `<backend>@web_gateway` for a backend's gateway and `@web_gateway` for the global one. Set the global key with `openmono config set web.gateway_key --key-stdin` (or `--key-file PATH`); set a backend's with `POST /api/v1/backends` (`web_gateway`, `web_gateway_key`). `GET /api/v1/backends` returns the URL and `has_web_gateway_key`, never the key.
 
 Every way of creating or editing a backend takes the same two fields, validates the URL the same way (absolute `http(s)`; `none` or empty clears it) and stores the key only in `backend-secrets.json`:
 
 | Path | URL | Key |
 |---|---|---|
-| `openmono config backends add NAME --endpoint URL` | `--web-gateway URL` | `--web-gateway-key KEY` |
-| `openmono config backends set NAME` | `--web-gateway URL\|none` | `--web-gateway-key KEY` (`""` clears) |
+| `openmono config backends add NAME --endpoint URL` | `--web-gateway URL` | `--web-gateway-key-file PATH`, `--web-gateway-key-stdin` (or `--web-gateway-key KEY`) |
+| `openmono config backends set NAME` | `--web-gateway URL\|none` | `--web-gateway-key-file PATH`, `--web-gateway-key-stdin` (or `--web-gateway-key KEY`; `""` clears) |
 | ACP `POST /api/v1/backends` / VS Code extension | `web_gateway` | `web_gateway_key` (write-only) |
-| TUI `/models add NAME URL --web-gateway=URL`, `/models gateway NAME URL\|none` | as shown | masked prompt; kept in memory for the running session, like other `/models` keys |
+| TUI `/models add` / `/models edit NAME` (wizards), `/models add NAME URL --web-gateway=URL` | prompted / as shown | masked prompt; saved to `backend-secrets.json` on confirm |
+| TUI `/models gateway NAME URL\|none` | as shown | masked prompt; kept in memory for the running session |
 
 `openmono config backends list`, `/models list` and `GET /api/v1/backends` show the gateway URL and whether a gateway key is stored, never the key. `openmono config backends remove NAME` also deletes `NAME@web_gateway`. A running agent picks up these edits on its next web tool call (it re-reads `backends.json` / `backend-secrets.json` when their modification time changed).
 

@@ -446,7 +446,7 @@ Using the endpoint and API key from the email in Step 2:
 
 ```bash
 openmono config set llm.endpoint http://relay.openmonoagent.ai:<port>
-openmono config set llm.api_key <token>
+openmono config set llm.api_key --key-stdin   # paste the token; it is not echoed
 ```
 
 ### Step 5 — Run the agent
@@ -490,7 +490,7 @@ openmono tunnel logs     # tail frpc logs
 > ```
 > If they differ, copy the inference box value to the laptop:
 > ```bash
-> openmono config set llm.api_key <value-from-inference-box>
+> openmono config set llm.api_key --key-stdin   # paste the inference box value
 > ```
 
 > [!NOTE]
