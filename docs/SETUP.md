@@ -288,9 +288,11 @@ Intel Macs have no Metal GPU and no unified memory, so native inference is unsup
 
 ## Qwen4-35B-A3B
 
-OpenMonoAgent.ai installs Qwen4 when `scripts/qwen4.sh` matches a row in `scripts/qwen4-profiles.json`. The tested rows are one 24 GB-class GPU with 64 GB-class RAM, one 8 GB-class GPU with 32 GB-class RAM, and two 32 GB-class GPUs (`2x32gb`, Strata `--layer-split auto`, cuda12 on V100 sm_70). Larger single-card RAM and VRAM tiers scale the expert cache, resident budget, context, and quant, and are marked `untested, estimated`. Force a row:
+OpenMonoAgent.ai installs Qwen4 when `scripts/qwen4.sh` matches a row in `scripts/qwen4-profiles.json`. The tested rows are one 24 GB-class GPU with 64 GB-class RAM, one 12 GB-class GPU with 16 GB-class RAM (`12gb-ram16`), one 8 GB-class GPU with 32 GB-class RAM, and two 32 GB-class GPUs (`2x32gb`, Strata `--layer-split auto`, cuda12 on V100 sm_70). Larger single-card RAM and VRAM tiers scale the expert cache, resident budget, context, and quant, and are marked `untested, estimated`. Force a row:
 
 ```bash
+openmono setup --model=qwen4
+openmono setup --qwen4-profile=12gb-ram16
 openmono setup --qwen4-profile=24gb-ram64
 openmono setup --qwen4-profile=llama
 ```
@@ -299,7 +301,7 @@ openmono setup --qwen4-profile=llama
 
 ## RTX 3060 12GB
 
-This branch installs the configuration measured on a reference box (Ubuntu, RTX 3060 12GB, 32 GB RAM) when `nvidia-smi` reports that card. A 3060 Ti, a 3060 with 8 GB, and every other GPU keep the stock installer. Pass `--options` or `--model=qwen` to keep the stock model on the 3060 as well.
+This branch installs Inkling 2 Mini on Strata 0.2.22 when `nvidia-smi` reports an RTX 3060 12GB and no Qwen4 row matches (a 32 GB RAM box). A 3060 with 16 GB-class RAM matches Qwen4 `12gb-ram16` instead. Pass `--model=inkling-2-mini` to keep Inkling on that box. A 3060 Ti, a 3060 with 8 GB, and every other GPU keep the stock installer. Pass `--options` or `--model=qwen` to keep the stock model on the 3060 as well.
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/StartupHakk/OpenMonoAgent.ai/refs/heads/3060-12GB/get-openmono.sh) 3060-12GB --full

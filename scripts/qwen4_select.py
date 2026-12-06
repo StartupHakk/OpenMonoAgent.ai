@@ -233,8 +233,14 @@ def server_argv(server: dict | None) -> list[str]:
     ]
     if server.get("expert_cache") is not None:
         argv += ["--expert-cache", str(server["expert_cache"])]
-    if server.get("vram_reserve") is not None:
+    if server.get("vram_reserve_mib") is not None:
+        argv += ["--vram-reserve-mib", str(server["vram_reserve_mib"])]
+    elif server.get("vram_reserve") is not None:
         argv += ["--vram-reserve", str(server["vram_reserve"])]
+    if server.get("ple_io"):
+        argv += ["--ple-io", str(server["ple_io"])]
+    if server.get("mtp"):
+        argv += ["--mtp-q4", str(server["mtp"])]
     if server.get("resident_budget_gib") is not None:
         argv += ["--resident-budget-gib", str(server["resident_budget_gib"])]
     if server.get("lock_expert_arena") is True:
@@ -334,6 +340,8 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
     missing = [f for f in source.get("when_missing_flags") or [] if f.lower() not in flags]
     force_source = server.get("package") == "source" or bool(missing)
     cmake = list(source.get("cmake_flags") or []) if force_source else []
+    if force_source:
+        cmake += list(chosen.get("cmake_flags_extra") or [])
 
     package = None
     package_file = None
@@ -407,7 +415,8 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
             + str(source.get("note") or "")
         )
 
-    client = table.get("client") or {}
+    client = dict(table.get("client") or {})
+    client.update(chosen.get("client") or {})
     return {
         "profile_id": chosen.get("id"),
         "status": status,

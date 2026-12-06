@@ -382,6 +382,33 @@
       }
     },
     {
+      "id": "12gb-ram16",
+      "status": "tested",
+      "summary": "One 12 GB-class GPU and 16 GB-class RAM (the box reports about 14 to 16 GiB). Tested 4 to 5 Dec 2026 on crai2: RTX 3060 12 GB (sm_86), 16 GB RAM, AMD A10-7870K with no AVX2, Strata v0.2.26. UD-IQ4_XS trunk40 pack, server context 32768, client context 24576, max output 6144, int8 KV, ple-io mmap, vram reserve 64 MiB, expert cache auto (the engine chose 4748 slots, about 7.5 GiB; the full 16 GiB arena does not fit, so the arena is not locked), MTP q4_0, spec 4, spec-min-p 0.35, prefill auto. An 8 hour autonomous accountant app build passed 46/46 hidden checks by hour 6, the agent's own tests passed 73/73, decode about 30 tok/s, peak GPU temp 54 C, no crashes. On this box agent tasks are prefill and SSD bound. No AVX2 uses the source build (tag v0.2.26, CUDA 12, -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ISA_FLOOR=avx -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_Q6K_EXPERTS=ON). A 12 GB box with AVX2 uses the shipped binary (cuda12 or cuda13).",
+      "backend": "strata",
+      "cmake_flags_extra": ["-DSTRATA_NATIVE_EXPERTS=ON", "-DSTRATA_Q6K_EXPERTS=ON"],
+      "match": {"gpu_count": 1, "vram_mib_min": 12000, "vram_mib_max": 19999, "ram_gib_min": 12, "ram_gib_max": 27},
+      "client": {"context_size": 24576, "max_output_tokens": 6144},
+      "server": {
+        "quant": "UD-IQ4_XS",
+        "context": 32768,
+        "kv": "int8",
+        "expert_cache": "auto",
+        "prefill": "auto",
+        "vram_reserve_mib": 64,
+        "ple_io": "mmap",
+        "mtp": "q4_0",
+        "spec": 4,
+        "spec_min_p": 0.35,
+        "parallel_slots": 1,
+        "lock_expert_arena": false,
+        "stream_experts": true,
+        "model_resident": "partial",
+        "resident_budget_gib": null,
+        "pack": "trunk40"
+      }
+    },
+    {
       "id": "cpu-no-avx2",
       "status": "specified",
       "summary": "No NVIDIA GPU and the CPU has no AVX2. The shipped binary will not start. Build Strata from source with -DSTRATA_ISA_FLOOR=avx and -DSTRATA_GEOMETRY=q4_lite.",

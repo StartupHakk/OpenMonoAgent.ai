@@ -34,7 +34,7 @@ set -euo pipefail
 #                                matches a profile. Flash-Next remains
 #                                --model=flash-next. Pass --options to choose.
 #   OPENMONO_QWEN4_PROFILE  Force a row from scripts/qwen4-profiles.json
-#                         (24gb-ram64, 8gb-ram32, 2x32gb, vram48, vram64, vram80plus,
+#                         (24gb-ram64, 12gb-ram16, 8gb-ram32, 2x32gb, vram48, vram64, vram80plus,
 #                         cpu-no-avx2, llama, ...). Also: --qwen4-profile=ID.
 #   OPENMONO_SETUP_OPTIONS
 #                         1 = setup asks about model, vision and parallel slots
@@ -610,11 +610,26 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
             ok "RTX 3060 12GB detected — RAM profile ${RTX3060_RAM_PROFILE}"
         fi
     fi
+    # Probe Qwen4 before the 3060 Inkling shortcut. A 12 GB card with 16 GB-class
+    # RAM matches the tested 12gb-ram16 row and must not be replaced by Inkling.
+    if [ "${OPENMONO_MODEL:-auto}" != "inkling-2-mini" ]; then
+        _qwen4_detect="$(OPENMONO_QWEN4_PROFILE="${OPENMONO_QWEN4_PROFILE:-}" bash "$SCRIPT_DIR/qwen4.sh" detect 2>/dev/null || true)"
+        if [ -n "$_qwen4_detect" ] && printf '%s\n' "$_qwen4_detect" | grep -Eqv '^[A-Z_][A-Z0-9_]*='; then
+            warn "Qwen4 detector returned unexpected output. Keeping the existing model pick."
+            _qwen4_detect=""
+        elif [ -n "$_qwen4_detect" ]; then
+            # shellcheck disable=SC2086
+            eval "$_qwen4_detect"
+            info "Qwen4: ${QWEN4_REASON:-no profile}"
+        fi
+    fi
     if [ "$_RTX3060_PROFILE" = "1" ] \
         && [ "${GPU_MODE:-0}" = "1" ] \
         && [ "${OPENMONO_SETUP_OPTIONS:-0}" != "1" ] \
         && { [ "${OPENMONO_MODEL:-auto}" = "auto" ] || [ "${OPENMONO_MODEL}" = "inkling-2-mini" ]; } \
-        && { [ -z "${OPENMONO_INFERENCE_BACKEND:-}" ] || [ "${OPENMONO_INFERENCE_BACKEND}" = "strata" ]; }; then
+        && { [ -z "${OPENMONO_INFERENCE_BACKEND:-}" ] || [ "${OPENMONO_INFERENCE_BACKEND}" = "strata" ]; } \
+        && [ "${QWEN4_USE:-0}" != "1" ] \
+        && [ -z "${OPENMONO_QWEN4_PROFILE:-}" ]; then
         _RTX3060_SERVING=1
         OPENMONO_MODEL=inkling-2-mini
         export OPENMONO_MODEL
@@ -630,19 +645,7 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
         if [ "$RTX3060_RAM_PROFILE" = "16gb" ]; then
             warn "16 GB RAM profile is an estimate (not measured on the 32 GB bench). Context stays at 32K. A larger window will swap."
         fi
-        info "Pass --options or --model=qwen to keep the stock model on this card. OPENMONO_RTX3060_OC=0 skips the overclock."
-    fi
-    # Qwen4 hardware probe. Prints which profile matched and why. The RTX 3060
-    # profile already chose its own Strata, so it is left alone.
-    if [ "${_RTX3060_SERVING:-0}" != "1" ]; then
-        _qwen4_detect="$(OPENMONO_QWEN4_PROFILE="${OPENMONO_QWEN4_PROFILE:-}" bash "$SCRIPT_DIR/qwen4.sh" detect 2>/dev/null || true)"
-        if [ -n "$_qwen4_detect" ] && printf '%s\n' "$_qwen4_detect" | grep -Eqv '^[A-Z_][A-Z0-9_]*='; then
-            warn "Qwen4 detector returned unexpected output. Keeping the existing model pick."
-        elif [ -n "$_qwen4_detect" ]; then
-            # shellcheck disable=SC2086
-            eval "$_qwen4_detect"
-            info "Qwen4: ${QWEN4_REASON:-no profile}"
-        fi
+        info "Pass --options or --model=qwen to keep the stock model on this card. A 12 GB card with 16 GB-class RAM uses Qwen4 12gb-ram16 instead. OPENMONO_RTX3060_OC=0 skips the overclock."
     fi
     # Unified picker: only offers what this box can run. Sets INFERENCE_BACKEND.
     # Without --options, hardware decides the model: export the policy pick so the

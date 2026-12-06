@@ -286,6 +286,7 @@ Tested on OpenMonoAgent.ai v1.9.0 (commit e4b8eae), local settings only:
 | 24 GB GPU, 64 GB RAM (RTX 3090 Ti) | SWE-style suite 8/10 in 797 s. Decode about 291 tok/s on code, prefill about 5000 tok/s. Needles 40/40 up to 233K tokens. 1 hour of hard load, 0 errors. |
 | 8 GB GPU, 32 GB RAM (RTX 3070) | 4/4 tasks in 109 s. Decode about 60 tok/s, prefill about 1800 tok/s on 12K. |
 | 2x 32 GB GPU (V100, sm_70), Strata cuda12 | SWE-style suite 10/10 in 442 s (Flash-Next about 1773 s). Short decode 150 tok/s (Flash-Next 76). 16K prefill 3175 tok/s. 4 concurrent requests 115 tok/s aggregate. GSM8K 98/100. Needles to about 240K tokens. |
+| 12 GB GPU, 16 GB RAM (RTX 3060, no AVX2) | 8 hour accountant app build: 46/46 hidden checks by hour 6, agent tests 73/73, decode about 30 tok/s, peak GPU 54 C, no crashes. Tasks on this box are prefill and SSD bound. |
 
 Qwen3.8-Flash-Next is slightly more accurate (MMLU 269 vs 259 of 285, SWE-style 9/10 vs 8/10) but about 4x slower and capped at 128K context. Qwen4 is the recommended default for speed and context. Flash-Next and the llama.cpp paths stay in place: `--model=flash-next` or `--model=qwen`.
 

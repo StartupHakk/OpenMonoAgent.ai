@@ -232,7 +232,7 @@
       "prism": false,
       "aliases": ["qwen4", "qwen4-35b", "qwen4-35b-a3b"],
       "requires": "CAN_QWEN4",
-      "deny": "Qwen4-35B-A3B needs a matching row in scripts/qwen4-profiles.json: one 8 GB-class GPU with 32 GB RAM, one 24 GB-class GPU with 64 GB RAM, a larger RAM or VRAM tier, or a CPU without AVX2. Slow disks stay on llama.cpp. Re-run with --model=qwen or --model=flash-next.",
+      "deny": "Qwen4-35B-A3B needs a matching row in scripts/qwen4-profiles.json: one 12 GB-class GPU with 16 GB RAM, one 8 GB-class GPU with 32 GB RAM, one 24 GB-class GPU with 64 GB RAM, two 32 GB GPUs, a larger RAM or VRAM tier, or a CPU without AVX2. Slow disks stay on llama.cpp. Re-run with --model=qwen or --model=flash-next.",
       "menu": {
         "label": "Qwen4-35B-A3B via Strata 0.2.26",
         "tag": "recommended",

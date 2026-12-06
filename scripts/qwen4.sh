@@ -215,7 +215,7 @@ write_settings() {
         | .llm.max_concurrent_requests = $d.client.max_concurrent_requests
         | if (.llm.endpoint // "") == "" then .llm.endpoint = "http://127.0.0.1:7474" else . end
         | del(.llm.reasoning_effort)
-        | .llm.context_size = ($d.server.context // .llm.context_size)
+        | .llm.context_size = ($d.client.context_size // $d.server.context // .llm.context_size)
         | .inference = (.inference // {})
         | .inference.parallel_slots = 1
         | .inference.ctx_size = ($d.server.context // .inference.ctx_size)
@@ -475,7 +475,7 @@ cmd_self_test() {
     local id status
     while IFS=$'\t' read -r id status; do
         case "$id" in
-            24gb-ram64|8gb-ram32) [[ "$status" == "tested" ]] || die "table $id must stay tested" ;;
+            24gb-ram64|8gb-ram32|2x32gb|12gb-ram16) [[ "$status" == "tested" ]] || die "table $id must stay tested" ;;
             cpu-no-avx2) [[ "$status" == "specified" ]] || die "table $id must stay specified" ;;
             vram*|24gb-ram96|24gb-ram128|24gb-ram256|8gb-ram64|8gb-ram96|8gb-ram128|8gb-ram256)
                 [[ "$status" == "untested, estimated" ]] || die "table $id must be untested, estimated" ;;
@@ -592,12 +592,31 @@ cmd_self_test() {
     export QWEN4_MOCK_GPUS=$'GPU A,8192\nGPU B,8192'
     run_case "2x8" llama fallback "" llama '.use_qwen4==false'
 
-    # 16 GB and 12 GB cards stay on the existing picker.
+    # 16 GB VRAM, and a 12 GB card with 64 GB RAM, are outside 12gb-ram16.
     export QWEN4_MOCK_GPUS="GPU,16384"
     export QWEN4_MOCK_RAM_GIB=64
     run_case "16gb" llama fallback "" llama '.use_qwen4==false'
     export QWEN4_MOCK_GPUS="GPU,12288"
-    run_case "12gb" llama fallback "" llama '.use_qwen4==false'
+    export QWEN4_MOCK_RAM_GIB=64
+    run_case "12gb-ram64" llama fallback "" llama '.use_qwen4==false'
+    # Tested 12 GB GPU + 16 GB RAM. AVX2 uses the shipped package. No AVX2 builds from source.
+    export QWEN4_MOCK_RAM_GIB=16
+    export QWEN4_MOCK_CUDA=12.4
+    export QWEN4_MOCK_CPUFLAGS="avx avx2 fma f16c"
+    export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3060,12288,8.6"
+    run_case "12gb-ram16-avx2" 12gb-ram16 tested UD-IQ4_XS strata \
+        '.package=="cuda12" and .server.context==32768 and .client.context_size==24576 and .client.max_output_tokens==6144 and .server.expert_cache=="auto" and .server.prefill=="auto" and .server.ple_io=="mmap" and .server.mtp=="q4_0" and .server.spec==4 and .server.spec_min_p==0.35 and .server.vram_reserve_mib==64 and .server.lock_expert_arena==false and (.argv|index("--expert-cache")) and (.argv|index("--ple-io")) and (.argv|index("--mtp-q4")) and (.argv|index("--vram-reserve-mib")) and (.argv|index("--lock-expert-arena")|not) and (.cmake_flags|length==0)'
+    export QWEN4_MOCK_CUDA=13.0
+    run_case "12gb-ram16-avx2-cuda13" 12gb-ram16 tested UD-IQ4_XS strata '.package=="cuda13"'
+    export QWEN4_MOCK_CPUFLAGS="avx fma"
+    export QWEN4_MOCK_CUDA=12.2
+    run_case "12gb-ram16-no-avx2" 12gb-ram16 tested UD-IQ4_XS strata \
+        '.package=="source" and (.cmake_flags|index("-DSTRATA_ISA_FLOOR=avx")) and (.cmake_flags|index("-DSTRATA_GEOMETRY=q4_lite")) and (.cmake_flags|index("-DSTRATA_NATIVE_EXPERTS=ON")) and (.cmake_flags|index("-DSTRATA_Q6K_EXPERTS=ON"))'
+    export QWEN4_MOCK_RAM_GIB=14
+    run_case "12gb-ram14" 12gb-ram16 tested UD-IQ4_XS strata '.status=="tested"'
+    export QWEN4_MOCK_CPUFLAGS="avx avx2 fma f16c"
+    export QWEN4_MOCK_CUDA=13.0
+    export QWEN4_MOCK_RAM_GIB=64
 
     # Slow disk and a slow measured SSD both keep llama.cpp.
     export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3090 Ti,24576"
