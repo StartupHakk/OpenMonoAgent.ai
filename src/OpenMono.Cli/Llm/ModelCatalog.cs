@@ -54,6 +54,7 @@ public static class ModelCatalog
     public static async Task<IReadOnlyList<string>> FetchAsync(
         string endpoint, string? apiKey, CancellationToken ct = default)
     {
+        if (InferenceProbeGuard.IsBlocked(endpoint)) return [];
         endpoint = LoopbackAlias.Apply(endpoint);
         var models = new List<string>();
         try
@@ -149,6 +150,7 @@ public static class ModelCatalog
     public static async Task<IReadOnlyList<(string? Model, int NCtx)>> ProbeContextWindowsAsync(
         string endpoint, string? apiKey, CancellationToken ct)
     {
+        if (InferenceProbeGuard.IsBlocked(endpoint)) return [];
         try
         {
             using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(4) };
@@ -171,6 +173,7 @@ public static class ModelCatalog
     /// </summary>
     private static async Task<bool> TcpReachableAsync(string endpoint, CancellationToken ct)
     {
+        if (InferenceProbeGuard.IsBlocked(endpoint)) return false;
         try
         {
             if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var uri)) return false;

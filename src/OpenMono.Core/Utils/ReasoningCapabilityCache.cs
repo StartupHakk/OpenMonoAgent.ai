@@ -79,6 +79,7 @@ public sealed class ReasoningCapabilityCache
     /// </summary>
     public static async Task<ServerReasoningInfo?> ProbeAsync(string endpoint, string? apiKey, CancellationToken ct)
     {
+        if (InferenceProbeGuard.IsBlocked(endpoint)) return null;
         try
         {
             using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };

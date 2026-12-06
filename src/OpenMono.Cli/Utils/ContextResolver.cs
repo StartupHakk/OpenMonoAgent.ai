@@ -158,6 +158,8 @@ public sealed class ContextResolver
         try
         {
             var handler = _handlerFactory?.Invoke();
+            if (handler is null && InferenceProbeGuard.IsBlocked(endpoint))
+                throw new HttpRequestException("probe blocked"); // same as an unreachable server
             using var http = handler is null
                 ? new HttpClient { Timeout = ProbeTimeout }
                 : new HttpClient(handler) { Timeout = ProbeTimeout };
