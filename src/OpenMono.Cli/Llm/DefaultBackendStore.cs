@@ -198,6 +198,22 @@ public static class DefaultBackendStore
         if (contextSize is > 0) entry["context_size"] = contextSize;
         entry.Remove("api_key");
 
+        // The seeded backend literally named "default" that points at this very server IS this
+        // server: fold it in (model, cap, nickname, gateway, key) and let the managed entry take over.
+        if (!name.Equals("default", StringComparison.OrdinalIgnoreCase)
+            && root["default"] is JsonObject seeded
+            && string.Equals(Str(seeded, "endpoint")?.Trim().TrimEnd('/'), endpoint.Trim().TrimEnd('/'), StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var f in new[] { "default_model", "context_size", "nickname", "web_gateway" })
+                if (entry[f] is null && seeded[f] is not null) entry[f] = seeded[f]!.DeepClone();
+            var secretsFile = Path.Combine(dataDir, BackendSecretsFile.FileName);
+            var all = BackendSecretsFile.Load(secretsFile);
+            if (string.IsNullOrEmpty(key) && !all.ContainsKey(name) && all.TryGetValue("default", out var seededKey))
+                BackendSecretsFile.Set(secretsFile, name, seededKey);
+            if (current is not null && current.Equals("default", StringComparison.OrdinalIgnoreCase)) current = name;
+            root.Remove("default");
+        }
+
         if (!string.IsNullOrEmpty(key))
             BackendSecretsFile.Set(Path.Combine(dataDir, BackendSecretsFile.FileName), name, key);
 

@@ -144,6 +144,12 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
             ? dataDirEnv
             : new AppConfig().DataDirectory,
         msg => renderer.WriteWarning(msg));
+    // Bring an older install to the unified backend layout (idempotent; backs up first).
+    UnifiedConfigMigration.Run(
+        Environment.GetEnvironmentVariable("OPENMONO_DATA_DIR") is { Length: > 0 } migrationDirEnv
+            ? migrationDirEnv
+            : new AppConfig().DataDirectory,
+        warn: msg => renderer.WriteWarning(msg));
     var config = ConfigLoader.Load(workdir, configPath, warn: msg => renderer.WriteWarning(msg));
     if (endpoint is not null) config.Llm.Endpoint = endpoint;
 

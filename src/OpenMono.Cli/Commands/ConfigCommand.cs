@@ -37,9 +37,46 @@ public static class ConfigCommand
             "get" => Get(rest),
             "set" => Set(rest),
             "backends" => Backends(rest),
+            "migrate" => Migrate(rest),
             "" or "help" or "--help" or "-h" => (Usage(), 0),
             _ => (Usage(), 2),
         };
+    }
+
+    /// <summary><c>config migrate [--dry-run | --rollback [backup-name]]</c>.</summary>
+    private static (string Output, int Code) Migrate(string[] args)
+    {
+        var dataDir = AppConfigDataDirectory();
+        var dryRun = args.Contains("--dry-run");
+        var rollbackIdx = Array.IndexOf(args, "--rollback");
+        if (args.Any(a => a is not ("--dry-run" or "--rollback")) && rollbackIdx < 0 || (dryRun && rollbackIdx >= 0))
+            return ("usage: openmono config migrate [--dry-run | --rollback [backup-name]]", 2);
+
+        UnifiedConfigMigration.Result r;
+        if (rollbackIdx >= 0)
+            r = UnifiedConfigMigration.Rollback(dataDir, rollbackIdx + 1 < args.Length ? args[rollbackIdx + 1] : null);
+        else
+        {
+            DefaultKeyMigration.Run(dataDir);
+            r = UnifiedConfigMigration.Run(dataDir, dryRun);
+        }
+
+        var lines = new List<string>();
+        lines.Add(r.Outcome switch
+        {
+            UnifiedConfigMigration.Outcome.NothingToDo => "nothing to migrate: the configuration already uses the unified layout",
+            UnifiedConfigMigration.Outcome.Migrated => "migrated the configuration",
+            UnifiedConfigMigration.Outcome.DryRun => "would migrate the configuration (dry run, nothing written):",
+            UnifiedConfigMigration.Outcome.RolledBack => "rolled back",
+            UnifiedConfigMigration.Outcome.Busy => "another process is migrating the configuration; try again",
+            _ => "migration failed",
+        });
+        lines.AddRange(r.Journal.Select(j => "  - " + j));
+        if (r.BackupDir is not null && r.Outcome is UnifiedConfigMigration.Outcome.Migrated or UnifiedConfigMigration.Outcome.Failed)
+            lines.Add($"backup: {r.BackupDir}  (undo with: openmono config migrate --rollback)");
+        var ok = r.Outcome is UnifiedConfigMigration.Outcome.NothingToDo or UnifiedConfigMigration.Outcome.Migrated
+            or UnifiedConfigMigration.Outcome.DryRun or UnifiedConfigMigration.Outcome.RolledBack;
+        return (string.Join('\n', lines), ok ? 0 : 1);
     }
 
     // ── settings.json get / set ─────────────────────────────────────────────────
@@ -752,6 +789,7 @@ Usage:
   openmono config set llm.endpoint|model|api_key|context_size <v>
                                                edit the default backend (backends.json / backend-secrets.json)
   openmono config set web.gateway_key <key>    store the global web gateway key in backend-secrets.json
+  openmono config migrate [--dry-run|--rollback]  move an older install to the unified backend layout
   openmono config backends                     show backends help
   openmono config backends list                list configured inference backends
   openmono config backends add <name> --endpoint <url> [--model <m>] [--key <k>] [--provider-type <t>] [--local true]

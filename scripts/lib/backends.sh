@@ -247,11 +247,28 @@ om_bk_ensure_managed() {
         *)  if [[ -z "$current" || "$current" == "$name" ]]; then take=true
             elif [[ "$(om_bk_field "$dir" "$current" managed)" == local ]]; then take=true; fi ;;
     esac
+    # The seeded backend literally named "default" that points at this very server IS this
+    # server: fold it in (model, cap, nickname, gateway, key); the managed entry takes over.
+    local fold=false seeded_ep
+    seeded_ep="$(om_bk_field "$dir" default endpoint)"
+    if [[ "$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')" != default && -n "$seeded_ep" \
+          && "$(printf '%s' "${seeded_ep%/}" | tr '[:upper:]' '[:lower:]')" == "$(printf '%s' "${ep%/}" | tr '[:upper:]' '[:lower:]')" ]]; then
+        fold=true
+        if [[ -z "$key" && -z "$(om_secret_get "$dir/backend-secrets.json" "$name")" ]]; then
+            local seeded_key; seeded_key="$(om_secret_get "$dir/backend-secrets.json" default)"
+            [[ -n "$seeded_key" ]] && { om_secret_set "$dir/backend-secrets.json" "$name" "$seeded_key" || return 1; }
+        fi
+        [[ "$current" == default ]] && current="$name"
+    fi
     if [[ -n "$key" ]]; then om_secret_set "$dir/backend-secrets.json" "$name" "$key" || return 1; fi
     local flagname=""
     if [[ "$take" == true ]]; then flagname="$name"; elif [[ -n "$current" ]]; then flagname="$current"; fi
-    _om_bk_jq_write "$f" --arg n "$name" --arg ep "$ep" --arg m "$model" --argjson c "${ctx:-0}" --arg fl "$flagname" \
-        '.[$n] = (((.[$n] // {}) | if type == "object" then . else {} end)
+    _om_bk_jq_write "$f" --arg n "$name" --arg ep "$ep" --arg m "$model" --argjson c "${ctx:-0}" --arg fl "$flagname" --argjson fold "$fold" \
+        '(if $fold then (.default as $d | .[$n] = (((.[$n] // {}) | if type == "object" then . else {} end)
+              + ($d | with_entries(select(.key as $k | ["default_model", "context_size", "nickname", "web_gateway"] | index($k))))
+              + ((.[$n] // {}) | if type == "object" then . else {} end))
+              | del(.default)) else . end)
+         | .[$n] = (((.[$n] // {}) | if type == "object" then . else {} end)
                   + {name: $n, endpoint: $ep, is_local: true, managed: "local"}
                   + {provider_type: (.[$n].provider_type // "openai-compat")}
                   + (if $m != "" then {default_model: $m} else {} end)

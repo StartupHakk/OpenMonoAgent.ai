@@ -89,6 +89,10 @@ public sealed class BackendConfigConformanceTests : IDisposable
             "backends add a --endpoint http://127.0.0.1:7474 --model ma --context-size 4096 --managed local",
             "backends set a --context-size 8192",
             "backends set a --managed none");
+        yield return Case("ensure-managed-folds-in-the-seeded-default-for-the-same-server",
+            ["""{ "default": { "name": "default", "endpoint": "http://127.0.0.1:7474", "default_model": "seeded-model", "nickname": "Mine", "is_local": true, "default": true }, "_default_backend": "default" }"""],
+            null,
+            "backends ensure-managed --endpoint http://127.0.0.1:7474 --key-file {DIR}/server.key");
         yield return Case("preexisting-default-entry-is-edited-in-place",
             ["""{ "default": { "name": "default", "endpoint": "http://x.example:1", "is_local": false, "default": true }, "_default_backend": "default" }"""],
             null,
