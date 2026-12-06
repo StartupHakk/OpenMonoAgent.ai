@@ -36,11 +36,13 @@
     "slow_mbps_below": 150
   },
   "disk_budget": {
-    "_comment": "Free-space preflight. Model bytes come from the quant shards. CUDA is added only for a source build whose nvcc is missing.",
+    "_comment": "Free-space preflight. Model bytes come from the quant shards. CUDA is added only for a source build whose nvcc is missing. strata_prepare_bytes is what Strata's setup writes beside the GGUF (trunk view, pack, MTP runtime, and the temporary MTP fetch); a quant can set its own prepare_bytes. strata_install_bytes is the Strata checkout, its Python venv and the engine.",
     "cuda_toolkit_bytes": 4294967296,
-    "strata_source_build_bytes": 8589934592,
-    "oma_image_bytes": 3221225472,
-    "caddy_image_bytes": 1073741824
+    "strata_source_build_bytes": 1073741824,
+    "strata_install_bytes": 3221225472,
+    "strata_prepare_bytes": 34000000000,
+    "oma_image_bytes": 3865470566,
+    "caddy_image_bytes": 268435456
   },
   "cuda_packages": {
     "cuda12": {
@@ -57,7 +59,16 @@
   "source_build": {
     "when_missing_flags": ["avx2"],
     "cmake_flags": ["-DSTRATA_ISA_FLOOR=avx", "-DSTRATA_GEOMETRY=q4_lite"],
-    "note": "The shipped Strata binary refuses to start when AVX2 is missing. Build from the v0.2.26 tag with these flags."
+    "cmake_flags_common": ["-DSTRATA_ENABLE_CUDA=ON", "-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_BUILD_TESTS=OFF"],
+    "cmake_source_subdir": "engine",
+    "cmake_target": "strata",
+    "note": "The shipped Strata engine (and the q4_lite engine Strata's setup downloads) refuses to start when AVX2 is missing. Build the engine from the v0.2.26 tag: cmake -S <src>/engine with these flags, the CUDA architecture of the detected GPU, and --target strata. The Strata server config then points at that binary."
+  },
+  "strata_setup": {
+    "_comment": "Strata's own ./setup.sh (tag v0.2.26) prepares the Unsloth GGUF for the engine: the trunk view, the pack, the expert profile and the MTP runtime, and writes terminal/strata-<model>.json for serve/server.py. OpenMonoAgent.ai downloads the shards first and passes --gguf-dir, so nothing is downloaded twice.",
+    "family": "qwen4-35b-a3b",
+    "shard2_strata_name": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+    "gguf_quants": ["UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS"]
   },
   "strata_multigpu": {
     "supported": true,
@@ -73,14 +84,16 @@
       "files": [
         {"name": "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", "bytes": 20516282464},
         {"name": "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", "bytes": 11520258240}
-      ]
+      ],
+      "prepare_bytes": 29200000000
     },
     "UD-Q4_K_XL": {
       "label": "UD-Q4_K_XL",
       "files": [
         {"name": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "bytes": 24719106144},
         {"name": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", "bytes": 11520258240}
-      ]
+      ],
+      "prepare_bytes": 33200000000
     },
     "UD-Q6_K": {
       "label": "Q6_K",
@@ -404,7 +417,7 @@
         "prefill": "auto",
         "vram_reserve_mib": 64,
         "ple_io": "mmap",
-        "mtp": "q4_0",
+        "mtp": "all",
         "spec": 4,
         "spec_min_p": 0.35,
         "parallel_slots": 1,

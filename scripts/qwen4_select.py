@@ -238,6 +238,131 @@ def fallback_decision(table: dict, hw: dict, reason: str, *, slow: bool) -> dict
     }
 
 
+#: Values the v0.2.26 engine accepts for --mtp-q4. Older profile rows wrote the
+#: drafter runtime format ("q4_0"); that runtime is the fully quantized one, "all".
+MTP_Q4_VALUES = ("all", "proj", "head")
+MTP_Q4_LEGACY = {"q4_0": "all", "q4": "all"}
+
+#: Engine flags a profile may set on top of the config Strata's setup writes.
+#: The model file flags (--pack, --native, --ple-gguf, --expert-profile, --mtp)
+#: always come from Strata's setup, never from the profile.
+#: --vram-reserve-mib and --spec are left to Strata's setup, which measures the
+#: box; the engine has no --lock-expert-arena flag, so it is never passed.
+OVERLAY_VALUE_FLAGS = (
+    "--kv", "--max-context", "--prefill", "--spec-min-p", "--expert-cache",
+    "--ple-io", "--resident-budget-gib",
+    "--layer-split", "--gpus", "--batch", "--reasoning-budget-tokens",
+)
+OVERLAY_BOOL_FLAGS: tuple[str, ...] = ()
+
+
+def mtp_q4_value(value) -> str:
+    """A valid --mtp-q4 value, or "" when the profile does not ask for one."""
+    if value is None or value is False:
+        return ""
+    text = str(value).strip().lower()
+    text = MTP_Q4_LEGACY.get(text, text)
+    return text if text in MTP_Q4_VALUES else ""
+
+
+def cuda_arch(rows: list[dict]) -> str:
+    """CMAKE_CUDA_ARCHITECTURES for the detected GPUs, e.g. "86-real" for an RTX 3060 (8.6)."""
+    archs = []
+    for gpu in rows:
+        cap = str(gpu.get("compute_cap") or "").strip()
+        if not cap:
+            continue
+        digits = cap.replace(".", "")
+        if digits.isdigit():
+            arch = f"{digits}-real"
+            if arch not in archs:
+                archs.append(arch)
+    return ";".join(archs)
+
+
+def strata_setup_args(table: dict, server: dict, package, toolkit: str, rows: list[dict]) -> list[str]:
+    """Arguments for Strata's own ./setup.sh (it downloads nothing we already have,
+    prepares the trunk view, the pack, the expert profile and the MTP runtime, and
+    writes the server config that serve/server.py runs)."""
+    setup = table.get("strata_setup") or {}
+    args = [
+        "--family", str(setup.get("family") or "qwen4-35b-a3b"),
+        "--model", str(server.get("quant") or ""),
+        "--context", str(server.get("context")),
+        "--kv", str(server.get("kv") or "int8"),
+        "--vision", "no",
+        "--parallel", "1",
+    ]
+    major = {"cuda12": "12", "cuda13": "13"}.get(str(package or ""), toolkit or "")
+    if major in ("12", "13"):
+        args += ["--cuda", major]
+    if server.get("resident_budget_gib") is not None:
+        args += ["--resident-budget-gib", str(server["resident_budget_gib"])]
+    if server.get("gpus") and len(server["gpus"]) > 1:
+        args += ["--gpus", ",".join(str(i) for i in server["gpus"])]
+        if server.get("layer_split"):
+            args += ["--layer-split", str(server["layer_split"])]
+    return args
+
+
+def apply_strata_config(cfg: dict, decision: dict, exe: str = "", host: str = "", key: str = "") -> list[str]:
+    """Put the profile's engine settings, the locally built engine (source rows),
+    the bind address and the shared key into the config Strata's setup wrote.
+    Returns what changed (the key is never named by value)."""
+    changed: list[str] = []
+    args = list(cfg.get("args") or [])
+    overlay = list(decision.get("argv") or [])
+
+    def set_value(flag: str, value: str) -> None:
+        if flag in args:
+            i = args.index(flag)
+            if i + 1 < len(args) and not str(args[i + 1]).startswith("--"):
+                if str(args[i + 1]) != value:
+                    args[i + 1] = value
+                    changed.append(f"{flag} {value}")
+                return
+            args.insert(i + 1, value)
+        else:
+            args.extend([flag, value])
+        changed.append(f"{flag} {value}")
+
+    i = 0
+    while i < len(overlay):
+        flag = str(overlay[i])
+        nxt = str(overlay[i + 1]) if i + 1 < len(overlay) else ""
+        if flag in OVERLAY_VALUE_FLAGS and nxt and not nxt.startswith("--"):
+            # "auto" keeps whatever Strata's setup chose for this box.
+            if nxt != "auto":
+                set_value(flag, nxt)
+            i += 2
+            continue
+        if flag in OVERLAY_BOOL_FLAGS:
+            if flag not in args:
+                args.append(flag)
+                changed.append(flag)
+            i += 1
+            continue
+        i += 2 if nxt and not nxt.startswith("--") else 1
+    if "--parallel" in args:
+        j = args.index("--parallel")
+        del args[j:j + 2]
+        changed.append("dropped --parallel (one slot)")
+    cfg["args"] = args
+    if exe and cfg.get("exe") != exe:
+        cfg["exe"] = exe
+        changed.append("exe " + exe)
+    if host and cfg.get("host") != host:
+        cfg["host"] = host
+        changed.append("host " + host)
+    if key and cfg.get("api_key") != key:
+        cfg["api_key"] = key
+        changed.append("shared api key")
+    if cfg.get("parallel") not in (None, 1):
+        cfg["parallel"] = 1
+        changed.append("parallel 1")
+    return changed
+
+
 def server_argv(server: dict | None) -> list[str]:
     """Engine flags for one slot. Never emits --parallel (v0.2.26 rejects it with --batch)."""
     if not server:
@@ -257,8 +382,9 @@ def server_argv(server: dict | None) -> list[str]:
         argv += ["--vram-reserve", str(server["vram_reserve"])]
     if server.get("ple_io"):
         argv += ["--ple-io", str(server["ple_io"])]
-    if server.get("mtp"):
-        argv += ["--mtp-q4", str(server["mtp"])]
+    mtp_q4 = mtp_q4_value(server.get("mtp"))
+    if mtp_q4:
+        argv += ["--mtp-q4", mtp_q4]
     if server.get("resident_budget_gib") is not None:
         argv += ["--resident-budget-gib", str(server["resident_budget_gib"])]
     if server.get("lock_expert_arena") is True:
@@ -360,6 +486,10 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
     cmake = list(source.get("cmake_flags") or []) if force_source else []
     if force_source:
         cmake += list(chosen.get("cmake_flags_extra") or [])
+        cmake += list(source.get("cmake_flags_common") or [])
+        arch = cuda_arch(rows)
+        if arch:
+            cmake.append(f"-DCMAKE_CUDA_ARCHITECTURES={arch}")
 
     package = None
     package_file = None
@@ -435,6 +565,7 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
 
     client = dict(table.get("client") or {})
     client.update(chosen.get("client") or {})
+    toolkit = toolkit_major(hw, rows, package if package in ("cuda12", "cuda13", "source") else "")
     return {
         "profile_id": chosen.get("id"),
         "status": status,
@@ -442,7 +573,7 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
         "use_qwen4": True,
         "package": package,
         "package_file": package_file,
-        "cuda_toolkit": toolkit_major(hw, rows, package if package in ("cuda12", "cuda13", "source") else ""),
+        "cuda_toolkit": toolkit,
         "package_note": package_note,
         "quant": quant,
         "quant_label": quant_spec.get("label") or quant,
@@ -463,6 +594,8 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
         "reason": " ".join(bit for bit in bits if bit),
         "hardware": hw,
         "argv": server_argv(server) if backend == "strata" else [],
+        "strata_setup_args": strata_setup_args(table, server, package, toolkit, rows) if backend == "strata" else [],
+        "cuda_arch": cuda_arch(rows),
         "strata_version": table.get("strata_version"),
         "engine": table.get("engine"),
         "engine_version": table.get("engine_version"),
@@ -506,7 +639,32 @@ def shell_assignments(decision: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def main_apply_config(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Apply a Qwen4 decision to a Strata server config")
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--decision", type=Path, required=True)
+    parser.add_argument("--exe", default="")
+    parser.add_argument("--host", default="")
+    parser.add_argument("--key-env", default="", help="Name of an env var holding the shared key")
+    args = parser.parse_args(argv)
+    import os
+    cfg = json.loads(args.config.read_text(encoding="utf-8"))
+    decision = json.loads(args.decision.read_text(encoding="utf-8"))
+    key = os.environ.get(args.key_env, "") if args.key_env else ""
+    changed = apply_strata_config(cfg, decision, exe=args.exe, host=args.host, key=key)
+    if changed:
+        tmp = args.config.with_name(args.config.name + ".tmp")
+        tmp.write_text(json.dumps(cfg, indent=1) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        tmp.replace(args.config)
+    print("Strata config: " + (", ".join(changed) if changed else "already matches the profile"))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "apply-config":
+        return main_apply_config(argv[1:])
     parser = argparse.ArgumentParser(description="Select a Qwen4 hardware profile")
     parser.add_argument("--profiles", type=Path, default=DEFAULT_PROFILES)
     parser.add_argument("--hardware", type=Path, help="Hardware JSON file. Default: stdin")

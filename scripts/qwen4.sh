@@ -30,18 +30,36 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(dirname "$SCRIPT_DIR")"
 SELECT_PY="$SCRIPT_DIR/qwen4_select.py"
 PROFILES="$SCRIPT_DIR/qwen4-profiles.json"
+# One models directory for install, prepare and serve. install.sh downloads to
+# <repo>/models, so that is the default here too. The first explicit setting
+# wins: OPENMONO_MODELS_DIR, QWEN4_MODELS_DIR, QWEN4_MODEL_DIR, then the path
+# the last prepare recorded in qwen4-strata.env, then <repo>/models.
 refresh_paths() {
     STATE_DIR="${OPENMONO_STATE_DIR:-$HOME/.openmono}"
     SETTINGS="${OPENMONO_SETTINGS_FILE:-$STATE_DIR/settings.json}"
+    STRATA_STATE="$STATE_DIR/qwen4-strata.env"
+    local saved_models="" saved_config=""
+    if [[ -f "$STRATA_STATE" ]]; then
+        saved_models="$(sed -n 's/^QWEN4_MODEL_DIR=//p' "$STRATA_STATE" | head -1)"
+        saved_config="$(sed -n 's/^QWEN4_STRATA_CONFIG=//p' "$STRATA_STATE" | head -1)"
+    fi
     if [[ -n "${OPENMONO_MODELS_DIR:-}" ]]; then
         MODEL_DIR="$OPENMONO_MODELS_DIR"
     elif [[ -n "${QWEN4_MODELS_DIR:-}" ]]; then
         MODEL_DIR="$QWEN4_MODELS_DIR"
+    elif [[ -n "${QWEN4_MODEL_DIR:-}" ]]; then
+        MODEL_DIR="$QWEN4_MODEL_DIR"
+    elif [[ -n "$saved_models" ]]; then
+        MODEL_DIR="$saved_models"
     else
-        MODEL_DIR="${QWEN4_MODEL_DIR:-$STATE_DIR/models}"
+        MODEL_DIR="$REPO_DIR/models"
     fi
+    STRATA_SRC="${QWEN4_STRATA_SRC:-${QWEN4_SRC_DIR:-$STATE_DIR/strata-src}}"
+    STRATA_DATA="${QWEN4_STRATA_DATA:-$STATE_DIR/strata-data}"
+    STRATA_CONFIG="${QWEN4_STRATA_CONFIG:-$saved_config}"
 }
 refresh_paths
 
@@ -319,6 +337,27 @@ cmd_fetch_weights() {
         bytes="$(jq -r ".model_shards[$i].bytes" "$json")"
         fetch_one "$url" "$dest" "$bytes"
     done
+    link_strata_shard2 "$json"
+}
+
+# Strata's setup looks for shard 2 under one name for every quant (it is the
+# same PLE table in each). Hard link it so nothing is stored twice.
+link_strata_shard2() {
+    local json="$1" alias count i name
+    alias="$(jq -r '.strata_setup.shard2_strata_name // empty' "$PROFILES")"
+    [[ -n "$alias" ]] || return 0
+    count="$(jq -r '.model_shards | length' "$json")"
+    for ((i = 0; i < count; i++)); do
+        name="$(jq -r ".model_shards[$i].name" "$json")"
+        [[ "$name" == *"-00002-of-00002.gguf" ]] || continue
+        [[ "$name" == "$alias" ]] && return 0
+        [[ -f "$MODEL_DIR/$name" ]] || return 0
+        if [[ ! -e "$MODEL_DIR/$alias" ]]; then
+            ln "$MODEL_DIR/$name" "$MODEL_DIR/$alias" 2>/dev/null \
+                || ln -s "$name" "$MODEL_DIR/$alias"
+            info "Linked $alias -> $name (same bytes, Strata's name for shard 2)"
+        fi
+    done
 }
 
 cmd_prepare() {
@@ -337,11 +376,107 @@ cmd_prepare() {
         info "Backend is $backend. llama.cpp is started by openmono, not by qwen4.sh serve."
         return 0
     fi
+    cmd_strata_clone
     if [[ "$package" == "source" ]]; then
         cmd_build_source
+    fi
+    cmd_strata_setup
+    cmd_apply_config
+}
+
+# Non-interactive apt/dpkg inside Strata's setup and our CUDA install: no
+# debconf questions and no needrestart prompt waiting on a terminal.
+quiet_apt_env() {
+    export DEBIAN_FRONTEND="${DEBIAN_FRONTEND:-noninteractive}"
+    export NEEDRESTART_SUSPEND="${NEEDRESTART_SUSPEND:-1}"
+    export NEEDRESTART_MODE="${NEEDRESTART_MODE:-l}"
+}
+
+cmd_strata_clone() {
+    refresh_paths
+    need_jq
+    [[ "${QWEN4_MOCK:-0}" == "1" ]] && { info "mock: clone skipped"; return 0; }
+    local tag repo
+    tag="$(jq -r '.git_tag' "$PROFILES")"
+    repo="$(jq -r '.repo' "$PROFILES")"
+    if [[ -f "$STRATA_SRC/setup.sh" ]]; then
+        info "Strata checkout present: $STRATA_SRC"
         return 0
     fi
-    cmd_fetch_package
+    info "Cloning Strata $tag into $STRATA_SRC"
+    git clone --depth 1 --branch "$tag" "$repo" "$STRATA_SRC"
+}
+
+# Strata's own setup prepares the GGUF for the engine (trunk view, pack, expert
+# profile, MTP runtime) and writes terminal/strata-<model>.json. The shards are
+# already in MODEL_DIR, so --gguf-dir means nothing is downloaded twice.
+cmd_strata_setup() {
+    refresh_paths
+    need_jq
+    local json="$STATE_DIR/qwen4-server.json" port="${INFERENCE_PORT:-7474}"
+    [[ -f "$json" ]] || die "No $json. Run: bash scripts/qwen4.sh render"
+    local -a args=()
+    while IFS= read -r a; do
+        [[ -n "$a" ]] && args+=("$a")
+    done < <(jq -r '.strata_setup_args[]' "$json")
+    args+=(--gguf-dir "$MODEL_DIR" --data-dir "$STRATA_DATA" --port "$port" --yes --no-start --no-browser)
+    if [[ "${QWEN4_MOCK:-0}" == "1" ]]; then
+        printf 'setup.sh %s\n' "${args[*]}"
+        return 0
+    fi
+    quiet_apt_env
+    local major
+    major="$(jq -r '.cuda_toolkit // empty' "$json")"
+    [[ -n "$major" ]] && nvcc_on_path "$major" >/dev/null 2>&1 || true
+    if [[ "$(jq -r '.package // empty' "$json")" == "source" ]]; then
+        # Strata's setup checks the CPU again; this keeps its engine choice in step with ours.
+        export STRATA_ISA_FLOOR="${STRATA_ISA_FLOOR:-avx}"
+    fi
+    mkdir -p "$STATE_DIR/logs"
+    local log="$STATE_DIR/logs/strata-setup-qwen4.log"
+    info "Strata setup: ./setup.sh ${args[*]}"
+    info "Strata setup log: $log (the trunk view, pack and MTP runtime take 10 to 20 minutes)"
+    if ! (cd "$STRATA_SRC" && ./setup.sh "${args[@]}" </dev/null >"$log" 2>&1); then
+        tail -n 20 "$log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' >&2 || true
+        die "Strata setup failed. Log: $log"
+    fi
+    local cfg
+    cfg="$(ls -t "$STRATA_SRC"/terminal/strata-*.json "$STRATA_SRC"/strata-*.json 2>/dev/null | head -1 || true)"
+    [[ -n "$cfg" && -f "$cfg" ]] || die "Strata setup finished but wrote no strata-*.json in $STRATA_SRC/terminal"
+    {
+        echo "QWEN4_STRATA_CONFIG=$cfg"
+        echo "QWEN4_MODEL_DIR=$MODEL_DIR"
+        echo "QWEN4_STRATA_SRC=$STRATA_SRC"
+    } > "$STRATA_STATE"
+    chmod 0600 "$STRATA_STATE" 2>/dev/null || true
+    STRATA_CONFIG="$cfg"
+    info "Strata server config: $cfg"
+}
+
+shared_api_key() {
+    if [[ -n "${STRATA_API_KEY:-}" ]]; then printf '%s' "$STRATA_API_KEY"; return 0; fi
+    local env_file="$REPO_DIR/docker/.env"
+    [[ -f "$env_file" ]] && sed -n 's/^LLAMA_API_KEY=//p' "$env_file" | head -1 || true
+}
+
+local_engine() {
+    find "$STRATA_SRC/build" -maxdepth 2 -type f -executable -name strata 2>/dev/null | head -1 || true
+}
+
+# Profile settings, the locally built engine (source rows), the bind address
+# and the shared key go into Strata's config. The key never reaches argv.
+cmd_apply_config() {
+    refresh_paths
+    need_jq
+    local json="$STATE_DIR/qwen4-server.json" exe=""
+    [[ -n "$STRATA_CONFIG" && -f "$STRATA_CONFIG" ]] || die "No Strata server config. Run: bash scripts/qwen4.sh prepare"
+    if [[ "$(jq -r '.package // empty' "$json")" == "source" ]]; then
+        exe="$(local_engine)"
+        [[ -n "$exe" ]] || die "The source build of the engine is missing in $STRATA_SRC/build. Run: bash scripts/qwen4.sh prepare"
+    fi
+    QWEN4_SHARED_KEY="$(shared_api_key)" python3 "$SELECT_PY" apply-config \
+        --config "$STRATA_CONFIG" --decision "$json" --exe "$exe" \
+        --host "${STRATA_HOST:-0.0.0.0}" --key-env QWEN4_SHARED_KEY | sed 's/^/[qwen4] /'
 }
 
 cmd_fetch_package() {
@@ -396,7 +531,7 @@ nvcc_on_path() {
         return 0
     fi
     local candidate
-    for candidate in "/usr/local/cuda-${major}/bin" /usr/local/cuda/bin; do
+    for candidate in "/usr/local/cuda-${major}/bin" /usr/local/cuda-"${major}".*/bin /usr/local/cuda/bin; do
         [[ -x "$candidate/nvcc" ]] || continue
         bin="$candidate"
         break
@@ -500,6 +635,17 @@ cmd_disk_preflight() {
     [[ "$oma" =~ ^[0-9]+$ ]] || oma=0
     [[ "$caddy" =~ ^[0-9]+$ ]] || caddy=0
     needed=$((oma + caddy))
+    local install=0 prepare=0
+    if [[ "$(jq -r '.backend' <<<"$decision")" == "strata" ]]; then
+        install="$(jq -r '.disk_budget.strata_install_bytes // 0' "$PROFILES")"
+        prepare="$(jq -r --arg q "$(jq -r '.quant' <<<"$decision")" '.quants[$q].prepare_bytes // .disk_budget.strata_prepare_bytes // 0' "$PROFILES")"
+        [[ "$install" =~ ^[0-9]+$ ]] || install=0
+        [[ "$prepare" =~ ^[0-9]+$ ]] || prepare=0
+        if [[ "${QWEN4_MOCK_PREPARED:-0}" == "1" ]] || [[ -f "$MODEL_DIR/trunk40-$(jq -r '.quant' <<<"$decision").gguf" ]]; then
+            prepare=0
+        fi
+        needed=$((needed + install + prepare))
+    fi
     if [[ "$(jq -r '.package' <<<"$decision")" == "source" ]]; then
         strata="$(jq -r '.disk_budget.strata_source_build_bytes' "$PROFILES")"
         [[ "$strata" =~ ^[0-9]+$ ]] || strata=0
@@ -523,7 +669,7 @@ cmd_disk_preflight() {
         info "Disk preflight ok: need $((needed / 1024 / 1024 / 1024)) GiB, $((free / 1024 / 1024 / 1024)) GiB free."
         return 0
     fi
-    die "Not enough free disk for the Qwen4 install. Need $((needed / 1024 / 1024 / 1024)) GiB, have $((free / 1024 / 1024 / 1024)) GiB free under ${path}. CUDA toolkit $((cuda / 1024 / 1024 / 1024)) GiB, Strata source and build $((strata / 1024 / 1024 / 1024)) GiB, OpenMonoAgent image $((oma / 1024 / 1024 / 1024)) GiB, Caddy image $((caddy / 1024 / 1024 / 1024)) GiB, model download $((models / 1024 / 1024 / 1024)) GiB. Point OPENMONO_MODELS_DIR at an existing models directory (for example \$HOME/qwen4/models) to reuse UD-IQ4_XS GGUFs you already have."
+    die "Not enough free disk for the Qwen4 install. Need $((needed / 1024 / 1024 / 1024)) GiB, have $((free / 1024 / 1024 / 1024)) GiB free under ${path}. CUDA toolkit $((cuda / 1024 / 1024 / 1024)) GiB, engine source build $((strata / 1024 / 1024 / 1024)) GiB, Strata checkout and venv $((install / 1024 / 1024 / 1024)) GiB, model preparation (trunk view, pack, MTP) $((prepare / 1024 / 1024 / 1024)) GiB, OpenMonoAgent image $((oma / 1024 / 1024 / 1024)) GiB, Caddy image $((caddy / 1024 / 1024 / 1024)) GiB, model download $((models / 1024 / 1024 / 1024)) GiB. Point OPENMONO_MODELS_DIR at an existing models directory (for example \$HOME/qwen4/models) to reuse UD-IQ4_XS GGUFs you already have."
 }
 
 port_busy() {
@@ -566,22 +712,46 @@ cmd_gateway_port() {
     die "Gateway port ${desired} is already in use and nothing in $((desired + 1))-$((desired + 20)) is free. Set OPENMONO_GATEWAY_PORT."
 }
 
+# The cmake command for the engine. The project lives in <src>/engine; the
+# flags carry the ISA floor, the geometry, CUDA, Release and the GPU's arch.
+build_commands() {
+    local json="$1" src="$2" flags subdir target jobs
+    flags="$(jq -r '.cmake_flags | map(@sh) | join(" ")' "$json")"
+    subdir="$(jq -r '.source_build.cmake_source_subdir // "engine"' "$PROFILES")"
+    target="$(jq -r '.source_build.cmake_target // "strata"' "$PROFILES")"
+    jobs="$(nproc 2>/dev/null || echo 4)"
+    printf 'cmake -S %s/%s -B %s/build %s\n' "$src" "$subdir" "$src" "$flags"
+    printf 'cmake --build %s/build -j%s --target %s\n' "$src" "$jobs" "$target"
+}
+
 cmd_build_source() {
-    local flags dest
-    flags="$(jq -r '.cmake_flags | join(" ")' "$STATE_DIR/qwen4-server.json")"
-    info "Source build flags: $flags"
+    refresh_paths
+    local json="$STATE_DIR/qwen4-server.json"
+    info "Source build flags: $(jq -r '.cmake_flags | join(" ")' "$json")"
     cmd_ensure_cuda
     [[ "${QWEN4_SKIP_BUILD:-0}" == "1" ]] && { info "Source build skipped"; return 0; }
-    dest="${QWEN4_SRC_DIR:-$STATE_DIR/strata-src}"
-    local tag
-    tag="$(jq -r '.git_tag' "$PROFILES")"
-    if [[ ! -d "$dest/.git" ]]; then
-        git clone --depth 1 --branch "$tag" "$(jq -r '.repo' "$PROFILES")" "$dest"
+    if [[ "${QWEN4_MOCK:-0}" == "1" ]]; then
+        build_commands "$json" "$STRATA_SRC"
+        return 0
     fi
-    # shellcheck disable=SC2086
-    cmake -S "$dest" -B "$dest/build" $flags
-    cmake --build "$dest/build"
-    info "Source build finished in $dest/build"
+    cmd_strata_clone
+    local major
+    major="$(jq -r '.cuda_toolkit // empty' "$json")"
+    [[ -n "$major" ]] && nvcc_on_path "$major" >/dev/null 2>&1 || true
+    mkdir -p "$STATE_DIR/logs"
+    local log="$STATE_DIR/logs/strata-engine-build.log" line
+    info "Building the Strata engine (10 to 20 minutes). Log: $log"
+    : > "$log"
+    while IFS= read -r line; do
+        info "$line"
+        # shellcheck disable=SC2086
+        if ! eval "$line" >>"$log" 2>&1; then
+            tail -n 20 "$log" >&2 || true
+            die "Engine build failed. Log: $log"
+        fi
+    done < <(build_commands "$json" "$STRATA_SRC")
+    [[ -n "$(local_engine)" ]] || die "Engine build finished but $STRATA_SRC/build/strata is missing. Log: $log"
+    info "Engine built: $(local_engine)"
 }
 
 cmd_serve() {
@@ -596,21 +766,32 @@ cmd_serve() {
         return 0
     fi
     local port="${INFERENCE_PORT:-7474}"
-    local bin=""
-    bin="$(find "$STATE_DIR/strata-q4-lite" "$STATE_DIR/strata-src/build" -type f -executable \( -name strata -o -name strata-q4-lite \) 2>/dev/null | head -1 || true)"
-    [[ -n "$bin" ]] || die "Strata binary not found. Run: bash scripts/qwen4.sh prepare"
-    local model="$MODEL_DIR/$(jq -r '.model_file' "$json")"
-    [[ -f "$model" ]] || die "Model shard missing: $model"
-    local -a args=("$bin")
-    while IFS= read -r flag; do
-        [[ -n "$flag" ]] && args+=("$flag")
-    done < <(jq -r '.argv[]' "$json")
-    args+=(--model "$model" --alias "$(jq -r '.model_name' "$json")" --host 0.0.0.0 --port "$port")
-    info "Starting $(jq -r '.model_name' "$json") profile $(jq -r '.profile_id' "$json") on port $port (one slot)"
+    if curl -sf -m 3 "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
+        info "A server already answers on port $port"
+        return 0
+    fi
+    [[ -n "$STRATA_CONFIG" && -f "$STRATA_CONFIG" ]] || die "No Strata server config. Run: bash scripts/qwen4.sh prepare"
+    local py="$STRATA_SRC/terminal/.venv/bin/python" server="$STRATA_SRC/terminal/serve/server.py"
+    [[ -x "$py" && -f "$server" ]] || die "Strata control server missing in $STRATA_SRC/terminal. Run: bash scripts/qwen4.sh prepare"
+    # Refresh the shared key and profile settings (the key can be created after prepare).
+    cmd_apply_config
+    info "Starting $(jq -r '.model_name' "$json") profile $(jq -r '.profile_id' "$json") on port $port (one slot) through Strata's server"
     mkdir -p "$STATE_DIR"
-    nohup "${args[@]}" >> "$STATE_DIR/strata-server.log" 2>&1 &
+    # setsid: the server and the engine it starts share one process group, so stop ends both.
+    (cd "$STRATA_SRC/terminal" && exec setsid nohup "$py" "$server" --engine strata --config "$STRATA_CONFIG" --port "$port" \
+        >> "$STATE_DIR/strata-server.log" 2>&1 < /dev/null) &
     echo "$!" > "$STATE_DIR/strata.pid"
     info "PID $(cat "$STATE_DIR/strata.pid"). Log: $STATE_DIR/strata-server.log"
+    local i
+    for ((i = 0; i < ${QWEN4_SERVE_WAIT:-120}; i++)); do
+        if curl -sf -m 3 "http://127.0.0.1:${port}/health" 2>/dev/null | grep -q '"loaded": *true'; then
+            info "Healthy on port $port"
+            return 0
+        fi
+        kill -0 "$(cat "$STATE_DIR/strata.pid")" 2>/dev/null || { tail -n 15 "$STATE_DIR/strata-server.log" >&2; die "Strata server exited. Log: $STATE_DIR/strata-server.log"; }
+        sleep 5
+    done
+    warn "Not healthy after $(( ${QWEN4_SERVE_WAIT:-120} * 5 )) s. It may still be loading. Log: $STATE_DIR/strata-server.log"
 }
 
 cmd_stop() {
@@ -619,8 +800,8 @@ cmd_stop() {
         local pid
         pid="$(cat "$STATE_DIR/strata.pid" 2>/dev/null || true)"
         if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-            kill "$pid" 2>/dev/null || true
-            info "Stopped pid $pid"
+            kill -TERM -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+            info "Stopped pid $pid and its engine"
         fi
         rm -f "$STATE_DIR/strata.pid"
     else
@@ -807,7 +988,7 @@ cmd_self_test() {
     export QWEN4_MOCK_CPUFLAGS="avx avx2 fma f16c"
     export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3060,12288,8.6"
     run_case "12gb-ram16-avx2" 12gb-ram16 tested UD-IQ4_XS strata \
-        '.package=="cuda12" and .server.context==32768 and .client.context_size==24576 and .client.max_output_tokens==6144 and .server.expert_cache=="auto" and .server.prefill=="auto" and .server.ple_io=="mmap" and .server.mtp=="q4_0" and .server.spec==4 and .server.spec_min_p==0.35 and .server.vram_reserve_mib==64 and .server.lock_expert_arena==false and (.argv|index("--expert-cache")) and (.argv|index("--ple-io")) and (.argv|index("--mtp-q4")) and (.argv|index("--vram-reserve-mib")) and (.argv|index("--lock-expert-arena")|not) and (.cmake_flags|length==0)'
+        '.package=="cuda12" and .server.context==32768 and .client.context_size==24576 and .client.max_output_tokens==6144 and .server.expert_cache=="auto" and .server.prefill=="auto" and .server.ple_io=="mmap" and .server.mtp=="all" and .server.spec==4 and .server.spec_min_p==0.35 and .server.vram_reserve_mib==64 and .server.lock_expert_arena==false and (.argv|index("--expert-cache")) and (.argv|index("--ple-io")) and (.argv|index("--mtp-q4")) and (.argv|index("--vram-reserve-mib")) and (.argv|index("--lock-expert-arena")|not) and (.cmake_flags|length==0)'
     export QWEN4_MOCK_CUDA=13.0
     run_case "12gb-ram16-avx2-cuda13" 12gb-ram16 tested UD-IQ4_XS strata '.package=="cuda13"'
     export QWEN4_MOCK_CPUFLAGS="avx fma"
@@ -901,13 +1082,24 @@ cmd_self_test() {
     grep -q "Not enough free disk" /tmp/qwen4-disk.err || die "FAIL low disk message missing"
     grep -q "have 5 GiB free" /tmp/qwen4-disk.err || die "FAIL low disk free space not reported"
     info "ok low disk"
+    # Reused shards still need room for Strata's trunk view, pack and MTP runtime.
     export QWEN4_MOCK_MODELS_PRESENT=1
     export QWEN4_MOCK_FREE_BYTES=$((20 * 1024 * 1024 * 1024))
+    if bash "$0" disk-preflight >/tmp/qwen4-disk.out 2>/tmp/qwen4-disk.err; then
+        die "FAIL reused shards without room to prepare should abort"
+    fi
+    grep -q "model preparation" /tmp/qwen4-disk.err || die "FAIL preflight must name model preparation"
+    export QWEN4_MOCK_FREE_BYTES=$((45 * 1024 * 1024 * 1024))
     if ! cmd_disk_preflight >/tmp/qwen4-disk.out 2>/tmp/qwen4-disk.err; then
-        die "FAIL reused models should fit: $(cat /tmp/qwen4-disk.err)"
+        die "FAIL reused shards with 45 GiB should fit: $(cat /tmp/qwen4-disk.err)"
+    fi
+    export QWEN4_MOCK_PREPARED=1
+    export QWEN4_MOCK_FREE_BYTES=$((20 * 1024 * 1024 * 1024))
+    if ! cmd_disk_preflight >/tmp/qwen4-disk.out 2>/tmp/qwen4-disk.err; then
+        die "FAIL reused prepared models should fit: $(cat /tmp/qwen4-disk.err)"
     fi
     info "ok reused models"
-    unset QWEN4_MOCK_MODELS_PRESENT QWEN4_MOCK_FREE_BYTES
+    unset QWEN4_MOCK_MODELS_PRESENT QWEN4_MOCK_FREE_BYTES QWEN4_MOCK_PREPARED
 
     # Default gateway port 7480 is busy (Strata control). Pick the next free port.
     export QWEN4_MOCK_BUSY_PORTS=7480
@@ -922,6 +1114,57 @@ cmd_self_test() {
     info "ok gateway port"
     unset OPENMONO_GATEWAY_PORT QWEN4_MOCK_BUSY_PORTS
 
+    # crai2 shape (RTX 3060 12 GB sm_86, 14 GiB RAM, no AVX2, CUDA 13 driver).
+    export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3060,12288,8.6"
+    export QWEN4_MOCK_RAM_GIB=14
+    export QWEN4_MOCK_CUDA=13.0
+    export QWEN4_MOCK_CPUFLAGS="avx fma"
+    local d
+    d="$(cmd_decide)"
+    assert_eq "crai2 profile" "$(jq -r '.profile_id' <<<"$d")" "12gb-ram16"
+    assert_eq "crai2 package" "$(jq -r '.package' <<<"$d")" "source"
+    assert_eq "crai2 cuda arch" "$(jq -r '.cuda_arch' <<<"$d")" "86-real"
+    jq -e '(.cmake_flags|index("-DSTRATA_ENABLE_CUDA=ON")) and (.cmake_flags|index("-DCMAKE_BUILD_TYPE=Release")) and (.cmake_flags|index("-DSTRATA_BUILD_TESTS=OFF")) and (.cmake_flags|index("-DCMAKE_CUDA_ARCHITECTURES=86-real")) and (.cmake_flags|index("-DSTRATA_ISA_FLOOR=avx")) and (.cmake_flags|index("-DSTRATA_GEOMETRY=q4_lite"))' <<<"$d" >/dev/null \
+        || die "FAIL crai2 cmake flags: $(jq -c '.cmake_flags' <<<"$d")"
+    assert_eq "crai2 strata setup args" "$(jq -r '.strata_setup_args | join(" ")' <<<"$d")" \
+        "--family qwen4-35b-a3b --model UD-IQ4_XS --context 32768 --kv int8 --vision no --parallel 1 --cuda 13"
+    assert_eq "crai2 mtp-q4" "$(jq -r '.argv as $a | ($a|index("--mtp-q4")) as $i | $a[$i+1]' <<<"$d")" "all"
+    local tdir
+    tdir="$(mktemp -d)"
+    (
+        export OPENMONO_STATE_DIR="$tdir/state"
+        unset OPENMONO_MODELS_DIR QWEN4_MODELS_DIR QWEN4_MODEL_DIR QWEN4_STRATA_SRC QWEN4_SRC_DIR QWEN4_STRATA_CONFIG
+        refresh_paths
+        [[ "$MODEL_DIR" == "$REPO_DIR/models" ]] || die "FAIL default models dir $MODEL_DIR (want $REPO_DIR/models, shared with install.sh)"
+        cmd_render >/dev/null
+        build_commands "$STATE_DIR/qwen4-server.json" /src > "$tdir/build.txt"
+        grep -q "^cmake -S /src/engine -B /src/build " "$tdir/build.txt" || die "FAIL cmake source dir: $(head -1 "$tdir/build.txt")"
+        grep -q "'-DCMAKE_CUDA_ARCHITECTURES=86-real'" "$tdir/build.txt" || die "FAIL cmake arch flag"
+        grep -q -- "--target strata$" "$tdir/build.txt" || die "FAIL cmake target"
+        cmd_strata_setup > "$tdir/setup.txt"
+        grep -q -- "--gguf-dir $REPO_DIR/models --data-dir $tdir/state/strata-data --port 7474 --yes --no-start --no-browser" "$tdir/setup.txt" \
+            || die "FAIL strata setup argv: $(cat "$tdir/setup.txt")"
+        # apply-config: the profile's flags go in, file flags stay, the key never prints.
+        cat > "$tdir/cfg.json" <<'CFG'
+{"exe": "component:strata-q4-lite", "args": ["--pack", "/p", "--kv", "int4", "--max-context", "8192", "--expert-cache", "3000", "--vram-reserve-mib", "512", "--spec", "2", "--parallel", "2"], "host": "127.0.0.1", "api_key": ""}
+CFG
+        QWEN4_TEST_KEY="sk-selftest" python3 "$SELECT_PY" apply-config --config "$tdir/cfg.json" \
+            --decision "$STATE_DIR/qwen4-server.json" --exe /src/build/strata --host 0.0.0.0 --key-env QWEN4_TEST_KEY > "$tdir/apply.txt"
+        grep -q "sk-selftest" "$tdir/apply.txt" && die "FAIL apply-config printed the key"
+        jq -e '.exe=="/src/build/strata" and .host=="0.0.0.0" and .api_key=="sk-selftest"
+            and (.args|index("--pack")) and (.args[(.args|index("--kv"))+1]=="int8")
+            and (.args[(.args|index("--max-context"))+1]=="32768")
+            and (.args[(.args|index("--expert-cache"))+1]=="3000")
+            and (.args[(.args|index("--vram-reserve-mib"))+1]=="512")
+            and (.args[(.args|index("--spec"))+1]=="2")
+            and (.args|index("--lock-expert-arena")|not)
+            and (.args|index("--parallel")|not) and (.args|index("--mtp-q4")|not)' "$tdir/cfg.json" >/dev/null \
+            || die "FAIL apply-config result: $(jq -c '.args' "$tdir/cfg.json")"
+        [[ "$(stat -c %a "$tdir/cfg.json")" == "600" ]] || die "FAIL apply-config must leave the config 0600"
+    ) || die "FAIL crai2 install plan"
+    rm -rf "$tdir"
+    info "ok crai2 install plan (12gb-ram16, source build, Strata setup, shared models dir)"
+
     info "self-test ok"
 }
 
@@ -932,6 +1175,9 @@ case "${1:-help}" in
     render)        shift; cmd_render "$@" ;;
     prepare|install) shift; cmd_prepare "$@" ;;
     ensure-cuda)   shift; cmd_ensure_cuda "$@" ;;
+    build-engine)  shift; cmd_build_source "$@" ;;
+    strata-setup)  shift; cmd_strata_setup "$@" ;;
+    apply-config)  shift; cmd_apply_config "$@" ;;
     disk-preflight) shift; cmd_disk_preflight "$@" ;;
     gateway-port)  shift; cmd_gateway_port "$@" ;;
     fetch-weights) shift; cmd_fetch_weights "$@" ;;
