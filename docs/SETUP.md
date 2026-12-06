@@ -330,7 +330,7 @@ Not tested on this card. Setup selects it when MemTotal is under 24 GiB (a 32 GB
 
 ### Overclock
 
-On by default for this profile, because the NVML offsets reset at reboot. A boot service (`openmono-rtx3060-oc.service`) sets:
+Opt-in. Clocks stay at stock unless `OPENMONO_RTX3060_OC=1` is set before setup or `install-services`. That installs a boot service (`openmono-rtx3060-oc.service`), because the NVML offsets reset at reboot. The service sets:
 
 - power limit **212 W** (the card's max; stock is 170 W)
 - core **+150 MHz**
@@ -340,15 +340,16 @@ A 10-minute soak at that point passed 235/235 checks, no Xid errors, 68 C peak. 
 
 The service checks every 15 seconds. It restores stock and stays there on a kernel Xid, a GPU temperature of **83 C** or higher, or a failed check (the offsets did not stick, or `nvidia-smi` cannot read the card). After that backoff it does not apply again until you clear the latch. sudo is limited to `/usr/local/sbin/openmono-rtx3060-oc` (`status`, `apply`, `restore`, `watch`). The helper refuses to change any card that is not an RTX 3060 12GB.
 
-Opt out at install time:
+Opt in at install time:
 
 ```bash
-OPENMONO_RTX3060_OC=0 openmono setup
+OPENMONO_RTX3060_OC=1 openmono setup
 ```
 
-Or later:
+Or later (`install-services` installs the helper only when the variable is `1`):
 
 ```bash
+OPENMONO_RTX3060_OC=1 bash scripts/rtx3060-12gb.sh install-services
 bash scripts/rtx3060-12gb.sh oc-disable    # stock clocks, stays off across reboots
 bash scripts/rtx3060-12gb.sh oc-restore    # stock clocks once
 bash scripts/rtx3060-12gb.sh oc-enable     # clear a backoff and apply at boot

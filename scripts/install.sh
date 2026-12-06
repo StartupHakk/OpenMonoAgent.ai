@@ -571,7 +571,7 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
         if [ "$RTX3060_RAM_PROFILE" = "16gb" ]; then
             warn "16 GB RAM profile is an estimate (not measured on the 32 GB bench). Context stays at 32K. A larger window will swap."
         fi
-        info "Pass --options or --model=qwen to keep the stock model on this card. OPENMONO_RTX3060_OC=0 skips the overclock."
+        info "Pass --options or --model=qwen to keep the stock model on this card. OPENMONO_RTX3060_OC=1 installs the overclock."
     fi
     # Unified picker: only offers what this box can run. Sets INFERENCE_BACKEND.
     # Without --options, hardware decides the model: export the policy pick so the
@@ -1523,7 +1523,7 @@ if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" = "strata" ]; then
         warn "Check: bash scripts/strata.sh logs   (or: openmono logs)"
     fi
     if [ "${_RTX3060_SERVING:-0}" = "1" ]; then
-        info "RTX 3060 12GB — enabling the Strata boot service (and the overclock, unless OPENMONO_RTX3060_OC=0)"
+        info "RTX 3060 12GB — enabling the Strata boot service (overclock only if OPENMONO_RTX3060_OC=1)"
         if bash "$SCRIPT_DIR/rtx3060-12gb.sh" install-services; then
             ok "RTX 3060 boot services enabled"
         else
