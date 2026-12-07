@@ -646,22 +646,40 @@ Thresholds for automatic checkpointing and compaction. All are optional.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `checkpoint_pct` | float (0–1) | `0.78` | Checkpoint (summarize older turns, keep the full history on disk) when the prompt reaches this share of the context window. Env `OPENMONO_CHECKPOINT_PCT` |
-| `compact_pct` | float (0–1) | `0.87` | Compact the current window when the prompt reaches this share of the context window. Env `OPENMONO_COMPACT_PCT` |
+| `checkpoint_pct` | float (0–1) | `0.85` | Checkpoint (summarize older turns, keep the full history on disk) when the prompt reaches this share of the context window. Env `OPENMONO_CHECKPOINT_PCT` |
+| `compact_pct` | float (0–1) | unset | Optional cap: compact the current window no later than this share of the context window. Unset = no percentage cap (see below). Env `OPENMONO_COMPACT_PCT` |
 | `image_tokens` | int | `1280` | Tokens counted per attached image when estimating the prompt |
 
-Both shares are of the whole window, the same denominator as the context gauge,
-and the prompt they are compared with includes the tool definitions. Each trigger
-is clamped to `context − headroom`, where
-`headroom = min(max(reserve, 4096), context/2)` and
-`reserve = min(max_output_tokens, max(4096, context/8))`, so the reply and the
-checkpoint/summary call always have room. When the clamp moves compaction, the
-checkpoint moves down with it in proportion and still fires first. Defaults on
-a 16384-token `max_output_tokens`: 25,559 / 28,508 tokens on a 32K window,
-51,118 / 57,016 on 64K and 102,236 / 114,032 on 128K. `max_tokens` on each
-request is clamped so prompt + output fit the window. When the server reports
-`prompt_tokens`, that number is preferred over
-the local estimate.
+The checkpoint share is of the whole window, the same denominator as the context
+gauge, and the prompt it is compared with includes the tool definitions.
+
+Compaction is the backstop and by default has no percentage: it fires at
+`context − headroom − tool_buffer`, where `headroom = min(4096, context/2)`
+(room for the reply and for the summary call's own output) and
+`tool_buffer = min(one maximum inline tool result, context/8)`. One maximum
+inline tool result is the 16,000-character artifact threshold, about 4,000
+tokens; anything larger is saved as an artifact, so one more tool result can
+always land after the trigger. Compaction never fires below half the window.
+`max_tokens` on each request is clamped so prompt + output fit the window, so a
+larger `llm.max_output_tokens` does not move the triggers. `compact_pct` can
+only lower the compaction trigger.
+
+The checkpoint always fires before compaction: if `checkpoint_pct` would land
+within a gap of compaction (`max(1024, context/64)` tokens, at most a quarter of
+the compaction trigger), it is pulled down to leave that gap. Summarization is
+chunked to fit the window, so a checkpoint call at that point always fits.
+
+Defaults (checkpoint / compaction, tokens and share of the window):
+
+| Window | Checkpoint | Compaction |
+|--------|-----------|------------|
+| 32K  | 23,648 (72.2%)  | 24,672 (75.3%)  |
+| 64K  | 55,705 (85.0%)  | 57,440 (87.6%)  |
+| 128K | 111,411 (85.0%) | 122,976 (93.8%) |
+| 256K | 222,822 (85.0%) | 254,048 (96.9%) |
+
+When the server reports `prompt_tokens`, that number is preferred over the
+local estimate.
 
 ACP frontends see the same numbers: usage events carry `context_window`,
 `context_source` (`server` | `configured` | `unknown`), `checkpoint_at_tokens`

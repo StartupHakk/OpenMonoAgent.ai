@@ -9,36 +9,42 @@ namespace OpenMono.Tests.Session;
 public class ContextBudgetTests
 {
     [Theory]
-    // ctx,    maxOut, headroom, checkpointAt, compactAt   (defaults 0.78 / 0.87 of the window)
-    [InlineData(32768, 16384, 4096, 25559, 28508)]
-    [InlineData(65536, 16384, 8192, 51118, 57016)]
-    [InlineData(131072, 16384, 16384, 102236, 114032)]
-    [InlineData(32768, 2048, 4096, 25559, 28508)]
-    [InlineData(131072, 8192, 8192, 102236, 114032)]
-    // Small windows: compaction hits the ctx − headroom clamp and the checkpoint scales with it.
-    [InlineData(16384, 16384, 4096, 11016, 12288)]
-    [InlineData(8192, 16384, 4096, 3672, 4096)]
-    [InlineData(4096, 16384, 2048, 1836, 2048)]
-    public void Thresholds_Table(int ctx, int maxOut, int headroom, int checkpointAt, int compactAt)
+    // ctx,    maxOut, headroom, toolBuffer, checkpointAt, compactAt
+    // defaults: checkpoint 85% of the window; compaction = ctx − headroom − one tool result.
+    [InlineData(32768, 16384, 4096, 4000, 23648, 24672)]
+    [InlineData(65536, 16384, 4096, 4000, 55705, 57440)]
+    [InlineData(131072, 16384, 4096, 4000, 111411, 122976)]
+    [InlineData(262144, 16384, 4096, 4000, 222822, 254048)]
+    [InlineData(65536, 2048, 4096, 4000, 55705, 57440)]
+    [InlineData(131072, 65536, 4096, 4000, 111411, 122976)]
+    // Small windows: the buffer shrinks to an eighth of the window, compaction never drops below half.
+    [InlineData(16384, 16384, 4096, 2048, 9216, 10240)]
+    [InlineData(8192, 16384, 4096, 1024, 3072, 4096)]
+    [InlineData(4096, 16384, 2048, 512, 1536, 2048)]
+    public void Thresholds_Table(int ctx, int maxOut, int headroom, int toolBuffer, int checkpointAt, int compactAt)
     {
         ContextBudget.Headroom(ctx, maxOut).Should().Be(headroom);
-        ContextBudget.CheckpointAt(ctx, maxOut, 0, ContextConfig.DefaultCheckpointPct, ContextConfig.DefaultCompactPct)
-            .Should().Be(checkpointAt);
-        ContextBudget.CompactAt(ctx, maxOut, 0, ContextConfig.DefaultCompactPct).Should().Be(compactAt);
+        ContextBudget.ToolResultBuffer(ctx).Should().Be(toolBuffer);
+        ContextBudget.CheckpointAt(ctx, maxOut, 0, ContextConfig.DefaultCheckpointPct).Should().Be(checkpointAt);
+        ContextBudget.CompactAt(ctx, maxOut, 0).Should().Be(compactAt);
 
         var config = new AppConfig();
         config.Llm.MaxOutputTokens = maxOut;
         ContextBudget.Thresholds(ctx, config, toolDefTokens: 3000).Should().Be((checkpointAt, compactAt));
     }
 
+    [Fact]
+    public void ToolResultBuffer_IsOneMaxInlineResultInTokens_DerivedFromTheArtifactThreshold()
+        => ContextBudget.ToolResultBuffer(262144)
+            .Should().Be(TokenEstimator.EstimateForChars(ArtifactStore.DefaultLargeOutputThreshold));
+
     [Theory]
-    [InlineData(32768, 0.78, 0.87)]
-    [InlineData(65536, 0.78, 0.87)]
-    [InlineData(131072, 0.78, 0.87)]
-    public void Defaults_FireAtTheSharesOfTheWindowTheGaugeShows(int ctx, double checkpointShare, double compactShare)
+    [InlineData(65536, 0.85, 0.8765)]
+    [InlineData(131072, 0.85, 0.938)]
+    [InlineData(262144, 0.85, 0.969)]
+    public void Defaults_NoPercentageCapOnCompaction(int ctx, double checkpointShare, double compactShare)
     {
-        var config = new AppConfig();
-        var (cp, compact) = ContextBudget.Thresholds(ctx, config, toolDefTokens: 5000);
+        var (cp, compact) = ContextBudget.Thresholds(ctx, new AppConfig(), toolDefTokens: 5000);
         ((double)cp / ctx).Should().BeApproximately(checkpointShare, 0.001);
         ((double)compact / ctx).Should().BeApproximately(compactShare, 0.001);
     }
@@ -51,51 +57,68 @@ public class ContextBudgetTests
     [InlineData(65536)]
     [InlineData(131072)]
     [InlineData(262144)]
-    public void Clamp_TriggersAlwaysLeaveTheHeadroom_AndCheckpointFiresFirst(int ctx)
+    public void Clamp_TriggersAlwaysLeaveRoom_AndCheckpointFiresFirst(int ctx)
     {
         foreach (var maxOut in new[] { 0, 1024, 2048, 8192, 16384, 65536 })
-        foreach (var (cpPct, compactPct) in new[] { (0.78, 0.87), (0.5, 0.7), (0.95, 0.99), (0.9, 0.6) })
+        foreach (var (cpPct, cap) in new (double, double?)[] { (0.85, null), (0.78, 0.87), (0.5, 0.7), (0.95, 0.99), (0.99, null), (0.9, 0.6) })
         {
-            var compactAt = ContextBudget.CompactAt(ctx, maxOut, 0, compactPct);
-            var checkpointAt = ContextBudget.CheckpointAt(ctx, maxOut, 0, cpPct, compactPct);
+            var compactAt = ContextBudget.CompactAt(ctx, maxOut, 0, cap);
+            var checkpointAt = ContextBudget.CheckpointAt(ctx, maxOut, 0, cpPct, cap);
             var headroom = ContextBudget.Headroom(ctx, maxOut);
+            var where = $"ctx={ctx} maxOut={maxOut} cp={cpPct} cap={cap}";
 
-            (compactAt + headroom).Should().BeLessThanOrEqualTo(ctx, $"ctx={ctx} maxOut={maxOut} pct={compactPct}");
-            checkpointAt.Should().BeLessThanOrEqualTo(compactAt);
-            checkpointAt.Should().BeGreaterThan(0);
+            checkpointAt.Should().BeLessThan(compactAt, where);
+            checkpointAt.Should().BeGreaterThan(0, where);
+            compactAt.Should().BeGreaterThanOrEqualTo(ctx / 2, where);
             headroom.Should().BeLessThanOrEqualTo(ctx / 2, "small windows keep half for the conversation");
+            if (cap is null) (compactAt + headroom).Should().BeLessThanOrEqualTo(ctx, where);
             if (ctx >= 16384)
             {
-                // The reply and the summary call's own output both fit above either trigger.
-                headroom.Should().BeGreaterThanOrEqualTo(ContextBudget.SummaryOutputReserve);
-                headroom.Should().BeGreaterThanOrEqualTo(ContextBudget.Reserve(ctx, maxOut));
+                // The reply, the summary call's own output and one more tool result fit above compaction;
+                // a checkpoint leaves room for its summary call's output too.
+                headroom.Should().BeGreaterThanOrEqualTo(ContextBudget.SummaryOutputReserve, where);
+                (compactAt + headroom + ContextBudget.ToolResultBuffer(ctx)).Should().BeLessThanOrEqualTo(ctx, where);
+                (checkpointAt + ContextBudget.SummaryOutputReserve).Should().BeLessThanOrEqualTo(ctx, where);
+                (compactAt - checkpointAt).Should().BeGreaterThanOrEqualTo(ContextBudget.MinCheckpointGap, where);
             }
         }
     }
 
     [Fact]
-    public void Clamp_PullsAnAggressiveConfigBackBelowTheHeadroom_AndScalesTheCheckpoint()
+    public void Clamp_PullsACheckpointAtOrAboveCompactionBack_AndKeepsAGap()
     {
-        // 64K window, 16K max output: headroom 8192, so compaction cannot go above 57,344.
-        ContextBudget.CompactAt(65536, 16384, 0, 0.99).Should().Be(57344);
-        ContextBudget.CheckpointAt(65536, 16384, 0, 0.95, 0.99).Should().Be(55027);
+        // 64K window: compaction at 57,440; a 99% checkpoint would land above it.
+        ContextBudget.CheckpointAt(65536, 16384, 0, 0.99).Should().Be(57440 - 1024);
+        // A compaction cap below the checkpoint share drags the checkpoint under the cap.
+        ContextBudget.CompactAt(65536, 16384, 0, 0.60).Should().Be(39321);
+        ContextBudget.CheckpointAt(65536, 16384, 0, 0.85, 0.60).Should().Be(39321 - 1024);
+    }
+
+    [Fact]
+    public void CompactionCap_OnlyLowersTheTrigger()
+    {
+        // A cap above the natural trigger does nothing; one below it wins.
+        ContextBudget.CompactAt(65536, 16384, 0, 0.99).Should().Be(57440);
+        ContextBudget.CompactAt(65536, 16384, 0, 0.87).Should().Be(57016);
+        ContextBudget.CompactAt(65536, 16384, 0, 0.70).Should().Be(45875);
+        ContextBudget.CompactAt(65536, 16384, 0, null).Should().Be(57440);
     }
 
     [Fact]
     public void ToolDefinitions_DoNotShiftTheTriggers_TheyArePartOfTheMeasuredPrompt()
     {
-        ContextBudget.CheckpointAt(65536, 16384, 0, 0.78, 0.87)
-            .Should().Be(ContextBudget.CheckpointAt(65536, 16384, 6000, 0.78, 0.87));
-        ContextBudget.CompactAt(65536, 16384, 0, 0.87)
-            .Should().Be(ContextBudget.CompactAt(65536, 16384, 6000, 0.87));
+        ContextBudget.CheckpointAt(65536, 16384, 0, 0.85)
+            .Should().Be(ContextBudget.CheckpointAt(65536, 16384, 6000, 0.85));
+        ContextBudget.CompactAt(65536, 16384, 0)
+            .Should().Be(ContextBudget.CompactAt(65536, 16384, 6000));
     }
 
     [Fact]
-    public void CompactionThreshold_LeavesTheReserve_For32kWindowWith16kOutput()
+    public void CompactionThreshold_LeavesTheReplyAndOneToolResult_For32kWindowWith16kOutput()
     {
         const int ctx = 32768;
-        var compactAt = ContextBudget.CompactAt(ctx, 16384, toolDefTokens: 3000, compactPct: 0.87);
-        (ctx - compactAt).Should().BeGreaterThanOrEqualTo(ContextBudget.Reserve(ctx, 16384));
+        var compactAt = ContextBudget.CompactAt(ctx, 16384, toolDefTokens: 3000);
+        (ctx - compactAt).Should().BeGreaterThanOrEqualTo(ContextBudget.Headroom(ctx, 16384) + ContextBudget.ToolResultBuffer(ctx));
     }
 
     [Theory]
@@ -124,7 +147,7 @@ public class ContextBudgetTests
         var (cp, compact) = ContextBudget.Thresholds(32768, config, 0);
 
         cp.Should().Be(16384);
-        compact.Should().Be(22937);
+        compact.Should().Be(22937, "the configured share caps compaction below its natural 24,672");
     }
 
     [Fact]
@@ -192,8 +215,8 @@ public class ContextBudgetTests
     public void ContextConfig_DefaultsAndMerge()
     {
         var config = new AppConfig();
-        config.Context.CheckpointPctValue.Should().Be(0.78);
-        config.Context.CompactPctValue.Should().Be(0.87);
+        config.Context.CheckpointPctValue.Should().Be(0.85);
+        config.Context.CompactPctCap.Should().BeNull("compaction has no percentage cap unless one is configured");
         config.Context.ImageTokensValue.Should().Be(1280);
 
         var overrides = JsonSerializer.Deserialize<AppConfig>(
@@ -202,12 +225,14 @@ public class ContextBudgetTests
         config.Context.MergeFrom(overrides.Context);
 
         config.Context.CheckpointPctValue.Should().Be(0.5);
-        config.Context.CompactPctValue.Should().Be(0.7);
+        config.Context.CompactPctCap.Should().Be(0.7);
         config.Context.ImageTokensValue.Should().Be(512);
 
         // Out-of-range values fall back to the defaults instead of disabling the triggers.
         config.Context.CompactPct = 1.5;
-        config.Context.CompactPctValue.Should().Be(0.87);
+        config.Context.CompactPctCap.Should().BeNull();
+        config.Context.CheckpointPct = 1.5;
+        config.Context.CheckpointPctValue.Should().Be(0.85);
     }
 
     [Fact]
@@ -225,7 +250,7 @@ public class ContextBudgetTests
         {
             var config = ConfigLoader.Load(work);
             config.Context.CheckpointPctValue.Should().Be(0.7);
-            config.Context.CompactPctValue.Should().Be(0.87, "out-of-range env values are ignored");
+            config.Context.CompactPctCap.Should().BeNull("out-of-range env values are ignored");
         }
         finally
         {

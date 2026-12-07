@@ -420,15 +420,15 @@ public sealed class PlaybookConfig
 }
 
 /// <summary>
-/// Context budget settings ("context" section): when to checkpoint and compact, as fractions
-/// of the whole context window (the gauge's denominator; clamped so the response and summary
-/// headroom always fits), and the token estimate charged per image part. Nullable so a missing
-/// key keeps the default. Env: OPENMONO_CHECKPOINT_PCT / OPENMONO_COMPACT_PCT.
+/// Context budget settings ("context" section): when to checkpoint (a fraction of the whole
+/// context window, the gauge's denominator), an optional cap on when to compact (compaction
+/// otherwise fires at window − reply headroom − one tool result), and the token estimate
+/// charged per image part. Nullable so a missing key keeps the default.
+/// Env: OPENMONO_CHECKPOINT_PCT / OPENMONO_COMPACT_PCT.
 /// </summary>
 public sealed class ContextConfig
 {
-    public const double DefaultCheckpointPct = 0.78;
-    public const double DefaultCompactPct = 0.87;
+    public const double DefaultCheckpointPct = 0.85;
     public const int DefaultImageTokens = 1280;
 
     public double? CheckpointPct { get; set; }
@@ -436,7 +436,8 @@ public sealed class ContextConfig
     public int? ImageTokens { get; set; }
 
     public double CheckpointPctValue => CheckpointPct is > 0 and < 1 ? CheckpointPct.Value : DefaultCheckpointPct;
-    public double CompactPctValue => CompactPct is > 0 and < 1 ? CompactPct.Value : DefaultCompactPct;
+    /// <summary>Optional cap on the compaction trigger as a share of the window; null = none.</summary>
+    public double? CompactPctCap => CompactPct is > 0 and < 1 ? CompactPct : null;
     public int ImageTokensValue => ImageTokens is > 0 ? ImageTokens.Value : DefaultImageTokens;
 
     public void MergeFrom(ContextConfig source)

@@ -33,12 +33,12 @@ public sealed class Compactor
 
     /// <summary>
     /// Source of max_output_tokens and the context.* percentages. Null = defaults
-    /// (16384 max output, compaction at 87% of the window, clamped to leave the headroom).
+    /// (16384 max output, compaction at window − reply headroom − one tool result, no percentage cap).
     /// </summary>
     public AppConfig? Config { get; init; }
 
     private int MaxOutputTokens => Config?.Llm.MaxOutputTokens ?? 16384;
-    private double CompactPct => Config?.Context.CompactPctValue ?? ContextConfig.DefaultCompactPct;
+    private double? CompactPct => Config?.Context.CompactPctCap;
 
     /// <summary>Absolute compaction threshold (forward-estimate tokens) for the current window.</summary>
     public int CompactionThreshold(int toolDefTokens = 0)

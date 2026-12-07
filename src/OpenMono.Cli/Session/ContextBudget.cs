@@ -7,23 +7,28 @@ namespace OpenMono.Session;
 /// Output-aware context arithmetic shared by the checkpointer, the compactor and the
 /// conversation loop. All numbers are tokens for the window that serves the session.
 /// <list type="bullet">
-/// <item><c>reserve = min(maxOutput, max(4096, ctx/8))</c> — room kept for the response.</item>
-/// <item><c>headroom = min(max(reserve, 4096), ctx/2)</c> — room every trigger leaves free for
-/// the reply and for the checkpoint/summary call's own output.</item>
-/// <item>compaction at <c>min(compact_pct × ctx, ctx − headroom)</c>.</item>
-/// <item>checkpoint at <c>checkpoint_pct × ctx</c>; when the headroom clamp moved compaction,
-/// the checkpoint moves down with it in proportion, so it still fires first.</item>
+/// <item><c>headroom = min(4096, ctx/2)</c> — room every trigger leaves free for the reply and
+/// for the checkpoint/summary call's own output. The per-request <c>max_tokens</c> is clamped to
+/// what is left of the window (<see cref="ClampMaxTokens"/>), so a larger configured maximum
+/// output does not need to be reserved up front.</item>
+/// <item><c>toolBuffer = min(one maximum inline tool result, ctx/8)</c> — the artifact threshold
+/// (<see cref="ArtifactStore.DefaultLargeOutputThreshold"/> chars) in tokens; anything larger is
+/// spilled to an artifact, so one more tool result can always land after the trigger.</item>
+/// <item>compaction at <c>ctx − headroom − toolBuffer</c> (never below half the window); the
+/// optional <c>context.compact_pct</c> only caps it lower. No percentage applies by default.</item>
+/// <item>checkpoint at <c>checkpoint_pct × ctx</c>, always at least a gap below compaction so
+/// it fires first.</item>
 /// </list>
-/// The percentages are shares of the whole window — the same denominator as the context
-/// gauge — and the thresholds are in "forward estimate" units (conversation + tool
-/// definitions), so they compare directly with the payload estimate the loop computes and
-/// with the server-reported prompt_tokens.
+/// The thresholds are in "forward estimate" units (conversation + tool definitions), so they
+/// compare directly with the payload estimate the loop computes, with the server-reported
+/// prompt_tokens and with the context gauge.
 /// </summary>
 public static class ContextBudget
 {
     public const int MinReserve = 4096;
     public const int SummaryOutputReserve = 4096;
     public const int MinMaxTokens = 1024;
+    public const int MinCheckpointGap = 1024;
 
     public static int Reserve(int contextSize, int maxOutputTokens)
     {
@@ -32,41 +37,56 @@ public static class ContextBudget
     }
 
     /// <summary>
-    /// Tokens kept free above both triggers: the response reserve, never less than the
-    /// summary call's output, and never more than half the window so small windows still work.
+    /// Tokens kept free above both triggers for the reply and the summary call's output;
+    /// never more than half the window so small windows still work.
     /// </summary>
+    /// <param name="maxOutputTokens">Unused: <c>max_tokens</c> is clamped per request to what is left of the window.</param>
     public static int Headroom(int contextSize, int maxOutputTokens)
+        => contextSize <= 0 ? 0 : Math.Min(SummaryOutputReserve, contextSize / 2);
+
+    /// <summary>
+    /// Room for one more maximum-size inline tool result: the artifact threshold in tokens
+    /// (same estimator as the loop), at most an eighth of the window.
+    /// </summary>
+    public static int ToolResultBuffer(int contextSize)
         => contextSize <= 0
             ? 0
-            : Math.Min(Math.Max(Reserve(contextSize, maxOutputTokens), SummaryOutputReserve), contextSize / 2);
+            : Math.Min(TokenEstimator.EstimateForChars(ArtifactStore.DefaultLargeOutputThreshold), contextSize / 8);
 
-    /// <summary>Highest prompt size either trigger may use: <c>ctx − headroom</c>.</summary>
+    /// <summary>Highest prompt size either trigger may use: <c>ctx − headroom − toolBuffer</c>, at least half the window.</summary>
     public static int Ceiling(int contextSize, int maxOutputTokens)
-        => Math.Max(0, contextSize - Headroom(contextSize, maxOutputTokens));
+        => contextSize <= 0
+            ? 0
+            : Math.Max(contextSize / 2, contextSize - Headroom(contextSize, maxOutputTokens) - ToolResultBuffer(contextSize));
 
     public static int Budget(int contextSize, int maxOutputTokens, int toolDefTokens)
         => Math.Max(0, contextSize - Reserve(contextSize, maxOutputTokens) - Math.Max(0, toolDefTokens));
 
     /// <param name="toolDefTokens">Unused: tool definitions are part of the measured prompt, like on the gauge.</param>
-    public static int CompactAt(int contextSize, int maxOutputTokens, int toolDefTokens, double compactPct)
-        => Math.Min(Share(contextSize, compactPct), Ceiling(contextSize, maxOutputTokens));
-
-    /// <param name="toolDefTokens">Unused: tool definitions are part of the measured prompt, like on the gauge.</param>
-    /// <param name="compactPct">Compaction share, so a clamped compaction drags the checkpoint down with it.</param>
-    public static int CheckpointAt(int contextSize, int maxOutputTokens, int toolDefTokens, double checkpointPct,
-        double compactPct = ContextConfig.DefaultCompactPct)
+    /// <param name="compactPctCap">Optional cap as a share of the window; null = no percentage cap.</param>
+    public static int CompactAt(int contextSize, int maxOutputTokens, int toolDefTokens, double? compactPctCap = null)
     {
-        var compactAt = CompactAt(contextSize, maxOutputTokens, toolDefTokens, compactPct);
-        var at = Share(contextSize, checkpointPct);
-        if (compactAt < Share(contextSize, compactPct) && checkpointPct < compactPct)
-            at = Math.Min(at, (int)(compactAt * (checkpointPct / compactPct)));
-        return Math.Min(at, compactAt);
+        var ceiling = Ceiling(contextSize, maxOutputTokens);
+        return compactPctCap is > 0 and < 1 ? Math.Min(ceiling, Math.Max(1, Share(contextSize, compactPctCap.Value))) : ceiling;
+    }
+
+    /// <summary>
+    /// Checkpoint trigger: <c>checkpoint_pct × ctx</c>, pulled down to leave a gap
+    /// (<c>max(1024, ctx/64)</c>, at most a quarter of compaction) below compaction.
+    /// </summary>
+    /// <param name="toolDefTokens">Unused: tool definitions are part of the measured prompt, like on the gauge.</param>
+    public static int CheckpointAt(int contextSize, int maxOutputTokens, int toolDefTokens, double checkpointPct,
+        double? compactPctCap = null)
+    {
+        var compactAt = CompactAt(contextSize, maxOutputTokens, toolDefTokens, compactPctCap);
+        var gap = Math.Min(Math.Max(MinCheckpointGap, contextSize / 64), compactAt / 4);
+        return Math.Max(1, Math.Min(Share(contextSize, checkpointPct), compactAt - gap));
     }
 
     public static (int CheckpointAt, int CompactAt) Thresholds(int contextSize, AppConfig config, int toolDefTokens)
         => (CheckpointAt(contextSize, config.Llm.MaxOutputTokens, toolDefTokens,
-                config.Context.CheckpointPctValue, config.Context.CompactPctValue),
-            CompactAt(contextSize, config.Llm.MaxOutputTokens, toolDefTokens, config.Context.CompactPctValue));
+                config.Context.CheckpointPctValue, config.Context.CompactPctCap),
+            CompactAt(contextSize, config.Llm.MaxOutputTokens, toolDefTokens, config.Context.CompactPctCap));
 
     private static int Share(int contextSize, double pct) => Math.Max(0, (int)(contextSize * pct));
 

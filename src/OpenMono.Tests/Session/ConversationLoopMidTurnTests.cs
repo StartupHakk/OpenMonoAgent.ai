@@ -109,19 +109,19 @@ public class ConversationLoopMidTurnTests
     [Fact]
     public async Task ServerRatioCalibration_FoldsEarlier()
     {
-        // Run A: server reports 1x the local estimate — the raw estimate never crosses 65%.
-        var (_, sessionA, _) = await RunLongTurnAsync(100000, 14, 1.0);
+        // Run A: server reports 1x the local estimate — the raw estimate never crosses the 85% checkpoint trigger.
+        var (_, sessionA, _) = await RunLongTurnAsync(100000, 16, 1.0);
         var foldA = sessionA.Checkpoints.Count;
 
         // Run B: server reports 3x — the calibrated trigger must fire even though the
         // raw estimate alone would not cross the threshold.
-        var (_, sessionB, _) = await RunLongTurnAsync(100000, 14, 3.0);
+        var (_, sessionB, _) = await RunLongTurnAsync(100000, 16, 3.0);
 
         if (foldA > 0)
         {
             // The local estimator is larger than chars/4; widen both runs and keep the contrast.
-            var (_, sessionA2, _) = await RunLongTurnAsync(200000, 20, 1.0);
-            var (_, sessionB2, _) = await RunLongTurnAsync(200000, 20, 3.0);
+            var (_, sessionA2, _) = await RunLongTurnAsync(200000, 40, 1.0);
+            var (_, sessionB2, _) = await RunLongTurnAsync(200000, 40, 3.0);
             sessionA2.Checkpoints.Count.Should().Be(0);
             sessionB2.Checkpoints.Count.Should().BeGreaterThanOrEqualTo(1);
         }
