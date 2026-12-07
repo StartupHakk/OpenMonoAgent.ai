@@ -124,6 +124,23 @@ internal static class SummaryPrompt
         REMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block. Tool calls will be rejected and you will fail the task.
         """;
 
+    /// <summary>
+    /// Size budget: the summary call's output is capped (<see cref="ContextBudget.SummaryOutputReserve"/>
+    /// tokens) and a cut-off summary is rejected, so the model is told to stay well inside it.
+    /// </summary>
+    internal static readonly string LengthInstruction = $"""
+
+
+        LENGTH LIMIT: your whole response (analysis and summary together) is cut off after about {ContextBudget.SummaryOutputReserve} tokens, and a cut-off summary is discarded. Keep the <analysis> block short, keep the <summary> under about 1,500 words, prefer short bullets over long code, and drop detail that later messages superseded.
+        """;
+
+    /// <summary>Added to the system prompt when the previous attempt was cut off at the output limit.</summary>
+    internal const string ShorterRetryInstruction = """
+
+
+        YOUR PREVIOUS ATTEMPT WAS CUT OFF at the output limit and was discarded. Do not write an <analysis> block this time: write only the <summary> block, under about 1,000 words.
+        """;
+
     /// <summary>Heading of the previous checkpoint's summary inside a rolling summary request.</summary>
     public const string EarlierSummaryHeading = "## Earlier summary (covers the conversation before the messages below)";
 
@@ -173,6 +190,7 @@ internal static class SummaryPrompt
         if (!string.IsNullOrWhiteSpace(customInstructions))
             prompt += $"\n\nAdditional Instructions:\n{customInstructions}";
 
+        prompt += LengthInstruction;
         prompt += NoToolsTrailer;
         return prompt;
     }

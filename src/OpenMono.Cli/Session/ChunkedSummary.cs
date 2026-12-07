@@ -104,19 +104,94 @@ internal static class ChunkedSummary
     private static int EstimateTextTokens(string text)
         => TokenEstimate.EstimatePayload([new Message { Role = MessageRole.User, Content = text }]);
 
+    /// <summary>Attempts per summary request: the first one plus one retry.</summary>
+    internal const int MaxAttempts = 2;
+
+    /// <summary>
+    /// One summary request, validated: an empty or whitespace-only summary, or one the server cut
+    /// off at the output limit (finish_reason=length), is rejected and retried once — a cut-off
+    /// summary is retried with an instruction to write a shorter one. A failed request (stream
+    /// reset, dropped connection, timeout) is retried once as well. Throws
+    /// <see cref="SummaryFailedException"/> when no attempt produced a usable summary.
+    /// </summary>
     private static async Task<string> RunAsync(ILlmClient llm, int contextSize, List<Message> summaryMessages, CancellationToken ct)
     {
         SummarySafety.EnsureSummaryFits(summaryMessages, contextSize);
 
-        var sb = new StringBuilder();
-        var options = new LlmOptions { MaxTokens = ContextBudget.SummaryOutputReserve, Temperature = 0.1, EnableThinking = false };
-
-        await foreach (var chunk in llm.StreamChatAsync(summaryMessages, tools: null, options, ct))
+        string? problem = null;
+        Exception? lastError = null;
+        var askShorter = false;
+        for (var attempt = 1; attempt <= MaxAttempts; attempt++)
         {
-            if (chunk.TextDelta is not null)
-                sb.Append(chunk.TextDelta);
+            var request = askShorter ? WithShorterRetry(summaryMessages) : summaryMessages;
+            var sb = new StringBuilder();
+            var truncated = false;
+            var options = new LlmOptions { MaxTokens = ContextBudget.SummaryOutputReserve, Temperature = 0.1, EnableThinking = false };
+            try
+            {
+                await foreach (var chunk in llm.StreamChatAsync(request, tools: null, options, ct))
+                {
+                    if (chunk.TextDelta is not null)
+                        sb.Append(chunk.TextDelta);
+                    if (chunk.OutputTruncated)
+                        truncated = true;
+                }
+            }
+            catch (Exception ex) when (IsRetryable(ex, ct))
+            {
+                lastError = ex;
+                problem = $"the summary request failed ({ex.Message})";
+                Log.Warn($"[Summary] attempt {attempt}/{MaxAttempts} failed: {ex.GetType().Name}: {ex.Message}");
+                continue;
+            }
+
+            var raw = sb.ToString();
+            if (truncated)
+            {
+                problem = "the summary was cut off at the output limit";
+                askShorter = true;
+                Log.Warn($"[Summary] attempt {attempt}/{MaxAttempts} rejected: cut off at the output limit ({raw.Length} chars)");
+                continue;
+            }
+            if (IsEmptySummary(raw))
+            {
+                problem = "the model returned an empty summary";
+                Log.Warn($"[Summary] attempt {attempt}/{MaxAttempts} rejected: empty summary");
+                continue;
+            }
+            return raw;
         }
 
-        return sb.ToString();
+        throw new SummaryFailedException($"No usable summary after {MaxAttempts} attempts: {problem}.", lastError);
+    }
+
+    /// <summary>True when the text has no summary content once analysis and tags are removed.</summary>
+    internal static bool IsEmptySummary(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return true;
+        var formatted = SummaryPrompt.FormatSummary(raw).Trim();
+        if (formatted.StartsWith("Summary:", StringComparison.Ordinal))
+            formatted = formatted["Summary:".Length..];
+        formatted = formatted.Replace("<summary>", "").Replace("</summary>", "")
+            .Replace("<analysis>", "").Replace("</analysis>", "");
+        return string.IsNullOrWhiteSpace(formatted);
+    }
+
+    private static bool IsRetryable(Exception ex, CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested) return false;
+        if (ex is NonRetryableHttpException or ContextOverflowException) return false;
+        return ex is IOException or HttpRequestException or TimeoutException or OperationCanceledException;
+    }
+
+    private static List<Message> WithShorterRetry(List<Message> summaryMessages)
+    {
+        var copy = new List<Message>(summaryMessages);
+        var sys = copy.FindIndex(m => m.Role == MessageRole.System);
+        if (sys >= 0)
+            copy[sys] = copy[sys] with { Content = copy[sys].Content + SummaryPrompt.ShorterRetryInstruction };
+        else
+            copy.Insert(0, new Message { Role = MessageRole.System, Content = SummaryPrompt.ShorterRetryInstruction.Trim() });
+        return copy;
     }
 }
