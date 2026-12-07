@@ -113,6 +113,7 @@ public sealed class AgentContainer
         var endpoint = MapEndpoint(settings.Endpoint);
         var gateway = MapGateway(settings.Gateway);
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        SeedReadOnlyShadowFiles(Path.Combine(home, ".openmono"));
         var args = new StringBuilder();
         args.Append($"compose -f \"{_composeFile}\" run -d --name {ContainerName} ");
         args.Append($"--user {Uid()}:{Gid()} ");
@@ -397,6 +398,37 @@ public sealed class AgentContainer
         catch (Exception)
         {
             return "0";
+        }
+    }
+
+    /// <summary>
+    /// The compose file mounts settings.json and trusted-workspaces.json read-only over the
+    /// data-dir mount. Docker would create a directory for a missing source, so create the
+    /// files first (0600): an empty settings object and an empty version-1 trust store.
+    /// </summary>
+    internal static void SeedReadOnlyShadowFiles(string dataDir)
+    {
+        try
+        {
+            Directory.CreateDirectory(dataDir);
+            Seed(Path.Combine(dataDir, "settings.json"), "{}\n");
+            Seed(Path.Combine(dataDir, OpenMono.Config.WorkspaceTrust.FileName), "{\n  \"version\": 1,\n  \"workspaces\": {}\n}\n");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+
+        static void Seed(string path, string content)
+        {
+            if (File.Exists(path) || Directory.Exists(path)) return;
+            var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
+            if (!OperatingSystem.IsWindows())
+                options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            try
+            {
+                using var fs = new FileStream(path, options);
+                using var w = new StreamWriter(fs);
+                w.Write(content);
+            }
+            catch (IOException) { /* created concurrently */ }
         }
     }
 }

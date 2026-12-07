@@ -1831,12 +1831,25 @@ cmd_agent() {
     esac
 }
 
+# docker-compose.yml mounts settings.json and trusted-workspaces.json read-only over
+# the ~/.openmono mount in agent containers. Create them (0600) when missing so
+# Docker never makes a directory in their place.
+_seed_agent_ro_files() {
+    mkdir -p "${HOME}/.openmono"
+    [[ -e "${HOME}/.openmono/settings.json" ]] \
+        || ( umask 077; printf '{}\n' > "${HOME}/.openmono/settings.json" )
+    [[ -e "${HOME}/.openmono/trusted-workspaces.json" ]] \
+        || ( umask 077; printf '{\n  "version": 1,\n  "workspaces": {}\n}\n' > "${HOME}/.openmono/trusted-workspaces.json" )
+}
+
 cmd_agent_sandbox() {
     _ensure_docker
     WORKSPACE="${WORKSPACE:-$(pwd)}"
     export WORKSPACE
 
     mkdir -p "${HOME}/.openmono"
+    _seed_agent_ro_files
+    _trust_env_warning
     # Defensive: keep host-bridge.json a file. The main compose shadows it with
     # /dev/null inside the sandbox, but any variant that bind-mounts the file
     # directly would have Docker create a DIRECTORY at that host path when the
@@ -3554,6 +3567,99 @@ USAGE
     esac
 }
 
+# OPENMONO_TRUST_WORKSPACE=1 trusts every workspace. Containers started by the
+# launcher do not receive it, but a native agent run from this shell would.
+_trust_env_warning() {
+    case "${OPENMONO_TRUST_WORKSPACE:-}" in
+        1|true|TRUE|True|yes|YES|Yes)
+            warn "OPENMONO_TRUST_WORKSPACE=${OPENMONO_TRUST_WORKSPACE} is set in this shell: an agent run with it applies EVERY workspace's project settings and files (MCP servers, hooks, allow rules, endpoints, prompt overrides, playbook scripts) without asking. Unset it, keep it out of shell rc files, and trust workspaces one at a time: openmono config trust grant" >&2
+            ;;
+    esac
+}
+
+# Workspace trust (docs/CONFIG.md#workspace-trust). list and revoke edit the host's
+# trust store with jq. status and grant run the agent binary once in a throwaway
+# container (no network, workspace read-only, data dir writable) so the digest is
+# computed exactly as the agent computes it; nothing else runs there.
+_cmd_config_trust() {
+    local store="$HOME/.openmono/trusted-workspaces.json"
+    local here="${WORKSPACE:-$(pwd)}"
+    [[ "$here" != "/" ]] && here="${here%/}"
+    local sub="${1:-list}"
+    shift || true
+    _trust_env_warning
+    case "$sub" in
+        list)
+            if [[ ! -s "$store" ]] || [[ "$(jq -r '(.workspaces // {}) | length' "$store" 2>/dev/null || echo 0)" == "0" ]]; then
+                echo "No trusted workspaces ($store)."
+                return 0
+            fi
+            echo "Trusted workspaces ($store):"
+            jq -r --arg here "$here" '(.workspaces // {}) | to_entries | sort_by(.key)[]
+                | "\(if .key == $here then "*" else " " end) \(.key)   trusted \(.value.trusted_at // "?")   \((.value.digest // "?") | .[0:19])…"' "$store" \
+                || { err "could not read $store"; return 1; }
+            echo "(* = this folder)"
+            ;;
+        revoke)
+            if [[ ! -s "$store" ]]; then echo "No trusted workspaces."; return 0; fi
+            local key="" filter
+            if [[ "${1:-}" == "--all" ]]; then
+                filter='.workspaces = {}'
+            else
+                key="${1:-$here}"
+                [[ -d "$key" ]] && key="$(cd "$key" && pwd)"
+                [[ "$key" != "/" ]] && key="${key%/}"
+                if ! jq -e --arg k "$key" '(.workspaces // {}) | has($k)' "$store" >/dev/null 2>&1; then
+                    echo "$key was not trusted."
+                    return 1
+                fi
+                filter='del(.workspaces[$k])'
+            fi
+            local tmp
+            tmp="$(mktemp "$HOME/.openmono/.trusted-workspaces.json.XXXXXX")" || return 1
+            if jq --arg k "$key" "$filter" "$store" > "$tmp"; then
+                chmod 600 "$tmp" && mv -f "$tmp" "$store"
+            else
+                rm -f "$tmp"
+                err "could not update $store"
+                return 1
+            fi
+            if [[ -n "$key" ]]; then ok "Revoked trust for $key. Restart its agent to apply."
+            else ok "Revoked trust for every workspace. Restart running agents to apply."; fi
+            ;;
+        status|grant)
+            _ensure_docker
+            _seed_agent_ro_files
+            local tty_args=(-i)
+            [[ -t 0 && -t 1 ]] && tty_args=(-it)
+            docker run --rm "${tty_args[@]}" --network none \
+                --user "$(id -u):$(id -g)" \
+                -v "${here}:/workspace:ro" \
+                -v "${HOME}/.openmono:/home/agent/.openmono" \
+                -v "/dev/null:/home/agent/.openmono/host-bridge.json:ro" \
+                -e HOME=/home/agent \
+                -e OPENMONO_DATA_DIR=/home/agent/.openmono \
+                -e OPENMONO_HOST_WORKSPACE="${here}" \
+                -w /workspace \
+                openmono-agent:latest config trust "$sub" "$@"
+            ;;
+        -h|--help|help)
+            echo "Usage: openmono config trust <list|status|grant|revoke>"
+            echo ""
+            echo "  list                    Trusted workspaces ('*' marks this folder)"
+            echo "  status                  This folder's held project settings and files"
+            echo "  grant [--yes]           Review them and trust this folder (asks unless --yes)"
+            echo "  revoke [<path>|--all]   Forget the trust for this folder, <path> or every workspace"
+            echo ""
+            echo "Store: ~/.openmono/trusted-workspaces.json (0600, host-side; read-only in agent containers)"
+            ;;
+        *)
+            err "Usage: openmono config trust <list|status|grant [--yes]|revoke [<path>|--all]>"
+            return 1
+            ;;
+    esac
+}
+
 cmd_config() {
     local settings="$HOME/.openmono/settings.json"
     # Inline-key tips are for keys typed on the command line, not for internal
@@ -3577,6 +3683,7 @@ cmd_config() {
         echo "  unset <key>         Remove a setting"
         echo "  list                Print the whole settings file (default)"
         echo "  backends <sub>      Manage inference backends (list|add|set|remove|set-default|set-key)"
+        echo "  trust <sub>         Workspace trust (list|status|grant|revoke); see: openmono config trust --help"
         echo ""
         echo "Settings file:  ~/.openmono/settings.json  (get/set/unset/list)"
         echo "Backend file:   ~/.openmono/backends.json  (backends; shared with the"
@@ -3697,6 +3804,10 @@ cmd_config() {
         backends)
             shift || true
             _cmd_config_backends "$@"
+            ;;
+        trust)
+            shift || true
+            _cmd_config_trust "$@"
             ;;
         get)
             if [[ -z "${2:-}" ]]; then

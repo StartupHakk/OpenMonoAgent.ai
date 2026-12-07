@@ -1,0 +1,117 @@
+using FluentAssertions;
+
+namespace OpenMono.Tests.Scripts;
+
+/// <summary>
+/// Workspace trust and user settings are mounted read-only into agent containers by every
+/// launch path in this repo (compose service used by the launcher and the host bridge, and the
+/// standalone wrapper), and the launch paths seed the files so Docker never creates directories.
+/// </summary>
+public sealed class AgentReadOnlyMountTests
+{
+    private static string FindRepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, "openmono"))
+                && File.Exists(Path.Combine(dir.FullName, "docker", "docker-compose.yml")))
+                return dir.FullName;
+            dir = dir.Parent;
+        }
+        throw new InvalidOperationException("repo root not found from " + AppContext.BaseDirectory);
+    }
+
+    private static string Read(params string[] parts) => File.ReadAllText(Path.Combine([FindRepoRoot(), .. parts]));
+
+    [Fact]
+    public void Compose_AgentService_MountsSettingsAndTrustStoreReadOnly()
+    {
+        var compose = Read("docker", "docker-compose.yml");
+        compose.Should().Contain("- ${HOME}/.openmono/settings.json:/home/agent/.openmono/settings.json:ro");
+        compose.Should().Contain("- ${HOME}/.openmono/trusted-workspaces.json:/home/agent/.openmono/trusted-workspaces.json:ro");
+    }
+
+    [Fact]
+    public void Wrapper_SessionMountsReadOnly_ConfigRunsOutsideSession()
+    {
+        var wrapper = Read("docker", "openmono-wrapper.sh");
+        wrapper.Should().Contain("""-v "${CONFIG_DIR}/settings.json:/home/agent/.openmono/settings.json:ro""");
+        wrapper.Should().Contain("""-v "${CONFIG_DIR}/trusted-workspaces.json:/home/agent/.openmono/trusted-workspaces.json:ro""");
+        wrapper.Should().Contain("""if [[ "${1:-}" == "config" ]]""");
+        wrapper.Should().Contain("--network none");
+        wrapper.Should().Contain("""printf '{}\n' > "${CONFIG_DIR}/settings.json""");
+    }
+
+    [Fact]
+    public void Launcher_SeedsFiles_AndHasTrustCommand()
+    {
+        var launcher = Read("openmono");
+        launcher.Should().Contain("_seed_agent_ro_files()");
+        launcher.Should().Contain("_cmd_config_trust()");
+        launcher.Should().Contain("OPENMONO_TRUST_WORKSPACE=${OPENMONO_TRUST_WORKSPACE} is set");
+        launcher.Should().MatchRegex(@"cmd_agent_sandbox\(\) \{[\s\S]{0,300}_seed_agent_ro_files");
+    }
+
+    [Fact]
+    public void Launcher_ConfigTrust_ListAndRevoke_WorkOnHostStore()
+    {
+        if (!File.Exists("/bin/bash") || !HaveJq()) return;
+        var home = Path.Combine(Path.GetTempPath(), $"openmono-launcher-trust-{Guid.NewGuid():N}");
+        var ws = Path.Combine(home, "ws");
+        Directory.CreateDirectory(Path.Combine(home, ".openmono"));
+        Directory.CreateDirectory(ws);
+        try
+        {
+            File.WriteAllText(Path.Combine(home, ".openmono", "trusted-workspaces.json"),
+                "{\"version\":1,\"workspaces\":{\"" + ws + "\":{\"digest\":\"sha256:" + new string('d', 64) + "\",\"trusted_at\":\"2026-12-07T00:00:00Z\"},\"/other\":{\"digest\":\"sha256:" + new string('e', 64) + "\",\"trusted_at\":\"x\"}}}");
+            var (listOut, listCode) = Bash(home, ws, "config trust list");
+            listCode.Should().Be(0);
+            listOut.Should().Contain($"* {ws}").And.Contain("/other");
+            var (_, revokeCode) = Bash(home, ws, "config trust revoke");
+            revokeCode.Should().Be(0);
+            var store = File.ReadAllText(Path.Combine(home, ".openmono", "trusted-workspaces.json"));
+            store.Should().NotContain(ws).And.Contain("/other");
+            Bash(home, ws, "config trust revoke").Code.Should().NotBe(0);
+        }
+        finally { try { Directory.Delete(home, true); } catch { } }
+    }
+
+    [Fact]
+    public void HostBridge_SeedsReadOnlyShadowFiles_WithoutOverwriting()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"openmono-bridge-seed-{Guid.NewGuid():N}");
+        OpenMono.HostBridge.AgentContainer.SeedReadOnlyShadowFiles(dir);
+        File.ReadAllText(Path.Combine(dir, "settings.json")).Trim().Should().Be("{}");
+        OpenMono.Config.WorkspaceTrust.List(dir).Should().BeEmpty();
+        if (!OperatingSystem.IsWindows())
+            File.GetUnixFileMode(Path.Combine(dir, OpenMono.Config.WorkspaceTrust.FileName)).Should().Be(UnixFileMode.UserRead | UnixFileMode.UserWrite);
+
+        File.WriteAllText(Path.Combine(dir, "settings.json"), """{ "web": { "enabled": true } }""");
+        OpenMono.HostBridge.AgentContainer.SeedReadOnlyShadowFiles(dir);
+        File.ReadAllText(Path.Combine(dir, "settings.json")).Should().Contain("enabled");
+        try { Directory.Delete(dir, true); } catch { }
+    }
+
+    private static bool HaveJq()
+        => new[] { "/usr/bin/jq", "/usr/local/bin/jq", "/opt/homebrew/bin/jq" }.Any(File.Exists);
+
+    private static (string Output, int Code) Bash(string home, string cwd, string args)
+    {
+        var psi = new System.Diagnostics.ProcessStartInfo("/bin/bash", $"\"{Path.Combine(FindRepoRoot(), "openmono")}\" {args}")
+        {
+            WorkingDirectory = cwd,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        psi.Environment["HOME"] = home;
+        psi.Environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
+        psi.Environment.Remove("OPENMONO_TRUST_WORKSPACE");
+        psi.Environment["WORKSPACE"] = cwd;   // as `openmono agent` exports it
+        using var p = System.Diagnostics.Process.Start(psi)!;
+        var output = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
+        p.WaitForExit(30000);
+        return (output, p.ExitCode);
+    }
+}

@@ -286,7 +286,7 @@ public sealed class GitCommand : ICommand
         }
         catch (Exception ex)
         {
-            renderer.WriteWarning($"Could not save settings.json: {ex.Message}");
+            renderer.WriteWarning($"Could not save settings.json: {ex.Message}{ConfigStore.WriteFailureHint(ex)}");
             renderer.WriteInfo("You can edit it manually — docs/GIT-AUTH.md has the exact schema.");
             return;
         }

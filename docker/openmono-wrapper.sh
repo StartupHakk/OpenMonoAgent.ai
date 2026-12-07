@@ -16,6 +16,31 @@ mkdir -p "${CONFIG_DIR}" "${CONFIG_DIR}/sessions" "${CONFIG_DIR}/memory" "${CONF
 if [[ ! -e "${CONFIG_DIR}/host-bridge.json" ]]; then
   ( umask 077; printf '{}\n' > "${CONFIG_DIR}/host-bridge.json" ) 2>/dev/null || true
 fi
+# settings.json and the workspace trust store are mounted read-only into agent
+# sessions (below). Seed them (0600) so Docker never creates a directory instead.
+if [[ ! -e "${CONFIG_DIR}/settings.json" ]]; then
+  ( umask 077; printf '{}\n' > "${CONFIG_DIR}/settings.json" ) 2>/dev/null || true
+fi
+if [[ ! -e "${CONFIG_DIR}/trusted-workspaces.json" ]]; then
+  ( umask 077; printf '{\n  "version": 1,\n  "workspaces": {}\n}\n' > "${CONFIG_DIR}/trusted-workspaces.json" ) 2>/dev/null || true
+fi
+
+# `openmono config ...` (settings, backends, workspace trust) is a host-side write:
+# run the agent binary once in a throwaway container with no network, the workspace
+# read-only and the data dir writable, then exit. No tools or model run there.
+if [[ "${1:-}" == "config" ]]; then
+  CONFIG_TTY=(--interactive)
+  [[ -t 0 && -t 1 ]] && CONFIG_TTY+=(--tty)
+  exec docker run --rm "${CONFIG_TTY[@]}" --network none \
+    --user "$(id -u):$(id -g)" \
+    -v "${WORKSPACE}:/workspace:ro" \
+    -v "${CONFIG_DIR}:/home/agent/.openmono" \
+    -v "/dev/null:/home/agent/.openmono/host-bridge.json:ro" \
+    -e "HOME=/home/agent" \
+    -e "OPENMONO_DATA_DIR=/home/agent/.openmono" \
+    -w /workspace \
+    "${IMAGE}" "$@"
+fi
 
 # Base flags always needed.
 # Run as the invoking host user so files the agent creates in the
@@ -31,6 +56,10 @@ DOCKER_ARGS=(
   # Host-bridge authority stays host-side: the sandbox can neither read the pair
   # secret (and pair itself without approval) nor rewrite the host-exec policy.
   -v "/dev/null:/home/agent/.openmono/host-bridge.json:ro"
+  # Workspace trust and user settings: read-only in the sandbox, changed on the host
+  # (`openmono config ...` above runs outside the session).
+  -v "${CONFIG_DIR}/settings.json:/home/agent/.openmono/settings.json:ro"
+  -v "${CONFIG_DIR}/trusted-workspaces.json:/home/agent/.openmono/trusted-workspaces.json:ro"
   -e "HOME=/home/agent"
   -e "OPENMONO_DATA_DIR=/home/agent/.openmono"
   -e "OPENMONO_IN_CONTAINER=1"
