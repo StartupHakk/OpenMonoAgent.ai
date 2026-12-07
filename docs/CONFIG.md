@@ -180,6 +180,19 @@ it are **held** until you trust that workspace:
 | `permissions.tools.*.allow` | approves tool calls without asking |
 | `llm.endpoint`, `llm.api_key`, `web.gateway`, `providers`, `model_presets.*.endpoint` / `.api_key` | chooses where prompts, code and your keys are sent |
 
+The same trust covers two kinds of repository files, even when the project has no settings file:
+
+| File | Why |
+|------|-----|
+| `.openmono/system-prompt.md`, `.openmono/plan-prompt.md` (project prompt overrides) | replace the agent's instructions |
+| validation scripts of workspace playbooks (`script:` steps under `.openmono/playbooks/`) | run in bash without a permission prompt |
+
+Their sha256 is part of the trust digest. A held prompt override is not applied (your global override in
+`~/.openmono` or the built-in prompt is used instead), and a held playbook script is not run: the step
+stops with `script_held` and says why. A file added or changed after the workspace was trusted is held
+until you trust it again. Playbooks in `~/.openmono/playbooks` are yours and are not affected. A workspace
+without these files keeps its existing trust entry.
+
 Every other field (sampling, `deny` and `ask` rules, context and logging knobs, …) merges as before,
 and the user-level `~/.openmono/settings.json` (and `--config`) never needs trust.
 
@@ -190,11 +203,38 @@ and the user-level `~/.openmono/settings.json` (and `--config`) never needs trus
 - **Headless or ACP-only** (the editor extension, `--acp-only`, redirected input): never waits for an
   answer. The held fields are ignored with a warning.
 - `--trust-workspace` or `OPENMONO_TRUST_WORKSPACE=1` applies them for that run without asking (for
-  CI). Nothing is saved.
+  CI). Nothing is saved. **`OPENMONO_TRUST_WORKSPACE=1` trusts every workspace**, including repositories
+  you have not read: never put it in a shell rc file. While it is set, every start and
+  `openmono config trust list` print a warning.
 - Trust is stored in `~/.openmono/trusted-workspaces.json` (0600) as the canonical workspace path
-  (inside the agent container, the host path the launcher passes) → a sha256 of the held fields,
-  never the values themselves. **Any change to a held field asks again.** To revoke, delete the
-  workspace's entry (or the file).
+  (inside the agent container, the host path the launcher passes) → a sha256 of the held fields and
+  files, never the values themselves. **Any change to a held field or file asks again.**
+- **Manage it from the host** with `openmono config trust`:
+
+  ```bash
+  openmono config trust list                 # trusted workspaces ('*' marks this folder)
+  openmono config trust status               # what this folder holds, and whether it is trusted
+  openmono config trust grant [--yes]        # review this folder's held items and trust them
+  openmono config trust revoke               # forget this folder (or: revoke <path> | revoke --all)
+  ```
+
+  Restart the agent after a change. With the Docker launcher, `list` and `revoke` edit the host file
+  directly; `status` and `grant` run the agent binary once in a throwaway container (no network,
+  workspace read-only) so the digest is computed exactly as the agent computes it.
+- **Read-only inside agent containers.** The compose file, the launcher, the host bridge and
+  `docker/openmono-wrapper.sh` mount `trusted-workspaces.json` and the user-level `settings.json`
+  read-only over the `~/.openmono` mount, so code the agent runs cannot trust a workspace for itself
+  or add user-level MCP servers and hooks. Answering **Trust** at the prompt inside a container
+  applies the settings for that run and tells you to run `openmono config trust grant` on the host to
+  remember it. Settings changes are made on the host (`openmono config set …`, which the launcher runs
+  outside any container; the wrapper runs `openmono config …` in a separate one-shot container) and
+  apply when the agent restarts. Writes from inside the sandbox that touch `settings.json` (adding a
+  git profile with `/git` or over ACP) fail with a message naming the host command. The rest of
+  `~/.openmono` (sessions, memory, artifacts, `backends.json`) stays writable.
+- **Editors and ACP clients** can read this run's trust status with `GET /api/v1/workspace/trust`
+  (token required, like every route) and `project_trust` in discovery. The API is read-only: code in
+  the container can read the ACP token, so no route grants, changes or revokes trust. An editor grants
+  trust by writing the host's store after its own native confirmation, then restarting the agent.
 - Until a workspace is trusted, nothing is sent to a project-supplied endpoint: your API key only
   goes to the endpoints in your own settings and backends.
 
