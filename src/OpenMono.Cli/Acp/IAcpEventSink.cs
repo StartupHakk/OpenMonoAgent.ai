@@ -13,7 +13,8 @@ public interface IAcpEventSink
     Task OnToolStatusAsync(string callId, string status);
 
     // error_code vocabulary: permission_denied, plan_mode_blocked, capability_blocked,
-    // exit_nonzero (with exitCode), or a tool-specific code. Null on success.
+    // exit_nonzero (with exitCode), artifact_not_found (ReadOutput given an id the session never saved),
+    // or a tool-specific code. Null on success.
     Task OnToolEndAsync(string callId, string name, bool ok, double durationMs, string? reason = null, string? errorCode = null, int? exitCode = null);
 
     Task OnToolResultPreviewAsync(string callId, string preview, string? artifactId);

@@ -21,14 +21,17 @@ public sealed class ReadOutputTool : ToolBase
         "names the artifact id — pass that id here to see the rest. Without a pattern, returns " +
         "lines offset..offset+limit-1 with line numbers. With a pattern, returns matching lines " +
         "(regex, 2s match timeout) starting at the offset-th match, up to 200, with line numbers. " +
-        "Only artifact ids from truncation previews are accepted — never a file path.";
+        "Only artifact ids printed in a truncation preview header (\"[output truncated … saved as " +
+        "artifact <id>]\") are accepted — never a file path, a process id, or a background-job log. " +
+        "A tool result that arrived complete has no artifact, so do not call this for it; for a " +
+        "background Bash job read its log with `tail -n 50 <log path>` instead, and use FileRead for files.";
     public override bool IsConcurrencySafe => true;
     public override bool IsReadOnly => true;
     public override PermissionLevel DefaultPermission => PermissionLevel.AutoAllow;
     public override TimeSpan? Timeout => TimeSpan.FromSeconds(120);
 
     protected override SchemaBuilder DefineSchema() => new SchemaBuilder()
-        .AddString("id", "Artifact id from a truncation preview header (e.g. bash_20260101120000_deadbeef)")
+        .AddString("id", "Artifact id copied exactly from a truncation preview header (\"saved as artifact <id>\"). Never invent one.")
         .AddInteger("offset", "1-based line (or match, with pattern) to start from. Default 1.", minimum: 1)
         .AddInteger("limit", "Maximum number of lines to return (default 200, max 1000). Ignored with pattern.", minimum: 1, maximum: 1000)
         .AddString("pattern", "Optional regex — return only matching lines (up to 200), with a 2s match timeout")
@@ -45,9 +48,15 @@ public sealed class ReadOutputTool : ToolBase
 
         var path = ArtifactStore.ResolveArtifactPath(context.Config.DataDirectory, context.Session.Id, id);
         if (path is null)
-            return Task.FromResult(ToolResult.InvalidInput(
-                $"Artifact '{id}' was not found for this session (id malformed, expired, or never saved).",
-                "Use the artifact id exactly as it appears in the truncation preview header of the original tool result."));
+        {
+            var saved = ArtifactStore.ListArtifacts(context.Config.DataDirectory, context.Session.Id);
+            return Task.FromResult(ToolResult.Failure(
+                NotFoundMessage(id!, saved),
+                ToolEndCodes.ArtifactNotFound,
+                saved.Count == 0
+                    ? "Nothing was truncated in this session, so every earlier result is already complete in your context. Stop calling ReadOutput."
+                    : "Use one of the listed artifact ids exactly, or stop calling ReadOutput."));
+        }
 
         var offset = input.TryGetProperty("offset", out var o) ? Math.Max(1, o.GetInt32()) : 1;
         var limit = input.TryGetProperty("limit", out var l)
@@ -65,6 +74,36 @@ public sealed class ReadOutputTool : ToolBase
         {
             return Task.FromResult(ToolResult.Error($"Failed to read artifact '{id}': {ex.Message}"));
         }
+    }
+
+    private const int MaxListedIds = 10;
+
+    /// <summary>
+    /// The model-facing "no such artifact" text: says what ReadOutput is for, lists the ids this
+    /// session really has (or says there are none, so the output was already returned inline),
+    /// and points at the right tool for background logs and files.
+    /// </summary>
+    internal static string NotFoundMessage(string id, IReadOnlyList<ArtifactStore.ArtifactListing> saved)
+    {
+        var sb = new StringBuilder();
+        sb.Append($"No artifact '{id}' exists in this session.");
+        if (saved.Count == 0)
+        {
+            sb.Append(" This session has no saved artifacts at all: no tool output has been truncated, " +
+                      "so every result you received was returned in full inline — read it from the earlier " +
+                      "tool result instead of calling ReadOutput.");
+        }
+        else
+        {
+            sb.Append(" Valid artifact ids for this session: ");
+            sb.Append(string.Join(", ", saved.Take(MaxListedIds).Select(a => $"{a.Id} ({a.Bytes} bytes)")));
+            if (saved.Count > MaxListedIds) sb.Append($" (+{saved.Count - MaxListedIds} older)");
+            sb.Append('.');
+        }
+        sb.Append(" ReadOutput only accepts an id copied from a \"[output truncated … saved as artifact <id>]\" header; " +
+                  "ids are never derived from timestamps or Bash calls. For a background Bash job use " +
+                  "`tail -n 50 <log path>`; for a file use FileRead.");
+        return sb.ToString();
     }
 
     private static ToolResult PageLines(string id, string path, int offset, int limit, CancellationToken ct)

@@ -58,6 +58,7 @@ public sealed class ConversationLoop : IDisposable
 
     /// <summary>Explore/read budget + post-success wrap-up guard (nudge → finish per turn).</summary>
     private readonly ExploreBudgetTracker _exploreBudget;
+    private readonly ArtifactReadGuard _artifactReads = new();
 
     private readonly int _maxIterations;
     private readonly int _agentDepth;
@@ -217,6 +218,7 @@ public sealed class ConversationLoop : IDisposable
         _doomLoopState.Reset();
         _identicalOutput.Reset();
         _exploreBudget.Reset();
+        _artifactReads.Reset();
         // A fresh user message acknowledges any pending escalation barrier.
         _session.Meta.AwaitingEscalationAck = false;
         // Vision gate: an image can only be sent when the model can see it. When it
@@ -582,6 +584,7 @@ public sealed class ConversationLoop : IDisposable
 
         _doomLoop.Reset();
         _exploreBudget.Reset();
+        _artifactReads.Reset();
         _liveFeedback?.BeginTurn();
         // TokenTracker is the single source of truth for cumulative token totals; mirror them
         // into the session-level counter so persistence, /status and exporters stay in sync.
@@ -1401,6 +1404,35 @@ public sealed class ConversationLoop : IDisposable
                 _session.AddMessage(InternalNotices.Note(budgetMsg));
             }
 
+            // ReadOutput with ids that were never saved: every retry uses a fresh made-up id, so the
+            // tool+args doom-loop detector never fires. Count the failures themselves and steer, then stop.
+            var artifactAction = _artifactReads.OnBatch(toolCalls, results);
+            if (artifactAction != ArtifactReadAction.None)
+            {
+                var failures = _artifactReads.Failures;
+                var artifactMsg = artifactAction switch
+                {
+                    ArtifactReadAction.Nudge => ArtifactReadPrompts.Nudge(failures),
+                    ArtifactReadAction.StrongNudge => ArtifactReadPrompts.StrongNudge(failures),
+                    _ => ArtifactReadPrompts.Finish(failures),
+                };
+                Log.Warn($"[ARTIFACT_READ] {artifactAction} after {failures} failed ReadOutput calls turn={_session.TurnCount}");
+                _output.WriteWarning(artifactMsg);
+                if (_sink is not null) await _sink.OnSubAgentLogAsync(artifactMsg);
+
+                if (artifactAction == ArtifactReadAction.Finish)
+                {
+                    await siblingAbortCts.CancelAsync();
+                    _session.AddMessage(InternalNotices.Note(artifactMsg));
+                    await WriteGuardStopReplyAsync(options, "artifact_read_loop", ct);
+                    _journal.FinishTurn("artifact_read_loop");
+                    await EmitTurnUsageAsync();
+                    return;
+                }
+
+                _session.AddMessage(InternalNotices.Note(artifactMsg));
+            }
+
             // Agent-initiated mode change (EnterPlanMode / ExitPlanMode): keep both frontends
             // in sync. Push an SSE event to the extension UI and print to the TUI. Done here
             // (before the BreakTurn early-return) so ExitPlanMode's plan→build flip is covered.
@@ -1561,6 +1593,7 @@ public sealed class ConversationLoop : IDisposable
         {
             "explore_without_act" => "too many read/explore tool calls in a row without a change or a plan",
             "post_success_wander" => "the change already succeeded and the turn kept going past the allowed follow-up calls",
+            "artifact_read_loop" => "ReadOutput kept being called with artifact ids that do not exist",
             _ => reason,
         };
         var detail = string.IsNullOrWhiteSpace(failure) ? "" : $" (a summary could not be generated: {failure})";

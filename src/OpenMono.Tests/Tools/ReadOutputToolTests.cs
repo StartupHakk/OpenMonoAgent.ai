@@ -111,6 +111,58 @@ public class ReadOutputToolTests : IDisposable
     }
 
     [Fact]
+    public async Task UnknownId_NoArtifactsSaved_SaysOutputWasAlreadyInline_WithErrorCode()
+    {
+        var res = await _tool.ExecuteAsync(Input(new { id = "bash_20261207063837_104c1048" }), _context, CancellationToken.None);
+
+        res.IsError.Should().BeTrue();
+        res.ErrorCode.Should().Be(ToolEndCodes.ArtifactNotFound);
+        res.Content.Should().Contain("No artifact 'bash_20261207063837_104c1048' exists in this session");
+        res.Content.Should().Contain("no saved artifacts at all");
+        res.Content.Should().Contain("returned in full inline");
+        res.Content.Should().Contain("tail -n 50 <log path>");
+        res.Content.Should().Contain("FileRead");
+        ToolEndInfo.FromResult(res).ErrorCode.Should().Be("artifact_not_found");
+    }
+
+    [Fact]
+    public async Task UnknownId_WithSavedArtifacts_ListsTheValidIds()
+    {
+        var realId = PersistId(string.Concat(Enumerable.Range(1, 2000).Select(i => $"line {i}\n")));
+
+        var res = await _tool.ExecuteAsync(Input(new { id = "bash_20261207063837_104c1048" }), _context, CancellationToken.None);
+
+        res.IsError.Should().BeTrue();
+        res.ErrorCode.Should().Be(ToolEndCodes.ArtifactNotFound);
+        res.Content.Should().Contain("Valid artifact ids for this session");
+        res.Content.Should().Contain(realId);
+        res.Content.Should().NotContain("no saved artifacts at all");
+    }
+
+    [Fact]
+    public async Task UnknownId_ListsOnlyThisSessionsArtifacts_AndCapsTheList()
+    {
+        using (var other = new ArtifactStore("s_other", _dataDir))
+            other.PersistAndReplace(ToolResult.Success(new string('x', 20_000)), "Bash");
+        for (var i = 0; i < 12; i++)
+            PersistId(new string((char)('a' + i), 20_000) + "\n");
+
+        var res = await _tool.ExecuteAsync(Input(new { id = "bash_20261207063837_104c1048" }), _context, CancellationToken.None);
+
+        ArtifactStore.ListArtifacts(_dataDir, _sessionId).Should().HaveCount(12);
+        ArtifactStore.ListArtifacts(_dataDir, "s_other").Should().HaveCount(1);
+        res.Content.Should().Contain("(+2 older)");
+    }
+
+    [Fact]
+    public void Description_DoesNotInviteGuessedIds()
+    {
+        _tool.Description.Should().Contain("never a file path, a process id, or a background-job log");
+        _tool.Description.Should().Contain("tail -n 50");
+        JsonSerializer.Serialize(_tool.InputSchema).Should().NotContain("20260101120000");
+    }
+
+    [Fact]
     public async Task UnknownId_Rejected()
     {
         var res = await _tool.ExecuteAsync(Input(new { id = "nope_00000000000000_zzzzzzzz" }), _context, CancellationToken.None);

@@ -82,6 +82,49 @@ public sealed class ArtifactStore : IDisposable
         return null;
     }
 
+    /// <summary>One saved artifact: its id and size on disk.</summary>
+    public readonly record struct ArtifactListing(string Id, long Bytes);
+
+    /// <summary>
+    /// Lists the artifacts this session actually saved (primary data directory plus the temp
+    /// fallback), newest first. Used to give <c>ReadOutput</c> an actionable "valid ids are…"
+    /// error. Never throws; an unreadable directory simply contributes nothing.
+    /// </summary>
+    public static IReadOnlyList<ArtifactListing> ListArtifacts(string dataDirectory, string sessionId)
+    {
+        if (string.IsNullOrEmpty(sessionId)) return [];
+
+        var found = new Dictionary<string, (long Bytes, DateTime Modified)>(StringComparer.Ordinal);
+        foreach (var dir in new[]
+                 {
+                     Path.Combine(dataDirectory, "artifacts", sessionId),
+                     Path.Combine(Path.GetTempPath(), "openmono", "artifacts", sessionId),
+                 })
+        {
+            try
+            {
+                if (!Directory.Exists(dir)) continue;
+                foreach (var file in Directory.EnumerateFiles(dir, "*.txt"))
+                {
+                    var id = Path.GetFileNameWithoutExtension(file);
+                    if (!ValidArtifactIdPattern.IsMatch(id) || found.ContainsKey(id)) continue;
+                    var info = new FileInfo(file);
+                    found[id] = (info.Length, info.LastWriteTimeUtc);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Best effort: a directory we cannot read has no listable artifacts.
+            }
+        }
+
+        return found
+            .OrderByDescending(kv => kv.Value.Modified)
+            .ThenBy(kv => kv.Key, StringComparer.Ordinal)
+            .Select(kv => new ArtifactListing(kv.Key, kv.Value.Bytes))
+            .ToList();
+    }
+
     public ToolResult PersistAndReplace(ToolResult result, string toolName)
     {
         var content = result.ModelPreview;
