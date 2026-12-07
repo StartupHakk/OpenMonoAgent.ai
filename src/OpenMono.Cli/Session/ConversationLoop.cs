@@ -622,6 +622,9 @@ public sealed class ConversationLoop : IDisposable
             // A checkpoint keeps recent turns verbatim and can free too little: re-measure and
             // compact when the window is still over the compaction threshold, instead of
             // leaving it to the overflow ladder (which can drop the user's message).
+            // Safe point again (the summary is done): a threshold change made meanwhile applies
+            // to the compaction check below.
+            ContextThresholdsLive.For(_config).Refresh();
             (preForwardEstimate, preToolDefTokens) = EstimateForward();
         }
 
@@ -769,6 +772,7 @@ public sealed class ConversationLoop : IDisposable
                         checkpointFailedThisTurn = true;
                     else
                         foldedThisIteration = true;
+                    ContextThresholdsLive.For(_config).Refresh();
                     (iterForwardEstimate, iterToolDefTokens) = EstimateForward();
                 }
 

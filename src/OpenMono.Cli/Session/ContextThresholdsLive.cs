@@ -43,8 +43,9 @@ public sealed record ThresholdReport(
 ///
 /// <para><b>Precedence</b> (first that has a valid value wins):
 /// <b>live</b> (set through <see cref="Set"/> in this process), environment variable, project
-/// <c>.openmono/settings.json</c>, user <c>settings.json</c>, built-in default. A live set also
-/// writes the user settings file, so it survives a restart; but an environment variable or a
+/// <c>.openmono/settings.json</c>, user <c>preferences.json</c> (allowlisted, writable in the
+/// sandbox), user <c>settings.json</c> (read-only fallback), built-in default. A live set also
+/// writes preferences.json, so it survives a restart; but an environment variable or a
 /// project value outranks the file again after a restart, which the change reports. A live
 /// value is dropped when a settings file is edited by someone else to a different value for that
 /// key, so a later hand edit is never shadowed.</para>
@@ -85,7 +86,8 @@ public sealed class ContextThresholdsLive
         _env = env;
     }
 
-    private string UserPath => Path.Combine(_config.DataDirectory, "settings.json");
+    private string UserPath => OpenMono.Config.ConfigPaths.Settings(_config.DataDirectory);
+    private string PrefsPath => UserPreferences.PathFor(_config.DataDirectory);
     private string ProjectPath => string.IsNullOrEmpty(_config.WorkingDirectory) ? "" : Path.Combine(_config.WorkingDirectory, ".openmono", "settings.json");
     private bool Enrolled => _enrolled || _config.Context.HotReload;
 
@@ -98,15 +100,17 @@ public sealed class ContextThresholdsLive
     public static ThresholdState Resolve(string dataDir, string cwd, Func<string, string?> env,
         IReadOnlyDictionary<string, double>? live = null)
     {
-        var userPath = Path.Combine(dataDir, "settings.json");
+        var userPath = OpenMono.Config.ConfigPaths.Settings(dataDir);
         var projectPath = string.IsNullOrEmpty(cwd) ? "" : Path.Combine(cwd, ".openmono", "settings.json");
+        var prefs = UserPreferences.Peek(dataDir);
+        var prefsPath = UserPreferences.PathFor(dataDir);
         return new ThresholdState(
-            ResolveKey(ContextThresholdsConfig.CheckpointKey, ContextThresholdsConfig.CheckpointEnv, userPath, projectPath, env, live),
-            ResolveKey(ContextThresholdsConfig.CompactKey, ContextThresholdsConfig.CompactEnv, userPath, projectPath, env, live));
+            ResolveKey(ContextThresholdsConfig.CheckpointKey, ContextThresholdsConfig.CheckpointEnv, userPath, projectPath, env, live, prefs?.CheckpointPct, prefsPath),
+            ResolveKey(ContextThresholdsConfig.CompactKey, ContextThresholdsConfig.CompactEnv, userPath, projectPath, env, live, prefs?.CompactPct, prefsPath));
     }
 
     private static ThresholdValue ResolveKey(string key, string envName, string userPath, string projectPath,
-        Func<string, string?> env, IReadOnlyDictionary<string, double>? live)
+        Func<string, string?> env, IReadOnlyDictionary<string, double>? live, double? fromPrefs, string prefsPath)
     {
         if (live is not null && live.TryGetValue(key, out var l))
             return new(l, true, "live", "set live in this session");
@@ -115,12 +119,12 @@ public sealed class ContextThresholdsLive
             && double.TryParse(fromEnv, NumberStyles.Float, CultureInfo.InvariantCulture, out var e) && e is > 0 and < 1)
             return new(e, true, "env", $"environment ({envName})");
         // An unusable environment value is ignored, like the loader does.
-        foreach (var (path, kind, label) in new[]
-                 { (projectPath, "project", $"project settings ({projectPath})"), (userPath, "user", $"settings file ({userPath})") })
-        {
-            var d = ReadFile(path, key);
-            if (d is not null) return new(d, d is > 0 and < 1, kind, label);
-        }
+        var fromProject = ReadFile(projectPath, key);
+        if (fromProject is not null) return new(fromProject, fromProject is > 0 and < 1, "project", $"project settings ({projectPath})");
+        // preferences.json is read through its allowlist: only valid fractions get here.
+        if (fromPrefs is not null) return new(fromPrefs, true, "user", $"preferences file ({prefsPath})");
+        var fromUser = ReadFile(userPath, key);
+        if (fromUser is not null) return new(fromUser, fromUser is > 0 and < 1, "user", $"settings file ({userPath}, read-only fallback)");
         return new(null, true, "default", "default");
     }
 
@@ -140,7 +144,7 @@ public sealed class ContextThresholdsLive
     private string Signature()
     {
         var sb = new StringBuilder();
-        foreach (var p in new[] { ProjectPath, UserPath })
+        foreach (var p in new[] { ProjectPath, PrefsPath, UserPath })
         {
             try
             {
@@ -153,11 +157,15 @@ public sealed class ContextThresholdsLive
         return sb.ToString();
     }
 
-    private Dictionary<string, double?> FileValues() => new(StringComparer.OrdinalIgnoreCase)
+    private Dictionary<string, double?> FileValues()
     {
-        [ContextThresholdsConfig.CheckpointKey] = ReadFile(ProjectPath, ContextThresholdsConfig.CheckpointKey) ?? ReadFile(UserPath, ContextThresholdsConfig.CheckpointKey),
-        [ContextThresholdsConfig.CompactKey] = ReadFile(ProjectPath, ContextThresholdsConfig.CompactKey) ?? ReadFile(UserPath, ContextThresholdsConfig.CompactKey),
-    };
+        var prefs = UserPreferences.Peek(_config.DataDirectory);
+        return new(StringComparer.OrdinalIgnoreCase)
+        {
+            [ContextThresholdsConfig.CheckpointKey] = ReadFile(ProjectPath, ContextThresholdsConfig.CheckpointKey) ?? prefs?.CheckpointPct ?? ReadFile(UserPath, ContextThresholdsConfig.CheckpointKey),
+            [ContextThresholdsConfig.CompactKey] = ReadFile(ProjectPath, ContextThresholdsConfig.CompactKey) ?? prefs?.CompactPct ?? ReadFile(UserPath, ContextThresholdsConfig.CompactKey),
+        };
+    }
 
     /// <summary>Re-resolves from files and environment. <paramref name="ownWrite"/>: the files changed by us, not by someone else.</summary>
     private void Recompute(bool ownWrite)
@@ -241,7 +249,7 @@ public sealed class ContextThresholdsLive
                         ContextBudget.CompactAt(window, maxOut, toolDefTokens, state.CompactCap));
         var (acp, aco) = (ContextBudget.CheckpointAt(window, maxOut, toolDefTokens, _config.Context.CheckpointPctValue, _config.Context.CompactPctCap),
                           ContextBudget.CompactAt(window, maxOut, toolDefTokens, _config.Context.CompactPctCap));
-        return new ThresholdReport(state, window, cp, co, acp, aco, UserPath, Warnings(state));
+        return new ThresholdReport(state, window, cp, co, acp, aco, PrefsPath, Warnings(state));
     }
 
     private ThresholdState PendingLocked() { EnsureFresh(); return _pending!; }
@@ -273,7 +281,7 @@ public sealed class ContextThresholdsLive
 
     /// <summary>
     /// Sets (or, for a clear word such as <c>none</c> / <c>default</c>, removes) one threshold:
-    /// validates it like the CLI (checkpoint 50-95%, cap 50-99%), writes the user settings file and
+    /// validates it like the CLI (checkpoint 50-95%, cap 50-99%), writes preferences.json and
     /// records a live value that outranks the environment. The loop picks it up at its next safe point.
     /// </summary>
     public ThresholdChange Set(string name, string raw)
@@ -286,9 +294,9 @@ public sealed class ContextThresholdsLive
         lock (_gate)
         {
             try { WriteUserFile(key, fraction); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException)
             {
-                return new(false, $"could not write {UserPath}: {ex.Message}", []);
+                return new(false, $"could not write {PrefsPath}: {ex.Message}", []);
             }
             _enrolled = true;
             _live[key] = fraction;
@@ -298,7 +306,7 @@ public sealed class ContextThresholdsLive
         }
     }
 
-    /// <summary>Removes the key from the user settings file and drops the live value.</summary>
+    /// <summary>Removes the key from preferences.json (and, on the host, the settings.json fallback) and drops the live value.</summary>
     public ThresholdChange Unset(string name)
     {
         var key = ContextThresholdsConfig.KeyFor(name);
@@ -306,9 +314,9 @@ public sealed class ContextThresholdsLive
         lock (_gate)
         {
             try { WriteUserFile(key, null); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException)
             {
-                return new(false, $"could not write {UserPath}: {ex.Message}", []);
+                return new(false, $"could not write {PrefsPath}: {ex.Message}", []);
             }
             _enrolled = true;
             _live.Remove(key);
@@ -349,7 +357,24 @@ public sealed class ContextThresholdsLive
         ConfigStore.WriteAtomicPrivate(path, obj.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
     }
 
-    private void WriteUserFile(string key, double? fraction) => WriteUserFile(UserPath, key, fraction);
+    /// <summary>
+    /// A change goes to preferences.json (writable on the host and in the sandbox). A reset also
+    /// removes the key from the settings.json fallback on the host; inside an agent container
+    /// settings.json is read-only, so a value there keeps applying until it is removed on the host.
+    /// </summary>
+    private void WriteUserFile(string key, double? fraction)
+    {
+        var dataDir = _config.DataDirectory;
+        UserPreferences.MigrateFromSettings(dataDir);
+        if (fraction is { } f)
+        {
+            UserPreferences.SetValue(dataDir, key, JsonValue.Create(f));
+            return;
+        }
+        UserPreferences.Unset(dataDir, key);
+        if (!ConfigStore.InAgentContainer() && ReadFile(UserPath, key) is not null)
+            WriteUserFile(UserPath, key, null);
+    }
 
     // ── text for the TUI ────────────────────────────────────────────────────
 
@@ -363,6 +388,7 @@ public sealed class ContextThresholdsLive
         sb.AppendLine($"For a {r.Window:N0}-token window: checkpoint at {r.CheckpointAtTokens:N0} tokens ({100.0 * r.CheckpointAtTokens / r.Window:0.#}%), compaction at {r.CompactAtTokens:N0} tokens ({100.0 * r.CompactAtTokens / r.Window:0.#}%)");
         if (r.PendingApply) sb.AppendLine("The running agent switches to these at its next step; nothing is interrupted.");
         foreach (var w in r.Warnings) sb.AppendLine("warning: " + w);
+        sb.AppendLine($"Saved to {r.UserSettingsFile}.");
         sb.AppendLine("Change: /settings context checkpoint <50-95>   /settings context compact <50-99|none>   /settings context reset");
         return sb.ToString().TrimEnd();
     }

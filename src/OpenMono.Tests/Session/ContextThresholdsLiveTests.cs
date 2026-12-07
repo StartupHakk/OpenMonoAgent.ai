@@ -30,6 +30,7 @@ public sealed class ContextThresholdsLiveTests : IDisposable
     public void Dispose() { try { Directory.Delete(_root, recursive: true); } catch { } }
 
     private string UserFile => Path.Combine(_root, "data", "settings.json");
+    private string PrefsFile => Path.Combine(_root, "data", "preferences.json");
     private string ProjectFile => Path.Combine(_root, "project", ".openmono", "settings.json");
     private static void Bump(string path) => File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddSeconds(5 + Random.Shared.Next(1000)));
 
@@ -48,6 +49,10 @@ public sealed class ContextThresholdsLiveTests : IDisposable
         File.WriteAllText(UserFile, """{"context":{"checkpoint_pct":0.7}}""");
         _live.Pending.Checkpoint.Should().Match<ThresholdValue>(v => v.Kind == "user" && v.Fraction == 0.7);
 
+        // preferences.json outranks the settings.json fallback (both are user-level).
+        File.WriteAllText(PrefsFile, """{"context":{"checkpoint_pct":0.72}}""");
+        _live.Pending.Checkpoint.Should().Match<ThresholdValue>(v => v.Kind == "user" && v.Fraction == 0.72 && v.Detail.Contains("preferences file"));
+
         File.WriteAllText(ProjectFile, """{"context":{"checkpoint_pct":0.75}}""");
         _live.Pending.Checkpoint.Kind.Should().Be("project");
 
@@ -65,7 +70,7 @@ public sealed class ContextThresholdsLiveTests : IDisposable
         _live.Set("checkpoint", "90").Ok.Should().BeTrue();
         _live.Pending.CheckpointPct.Should().Be(0.9);
         // Written for restarts, and the report says what a restart would do.
-        JsonNode.Parse(File.ReadAllText(UserFile))!["context"]!["checkpoint_pct"]!.GetValue<double>().Should().Be(0.9);
+        JsonNode.Parse(File.ReadAllText(PrefsFile))!["context"]!["checkpoint_pct"]!.GetValue<double>().Should().Be(0.9);
         _live.Report(65536).Warnings.Should().Contain(w => w.Contains("after an agent restart") && w.Contains("OPENMONO_CHECKPOINT_PCT"));
 
         _live.Unset("checkpoint").Ok.Should().BeTrue();
@@ -85,6 +90,7 @@ public sealed class ContextThresholdsLiveTests : IDisposable
         result.Ok.Should().BeFalse();
         result.Error.Should().NotBeNullOrEmpty();
         File.Exists(UserFile).Should().BeFalse();
+        File.Exists(PrefsFile).Should().BeFalse();
     }
 
     [Theory]
@@ -106,7 +112,8 @@ public sealed class ContextThresholdsLiveTests : IDisposable
         var root = JsonNode.Parse(File.ReadAllText(UserFile))!;
         root["llm"]!["model"]!.GetValue<string>().Should().Be("m");
         root["context"]!["image_tokens"]!.GetValue<int>().Should().Be(900);
-        root["context"]!["compact_pct"]!.GetValue<double>().Should().Be(0.9);
+        root["context"]!["compact_pct"].Should().BeNull();
+        JsonNode.Parse(File.ReadAllText(PrefsFile))!["context"]!["compact_pct"]!.GetValue<double>().Should().Be(0.9);
     }
 
     [Fact]
@@ -154,9 +161,26 @@ public sealed class ContextThresholdsLiveTests : IDisposable
     public void Somebody_elses_edit_to_the_same_key_drops_the_live_value()
     {
         _live.Set("checkpoint", "90");
-        File.WriteAllText(UserFile, """{"context":{"checkpoint_pct":0.8}}""");
-        Bump(UserFile);
+        File.WriteAllText(PrefsFile, """{"context":{"checkpoint_pct":0.8}}""");
+        Bump(PrefsFile);
         _live.Pending.Checkpoint.Should().Match<ThresholdValue>(v => v.Kind == "user" && v.Fraction == 0.8);
+    }
+
+    [Fact]
+    public void InContainer_a_set_goes_to_preferences_and_a_reset_falls_back_to_read_only_settings()
+    {
+        File.WriteAllText(UserFile, """{"context":{"checkpoint_pct":0.7}}""");
+        var before = File.ReadAllText(UserFile);
+        Environment.SetEnvironmentVariable("OPENMONO_SETTINGS_READONLY", "1");
+        try
+        {
+            _live.Set("checkpoint", "90").Ok.Should().BeTrue();
+            JsonNode.Parse(File.ReadAllText(PrefsFile))!["context"]!["checkpoint_pct"]!.GetValue<double>().Should().Be(0.9);
+            _live.Unset("checkpoint").Ok.Should().BeTrue();
+            _live.Pending.Checkpoint.Should().Match<ThresholdValue>(v => v.Kind == "user" && v.Fraction == 0.7 && v.Detail.Contains("read-only fallback"));
+            File.ReadAllText(UserFile).Should().Be(before);
+        }
+        finally { Environment.SetEnvironmentVariable("OPENMONO_SETTINGS_READONLY", null); }
     }
 
     [Fact]
@@ -194,7 +218,7 @@ public sealed class ContextThresholdsLiveTests : IDisposable
         _live.Set("compact", "90");
         _live.Set("compact", "none").Ok.Should().BeTrue();
         _live.Pending.CompactCap.Should().BeNull();
-        JsonNode.Parse(File.ReadAllText(UserFile))!["context"]!["compact_pct"].Should().BeNull();
+        (JsonNode.Parse(File.ReadAllText(PrefsFile))!["context"]?["compact_pct"]).Should().BeNull();
     }
 
     [Fact]

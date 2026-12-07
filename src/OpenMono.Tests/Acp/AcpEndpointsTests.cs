@@ -181,7 +181,8 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
         root.GetProperty("checkpoint_at_tokens").GetInt32().Should().BeGreaterThan(beforeAt);
         root.GetProperty("pending_apply").GetBoolean().Should().BeTrue("the loop switches at its next safe point");
 
-        File.ReadAllText(Path.Combine(_tempDir, "settings.json")).Should().Contain("0.92");
+        File.ReadAllText(Path.Combine(_tempDir, "preferences.json")).Should().Contain("0.92");
+        root.GetProperty("settings_file").GetString().Should().EndWith("preferences.json");
 
         // The loop's own numbers move at the safe point, not before.
         cfg.Context.CheckpointPct.Should().BeNull();

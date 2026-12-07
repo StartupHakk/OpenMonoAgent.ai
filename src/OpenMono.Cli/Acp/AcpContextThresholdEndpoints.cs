@@ -16,7 +16,7 @@ namespace OpenMono.Acp;
 /// Only the fields present change. A value is a percentage (<c>90</c>, <c>"90%"</c>) or a fraction
 /// (<c>0.9</c>); <c>null</c> or <c>"default"</c>/<c>"none"</c> resets that field; <c>"reset": true</c>
 /// resets both. Validation is the CLI's: checkpoint 50–95%, cap 50–99%; nothing changes unless every
-/// field passes. The change is written to the user settings file and held as a live value that
+/// field passes. The change is written to the user preferences file (preferences.json) and held as a live value that
 /// outranks environment variables (see <see cref="ContextThresholdsLive"/>); the running loop
 /// switches at its next safe point. <c>session</c> (also accepted as a query parameter) selects the
 /// window the trigger tokens are computed for and the stream that gets a <c>usage</c> event.</para>

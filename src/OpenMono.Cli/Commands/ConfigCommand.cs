@@ -379,8 +379,20 @@ store is read-only, so grant and revoke run on the host. Restart the agent to ap
         var key = rest[0];
         var value = rest.Length == 2 ? rest[1] : string.Join(' ', rest[1..]);
 
-        // Preferences (git profiles/default, context thresholds) go to preferences.json,
-        // which is writable on the host and inside the agent container.
+        // The context thresholds are checked (50-95% / 50-99%, also 85% or 0.85) and stored
+        // as fractions of the window in preferences.json.
+        if (ContextThresholdsConfig.IsKey(key))
+        {
+            key = key.ToLowerInvariant();
+            if (ContextThresholdsConfig.IsClearWord(value))
+                return Unset([key]);
+            if (!ContextThresholdsConfig.TryParse(key, value, out var fraction, out var parseError))
+                return (parseError, 2);
+            return WriteContextThreshold(key, fraction);
+        }
+
+        // Other preferences (git profiles/default) go to preferences.json too, which is
+        // writable on the host and inside the agent container.
         if (OpenMono.Config.UserPreferences.IsAllowedKey(key))
             return SetPreference(key, value);
 
@@ -416,17 +428,6 @@ store is read-only, so grant and revoke run on the host. Restart the agent to ap
         if (IsDefaultBackendField(key))
             return SetDefaultBackendField(key, value);
 
-        // The context thresholds are checked and stored as fractions of the window.
-        if (ContextThresholdsConfig.IsKey(key))
-        {
-            key = key.ToLowerInvariant();
-            if (ContextThresholdsConfig.IsClearWord(value))
-                return Unset([key]);
-            if (!ContextThresholdsConfig.TryParse(key, value, out var fraction, out var parseError))
-                return (parseError, 2);
-            return WriteContextThreshold(path, root, key, fraction);
-        }
-
         if (!TrySet(root, key, ParseValue(value), out var target))
             return ($"error: could not set '{key}' in {path}", 1);
 
@@ -452,6 +453,105 @@ store is read-only, so grant and revoke run on the host. Restart the agent to ap
         return (msg, 0);
     }
 
+    /// <summary>Stores a validated threshold in preferences.json (writable on the host and in the sandbox).</summary>
+    private static (string Output, int Code) WriteContextThreshold(string key, double fraction)
+    {
+        var dataDir = AppConfigDataDirectory();
+        var prefsPath = OpenMono.Config.UserPreferences.PathFor(dataDir);
+        try
+        {
+            OpenMono.Config.UserPreferences.MigrateFromSettings(dataDir);
+            OpenMono.Config.UserPreferences.SetValue(dataDir, key, JsonValue.Create(fraction));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return ($"error: could not write {prefsPath}: {ex.Message}", 1);
+        }
+        var lines = new List<string>
+        {
+            $"set {key} = {fraction.ToString(CultureInfo.InvariantCulture)} ({fraction * 100:0.##}% of the context window)  [{prefsPath}]",
+        };
+        if (ContextThresholdsConfig.ConsistencyWarning(EffectiveContextFiles(dataDir)) is { } warning) lines.Add(warning);
+        lines.Add("a running agent picks this up at its next step, no restart needed." +
+                  ContextThresholdsConfig.EnvOverrideNote(key, Environment.GetEnvironmentVariable));
+        return (string.Join('\n', lines), 0);
+    }
+
+    /// <summary>The thresholds the user files give (preferences over settings), as a settings-shaped object.</summary>
+    private static JsonNode EffectiveContextFiles(string dataDir)
+    {
+        var state = OpenMono.Session.ContextThresholdsLive.Resolve(dataDir, "", _ => null);
+        return new JsonObject
+        {
+            ["context"] = new JsonObject
+            {
+                ["checkpoint_pct"] = state.Checkpoint is { Valid: true, Fraction: { } c } ? c : null,
+                ["compact_pct"] = state.Compact is { Valid: true, Fraction: { } p } ? p : null,
+            },
+        };
+    }
+
+    /// <summary>
+    /// <c>config unset &lt;key&gt;</c>: remove a dotted key (no-op when absent). Preference keys come out
+    /// of preferences.json and, on the host, out of the settings.json fallback too.
+    /// </summary>
+    private static (string Output, int Code) Unset(string[] rest)
+    {
+        if (rest.Length != 1) return ("usage: openmono config unset <key>", 2);
+        var key = rest[0];
+        if (ContextThresholdsConfig.IsKey(key)) key = key.ToLowerInvariant();
+        if (IsDefaultBackendField(key) || key.Equals(WebGatewayKeyPath, StringComparison.OrdinalIgnoreCase))
+            return ($"error: {key} is stored with the backends: use 'openmono config backends set ...' or 'config set {key} <value>'", 2);
+
+        var prefKey = OpenMono.Config.UserPreferences.IsAllowedKey(key);
+        if (!prefKey && OpenMono.Config.ConfigStore.InAgentContainer())
+            return ($"error: {key} is a security setting and is read-only inside the agent container. " +
+                    $"Change it on the host: openmono config unset {key}", 1);
+
+        var suffix = ContextThresholdsConfig.IsKey(key) ? "; a running agent picks this up at its next step" : "";
+        var removedFrom = new List<string>();
+        var dataDir = AppConfigDataDirectory();
+        if (prefKey)
+        {
+            try
+            {
+                OpenMono.Config.UserPreferences.MigrateFromSettings(dataDir);   // host only
+                if (OpenMono.Config.UserPreferences.Unset(dataDir, key))
+                    removedFrom.Add(OpenMono.Config.UserPreferences.PathFor(dataDir));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                return ($"error: could not write {OpenMono.Config.UserPreferences.PathFor(dataDir)}: {ex.Message}", 1);
+            }
+        }
+
+        var (path, root, err) = LoadSettings();
+        if (err is not null) return removedFrom.Count > 0 ? ($"unset {key}  [{removedFrom[0]}]{suffix}", 0) : (err, 1);
+        var parts = key.Split('.', StringSplitOptions.RemoveEmptyEntries);
+        JsonNode? current = root;
+        for (var i = 0; i < parts.Length - 1 && current is JsonObject o; i++)
+            current = o.TryGetPropertyValue(parts[i], out var child) ? child : null;
+        if (parts.Length > 0 && current is JsonObject parent && parent.ContainsKey(parts[^1]))
+        {
+            if (OpenMono.Config.ConfigStore.InAgentContainer())
+                return ($"unset {key}{(removedFrom.Count > 0 ? $"  [{removedFrom[0]}]" : "")}; settings.json still sets it and is read-only here " +
+                        $"(remove it on the host: openmono config unset {key}){suffix}", removedFrom.Count > 0 ? 0 : 1);
+            parent.Remove(parts[^1]);
+            try
+            {
+                OpenMono.Config.ConfigStore.WriteAtomicPrivate(path, root.ToJsonString(Indented));
+                removedFrom.Add(path);
+            }
+            catch (Exception ex)
+            {
+                return ($"error: could not write {path}: {ex.Message}", 1);
+            }
+        }
+        return removedFrom.Count == 0
+            ? ($"{key} was not set  [{(prefKey ? OpenMono.Config.UserPreferences.PathFor(dataDir) : path)}]", 0)
+            : ($"unset {key}  [{string.Join(", ", removedFrom)}]{suffix}", 0);
+    }
+
     private static (string Output, int Code) SetPreference(string key, string value)
     {
         var dataDir = AppConfigDataDirectory();
@@ -471,59 +571,6 @@ store is read-only, so grant and revoke run on the host. Restart the agent to ap
         }
         var shown = IsSecretPath(key) ? "(masked)" : value;
         return ($"set {key} = {shown}  [{prefsPath}]", 0);
-    }
-
-    private static (string Output, int Code) WriteContextThreshold(string path, JsonNode root, string key, double fraction)
-    {
-        if (!TrySet(root, key, fraction, out _))
-            return ($"error: could not set '{key}' in {path}", 1);
-        try
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(path) ?? ".");
-            OpenMono.Config.ConfigStore.WriteAtomicPrivate(path, root.ToJsonString(Indented));
-        }
-        catch (Exception ex)
-        {
-            return ($"error: could not write {path}: {ex.Message}", 1);
-        }
-        var lines = new List<string>
-        {
-            $"set {key} = {fraction.ToString(CultureInfo.InvariantCulture)} ({fraction * 100:0.##}% of the context window)  [{path}]",
-        };
-        if (ContextThresholdsConfig.ConsistencyWarning(root) is { } warning) lines.Add(warning);
-        lines.Add("a running agent picks this up at its next step, no restart needed." +
-                  ContextThresholdsConfig.EnvOverrideNote(key, Environment.GetEnvironmentVariable));
-        return (string.Join('\n', lines), 0);
-    }
-
-    /// <summary><c>config unset &lt;key&gt;</c>: remove a dotted key from settings.json (no-op when absent).</summary>
-    private static (string Output, int Code) Unset(string[] rest)
-    {
-        if (rest.Length != 1) return ("usage: openmono config unset <key>", 2);
-        var key = rest[0];
-        if (IsDefaultBackendField(key) || key.Equals(WebGatewayKeyPath, StringComparison.OrdinalIgnoreCase))
-            return ($"error: {key} is stored with the backends: use 'openmono config backends set ...' or 'config set {key} <value>'", 2);
-        var (path, root, err) = LoadSettings();
-        if (err is not null) return (err, 1);
-
-        var parts = key.Split('.', StringSplitOptions.RemoveEmptyEntries);
-        JsonNode? current = root;
-        for (var i = 0; i < parts.Length - 1 && current is JsonObject o; i++)
-            current = o.TryGetPropertyValue(parts[i], out var child) ? child : null;
-        if (parts.Length == 0 || current is not JsonObject parent || !parent.ContainsKey(parts[^1]))
-            return ($"{key} was not set  [{path}]", 0);
-
-        parent.Remove(parts[^1]);
-        try
-        {
-            OpenMono.Config.ConfigStore.WriteAtomicPrivate(path, root.ToJsonString(Indented));
-        }
-        catch (Exception ex)
-        {
-            return ($"error: could not write {path}: {ex.Message}", 1);
-        }
-        var suffix = ContextThresholdsConfig.IsKey(key) ? "; a running agent picks this up at its next step" : "";
-        return ($"unset {key}  [{path}]{suffix}", 0);
     }
 
     /// <summary>Name of the default backend in backends.json (flag, legacy pointer, or only entry);

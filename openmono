@@ -3936,6 +3936,57 @@ cmd_config() {
             shift || true
             _cmd_config_backends "$@"
             ;;
+        context)
+            # Context thresholds: when the agent checkpoints and compacts. The agent's own
+            # CLI adds trigger tokens for a window; here: the values and where they come from.
+            shift || true
+            local _cx_sub="${1:-}" _cx_key
+            case "$_cx_sub" in
+                set|unset)
+                    case "${2:-}" in
+                        checkpoint|checkpoint_pct|context.checkpoint_pct) _cx_key=context.checkpoint_pct ;;
+                        compact|compaction|compact_pct|context.compact_pct) _cx_key=context.compact_pct ;;
+                        *) err "Usage: openmono config context set <checkpoint|compact> <pct> | unset <checkpoint|compact>"; return 2 ;;
+                    esac
+                    if [[ "$_cx_sub" == "set" ]]; then
+                        [[ -n "${3:-}" ]] || { err "Usage: openmono config context set <checkpoint|compact> <pct>"; return 2; }
+                        cmd_config set "$_cx_key" "$3"
+                    else
+                        cmd_config unset "$_cx_key"
+                    fi
+                    ;;
+                "")
+                    local _cx_name _cx_env _cx_default _cx_val _cx_src
+                    local _cx_prefs="$HOME/.openmono/preferences.json" _cx_pval
+                    echo "Context thresholds (preferences: $_cx_prefs, fallback: $settings)"
+                    for _cx_name in checkpoint_pct compact_pct; do
+                        if [[ "$_cx_name" == "checkpoint_pct" ]]; then
+                            _cx_env="${OPENMONO_CHECKPOINT_PCT:-}"; _cx_default="85% (default)"
+                        else
+                            _cx_env="${OPENMONO_COMPACT_PCT:-}"; _cx_default="(none, default)"
+                        fi
+                        _cx_val="" _cx_pval=""
+                        [[ -f "$_cx_prefs" && ! -L "$_cx_prefs" ]] && _cx_pval="$(jq -r ".context.$_cx_name // empty" "$_cx_prefs" 2>/dev/null)"
+                        [[ -f "$settings" ]] && _cx_val="$(jq -r ".context.$_cx_name // empty" "$settings" 2>/dev/null)"
+                        if [[ -n "$_cx_env" ]]; then
+                            _cx_src="environment: $(awk -v v="$_cx_env" 'BEGIN { printf "%.4g%%", v * 100 }')"
+                        elif [[ -n "$_cx_pval" ]]; then
+                            _cx_src="$(awk -v v="$_cx_pval" 'BEGIN { printf "%.4g%%", v * 100 }') (preferences file)"
+                        elif [[ -n "$_cx_val" ]]; then
+                            _cx_src="$(awk -v v="$_cx_val" 'BEGIN { printf "%.4g%%", v * 100 }') (settings file)"
+                        else
+                            _cx_src="$_cx_default"
+                        fi
+                        printf '  %-16s %s\n' "$_cx_name" "$_cx_src"
+                    done
+                    echo "  order: environment, a workspace's .openmono/settings.json, preferences file, settings file, default (this view skips the workspace file)"
+                    echo "Change with: openmono config context set checkpoint <pct> (a running agent applies it at its next step)"
+                    ;;
+                *)
+                    err "Usage: openmono config context [set <checkpoint|compact> <pct> | unset <checkpoint|compact>]"
+                    return 2 ;;
+            esac
+            ;;
         backend)
             # Short form: add | remove | default | list | set | set-key (host-side writes).
             shift || true
@@ -3959,53 +4010,6 @@ cmd_config() {
         trust)
             shift || true
             _cmd_config_trust "$@"
-            ;;
-        context)
-            # Context thresholds: when the agent checkpoints and compacts. The agent's own
-            # CLI adds trigger tokens for a window; here: the values and where they come from.
-            shift || true
-            local _cx_sub="${1:-}" _cx_key
-            case "$_cx_sub" in
-                set|unset)
-                    case "${2:-}" in
-                        checkpoint|checkpoint_pct|context.checkpoint_pct) _cx_key=context.checkpoint_pct ;;
-                        compact|compaction|compact_pct|context.compact_pct) _cx_key=context.compact_pct ;;
-                        *) err "Usage: openmono config context set <checkpoint|compact> <pct> | unset <checkpoint|compact>"; return 2 ;;
-                    esac
-                    if [[ "$_cx_sub" == "set" ]]; then
-                        [[ -n "${3:-}" ]] || { err "Usage: openmono config context set <checkpoint|compact> <pct>"; return 2; }
-                        cmd_config set "$_cx_key" "$3"
-                    else
-                        cmd_config unset "$_cx_key"
-                    fi
-                    ;;
-                "")
-                    local _cx_name _cx_env _cx_default _cx_val _cx_src
-                    echo "Context thresholds (settings file: $settings)"
-                    for _cx_name in checkpoint_pct compact_pct; do
-                        if [[ "$_cx_name" == "checkpoint_pct" ]]; then
-                            _cx_env="${OPENMONO_CHECKPOINT_PCT:-}"; _cx_default="85% (default)"
-                        else
-                            _cx_env="${OPENMONO_COMPACT_PCT:-}"; _cx_default="(none, default)"
-                        fi
-                        _cx_val=""
-                        [[ -f "$settings" ]] && _cx_val="$(jq -r ".context.$_cx_name // empty" "$settings" 2>/dev/null)"
-                        if [[ -n "$_cx_env" ]]; then
-                            _cx_src="environment: $(awk -v v="$_cx_env" 'BEGIN { printf "%.4g%%", v * 100 }')"
-                        elif [[ -n "$_cx_val" ]]; then
-                            _cx_src="$(awk -v v="$_cx_val" 'BEGIN { printf "%.4g%%", v * 100 }') (settings file)"
-                        else
-                            _cx_src="$_cx_default"
-                        fi
-                        printf '  %-16s %s\n' "$_cx_name" "$_cx_src"
-                    done
-                    echo "  order: environment, a workspace's .openmono/settings.json, settings file, default (this view reads the first and third)"
-                    echo "Change with: openmono config context set checkpoint <pct> (a running agent applies it at its next step)"
-                    ;;
-                *)
-                    err "Usage: openmono config context [set <checkpoint|compact> <pct> | unset <checkpoint|compact>]"
-                    return 2 ;;
-            esac
             ;;
         get)
             if [[ -z "${2:-}" ]]; then

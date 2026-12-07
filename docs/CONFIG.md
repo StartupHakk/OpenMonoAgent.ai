@@ -654,10 +654,11 @@ Thresholds for automatic checkpointing and compaction. All are optional.
 
 | Where | How | Wins over |
 |-------|-----|-----------|
-| Live change | `/settings context ...` in the TUI or chat, the extension's Settings page, `PUT /api/v1/context-thresholds`; held by the running agent and also written to the user file | everything below, until the agent restarts |
+| Live change | `/settings context ...` in the TUI or chat, the extension's Settings page, `PUT /api/v1/context-thresholds`; held by the running agent and also written to `preferences.json` | everything below, until the agent restarts |
 | Environment | `OPENMONO_CHECKPOINT_PCT=0.9`, `OPENMONO_COMPACT_PCT=0.95` (fractions between 0 and 1) | the files |
-| Project file | `<workspace>/.openmono/settings.json` | the user file |
-| User file | `~/.openmono/settings.json` (inside the extension's container: the same file, mounted from the host; `$OPENMONO_DATA_DIR/settings.json` when that is set) | the defaults |
+| Project file | `<workspace>/.openmono/settings.json` | the user files |
+| Preferences file | `~/.openmono/preferences.json` (writable from the sandbox, allowlisted; `$OPENMONO_DATA_DIR/preferences.json` when that is set) | the settings file |
+| Settings file | `~/.openmono/settings.json` (read-only inside agent containers; older values move to preferences.json on the host) | the defaults |
 | Default | checkpoint 85%, no compaction cap | |
 
 The VS Code settings `openmono.context.checkpointPct` / `compactPct` (percent, empty by default)
@@ -671,17 +672,19 @@ turn and before each checkpoint/compaction check of a turn, never inside a summa
 progress is never interrupted; it switches at its next step. Gauges (the extension's context ring)
 show the new trigger points at once, because they read the thresholds as they are now.
 
-- **Files.** The agent checks the modification time of the user and project `settings.json` (two
-  stat calls) at those points, so editing the file by hand, or `openmono config context set ...`
+- **Files.** The agent checks the modification time of the project `settings.json`, the user
+  `preferences.json` and the user `settings.json` (three stat calls) at those points, so editing the file by hand, or `openmono config context set ...`
   from another shell, is picked up without anything else. A hand edit of a key also drops a live
   value for that key, so the later edit is never shadowed.
 - **Live change.** `/settings context checkpoint 90`, `/settings context compact none`,
   `/settings context reset` (also `/config ...`), in the TUI and in the chat (ACP) slash commands,
   and the endpoint below. A live change is validated like the CLI (checkpoint 50–95%, cap 50–99%),
-  written to the user file (so it survives a restart) and held in memory, where it outranks an
+  written to `preferences.json` (so it survives a restart) and held in memory, where it outranks an
   environment variable. That is why an `OPENMONO_*_PCT` set in the container does not mask it. A
-  reset removes the key from the user file and the live value, and the next layer (environment,
-  project file, user file, default) applies again.
+  reset removes the key from `preferences.json` (and, on the host, from the settings.json fallback)
+  and the live value, and the next layer (environment, project file, preferences file, settings
+  file, default) applies again. Inside a container a value still in settings.json keeps applying
+  until it is removed on the host.
 - **After a restart** the live layer is gone: the environment, then the files, apply as written.
   If an environment variable or a project value outranks the saved one, the change reports what a
   restart would use. The VS Code extension no longer passes the thresholds as container environment
@@ -704,7 +707,7 @@ A bad value answers 400 and nothing changes (all fields are checked before any i
 checkpoint at or above the cap is accepted with a warning in `warnings`. While a turn streams, the
 session also gets a `usage` event with the new `checkpoint_at_tokens` / `compact_at_tokens`.
 
-Example `~/.openmono/settings.json` (shares are fractions of the window; other keys are untouched):
+Example `~/.openmono/preferences.json` (shares are fractions of the window; `settings.json` takes the same shape as a read-only fallback):
 
 ```json
 {

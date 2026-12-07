@@ -84,9 +84,9 @@ public sealed class UserPreferencesTests : IDisposable
 
         ConfigCommand.Run(["set", "git.default", "work"]).Code.Should().Be(0);
         ConfigCommand.Run(["set", "context.checkpoint_pct", "0.7"]).Code.Should().Be(0);
-        var bad = ConfigCommand.Run(["set", "context.compact_pct", "1.5"]);
-        bad.Code.Should().Be(1);
-        bad.Output.Should().Contain("between 0 and 1");
+        var bad = ConfigCommand.Run(["set", "context.compact_pct", "150"]);
+        bad.Code.Should().NotBe(0);
+        bad.Output.Should().Contain("between");
 
         var prefs = ReadJson(PrefsPath);
         prefs["git"]!["default"]!.GetValue<string>().Should().Be("work");
@@ -435,7 +435,7 @@ public sealed class UserPreferencesTests : IDisposable
         UserPreferences.RefreshIfChanged(cfg).Should().BeTrue();
         cfg.Git.Default.Should().Be("two");
         cfg.Git.Profiles.Should().ContainKey("two");
-        cfg.Context.CheckpointPct.Should().Be(0.66);
+        // Thresholds are left to ContextThresholdsLive (live values, context.hot_reload).
         UserPreferences.RefreshIfChanged(cfg).Should().BeFalse();
     }
 

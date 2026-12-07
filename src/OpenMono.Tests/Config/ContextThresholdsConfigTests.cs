@@ -37,6 +37,9 @@ public sealed class ContextThresholdsConfigTests : IDisposable
 
     private string SettingsPath => Path.Combine(_dataDir, "settings.json");
     private JsonNode Settings() => JsonNode.Parse(File.ReadAllText(SettingsPath))!;
+    // Thresholds are written to preferences.json (settings.json is read-only in containers).
+    private string PrefsPath => Path.Combine(_dataDir, "preferences.json");
+    private JsonNode Prefs() => JsonNode.Parse(File.ReadAllText(PrefsPath))!;
     private void WriteUser(string json) => File.WriteAllText(SettingsPath, json);
     private void WriteProject(string json) => File.WriteAllText(Path.Combine(_projectDir, ".openmono", "settings.json"), json);
     private static string? NoEnv(string _) => null;
@@ -91,7 +94,7 @@ public sealed class ContextThresholdsConfigTests : IDisposable
         code.Should().Be(0, output);
         output.Should().Contain("0.9 (90%").And.Contain("next step");
         var s = Settings();
-        s["context"]!["checkpoint_pct"]!.GetValue<double>().Should().BeApproximately(0.9, 1e-9);
+        Prefs()["context"]!["checkpoint_pct"]!.GetValue<double>().Should().BeApproximately(0.9, 1e-9);
         s["context"]!["image_tokens"]!.GetValue<int>().Should().Be(900);
         s["llm"]!["model"]!.GetValue<string>().Should().Be("m");
     }
@@ -103,7 +106,8 @@ public sealed class ContextThresholdsConfigTests : IDisposable
 
         ConfigCommand.Run(["set", "context.compact_pct", "95%"]).Code.Should().Be(0);
 
-        Settings()["context"]!["compact_pct"]!.GetValue<double>().Should().BeApproximately(0.95, 1e-9);
+        Prefs()["context"]!["compact_pct"]!.GetValue<double>().Should().BeApproximately(0.95, 1e-9);
+        File.Exists(SettingsPath).Should().BeFalse();
     }
 
     [Fact]
@@ -130,7 +134,7 @@ public sealed class ContextThresholdsConfigTests : IDisposable
 
         code.Should().Be(0);
         output.Should().Contain("warning: checkpoint (90%) is not below the compaction cap (80%)");
-        Settings()["context"]!["checkpoint_pct"]!.GetValue<double>().Should().BeApproximately(0.9, 1e-9);
+        Prefs()["context"]!["checkpoint_pct"]!.GetValue<double>().Should().BeApproximately(0.9, 1e-9);
     }
 
     [Fact]
@@ -154,7 +158,7 @@ public sealed class ContextThresholdsConfigTests : IDisposable
         var (output, code) = ConfigCommand.Run(["set", "context.compact_pct", word]);
 
         code.Should().Be(0, output);
-        Settings()["context"]!.AsObject().ContainsKey("compact_pct").Should().BeFalse();
+        (Prefs()["context"]?["compact_pct"]).Should().BeNull();
     }
 
     [Fact]
@@ -164,10 +168,13 @@ public sealed class ContextThresholdsConfigTests : IDisposable
 
         ConfigCommand.Run(["unset", "context.checkpoint_pct"]).Output.Should().Contain("unset context.checkpoint_pct");
 
+        // The thresholds moved to preferences.json (settings.json backed up first).
         var s = Settings();
-        s["context"]!.AsObject().ContainsKey("checkpoint_pct").Should().BeFalse();
-        s["context"]!["compact_pct"]!.GetValue<double>().Should().BeApproximately(0.9, 1e-9);
+        s["context"].Should().BeNull();
         s["llm"]!["model"]!.GetValue<string>().Should().Be("m");
+        (Prefs()["context"]?["checkpoint_pct"]).Should().BeNull();
+        Prefs()["context"]!["compact_pct"]!.GetValue<double>().Should().BeApproximately(0.9, 1e-9);
+        Directory.GetFiles(_dataDir, "settings.json.bak-preferences-*").Should().HaveCount(1);
         ConfigCommand.Run(["unset", "context.checkpoint_pct"]).Output.Should().Contain("was not set");
         ConfigCommand.Run(["unset", "nope.nothing"]).Code.Should().Be(0);
         ConfigCommand.Run(["unset"]).Code.Should().Be(2);
@@ -178,17 +185,47 @@ public sealed class ContextThresholdsConfigTests : IDisposable
     {
         ConfigCommand.Run(["context", "set", "checkpoint", "88"]).Code.Should().Be(0);
         ConfigCommand.Run(["context", "set", "compact", "95"]).Code.Should().Be(0);
-        var s = Settings()["context"]!;
+        var s = Prefs()["context"]!;
         s["checkpoint_pct"]!.GetValue<double>().Should().BeApproximately(0.88, 1e-9);
         s["compact_pct"]!.GetValue<double>().Should().BeApproximately(0.95, 1e-9);
 
         ConfigCommand.Run(["context", "unset", "all"]).Code.Should().Be(0);
-        Settings()["context"]!.AsObject().Count.Should().Be(0);
+        (Prefs()["context"] as JsonObject)?.Count.Should().Be(0);
 
         ConfigCommand.Run(["context", "set", "bogus", "90"]).Code.Should().Be(2);
         ConfigCommand.Run(["context", "set", "checkpoint"]).Code.Should().Be(2);
         ConfigCommand.Run(["context", "--window"]).Code.Should().Be(2);
         ConfigCommand.Run(["context", "extra"]).Code.Should().Be(2);
+    }
+
+    [Fact]
+    public void Show_PreferencesFile_OutranksTheSettingsFallback()
+    {
+        WriteUser("""{ "context": { "checkpoint_pct": 0.7 } }""");
+        File.WriteAllText(PrefsPath, """{ "context": { "checkpoint_pct": 0.75 } }""");
+
+        var text = ContextThresholdsConfig.Show(_dataDir, _projectDir, NoEnv, 131072);
+
+        text.Should().Contain("checkpoint_pct  75%").And.Contain($"preferences file ({PrefsPath})");
+        text.Should().Contain("order: environment, project settings, preferences file, settings file, default");
+    }
+
+    [Fact]
+    public void InContainer_Set_WritesPreferences_AndASecurityKeyFails()
+    {
+        WriteUser("""{ "llm": { "model": "m" } }""");
+        var before = File.ReadAllText(SettingsPath);
+        Environment.SetEnvironmentVariable("OPENMONO_SETTINGS_READONLY", "1");
+        try
+        {
+            ConfigCommand.Run(["context", "set", "checkpoint", "88"]).Code.Should().Be(0);
+            Prefs()["context"]!["checkpoint_pct"]!.GetValue<double>().Should().BeApproximately(0.88, 1e-9);
+            var (output, code) = ConfigCommand.Run(["unset", "web.enabled"]);
+            code.Should().NotBe(0);
+            output.Should().Contain("openmono config unset web.enabled");
+            File.ReadAllText(SettingsPath).Should().Be(before);
+        }
+        finally { Environment.SetEnvironmentVariable("OPENMONO_SETTINGS_READONLY", null); }
     }
 
     [Fact]
@@ -209,7 +246,7 @@ public sealed class ContextThresholdsConfigTests : IDisposable
 
         var text = ContextThresholdsConfig.Show(_dataDir, _projectDir, NoEnv, 131072);
 
-        text.Should().Contain("checkpoint_pct  70%").And.Contain($"settings file ({SettingsPath})");
+        text.Should().Contain("checkpoint_pct  70%").And.Contain($"settings file ({SettingsPath}, read-only fallback)");
         text.Should().Contain($"Triggers for a 131,072-token window");
         var cp = ContextBudget.CheckpointAt(131072, new AppConfig().Llm.MaxOutputTokens, 0, 0.7);
         text.Should().Contain($"checkpoint at {cp:N0} tokens");

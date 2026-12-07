@@ -87,6 +87,6 @@ public sealed class SettingsCommand : ICommand, ICommandArgumentSource
           /settings context checkpoint <pct>      checkpoint at this share of the window (50-95), e.g. 90
           /settings context compact <pct|none>    optional cap on when compaction fires (50-99)
           /settings context reset                 remove both saved values
-        Changes are saved to settings.json and apply at the agent's next step.
+        Changes are saved to preferences.json and apply at the agent's next step.
         """;
 }

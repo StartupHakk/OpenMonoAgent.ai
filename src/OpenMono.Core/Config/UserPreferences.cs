@@ -132,6 +132,12 @@ public static class UserPreferences
         return root is null ? null : Sanitize(root, warn);
     }
 
+    /// <summary>Warning sink that also skips the log: for resolvers that re-read the file often.</summary>
+    public static readonly Action<string> Silent = _ => { };
+
+    /// <summary><see cref="Read"/> without warnings or log lines (the loader reports problems once).</summary>
+    public static Prefs? Peek(string dataDir) => Read(dataDir, Silent);
+
     /// <summary>
     /// Raw JSON root of the file after the file-level checks. (null, null) = missing;
     /// (null, problem) = refused.
@@ -389,6 +395,7 @@ public static class UserPreferences
 
     private static void Warn(Action<string>? warn, string message)
     {
+        if (ReferenceEquals(warn, Silent)) return;
         warn?.Invoke(message);
         try { OpenMono.Utils.Log.Warn(message); } catch { /* logging must never break config loading */ }
     }
@@ -415,8 +422,8 @@ public static class UserPreferences
 
     /// <summary>
     /// Re-read preferences.json when its mtime or size changed since the config was
-    /// loaded, and copy the preference-backed values (git profiles and default, context
-    /// thresholds) into the live config. Call at safe points (turn start, before
+    /// loaded, and copy the git profiles and default into the live config (the context
+    /// thresholds go through ContextThresholdsLive). Call at safe points (turn start, before
     /// answering a settings read). Returns true when something was reloaded.
     /// </summary>
     public static bool RefreshIfChanged(AppConfig config, Action<string>? warn = null)
@@ -448,8 +455,8 @@ public static class UserPreferences
         foreach (var (name, profile) in fresh.Git.Profiles)
             config.Git.Profiles[name] = profile;
         config.Git.Default = fresh.Git.Default;
-        config.Context.CheckpointPct = fresh.Context.CheckpointPct;
-        config.Context.CompactPct = fresh.Context.CompactPct;
+        // The context thresholds are not copied here: ContextThresholdsLive owns them in a
+        // running agent (live values, context.hot_reload) and reads preferences.json itself.
         config.PreferencesStamp = fresh.PreferencesStamp ?? now;
         return true;
     }

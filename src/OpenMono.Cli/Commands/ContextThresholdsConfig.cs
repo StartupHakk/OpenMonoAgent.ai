@@ -9,12 +9,13 @@ namespace OpenMono.Commands;
 /// <summary>
 /// <c>openmono config context</c> and the validation behind
 /// <c>openmono config set context.checkpoint_pct|context.compact_pct</c>: show where the
-/// context thresholds come from and what they trigger, and write them to settings.json as
+/// context thresholds come from and what they trigger, and write them to preferences.json as
 /// fractions of the window after checking them.
 ///
 /// <para>Precedence matches <see cref="ConfigLoader"/>: environment variable, then the
-/// project's <c>.openmono/settings.json</c>, then the user's <c>settings.json</c>, then the
-/// built-in default (checkpoint 85%, no compaction cap).</para>
+/// project's <c>.openmono/settings.json</c>, then the user's <c>preferences.json</c>, then the
+/// user's <c>settings.json</c> (a read-only fallback), then the built-in default (checkpoint 85%,
+/// no compaction cap).</para>
 /// </summary>
 public static class ContextThresholdsConfig
 {
@@ -172,7 +173,7 @@ public static class ContextThresholdsConfig
     /// <summary>The <c>config context</c> report.</summary>
     internal static string Show(string dataDir, string cwd, Func<string, string?> env, int? windowOverride)
     {
-        var userPath = Path.Combine(dataDir, "settings.json");
+        var userPath = OpenMono.Config.ConfigPaths.Settings(dataDir);
         var state = ContextThresholdsLive.Resolve(dataDir, cwd, env);
         var cp = state.Checkpoint;
         var cap = state.Compact;
@@ -184,8 +185,9 @@ public static class ContextThresholdsConfig
         sb.AppendLine("Context thresholds");
         sb.AppendLine($"  checkpoint_pct  {Pct(checkpointPct),-8} {Describe(cp)}");
         sb.AppendLine($"  compact_pct     {(compactCap is { } cc ? Pct(cc) : "(none)"),-8} {Describe(cap)}");
-        sb.AppendLine($"  user settings file: {userPath}");
-        sb.AppendLine("  order: environment, project settings, user settings file, default");
+        sb.AppendLine($"  preferences file: {UserPreferences.PathFor(dataDir)}");
+        sb.AppendLine($"  settings file (read-only fallback): {userPath}");
+        sb.AppendLine("  order: environment, project settings, preferences file, settings file, default");
 
         string windowNote;
         int? window = windowOverride;
