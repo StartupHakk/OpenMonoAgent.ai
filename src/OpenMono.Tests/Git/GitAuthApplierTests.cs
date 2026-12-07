@@ -194,10 +194,8 @@ public class GitAuthApplierTests : IDisposable
     [Fact]
     public void VerifyPassphrase_ContainingQuotes_VerifiesExactly()
     {
-        // AUDIT #2: the passphrase used to round-trip through a shell string,
-        // so a quote broke (or injected into) ssh-keygen's args and verify
-        // failed for every real quote/space passphrase. ArgumentList passes it
-        // verbatim, so the exact passphrase must verify and a wrong one must not.
+        // The passphrase used to be ssh-keygen -P, visible in ps. Verification
+        // now uses SSH_ASKPASS. A wrapper records the real process cmdline.
         var pass = "p'a ss\"w0rd";
         var keyPath = Path.Combine(_tempHome, ".ssh", "quoted_key");
         var psi = new ProcessStartInfo("ssh-keygen")
@@ -213,9 +211,68 @@ public class GitAuthApplierTests : IDisposable
         gen.WaitForExit(15_000);
         if (gen.ExitCode != 0) return;                 // ssh-keygen unavailable
 
-        GitAuthApplier.VerifyPassphrase(keyPath, pass).Should().BeTrue();
-        GitAuthApplier.VerifyPassphrase(keyPath, pass + "x").Should().BeFalse();
+        var real = "/usr/bin/ssh-keygen";
+        if (!File.Exists(real) || OperatingSystem.IsWindows())
+        {
+            GitAuthApplier.VerifyPassphrase(keyPath, pass).Should().BeTrue();
+            GitAuthApplier.VerifyPassphrase(keyPath, pass + "x").Should().BeFalse();
+            return;
+        }
+
+        var binDir = Path.Combine(_tempHome, "bin-real");
+        Directory.CreateDirectory(binDir);
+        var log = Path.Combine(_tempHome, "real-argv");
+        var wrap = Path.Combine(binDir, "ssh-keygen");
+        File.WriteAllText(wrap,
+            "#!/bin/sh\n" +
+            "printf '%s\\0' \"$0\" \"$@\" >> \"$OPENMONO_ARGV_LOG\"\n" +
+            "tr '\\0' '\\n' < /proc/self/cmdline >> \"$OPENMONO_ARGV_LOG.cmdline\"\n" +
+            "printf '\\n' >> \"$OPENMONO_ARGV_LOG.cmdline\"\n" +
+            "if [ -n \"$SSH_ASKPASS\" ] && [ -f \"$SSH_ASKPASS\" ]; then\n" +
+            "  cp \"$SSH_ASKPASS\" \"$OPENMONO_ARGV_LOG.askpass\"\n" +
+            "  stat -c '%a' \"$SSH_ASKPASS\" > \"$OPENMONO_ARGV_LOG.mode\"\n" +
+            "  stat -c '%a' \"$(dirname \"$SSH_ASKPASS\")\" > \"$OPENMONO_ARGV_LOG.dirmode\"\n" +
+            "fi\n" +
+            "exec \"" + real + "\" \"$@\"\n");
+        File.SetUnixFileMode(wrap,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+        var savedPath = Environment.GetEnvironmentVariable("PATH");
+        var savedLog = Environment.GetEnvironmentVariable("OPENMONO_ARGV_LOG");
+        Environment.SetEnvironmentVariable("OPENMONO_ARGV_LOG", log);
+        Environment.SetEnvironmentVariable("PATH", binDir + Path.PathSeparator + (savedPath ?? ""));
+        try
+        {
+            GitAuthApplier.VerifyPassphrase(keyPath, pass).Should().BeTrue();
+            GitAuthApplier.VerifyPassphrase(keyPath, pass + "x").Should().BeFalse();
+            GitAuthApplier.AskpassRequireOverride = false;
+            GitAuthApplier.VerifyPassphrase(keyPath, pass).Should().BeTrue();
+            GitAuthApplier.VerifyPassphrase(keyPath, pass + "x").Should().BeFalse();
+        }
+        finally
+        {
+            GitAuthApplier.AskpassRequireOverride = null;
+            Environment.SetEnvironmentVariable("PATH", savedPath);
+            Environment.SetEnvironmentVariable("OPENMONO_ARGV_LOG", savedLog);
+        }
+
+        var recorded = File.ReadAllText(log) + File.ReadAllText(log + ".cmdline");
+        recorded.Should().NotContain(pass);
+        recorded.Should().NotContain("-P");
+        File.ReadAllText(log + ".askpass").Should().NotContain(pass);
+        File.ReadAllText(log + ".askpass").Should().Contain("OPENMONO_SSH_PASS");
+        File.ReadAllText(log + ".mode").Trim().Should().Be("700");
+        File.ReadAllText(log + ".dirmode").Trim().Should().Be("700");
     }
+
+    [Theory]
+    [InlineData("OpenSSH_8.3p1", false)]
+    [InlineData("OpenSSH_8.4p1", true)]
+    [InlineData("OpenSSH_9.6p1 Ubuntu-3ubuntu13.20, OpenSSL 3.0.13", true)]
+    [InlineData("", false)]
+    [InlineData(null, false)]
+    public void SshSupportsAskpassRequire_ReadsOpenSshBanner(string? banner, bool expected)
+        => GitAuthApplier.SshSupportsAskpassRequire(banner).Should().Be(expected);
 
     [Fact]
     public void HttpsProfile_NonGitAuthCommand_OmitsCredentialSecrets()

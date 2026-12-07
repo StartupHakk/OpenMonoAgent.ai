@@ -108,25 +108,61 @@ public static class GitAuthApplier
 
     /// <summary>
     /// Verify a candidate passphrase against <paramref name="keyPath"/> using
-    /// <c>ssh-keygen -y -P &lt;pass&gt; -f &lt;key&gt;</c>. True only on exit 0. The
-    /// passphrase is passed on the command line to ssh-keygen only for the duration
-    /// of this one verify (never logged); callers wipe their own copy after.
+    /// <c>ssh-keygen -y -f &lt;key&gt;</c>. True only on exit 0. The passphrase is
+    /// never placed on the command line. A 0700 askpass helper, created for this
+    /// call and deleted afterwards, prints <c>OPENMONO_SSH_PASS</c>. The script
+    /// does not contain the passphrase. The value is in the child environment,
+    /// readable by the same user via <c>/proc/&lt;pid&gt;/environ</c> and not by
+    /// other users. OpenSSH 8.4+ is asked with <c>SSH_ASKPASS_REQUIRE=force</c>
+    /// and the passphrase is not written to stdin, so askpass is what unlocks
+    /// the key. Older builds also get <c>DISPLAY</c> (when unset) and the
+    /// passphrase on stdin. Callers wipe their own copy after.
     /// </summary>
     public static bool VerifyPassphrase(string keyPath, string passphrase)
     {
         if (string.IsNullOrWhiteSpace(keyPath) || !File.Exists(keyPath))
             return false;
-        var (exit, _, _) = RunSshKeygen("-y", "-P", passphrase, "-f", keyPath);
-        return exit == 0;
+
+        string? askpassDir = null;
+        try
+        {
+            var askpass = CreateEphemeralAskpass(out askpassDir);
+            var env = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["SSH_ASKPASS"] = askpass,
+                ["OPENMONO_SSH_PASS"] = passphrase,
+            };
+            string? stdin = null;
+            if (AskpassRequireSupported())
+            {
+                env["SSH_ASKPASS_REQUIRE"] = "force";
+            }
+            else
+            {
+                if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DISPLAY")))
+                    env["DISPLAY"] = ":0";
+                stdin = passphrase + "\n";
+            }
+            var (exit, _, _) = RunSshKeygen(env, ["-y", "-f", keyPath], stdin);
+            return exit == 0;
+        }
+        finally
+        {
+            DeleteDirectoryBestEffort(askpassDir);
+        }
     }
 
     /// <summary>Run ssh-keygen with the given args. exit = process exit code, or
     /// null if ssh-keygen could not be located / started / timed out. Args go
-    /// through ArgumentList verbatim — no shell, no quoting round-trip — so a
-    /// passphrase containing quotes/spaces cannot split or break out. stdin is
-    /// redirected and closed (EOF, never a prompt), and both output streams are
-    /// drained concurrently so a chatty child cannot deadlock on a full pipe.</summary>
+    /// through ArgumentList verbatim — no shell, no quoting round-trip. stdin is
+    /// redirected. Both output streams are drained concurrently so a chatty child
+    /// cannot deadlock on a full pipe. Optional env is layered onto the child
+    /// only; verify uses it for SSH_ASKPASS so the passphrase never enters argv.</summary>
     private static (int? Exit, string Stdout, string Stderr) RunSshKeygen(params string[] args)
+        => RunSshKeygen(env: null, args, stdin: null);
+
+    private static (int? Exit, string Stdout, string Stderr) RunSshKeygen(
+        IReadOnlyDictionary<string, string>? env, string[] args, string? stdin)
     {
         var psi = new ProcessStartInfo
         {
@@ -139,6 +175,11 @@ public static class GitAuthApplier
         };
         foreach (var a in args)
             psi.ArgumentList.Add(a);
+        if (env is not null)
+        {
+            foreach (var (key, value) in env)
+                psi.Environment[key] = value;
+        }
 
         try
         {
@@ -147,7 +188,13 @@ public static class GitAuthApplier
                 return (null, "", "");
             var outTask = proc.StandardOutput.ReadToEndAsync();
             var errTask = proc.StandardError.ReadToEndAsync();
-            proc.StandardInput.Close();
+            try
+            {
+                if (!string.IsNullOrEmpty(stdin))
+                    proc.StandardInput.Write(stdin);
+            }
+            catch (IOException) { }
+            try { proc.StandardInput.Close(); } catch (IOException) { }
             if (!proc.WaitForExit(10_000))
             {
                 try { proc.Kill(entireProcessTree: true); } catch { }
@@ -330,13 +377,136 @@ public static class GitAuthApplier
         return result;
     }
 
-    // A tiny askpass helper (created once per process, 0700) that echoes the
-    // passphrase the applier exports as OPENMONO_SSH_PASS. The secret itself only
-    // lives in the child's environment, never in the script. Lives inside the
-    // user's private data dir (never shared /tmp — on a multi-user box a fixed
-    // /tmp path can be pre-created/symlinked before we chmod it).
+    private static bool? _askpassRequire;
+    /// <summary>Test seam. Null uses <c>ssh -V</c>.</summary>
+    internal static bool? AskpassRequireOverride;
+
+    /// <summary><c>SSH_ASKPASS_REQUIRE</c> arrived in OpenSSH 8.4.</summary>
+    internal static bool SshSupportsAskpassRequire(string? banner)
+    {
+        if (string.IsNullOrEmpty(banner))
+            return false;
+        var match = System.Text.RegularExpressions.Regex.Match(banner, @"OpenSSH_(\d+)\.(\d+)");
+        if (!match.Success)
+            return false;
+        var major = int.Parse(match.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
+        var minor = int.Parse(match.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture);
+        return major > 8 || (major == 8 && minor >= 4);
+    }
+
+    private static bool AskpassRequireSupported()
+    {
+        if (AskpassRequireOverride is bool forced)
+            return forced;
+        if (_askpassRequire is bool cached)
+            return cached;
+        string banner;
+        try
+        {
+            var psi = new ProcessStartInfo("ssh", "-V")
+            {
+                RedirectStandardError = true,
+                RedirectStandardOutput = true,
+                UseShellExecute = false,
+            };
+            using var proc = Process.Start(psi);
+            if (proc is null)
+                banner = "";
+            else
+            {
+                var err = proc.StandardError.ReadToEnd();
+                var output = proc.StandardOutput.ReadToEnd();
+                proc.WaitForExit(5_000);
+                banner = err + output;
+            }
+        }
+        catch
+        {
+            banner = "";
+        }
+        _askpassRequire = SshSupportsAskpassRequire(banner);
+        return _askpassRequire.Value;
+    }
+
+    [System.Runtime.InteropServices.DllImport("libc", SetLastError = true, EntryPoint = "mkdir")]
+    private static extern int Mkdir(string path, uint mode);
+
+    // A tiny askpass helper that echoes the passphrase exported as
+    // OPENMONO_SSH_PASS. The secret itself only lives in the child's environment,
+    // never in the script. The long-lived copy (exec path) is created once per
+    // process; verify creates a private copy and deletes it when ssh-keygen
+    // returns. Both live inside the user's private data dir (never shared /tmp —
+    // on a multi-user box a fixed /tmp path can be pre-created/symlinked before
+    // we chmod it).
+    private const string AskpassScript = "#!/bin/sh\nprintf '%s\\n' \"$OPENMONO_SSH_PASS\"\n";
+
+    private static readonly UnixFileMode OwnerOnly =
+        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+
     private static string? _askpassPath;
     private static readonly object AskpassLock = new();
+
+    /// <summary>
+    /// 0700 directory + 0700 askpass script for one <see cref="VerifyPassphrase"/>
+    /// call. The directory is created with <c>mkdir(0700)</c>. On failure it is
+    /// removed here, because a throw does not publish an out value.
+    /// </summary>
+    private static string CreateEphemeralAskpass(out string directory)
+    {
+        directory = Path.Combine(
+            ResolveDataDir(), "git-askpass", "verify-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var parent = Path.GetDirectoryName(directory)!;
+            Directory.CreateDirectory(parent);
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(parent, OwnerOnly);
+
+            if (!OperatingSystem.IsWindows())
+            {
+                var rc = Mkdir(directory, 0x1C0);
+                if (rc != 0 && !Directory.Exists(directory))
+                    throw new IOException($"mkdir {directory} failed");
+                File.SetUnixFileMode(directory, OwnerOnly);
+            }
+            else
+            {
+                Directory.CreateDirectory(directory);
+            }
+
+            var path = Path.Combine(directory, "askpass.sh");
+            if (OperatingSystem.IsWindows())
+            {
+                File.WriteAllText(path, AskpassScript);
+                return path;
+            }
+
+            using (var fs = new FileStream(path, new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.Write,
+                Share = FileShare.None,
+                UnixCreateMode = OwnerOnly,
+            }))
+            {
+                var bytes = System.Text.Encoding.UTF8.GetBytes(AskpassScript);
+                fs.Write(bytes, 0, bytes.Length);
+            }
+            return path;
+        }
+        catch
+        {
+            DeleteDirectoryBestEffort(directory);
+            throw;
+        }
+    }
+
+    private static void DeleteDirectoryBestEffort(string? directory)
+    {
+        if (string.IsNullOrEmpty(directory))
+            return;
+        try { Directory.Delete(directory, recursive: true); } catch { }
+    }
 
     private static string ResolveDataDir()
     {
@@ -357,12 +527,9 @@ public static class GitAuthApplier
             if (!OperatingSystem.IsWindows())
                 File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             var path = Path.Combine(dir, "askpass.sh");
-            File.WriteAllText(path, "#!/bin/sh\nprintf '%s\\n' \"$OPENMONO_SSH_PASS\"\n");
+            File.WriteAllText(path, AskpassScript);
             if (!OperatingSystem.IsWindows())
-            {
-                File.SetUnixFileMode(path,
-                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-            }
+                File.SetUnixFileMode(path, OwnerOnly);
             _askpassPath = path;
             return path;
         }

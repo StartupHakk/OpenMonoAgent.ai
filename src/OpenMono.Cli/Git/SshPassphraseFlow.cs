@@ -4,7 +4,7 @@ namespace OpenMono.Cli.Git;
 /// The SSH key passphrase attempt loop for the TUI / operator surface. Mirrors
 /// <c>SudoAttemptFlow</c>: runs entirely inside one tool call, so the conversation
 /// loop NEVER resumes between attempts. Each submit — including empty — is verified
-/// with <c>ssh-keygen -y -P &lt;pass&gt; -f &lt;key&gt;</c>; at most
+/// with <c>ssh-keygen -y -f &lt;key&gt;</c> (passphrase via SSH_ASKPASS, never argv); at most
 /// <see cref="MaxAttempts"/> total; a cancel ends immediately; success hands back the
 /// VERIFIED passphrase so it can be held in memory for the rest of the session
 /// (session-scoped, unlike sudo's one-shot). The char copy is wiped on every path.
