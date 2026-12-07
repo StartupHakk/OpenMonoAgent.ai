@@ -1834,8 +1834,11 @@ public static class AcpEndpoints
                 && m.Content is { Length: > 0 }
                 && m.Content.StartsWith(ModeInstructions.PlanPresented, StringComparison.Ordinal))
                 continue;
-            // Session-state notices are harness-internal model context, not chat.
-            if (m.Role == MessageRole.User && ModeInstructions.IsStateNotice(m.Content))
+            // Harness-injected steering (guard nudges and stop notes, stream-reset notes,
+            // session-state notices) is model context, not chat: skip it on replay. Messages
+            // flagged IsInternal are exact; sessions written before the flag are matched by
+            // their bracketed "[System: ...]" / "[SESSION STATE" text.
+            if (InternalNotices.IsInternal(m))
                 continue;
 
             var role = m.Role switch

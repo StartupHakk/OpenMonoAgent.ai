@@ -202,7 +202,7 @@ public sealed class ConversationLoop : IDisposable
         var latest = _checkpointer.BuildContextWindow(_session)
             .LastOrDefault(m => m.Role == MessageRole.User && ModeInstructions.IsStateNotice(m.Content));
         if (latest?.Content == notice) return;
-        _session.AddMessage(new Message { Role = MessageRole.User, Content = notice });
+        _session.AddMessage(InternalNotices.Note(notice));
         Log.Info($"[OMA_MODE] session-state notice appended: PlanMode={_session.Meta.PlanMode}; HostEnabled={_session.Meta.HostEnabled}");
     }
 
@@ -429,7 +429,7 @@ public sealed class ConversationLoop : IDisposable
             $"[System: Playbook '{playbookName}' was aborted ({(result.ErrorCode ?? "aborted")}). " +
             "Stop: do NOT re-run it, do NOT resume it, and do NOT re-implement its steps manually " +
             "with other tools. Briefly report what was already completed and wait for the user's direction.]";
-        _session.AddMessage(new Message { Role = MessageRole.User, Content = barrier });
+        _session.AddMessage(InternalNotices.Note(barrier));
         _session.Meta.AwaitingEscalationAck = true;
         _journal.FinishTurn($"playbook_aborted:{result.ErrorCode ?? "aborted"}");
         if (_sink is not null)
@@ -1080,7 +1080,7 @@ public sealed class ConversationLoop : IDisposable
                 Log.Warn($"[OMA_STREAM_RESET] generation stream reset — continuing the turn once: {reset.Message}");
                 _output.WriteWarning("⚠ Generation stream reset — continuing from the last completed tool batch...");
                 var resetNotice = "[System: The generation stream reset (connection dropped mid-response). The partial assistant message was discarded and no tool calls from it executed. Continue from the last completed tool batch — do NOT invent tool calls or results. Re-issue the next single intended tool call, or answer in text.]";
-                _session.AddMessage(new Message { Role = MessageRole.User, Content = resetNotice });
+                _session.AddMessage(InternalNotices.Note(resetNotice));
                 if (_sink is not null) _ = _sink.OnSubAgentLogAsync(resetNotice);
                 await RefreshLiveContextAsync("stream reset retry", ct);
                 _doomLoop.Reset();
@@ -1187,6 +1187,7 @@ public sealed class ConversationLoop : IDisposable
                     _session.AddMessage(new Message
                     {
                         Role = MessageRole.User,
+                        IsInternal = true,
                         Content = "[System: Your previous response hit the output token limit while you were still reasoning — it produced no tool call at all. Stop reasoning and emit the tool call now: keep any thinking extremely short and output the tool call immediately.]",
                     });
                     _session.AddMessage(new Message
@@ -1215,6 +1216,7 @@ public sealed class ConversationLoop : IDisposable
                 _session.AddMessage(new Message
                 {
                     Role = MessageRole.User,
+                    IsInternal = true,
                     Content = "[System: Your previous response was cut off by the output token limit. The incomplete tool call(s) were discarded — do NOT repeat them as-is. Retry with smaller content, e.g. split large file writes/edits into multiple smaller calls.]",
                 });
                 _session.AddMessage(new Message
@@ -1299,7 +1301,7 @@ public sealed class ConversationLoop : IDisposable
                 var nudgeMsg = $"⚠ Doom loop detected (hit {_doomLoopState.ConsecutiveHits}/5) — {names} repeating; {nudgeLabel} the agent. Pattern: {pattern}";
                 _output.WriteWarning(nudgeMsg);
                 if (_sink is not null) _ = _sink.OnSubAgentLogAsync(nudgeMsg);
-                _session.AddMessage(new Message { Role = MessageRole.User, Content = DoomLoopPrompts.NudgeWithPattern(names, tier, pattern, _doomLoopState.ConsecutiveHits) });
+                _session.AddMessage(InternalNotices.Note(DoomLoopPrompts.NudgeWithPattern(names, tier, pattern, _doomLoopState.ConsecutiveHits)));
             }
             else if (_doomLoopState.RecordClean())
             {
@@ -1386,7 +1388,7 @@ public sealed class ConversationLoop : IDisposable
                 if (budgetAction is ExploreBudgetAction.Finish or ExploreBudgetAction.PostSuccessFinish)
                 {
                     await siblingAbortCts.CancelAsync();
-                    _session.AddMessage(new Message { Role = MessageRole.User, Content = budgetMsg });
+                    _session.AddMessage(InternalNotices.Note(budgetMsg));
                     var finishReason = budgetAction == ExploreBudgetAction.Finish
                         ? "explore_without_act" : "post_success_wander";
                     // One last tool-less model reply so the turn never ends silently.
@@ -1396,7 +1398,7 @@ public sealed class ConversationLoop : IDisposable
                     return;
                 }
 
-                _session.AddMessage(new Message { Role = MessageRole.User, Content = budgetMsg });
+                _session.AddMessage(InternalNotices.Note(budgetMsg));
             }
 
             // Agent-initiated mode change (EnterPlanMode / ExitPlanMode): keep both frontends
@@ -1451,6 +1453,7 @@ public sealed class ConversationLoop : IDisposable
                     {
                         Role = MessageRole.User,
                         Content = ModeInstructions.PlanPresented,
+                        IsInternal = true,
                     });
                     _journal.FinishTurn("turn_break");
                 }

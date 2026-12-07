@@ -66,6 +66,12 @@ public class ExploreBudgetTests : IDisposable
         session.Messages.Count(m => m.Role == MessageRole.Tool).Should().Be(30);
         journal.Events.OfType<TurnFinished>().Last().FinishReason.Should().Be("explore_without_act");
 
+        // The guard notes are model-only: flagged internal, so a reload never shows them as chat.
+        var notes = session.Messages.Where(m => m.Role == MessageRole.User && m.Content!.Contains("Explore budget")).ToList();
+        notes.Should().NotBeEmpty().And.OnlyContain(m => m.IsInternal);
+        OpenMono.Acp.AcpEndpoints.ProjectMessages(session.Messages)
+            .Should().NotContain(h => h.Content.Contains("Explore budget"));
+
         // The turn ends with a final assistant reply, produced with no tools offered.
         var last = session.Messages[^1];
         last.Role.Should().Be(MessageRole.Assistant);
