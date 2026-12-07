@@ -13,10 +13,9 @@ namespace OpenMono.Llm;
 /// <c>Backends</c> are persisted to <c>~/.openmono/backends.json</c>. <c>Keys</c> live in a
 /// <see cref="ConcurrentDictionary{TKey, TValue}"/> and are re-supplied at runtime via
 /// <c>/models</c>, the ACP <c>POST /api/v1/backends</c> / <c>POST /api/v1/sessions/{id}/backend</c>
-/// endpoints, or the <c>OPENMONO_API_KEY</c> env var. A key may also be persisted to
-/// <c>backends.json</c> (0600) via <c>openmono config backends add --key</c> /
-/// <c>set-key</c> or when the ACP endpoints save the registry — that makes a non-local
-/// backend usable across restarts without re-entering the key.
+/// endpoints, or the <c>OPENMONO_API_KEY</c> env var. A key loaded from
+/// <c>backends.json</c> or set by the CLI is written back (0600). A key supplied
+/// through the ACP endpoints is memory-only and is omitted from the next save.
 /// </para>
 /// </summary>
 public sealed class BackendRegistry : IDisposable
@@ -24,8 +23,11 @@ public sealed class BackendRegistry : IDisposable
     private readonly ConcurrentDictionary<string, BackendDefinition> _backends =
         new(StringComparer.OrdinalIgnoreCase);
 
-    // Keys are in-memory only. Never serialized, never logged.
+    // Keys are in-memory. Never logged. Only names in _persistentKeys are
+    // written to backends.json.
     private readonly ConcurrentDictionary<string, string> _keys =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, byte> _persistentKeys =
         new(StringComparer.OrdinalIgnoreCase);
 
     // Serializes ReloadIfChanged against concurrent HTTP callers (GET /backends,
@@ -288,8 +290,11 @@ public sealed class BackendRegistry : IDisposable
     {
         var dict = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
         foreach (var kv in _backends)
-            dict[kv.Key] = new BackendEntry(kv.Value, GetKey(kv.Key),
+        {
+            var persist = _persistentKeys.ContainsKey(kv.Key);
+            dict[kv.Key] = new BackendEntry(kv.Value, persist ? GetKey(kv.Key) : null,
                 string.Equals(kv.Key, DefaultName, StringComparison.OrdinalIgnoreCase));
+        }
         // Preserve which backend is the registry default across restarts (legacy marker,
         // kept alongside the per-entry "default": true flag for older readers).
         dict["_default_backend"] = DefaultName;
@@ -338,7 +343,16 @@ public sealed class BackendRegistry : IDisposable
 
     // ── KEY API (persisted to backends.json via SaveToFile) ──────────────────
 
-    public void SetKey(string name, string key) => _keys[name] = key;
+    /// <param name="persist">False for a key typed into the ACP API: it stays
+    /// in memory and is left out of <c>backends.json</c>.</param>
+    public void SetKey(string name, string key, bool persist = true)
+    {
+        _keys[name] = key;
+        if (persist)
+            _persistentKeys[name] = 0;
+        else
+            _persistentKeys.TryRemove(name, out _);
+    }
 
     public string? GetKey(string name) => _keys.GetValueOrDefault(name);
 

@@ -49,6 +49,7 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
             Port = _port,
             SessionTtlHours = 1,
             SessionsDirectory = Path.Combine(_tempDir, "acp-sessions"),
+            AuthToken = "test-acp-token",
         };
 
         var services = new ServiceCollection();
@@ -89,6 +90,8 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
         await _app.StartAsync(_cts.Token);
 
         _client = new HttpClient { BaseAddress = new Uri($"http://localhost:{_port}") };
+        _client.DefaultRequestHeaders.Authorization =
+            new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", "test-acp-token");
     }
 
     public async Task DisposeAsync()

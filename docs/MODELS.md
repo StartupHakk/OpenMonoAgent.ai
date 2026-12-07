@@ -60,7 +60,7 @@ Rows 1 and 2 are the **same card** split by system RAM: the Flash-Next weights a
 48 GB-class. The gate tests 44 GB rather than 48 because a 48 GB box reports 46–47 GB
 once firmware and kernel reservations are subtracted.
 
-On the `3060-12GB` branch, an **RTX 3060 12GB** (the name, and 12 GB of VRAM — not a 3060 Ti) does not use row 4. Setup installs Inkling 2 Mini SQ-10 on Strata 0.2.22 instead. A 32 GB machine gets 64K context (128K allowed) and KV k8v8. Under 24 GiB of RAM the installer uses an unmeasured 16 GB estimate: 32K context and KV k8v4, and warns that a larger window will swap. Other 12 GB cards stay on row 4. See [SETUP.md](SETUP.md#rtx-3060-12gb).
+On the `3060-12GB` branch, an **RTX 3060 12GB** (the name, and 12 GB of VRAM — not a 3060 Ti) does not use row 4. Setup installs Inkling 2 Mini SQ-10 on Strata 0.2.22 instead. A 32 GB machine gets 64K context (128K allowed) and KV k8v8. Under 24 GiB of RAM the installer uses an unmeasured 16 GB estimate: 32K context and KV k8v4, and warns that a larger window will swap. Other 12 GB cards stay on row 4. The 3060 overclock is opt-in (`OPENMONO_RTX3060_OC=1`). See [SETUP.md](SETUP.md#rtx-3060-12gb).
 
 Row 3 stays on Qwen3.8-27B: IQ3_XXS (~12 GB) fits a 16 GB card with room for the KV
 cache, so there is no reason to fall back to a ternary quant. Row 4 is where Qwen has
@@ -448,12 +448,18 @@ Loopback endpoints on backends marked `is_local` are therefore rewritten in-memo
 ### ACP HTTP API (for the VS Code / Cursor extension)
 
 The ACP server (the same process the extension talks to) exposes the full backend surface, so
-the extension can list, create, remove, and switch backends — including by nickname:
+the extension can list, create, remove, and switch backends — including by nickname.
+Every `/api/v1` request needs `Authorization: Bearer <token>`. The token is the per-install
+secret in `~/.openmono/acp.token` (0600) and is copied into `.openmono/agent.lock` for the
+extension and the host bridge. The `Host` must be `localhost` or `127.0.0.1` (or `::1`) on
+the ACP port. A browser `Origin` is rejected unless it is listed in
+`OPENMONO_ACP_ALLOWED_ORIGINS`. `POST` requires `Content-Type: application/json`. Binding
+every interface inside Docker does not relax any of those checks.
 
 | Method & path | Purpose | Body / response |
 |---------------|---------|-----------------|
 | `GET /api/v1/backends` | List backends | `{ backends: [{ name, endpoint, nickname, default_model, provider_type, is_local, has_key }] }` — keys are never exposed. |
-| `POST /api/v1/backends` | Create/update a backend | `{ name, endpoint, default_model?, nickname?, provider_type?, is_local?, api_key? }` → `{ ok, name, endpoint, has_key }`. `api_key` is in-memory only. |
+| `POST /api/v1/backends` | Create/update a backend | `{ name, endpoint, default_model?, nickname?, provider_type?, is_local?, api_key? }` → `{ ok, name, endpoint, has_key }`. `api_key` stays in memory and is not written to `backends.json`. |
 | `DELETE /api/v1/backends/{name}` | Remove a backend | 204 / 404. |
 | `PUT /api/v1/backends/{name}/default` | Make a backend the default for new sessions | optional `{ "model": "..." }` → `{ ok, default_backend, default_model }`. 404 unknown backend. |
 | `POST /api/v1/sessions/{id}/backend` | Switch a session's backend | `{ backend, api_key? }` — `backend` is a name **or nickname** → `{ ok, backend, model, has_key }`. 404 unknown session, 400 unknown backend, `ok: false, error: "no_api_key"` when a remote backend has no key. |

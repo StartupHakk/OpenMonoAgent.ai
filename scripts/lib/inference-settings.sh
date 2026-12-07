@@ -21,17 +21,27 @@ _om_settings_file() {
 }
 
 _om_settings_set() {
-    # $1 = jq filter, rest = jq args
+    # $1 = jq filter, rest = jq args.
+    # The temp file is mktemp'd in the same directory under umask 077 so the
+    # body is never a predictable name created with the process umask (that
+    # was world-readable until the chmod after mv). mv is atomic; 0600 is
+    # kept. The temp is removed if jq or mv fails.
     local filter="$1"; shift
     command -v jq &>/dev/null || return 0
     local settings; settings="$(_om_settings_file)"
     mkdir -p "$(dirname "$settings")"
-    [[ -f "$settings" ]] || echo '{}' > "$settings"
-    if jq "$@" "$filter" "$settings" > "${settings}.tmp" 2>/dev/null; then
-        mv "${settings}.tmp" "$settings"
-        chmod 0600 "$settings" 2>/dev/null || true
+    [[ -f "$settings" ]] || ( umask 077; echo '{}' > "$settings" )
+    local tmp
+    tmp="$(umask 077; mktemp "${settings}.tmp.XXXXXX")" || return 0
+    if ( umask 077; jq "$@" "$filter" "$settings" > "$tmp" 2>/dev/null ); then
+        chmod 0600 "$tmp" 2>/dev/null || true
+        if mv "$tmp" "$settings"; then
+            chmod 0600 "$settings" 2>/dev/null || true
+        else
+            rm -f "$tmp"
+        fi
     else
-        rm -f "${settings}.tmp"
+        rm -f "$tmp"
     fi
 }
 

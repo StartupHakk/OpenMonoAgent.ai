@@ -18,7 +18,7 @@
 #   rtx3060-12gb.sh revert            # stop services, stock clocks, drop the marker
 #   rtx3060-12gb.sh self-test
 #
-# Opt out of the overclock at install time with OPENMONO_RTX3060_OC=0.
+# The overclock is opt-in. Install it with OPENMONO_RTX3060_OC=1.
 # A 16 GB RAM box was not measured. detect selects that profile below 24 GiB
 # and caps context at 32K with KV k8v4. Larger contexts on that box will swap.
 set -euo pipefail
@@ -297,8 +297,8 @@ STRATA_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/strata"
 RTX3060_MODEL_PATH="$model"
 EOF
     chmod 0600 "$STRATA_ENV"
-    local oc="1"
-    [[ "${OPENMONO_RTX3060_OC:-1}" == "0" ]] && oc="0"
+    local oc="0"
+    [[ "${OPENMONO_RTX3060_OC:-}" == "1" ]] && oc="1"
     cat > "$MARKER" <<EOF
 RTX3060_PROFILE=1
 RTX3060_RAM_PROFILE=$profile
@@ -493,7 +493,7 @@ sudo_run() {
 }
 
 install_oc_helper() {
-    [[ "${OPENMONO_RTX3060_OC:-1}" != "0" ]] || { info "OPENMONO_RTX3060_OC=0 — not installing the overclock"; return 0; }
+    [[ "${OPENMONO_RTX3060_OC:-}" == "1" ]] || { info "Overclock is opt-in — set OPENMONO_RTX3060_OC=1 to install it"; return 0; }
     local user group home
     user="${SUDO_USER:-$USER}"
     home="$(getent passwd "$user" | cut -d: -f6)"
@@ -558,17 +558,15 @@ EOF
 cmd_install_services() {
     [[ -f "$MARKER" ]] || die "Profile is not prepared. Run: bash scripts/rtx3060-12gb.sh prepare"
     install_strata_unit
-    if [[ "${OPENMONO_RTX3060_OC:-1}" == "0" ]]; then
-        sudo_run mkdir -p /etc/openmono
-        sudo_run touch "$OC_DISABLED"
-        info "Overclock opt-out recorded at $OC_DISABLED"
-    else
+    if [[ "${OPENMONO_RTX3060_OC:-}" == "1" ]]; then
         install_oc_helper
         sudo_run rm -f "$OC_DISABLED"
+    else
+        info "Overclock is opt-in — not installing it (set OPENMONO_RTX3060_OC=1 to enable)"
     fi
     sudo_run systemctl daemon-reload
     sudo_run systemctl enable --now openmono-rtx3060-strata.service
-    if [[ "${OPENMONO_RTX3060_OC:-1}" != "0" ]]; then
+    if [[ "${OPENMONO_RTX3060_OC:-}" == "1" ]]; then
         sudo_run systemctl enable --now openmono-rtx3060-oc.service \
             || warn "Overclock service did not start. Clocks stay at stock. Check: journalctl -u openmono-rtx3060-oc"
     fi

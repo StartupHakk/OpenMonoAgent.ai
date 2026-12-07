@@ -268,11 +268,13 @@ var executor = new HostExecutor(
 using var acp = new AcpClient();
 
 string baseUrl;
+string? acpToken = null;
 var container = null as AgentContainer;
 var weSpawned = false;
 try
 {
-    (baseUrl, container, weSpawned) = await ResolveAgentAsync(options, config, workDir, cts.Token);
+    (baseUrl, acpToken, container, weSpawned) = await ResolveAgentAsync(options, config, workDir, cts.Token);
+    acp.UseToken(acpToken);
 }
 catch (Exception ex)
 {
@@ -403,23 +405,26 @@ finally
         await container.StopIfSpawnedAsync(weSpawned, CancellationToken.None);
 }
 
-static async Task<(string BaseUrl, AgentContainer? Container, bool WeSpawned)> ResolveAgentAsync(
+static async Task<(string BaseUrl, string? Token, AgentContainer? Container, bool WeSpawned)> ResolveAgentAsync(
     BridgeOptions options, BridgeConfig config, string workDir, CancellationToken ct)
 {
     if (!string.IsNullOrWhiteSpace(options.AcpUrl))
-        return (options.AcpUrl.TrimEnd('/'), null, false);
+        return (options.AcpUrl.TrimEnd('/'), ReadLockfile(workDir).Token, null, false);
     if (!string.IsNullOrWhiteSpace(config.Acp))
-        return (config.Acp.TrimEnd('/'), null, false);
+        return (config.Acp.TrimEnd('/'), ReadLockfile(workDir).Token, null, false);
     if (options.NoSpawn)
-        return (ReadLockfileBase(workDir), null, false);
+    {
+        var (url, token) = ReadLockfile(workDir);
+        return (url, token, null, false);
+    }
 
     var composeFile = ResolveComposeFile(workDir);
     var hostPort = options.Port ?? ParsePort(config.Acp) ?? 7475;
     var container = new AgentContainer(composeFile, workDir, Console.Error);
     var wasRunning = container.WasRunning();
     var baseUrl = await container.EnsureAsync(hostPort, options.Fresh, ct);
-    await WaitDiscoveryAsync(baseUrl, ct);
-    return (baseUrl, container, !wasRunning || options.Fresh);
+    var tokenReady = await WaitDiscoveryAsync(baseUrl, workDir, ct);
+    return (baseUrl, tokenReady, container, !wasRunning || options.Fresh);
 }
 
 static string ResolveComposeFile(string workDir)
@@ -443,23 +448,27 @@ static string ResolveComposeFile(string workDir)
         "or set OPENMONO_REPO_DIR (openmono agent --host sets it automatically).");
 }
 
-static string ReadLockfileBase(string workDir)
+static (string Url, string? Token) ReadLockfile(string workDir)
 {
     var lockPath = Path.Combine(workDir, ".openmono", "agent.lock");
-    if (File.Exists(lockPath))
+    var url = "http://127.0.0.1:7475";
+    string? token = Environment.GetEnvironmentVariable("OPENMONO_ACP_TOKEN");
+    if (!File.Exists(lockPath))
+        return (url, string.IsNullOrWhiteSpace(token) ? null : token.Trim());
+    try
     {
-        try
-        {
-            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(lockPath));
-            if (doc.RootElement.TryGetProperty("port", out var portEl) &&
-                portEl.TryGetInt32(out var port))
-                return $"http://127.0.0.1:{port}";
-        }
-        catch (Exception)
-        {
-        }
+        using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(lockPath));
+        if (doc.RootElement.TryGetProperty("port", out var portEl) &&
+            portEl.TryGetInt32(out var port))
+            url = $"http://127.0.0.1:{port}";
+        if (doc.RootElement.TryGetProperty("token", out var tok) &&
+            tok.GetString() is { Length: > 0 } fromLock)
+            token = fromLock;
     }
-    return "http://127.0.0.1:7475";
+    catch (Exception)
+    {
+    }
+    return (url, string.IsNullOrWhiteSpace(token) ? null : token.Trim());
 }
 
 static int? ParsePort(string? url)
@@ -469,19 +478,21 @@ static int? ParsePort(string? url)
     return uri.IsDefaultPort ? null : (int?)uri.Port;
 }
 
-static async Task WaitDiscoveryAsync(string baseUrl, CancellationToken ct)
+static async Task<string?> WaitDiscoveryAsync(string baseUrl, string workDir, CancellationToken ct)
 {
-    using var probe = new AcpClient();
     var deadline = DateTime.UtcNow.AddMinutes(3);
     Exception? last = null;
+    string? token = null;
     while (DateTime.UtcNow < deadline)
     {
+        token = ReadLockfile(workDir).Token;
+        using var probe = new AcpClient(token);
         try
         {
             var info = await probe.GetDiscoveryAsync(baseUrl, ct);
             Console.Error.WriteLine(
                 $"[bridge] agent ready (workspace {info.GetProperty("host_workspace").GetString()}).");
-            return;
+            return token;
         }
         catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or TaskCanceledException)
         {

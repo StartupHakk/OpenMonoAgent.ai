@@ -49,6 +49,25 @@ public sealed class AcpLockFileWriterTests : IDisposable
     }
 
     [Fact]
+    public void Write_includes_bearer_and_is_owner_only()
+    {
+        Environment.SetEnvironmentVariable("HOST_WORKSPACE_PATH", "/ws");
+        var settings = new AcpServerSettings { Port = 7475, AuthToken = "lock-token-value" };
+        var writer = new AcpLockFileWriter(settings, _tempMount);
+        writer.Write();
+
+        var path = Path.Combine(_tempMount, ".openmono", "agent.lock");
+        using var doc = JsonDocument.Parse(File.ReadAllText(path));
+        doc.RootElement.GetProperty("token").GetString().Should().Be("lock-token-value");
+        if (!OperatingSystem.IsWindows())
+        {
+            var mode = File.GetUnixFileMode(path);
+            mode.HasFlag(UnixFileMode.GroupRead).Should().BeFalse();
+            mode.HasFlag(UnixFileMode.OtherRead).Should().BeFalse();
+        }
+    }
+
+    [Fact]
     public void Constructor_throws_when_HOST_WORKSPACE_PATH_missing()
     {
         Environment.SetEnvironmentVariable("HOST_WORKSPACE_PATH", null);

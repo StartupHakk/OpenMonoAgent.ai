@@ -43,6 +43,11 @@ public static class AcpServer
         builder.Services.AddSingleton(settings);
 
         var app = builder.Build();
+        // The guard runs before routing so a rejected request never reaches
+        // an endpoint. UseRouting is explicit so Map does not insert routing
+        // ahead of the guard.
+        app.UseMiddleware<AcpRequestGuard>();
+        app.UseRouting();
         AcpEndpoints.Map(app);
         return app;
     }

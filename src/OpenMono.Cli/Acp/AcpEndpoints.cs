@@ -1305,8 +1305,8 @@ public static class AcpEndpoints
 
     /// <summary>
     /// Creates or updates a backend. The body may include <c>api_key</c>; if present it is
-    /// stored in-memory only (never persisted to disk). Wire contract: 200 with
-    /// <c>{ ok, name, has_key }</c>; 400 malformed body.
+    /// stored in memory for this process and is not written to <c>backends.json</c>.
+    /// Wire contract: 200 with <c>{ ok, name, has_key }</c>; 400 malformed body.
     /// </summary>
     private static async Task<IResult> PostBackend(
         HttpContext ctx,
@@ -1344,9 +1344,7 @@ public static class AcpEndpoints
             });
 
             if (!string.IsNullOrEmpty(apiKey))
-            {
-                registry.SetKey(name, apiKey);
-            }
+                registry.SetKey(name, apiKey, persist: false);
 
             // Invalidate any cached client so the new config takes effect on the next turn.
             clientPool.Invalidate(name);
@@ -1495,11 +1493,9 @@ public static class AcpEndpoints
 
         var def = registry.Get(name)!;
 
-        // If a key was provided, store it in memory.
+        // If a key was provided, keep it in memory only (not backends.json).
         if (!string.IsNullOrEmpty(apiKey))
-        {
-            registry.SetKey(name, apiKey);
-        }
+            registry.SetKey(name, apiKey, persist: false);
 
         // If no key is stored and the backend is not local, reject.
         if (!registry.HasKey(name) && !def.IsLocal)
