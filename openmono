@@ -4038,6 +4038,8 @@ cmd_config() {
                 local _f
                 for _f in "$_pf" "$settings"; do
                     [[ -f "$_f" && ! -L "$_f" ]] || continue
+                    # Rewrite only a file that has the key (leave the others byte- and mode-identical).
+                    jq -e "$_uj != null" "$_f" >/dev/null 2>&1 || continue
                     ( umask 077; jq "del($_uj)" "$_f" > "$_f.tmp" ) && chmod 0600 "$_f.tmp" && mv "$_f.tmp" "$_f"
                 done
                 ok "unset $upath"
