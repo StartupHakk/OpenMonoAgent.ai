@@ -13,6 +13,20 @@ namespace OpenMono.Config;
 /// </summary>
 public static class ConfigStore
 {
+    /// <summary>
+    /// Extra text for a failed settings write inside an agent container, where the user-level
+    /// settings.json is mounted read-only; empty elsewhere.
+    /// </summary>
+    public static string WriteFailureHint(Exception ex)
+        => ex is IOException or UnauthorizedAccessException && InAgentContainer()
+            ? " (settings.json is read-only inside the agent container: change it on the host with `openmono config set ...` and restart the agent)"
+            : "";
+
+    private static bool InAgentContainer()
+        => Environment.GetEnvironmentVariable("OPENMONO_IN_CONTAINER") == "1"
+           || !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("OPENMONO_HOST_WORKSPACE"))
+           || File.Exists("/.dockerenv");
+
     public static string UserSettingsPath(AppConfig config)
         => Path.Combine(config.DataDirectory, "settings.json");
 

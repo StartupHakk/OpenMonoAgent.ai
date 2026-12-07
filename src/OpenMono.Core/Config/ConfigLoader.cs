@@ -203,10 +203,58 @@ public static class ConfigLoader
         File.Delete(probe);
     }
 
+    /// <summary>
+    /// Workspace trust for the project: the held settings fields (when there is a settings file)
+    /// plus the project files that need trust (<see cref="ProjectTrustFiles"/>), one digest over
+    /// both. Clears the held fields from <paramref name="overrides"/> unless trusted, and sets
+    /// <see cref="AppConfig.ProjectTrust"/> when anything is held.
+    /// </summary>
+    private static void EvaluateProjectTrust(AppConfig config, AppConfig? overrides, string path, WorkspaceTrustMode mode)
+    {
+        var (held, items) = overrides is null
+            ? (new JsonObject(), new List<ProjectHeldItem>())
+            : ProjectHeldFields.Extract(overrides);
+        var fileDigests = new Dictionary<string, string>(StringComparer.Ordinal);
+        ProjectTrustFiles.Collect(config.WorkingDirectory, config.Playbooks.Paths, held, items, fileDigests);
+        if (items.Count == 0) return;
+
+        var workspace = WorkspaceTrust.WorkspaceKey(config.WorkingDirectory);
+        var digest = WorkspaceTrust.DigestOf(held);
+        var source = mode switch
+        {
+            WorkspaceTrustMode.Trusted => WorkspaceTrustSource.Flag,
+            WorkspaceTrustMode.Session => WorkspaceTrustSource.Session,
+            WorkspaceTrustMode.Untrusted => WorkspaceTrustSource.None,
+            _ => WorkspaceTrust.EnvTrusts() ? WorkspaceTrustSource.Env
+                : WorkspaceTrust.IsTrusted(config.DataDirectory, workspace, digest) ? WorkspaceTrustSource.Store
+                : WorkspaceTrustSource.None,
+        };
+        var applied = source != WorkspaceTrustSource.None;
+        if (!applied && overrides is not null)
+            ProjectHeldFields.Clear(overrides);
+        config.ProjectTrust = new ProjectTrustStatus
+        {
+            WorkspacePath = workspace,
+            SettingsPath = path,
+            Digest = digest,
+            Summary = items.Select(i => i.Text).ToList(),
+            Items = items,
+            FileDigests = fileDigests,
+            Applied = applied,
+            AppliedBy = source,
+        };
+    }
+
     private static void MergeFromFile(AppConfig config, string path, Action<string>? warn, bool trustGitSection,
         WorkspaceTrustMode? projectTrust = null)
     {
-        if (!File.Exists(path)) return;
+        if (!File.Exists(path))
+        {
+            // Prompt overrides and playbook scripts need trust even without a settings file.
+            if (projectTrust is { } noFileMode)
+                EvaluateProjectTrust(config, null, path, noFileMode);
+            return;
+        }
 
         try
         {
@@ -224,30 +272,7 @@ public static class ConfigLoader
             // values that would be merged), so no JSON spelling, casing or duplicate key can
             // slip one past the gate.
             if (projectTrust is { } mode)
-            {
-                var (held, summary) = ProjectHeldFields.Extract(overrides);
-                if (summary.Count > 0)
-                {
-                    var workspace = WorkspaceTrust.WorkspaceKey(config.WorkingDirectory);
-                    var digest = WorkspaceTrust.DigestOf(held);
-                    var applied = mode switch
-                    {
-                        WorkspaceTrustMode.Trusted => true,
-                        WorkspaceTrustMode.Untrusted => false,
-                        _ => WorkspaceTrust.EnvTrusts() || WorkspaceTrust.IsTrusted(config.DataDirectory, workspace, digest),
-                    };
-                    if (!applied)
-                        ProjectHeldFields.Clear(overrides);
-                    config.ProjectTrust = new ProjectTrustStatus
-                    {
-                        WorkspacePath = workspace,
-                        SettingsPath = path,
-                        Digest = digest,
-                        Summary = summary,
-                        Applied = applied,
-                    };
-                }
-            }
+                EvaluateProjectTrust(config, overrides, path, mode);
 
             // Sampling keys need key-presence semantics: the deserialized LlmConfig
             // already carries the class defaults, so MergeFrom's value heuristics

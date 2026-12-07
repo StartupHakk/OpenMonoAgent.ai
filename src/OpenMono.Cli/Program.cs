@@ -156,6 +156,11 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
             : new AppConfig().DataDirectory,
         warn: msg => renderer.WriteWarning(msg));
     var trustMode = trustWorkspace ? WorkspaceTrustMode.Trusted : WorkspaceTrustMode.Auto;
+    if (WorkspaceTrust.EnvTrusts())
+    {
+        renderer.WriteWarning(WorkspaceTrust.EnvWarning);
+        Log.Warn(WorkspaceTrust.EnvWarning);
+    }
     var config = ConfigLoader.Load(workdir, configPath, warn: msg => renderer.WriteWarning(msg), trustMode: trustMode);
     // Workspace trust comes before anything that runs or connects (model probe, MCP init,
     // session-start hooks, warmup). Headless / ACP-only never waits: held fields stay ignored.
@@ -175,6 +180,8 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
         config = gate.Config;
         // Settings reloads keep this run's decision ("run without" stays without).
         if (gate.Mode == WorkspaceTrustMode.Untrusted) trustMode = WorkspaceTrustMode.Untrusted;
+        // Trusted at the prompt with a read-only store: keep it for this run's reloads.
+        if (gate.Mode == WorkspaceTrustMode.Session) trustMode = WorkspaceTrustMode.Session;
     }
     if (endpoint is not null) config.Llm.Endpoint = endpoint;
 

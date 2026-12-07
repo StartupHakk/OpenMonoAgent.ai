@@ -14,7 +14,44 @@ public enum WorkspaceTrustMode
     Trusted,
     /// <summary>Hold them regardless of the store (the user chose "run without" for this run).</summary>
     Untrusted,
+    /// <summary>
+    /// Apply them for this run because the user chose Trust at the prompt but the trust store
+    /// could not be written (it is read-only inside agent containers). Nothing is saved.
+    /// </summary>
+    Session,
 }
+
+/// <summary>Why the held project settings and files were applied (or <see cref="None"/>: held).</summary>
+public enum WorkspaceTrustSource
+{
+    None,
+    /// <summary>The trust store holds this workspace with the same digest.</summary>
+    Store,
+    /// <summary>Trusted at the prompt for this run only (read-only trust store).</summary>
+    Session,
+    /// <summary>--trust-workspace for this run.</summary>
+    Flag,
+    /// <summary>OPENMONO_TRUST_WORKSPACE=1 (every workspace).</summary>
+    Env,
+}
+
+/// <summary>The <c>kind</c> of a held item, as reported by the ACP trust status.</summary>
+public static class ProjectHeldKinds
+{
+    public const string McpServer = "mcp_server";
+    public const string Hook = "hook";
+    public const string BashHook = "bash_hook";
+    public const string AllowRule = "allow_rule";
+    public const string Endpoint = "endpoint";
+    public const string ApiKey = "api_key";
+    public const string WebGateway = "web_gateway";
+    public const string Provider = "provider";
+    public const string PromptOverride = "prompt_override";
+    public const string PlaybookScript = "playbook_script";
+}
+
+/// <summary>One held item: its kind and a sanitized, human-readable line (never a key value).</summary>
+public sealed record ProjectHeldItem(string Kind, string Text);
 
 /// <summary>
 /// The project-level fields that run commands, redirect traffic or loosen permissions, held back
@@ -30,6 +67,15 @@ public sealed class ProjectTrustStatus
     public required IReadOnlyList<string> Summary { get; init; }
     /// <summary>True when the held fields were applied (trusted); false when they were ignored.</summary>
     public bool Applied { get; init; }
+    /// <summary>The same lines as <see cref="Summary"/>, each with its kind.</summary>
+    public IReadOnlyList<ProjectHeldItem> Items { get; init; } = [];
+    /// <summary>
+    /// Project files covered by <see cref="Digest"/> (prompt overrides, workspace playbook
+    /// scripts): key from <see cref="WorkspaceTrust.ProjectFileKey"/> → "sha256:…" of the bytes
+    /// at load time. A file is used only while it still has this digest.
+    /// </summary>
+    public IReadOnlyDictionary<string, string> FileDigests { get; init; } = new Dictionary<string, string>();
+    public WorkspaceTrustSource AppliedBy { get; init; }
 }
 
 /// <summary>
@@ -42,6 +88,14 @@ public static class WorkspaceTrust
     public const string EnvOverride = "OPENMONO_TRUST_WORKSPACE";
 
     public static string StorePath(string dataDirectory) => Path.Combine(dataDirectory, FileName);
+
+    /// <summary>Shown at every start and by <c>openmono config trust list</c> while the override is set.</summary>
+    public const string EnvWarning =
+        "WARNING: OPENMONO_TRUST_WORKSPACE=1 is set. EVERY workspace's project settings and files " +
+        "(MCP servers, hooks, allow rules, endpoints, prompt overrides, playbook scripts) are applied " +
+        "without asking, including repositories you have not read. Unset it unless this is a throwaway " +
+        "sandbox, keep it out of shell rc files, and trust workspaces one at a time instead " +
+        "(openmono config trust grant).";
 
     public static bool EnvTrusts()
         => Environment.GetEnvironmentVariable(EnvOverride) is { } v
@@ -103,6 +157,104 @@ public static class WorkspaceTrust
         var store = Load(dataDirectory);
         if (!store.Remove(workspace)) return false;
         Save(dataDirectory, store);
+        return true;
+    }
+
+    /// <summary>Removes every entry. Returns how many there were.</summary>
+    public static int RevokeAll(string dataDirectory)
+    {
+        var store = Load(dataDirectory);
+        var count = store.Count;
+        if (count > 0) Save(dataDirectory, new JsonObject());
+        return count;
+    }
+
+    public sealed record Entry(string Workspace, string? Digest, string? TrustedAt);
+
+    /// <summary>The trust store's entries, sorted by workspace key. Read-only.</summary>
+    public static IReadOnlyList<Entry> List(string dataDirectory)
+        => Load(dataDirectory)
+            .OrderBy(kv => kv.Key, StringComparer.Ordinal)
+            .Select(kv => new Entry(
+                kv.Key,
+                kv.Value is JsonObject o && o["digest"] is JsonValue d && d.TryGetValue<string>(out var ds) ? ds : null,
+                kv.Value is JsonObject o2 && o2["trusted_at"] is JsonValue t && t.TryGetValue<string>(out var ts) ? ts : null))
+            .ToList();
+
+    /// <summary>"sha256:" + lowercase hex of a file's bytes.</summary>
+    public static string FileDigestOf(string path) => DigestOfBytes(File.ReadAllBytes(path));
+
+    public static string DigestOfBytes(byte[] bytes) => "sha256:" + Convert.ToHexStringLower(SHA256.HashData(bytes));
+
+    /// <summary>
+    /// Stable key for a project file: the path relative to the working directory with '/'
+    /// separators (the same inside a container and on the host), or the full path when the
+    /// file lies outside it.
+    /// </summary>
+    public static string ProjectFileKey(string workingDirectory, string fullPath)
+    {
+        var root = Path.GetFullPath(workingDirectory);
+        var full = Path.GetFullPath(fullPath);
+        var rel = Path.GetRelativePath(root, full);
+        if (rel == "." || rel == ".." || rel.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal)
+            || rel.StartsWith("../", StringComparison.Ordinal) || Path.IsPathRooted(rel))
+            return full.Replace('\\', '/');
+        return rel.Replace('\\', '/');
+    }
+
+    /// <summary>
+    /// True when <paramref name="fullPath"/> may be used as trusted project content: the workspace
+    /// was trusted at start-up, the file was among the reviewed files, and its bytes still match.
+    /// </summary>
+    public static bool IsProjectFileTrusted(AppConfig config, string fullPath, out string reason)
+    {
+        byte[] bytes;
+        try { bytes = File.ReadAllBytes(fullPath); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            reason = "it could not be read";
+            return false;
+        }
+        return CheckProjectFile(config, fullPath, bytes, out reason);
+    }
+
+    /// <summary>Reads a project file and returns its text only when <see cref="IsProjectFileTrusted"/> holds for those exact bytes.</summary>
+    public static bool TryReadTrustedProjectFile(AppConfig config, string fullPath, out string? text, out string reason)
+    {
+        text = null;
+        byte[] bytes;
+        try { bytes = File.ReadAllBytes(fullPath); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            reason = "it could not be read";
+            return false;
+        }
+        if (!CheckProjectFile(config, fullPath, bytes, out reason)) return false;
+        using var reader = new StreamReader(new MemoryStream(bytes), Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        text = reader.ReadToEnd();
+        return true;
+    }
+
+    private static bool CheckProjectFile(AppConfig config, string fullPath, byte[] bytes, out string reason)
+    {
+        if (config.ProjectTrust is not { Applied: true } trust)
+        {
+            reason = "this workspace is not trusted";
+            return false;
+        }
+        var key = ProjectFileKey(config.WorkingDirectory, fullPath);
+        if (!trust.FileDigests.TryGetValue(key, out var expected))
+        {
+            reason = "it was not among the project files reviewed when this workspace was trusted";
+            return false;
+        }
+        var actual = DigestOfBytes(bytes);
+        if (!CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(actual), Encoding.UTF8.GetBytes(expected)))
+        {
+            reason = "it changed after this workspace was trusted";
+            return false;
+        }
+        reason = "";
         return true;
     }
 

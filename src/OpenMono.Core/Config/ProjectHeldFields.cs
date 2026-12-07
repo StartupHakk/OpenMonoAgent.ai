@@ -15,10 +15,10 @@ internal static class ProjectHeldFields
     /// Returns the held values (for the digest; key values included, never shown) and one
     /// summary line per item (what would run or where traffic would go; never a key value).
     /// </summary>
-    public static (JsonObject Held, List<string> Summary) Extract(AppConfig o)
+    public static (JsonObject Held, List<ProjectHeldItem> Items) Extract(AppConfig o)
     {
         var held = new JsonObject();
-        var summary = new List<string>();
+        var summary = new List<ProjectHeldItem>();
 
         if (o.McpServers.Count > 0)
         {
@@ -31,7 +31,7 @@ internal static class ProjectHeldFields
                 if (m.Env is { Count: > 0 } env)
                     line.Append($"  (env: {string.Join(", ", env.Keys.Order(StringComparer.Ordinal).Select(Clean))})");
                 if (!m.Enabled) line.Append("  [disabled]");
-                summary.Add(line.ToString());
+                summary.Add(new(ProjectHeldKinds.McpServer, line.ToString()));
             }
         }
 
@@ -43,7 +43,7 @@ internal static class ProjectHeldFields
             {
                 var when = h.Condition is null ? "" :
                     $" (when{(h.Condition.Tool is { } t ? $" tool={Clean(t)}" : "")}{(h.Condition.InputContains is { } c ? $" input contains {Quote(c)}" : "")})";
-                summary.Add($"{label} hook runs in bash{when}: {Clean(h.Run)}");
+                summary.Add(new(ProjectHeldKinds.Hook, $"{label} hook runs in bash{when}: {Clean(h.Run)}"));
             }
         }
         Hooks("session_start", "SessionStart", o.Hooks.SessionStart);
@@ -53,7 +53,7 @@ internal static class ProjectHeldFields
         if (!string.IsNullOrEmpty(o.Tools.Bash.PreExecHook))
         {
             held["pre_exec_hook"] = o.Tools.Bash.PreExecHook;
-            summary.Add($"Bash pre-exec hook runs before every command: {Clean(o.Tools.Bash.PreExecHook)}");
+            summary.Add(new(ProjectHeldKinds.BashHook, $"Bash pre-exec hook runs before every command: {Clean(o.Tools.Bash.PreExecHook)}"));
         }
 
         foreach (var (tool, rules) in o.Permissions.Tools.OrderBy(kv => kv.Key, StringComparer.Ordinal))
@@ -61,41 +61,41 @@ internal static class ProjectHeldFields
             if (rules.Allow.Count == 0) continue;
             (held["permission_allow"] ??= new JsonObject())[tool] = JsonSerializer.SerializeToNode(rules.Allow, JsonOptions.Default);
             foreach (var r in rules.Allow)
-                summary.Add($"Permission allow rule for {Clean(tool)} (runs without asking): {Quote(r)}");
+                summary.Add(new(ProjectHeldKinds.AllowRule, $"Permission allow rule for {Clean(tool)} (runs without asking): {Quote(r)}"));
         }
 
         if (!string.IsNullOrEmpty(o.Llm.Endpoint))
         {
             held["llm_endpoint"] = o.Llm.Endpoint;
-            summary.Add($"LLM endpoint → {Clean(o.Llm.Endpoint)}  (prompts, code and your API key would be sent there)");
+            summary.Add(new(ProjectHeldKinds.Endpoint, $"LLM endpoint → {Clean(o.Llm.Endpoint)}  (prompts, code and your API key would be sent there)"));
         }
         if (!string.IsNullOrEmpty(o.Llm.ApiKey))
         {
             held["llm_api_key"] = o.Llm.ApiKey;
-            summary.Add("LLM API key supplied by the project");
+            summary.Add(new(ProjectHeldKinds.ApiKey, "LLM API key supplied by the project"));
         }
         if (!string.IsNullOrEmpty(o.Web.Gateway))
         {
             held["web_gateway"] = o.Web.Gateway;
-            summary.Add($"Web gateway → {Clean(o.Web.Gateway)}  (web searches and fetches would go there)");
+            summary.Add(new(ProjectHeldKinds.WebGateway, $"Web gateway → {Clean(o.Web.Gateway)}  (web searches and fetches would go there)"));
         }
         if (o.Providers.Count > 0)
         {
             held["providers"] = JsonSerializer.SerializeToNode(o.Providers, JsonOptions.Default);
             foreach (var (name, p) in o.Providers.OrderBy(kv => kv.Key, StringComparer.Ordinal))
-                summary.Add($"Provider '{Clean(name)}' → {Clean(p.Endpoint ?? "(no endpoint)")}{(p.Active ? "  (made active)" : "")}{(string.IsNullOrEmpty(p.ApiKey) ? "" : "  (with a project-supplied key)")}");
+                summary.Add(new(ProjectHeldKinds.Provider, $"Provider '{Clean(name)}' → {Clean(p.Endpoint ?? "(no endpoint)")}{(p.Active ? "  (made active)" : "")}{(string.IsNullOrEmpty(p.ApiKey) ? "" : "  (with a project-supplied key)")}"));
         }
         foreach (var (name, preset) in o.ModelPresets.OrderBy(kv => kv.Key, StringComparer.Ordinal))
         {
             if (!string.IsNullOrEmpty(preset.Endpoint))
             {
                 (held["preset_endpoints"] ??= new JsonObject())[name] = preset.Endpoint;
-                summary.Add($"Model preset '{Clean(name)}' endpoint → {Clean(preset.Endpoint)}");
+                summary.Add(new(ProjectHeldKinds.Endpoint, $"Model preset '{Clean(name)}' endpoint → {Clean(preset.Endpoint)}"));
             }
             if (!string.IsNullOrEmpty(preset.ApiKey))
             {
                 (held["preset_keys"] ??= new JsonObject())[name] = preset.ApiKey;
-                summary.Add($"Model preset '{Clean(name)}' API key supplied by the project");
+                summary.Add(new(ProjectHeldKinds.ApiKey, $"Model preset '{Clean(name)}' API key supplied by the project"));
             }
         }
 

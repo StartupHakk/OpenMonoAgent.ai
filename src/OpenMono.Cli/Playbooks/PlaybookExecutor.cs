@@ -135,11 +135,32 @@ public sealed class PlaybookExecutor : IDisposable
 
     public sealed record PlaybookAbortInfo(string ErrorCode, string StepId, string Detail);
 
+    /// <summary>
+    /// Null when the step's validation script may run. Scripts of global playbooks
+    /// (~/.openmono/playbooks) are the user's own and always run; a workspace playbook comes with
+    /// the repository, so its script runs only when the workspace is trusted and the script has
+    /// the exact content that was trusted (see WorkspaceTrust, ProjectTrustFiles).
+    /// </summary>
+    internal static string? ScriptHeldReason(AppConfig config, PlaybookDefinition playbook, string scriptPath)
+    {
+        if (string.Equals(playbook.Scope, "global", StringComparison.OrdinalIgnoreCase)) return null;
+        var full = Path.GetFullPath(scriptPath);
+        if (WorkspaceTrust.IsProjectFileTrusted(config, full, out var reason)) return null;
+        var key = ProjectHeldFieldsText.Clean(WorkspaceTrust.ProjectFileKey(config.WorkingDirectory, full));
+        return $"validation script {key} was held, not run: {reason}. Scripts from a workspace playbook run only " +
+               "in a trusted workspace, with the content you trusted. Review the script, then trust the workspace " +
+               "(answer [t] at the start-up prompt, or run `openmono config trust grant` in this folder on the host) " +
+               "and start a new session.";
+    }
+
     public static class PlaybookAbortCodes
     {
         public const string DoomLoopEscalated = "doom_loop_escalated";
         public const string GateRefused = "gate_refused";
         public const string ScriptFailed = "script_failed";
+        /// <summary>A workspace playbook's validation script was not run: the workspace is not
+        /// trusted, or the script is new or changed since it was trusted.</summary>
+        public const string ScriptHeld = "script_held";
         public const string DependencyMissing = "dependency_missing";
         public const string ParameterError = "parameter_error";
         public const string StepFailed = "step_failed";
@@ -398,6 +419,12 @@ public sealed class PlaybookExecutor : IDisposable
                     var scriptPath = Path.Combine(playbook.BasePath, step.Script);
                     if (File.Exists(scriptPath))
                     {
+                        if (ScriptHeldReason(_config, playbook, scriptPath) is { } held)
+                        {
+                            _renderer.WriteWarning($"  Step '{step.Id}' aborted — {held}");
+                            return new PlaybookExecResult($"Playbook '{playbook.Name}' aborted at step '{step.Id}'.\n{held}",
+                                new PlaybookAbortInfo(PlaybookAbortCodes.ScriptHeld, step.Id, held));
+                        }
                         var (exit, stdout, stderr) = await Utils.ProcessRunner.RunAsync(
                             $"bash \"{scriptPath}\"", _config.WorkingDirectory, ct: ct);
                         if (exit != 0)

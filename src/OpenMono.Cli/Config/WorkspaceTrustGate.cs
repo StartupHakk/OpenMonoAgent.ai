@@ -28,14 +28,26 @@ public static class WorkspaceTrustGate
         if (!interactive)
         {
             warn(IgnoredMessage(pending) +
-                 " Trust it from an interactive session, or start with --trust-workspace (OPENMONO_TRUST_WORKSPACE=1).");
+                 " Trust it from an interactive session or with `openmono config trust grant` in this folder on the host," +
+                 " or start with --trust-workspace (OPENMONO_TRUST_WORKSPACE=1).");
             return new Result(config, WorkspaceTrustMode.Untrusted, false);
         }
 
         switch (Ask(pending, input, output))
         {
             case WorkspaceTrustChoice.Trust:
-                WorkspaceTrust.Trust(config.DataDirectory, pending.WorkspacePath, pending.Digest);
+                try
+                {
+                    WorkspaceTrust.Trust(config.DataDirectory, pending.WorkspacePath, pending.Digest);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Inside agent containers the trust store is mounted read-only, so sandboxed
+                    // code cannot trust a workspace for itself. The user's answer still counts
+                    // for this run; remembering it is a host-side step.
+                    warn(ReadOnlyStoreMessage);
+                    return new Result(reload(WorkspaceTrustMode.Session), WorkspaceTrustMode.Session, false);
+                }
                 var trusted = reload(WorkspaceTrustMode.Auto);
                 return new Result(trusted, WorkspaceTrustMode.Auto, false);
             case WorkspaceTrustChoice.Cancel:
@@ -46,14 +58,24 @@ public static class WorkspaceTrustGate
         }
     }
 
+    public const string ReadOnlyStoreMessage =
+        "Trusted for this run only: the trust store cannot be written here (it is read-only inside agent containers). " +
+        "To remember this workspace, run `openmono config trust grant` in this folder on the host.";
+
     public static string IgnoredMessage(ProjectTrustStatus pending)
-        => $"Ignoring {pending.Summary.Count} setting(s) in {ProjectHeldFieldsText.Clean(pending.SettingsPath)} " +
-           "that run commands, redirect traffic or allow tools without asking: this workspace is not trusted.";
+        => pending.FileDigests.Count == 0
+            ? $"Ignoring {pending.Summary.Count} setting(s) in {ProjectHeldFieldsText.Clean(pending.SettingsPath)} " +
+              "that run commands, redirect traffic or allow tools without asking: this workspace is not trusted."
+            : $"Ignoring {pending.Summary.Count} project setting(s) and file(s) (.openmono/settings.json, prompt overrides, " +
+              "playbook scripts) that run commands, redirect traffic, allow tools without asking or replace prompts: " +
+              "this workspace is not trusted.";
 
     public static WorkspaceTrustChoice Ask(ProjectTrustStatus pending, TextReader input, TextWriter output)
     {
         output.WriteLine();
-        output.WriteLine($"This workspace's project settings ({ProjectHeldFieldsText.Clean(pending.SettingsPath)}) want to:");
+        output.WriteLine(pending.FileDigests.Count == 0
+            ? $"This workspace's project settings ({ProjectHeldFieldsText.Clean(pending.SettingsPath)}) want to:"
+            : "This workspace's project settings and files (.openmono/) want to:");
         foreach (var line in pending.Summary)
             output.WriteLine($"  • {line}");
         output.WriteLine();

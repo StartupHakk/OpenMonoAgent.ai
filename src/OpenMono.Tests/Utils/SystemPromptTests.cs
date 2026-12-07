@@ -34,7 +34,7 @@ public class SystemPromptTests : IDisposable
         Directory.CreateDirectory(projectDir);
         File.WriteAllText(Path.Combine(projectDir, PromptOverrides.SystemPromptFile), "CUSTOM SYSTEM PROMPT");
 
-        var config = new AppConfig { WorkingDirectory = _workDir, DataDirectory = _dataDir };
+        var config = TestTrust.TrustProjectFiles(new AppConfig { WorkingDirectory = _workDir, DataDirectory = _dataDir });
 
         var prompt = await SystemPrompt.BuildAsync(config);
 

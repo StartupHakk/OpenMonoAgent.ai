@@ -40,7 +40,31 @@ public class PromptOverridesTests : IDisposable
         Directory.CreateDirectory(projectDir);
         File.WriteAllText(Path.Combine(projectDir, PromptOverrides.SystemPromptFile), "project prompt");
 
-        PromptOverrides.LoadSystemPrompt(_config).Should().Be("project prompt");
+        PromptOverrides.LoadSystemPrompt(TestTrust.TrustProjectFiles(_config)).Should().Be("project prompt");
+    }
+
+    [Fact]
+    public void LoadSystemPrompt_ProjectUntrusted_IsHeld_GlobalApplies()
+    {
+        File.WriteAllText(Path.Combine(_dataDir, PromptOverrides.SystemPromptFile), "global prompt");
+        var projectDir = Path.Combine(_workDir, ".openmono");
+        Directory.CreateDirectory(projectDir);
+        File.WriteAllText(Path.Combine(projectDir, PromptOverrides.SystemPromptFile), "project prompt");
+
+        PromptOverrides.LoadSystemPrompt(_config).Should().Be("global prompt");
+    }
+
+    [Fact]
+    public void LoadPlanPrompt_ProjectChangedAfterTrust_IsHeld()
+    {
+        var projectDir = Path.Combine(_workDir, ".openmono");
+        Directory.CreateDirectory(projectDir);
+        var path = Path.Combine(projectDir, PromptOverrides.PlanPromptFile);
+        File.WriteAllText(path, "trusted plan prompt");
+        TestTrust.TrustProjectFiles(_config);
+        File.WriteAllText(path, "changed plan prompt");
+
+        PromptOverrides.LoadPlanPrompt(_config).Should().BeNull();
     }
 
     [Fact]
@@ -50,7 +74,7 @@ public class PromptOverridesTests : IDisposable
         Directory.CreateDirectory(projectDir);
         File.WriteAllText(Path.Combine(projectDir, PromptOverrides.PlanPromptFile), "project plan prompt");
 
-        PromptOverrides.LoadPlanPrompt(_config).Should().Be("project plan prompt");
+        PromptOverrides.LoadPlanPrompt(TestTrust.TrustProjectFiles(_config)).Should().Be("project plan prompt");
     }
 
     public void Dispose()
