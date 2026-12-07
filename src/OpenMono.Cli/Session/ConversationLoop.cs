@@ -611,39 +611,24 @@ public sealed class ConversationLoop : IDisposable
         _output.WriteDebug($"[OMA_TRIGGER] pre-turn forward={preForwardEstimate} contextSize={EffectiveContextSize} ratio={_serverTokenRatio:0.00} " +
                            $"checkpointAt={_checkpointer.CheckpointThreshold(preToolDefTokens)} compactAt={_compactor.CompactionThreshold(preToolDefTokens)}");
 
+        // A summary that fails (checkpoint or compaction) leaves the history as it was; the turn
+        // carries on when the window still fits, and the failed fold is not retried this turn.
+        var checkpointFailedThisTurn = false;
+        var compactionFailedThisTurn = false;
         if (_checkpointer.NeedsCheckpoint(_session, preForwardEstimate, preToolDefTokens))
         {
-            _output.WriteDebug($"[Checkpoint] Triggered pre-turn — messages={_session.Messages.Count} forward={preForwardEstimate}");
-            _session.Meta.IsCheckpointing = true;
-            _output.ShowWaitingIndicator("Checkpointing");
-            if (_sink is not null)
-                await _sink.OnCheckpointStartedAsync("pre-turn", preForwardEstimate);
-            var cpSw = Stopwatch.StartNew();
-            try
-            {
-                var entry = await _checkpointer.CreateCheckpointAsync(_session, ct);
-                cpSw.Stop();
-                await RenderCheckpoint(entry, cpSw.Elapsed, "pre-turn");
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                cpSw.Stop();
-                _output.WriteDebug($"[Checkpoint] Failed pre-turn — {ex.GetType().Name}");
-                if (_sink is not null)
-                    await _sink.OnSubAgentLogAsync($"Checkpoint failed: {ex.Message}");
-                throw;
-            }
-            finally
-            {
-                _session.Meta.IsCheckpointing = false;
-                _output.ClearWaitingIndicator();
-            }
-            _output.WriteDebug($"[Checkpoint] Done — effective window={_checkpointer.BuildContextWindow(_session).Count} messages");
+            if (await TryCheckpointAsync("pre-turn", preForwardEstimate, preToolDefTokens, ct) == FoldResult.Failed)
+                checkpointFailedThisTurn = true;
+            // A checkpoint keeps recent turns verbatim and can free too little: re-measure and
+            // compact when the window is still over the compaction threshold, instead of
+            // leaving it to the overflow ladder (which can drop the user's message).
+            (preForwardEstimate, preToolDefTokens) = EstimateForward();
         }
 
-        else if (_compactor.NeedsCompaction(_checkpointer.BuildContextWindow(_session), preForwardEstimate, preToolDefTokens))
+        if (_compactor.NeedsCompaction(_checkpointer.BuildContextWindow(_session), preForwardEstimate, preToolDefTokens))
         {
-            await RunCompactionAsync(preForwardEstimate, customInstructions: null, ct, reason: "auto");
+            if (await TryAutoCompactAsync(preForwardEstimate, "pre-turn", ct) == FoldResult.Failed)
+                compactionFailedThisTurn = true;
             if (TryAbortIfStillOverflows())
                 return;
         }
@@ -773,50 +758,53 @@ public sealed class ConversationLoop : IDisposable
                 ContextThresholdsLive.For(_config).Refresh();
                 var (iterForwardEstimate, iterToolDefTokens) = EstimateForward();
                 _output.WriteDebug($"[OMA_TRIGGER] mid-turn forward={iterForwardEstimate} contextSize={EffectiveContextSize} ratio={_serverTokenRatio:0.00}");
-                if (midTurnFolds < MaxMidTurnFolds && _checkpointer.NeedsCheckpoint(_session, iterForwardEstimate, iterToolDefTokens))
+                var foldedThisIteration = false;
+                var foldAttempted = false;
+                if (midTurnFolds < MaxMidTurnFolds && !checkpointFailedThisTurn
+                    && _checkpointer.NeedsCheckpoint(_session, iterForwardEstimate, iterToolDefTokens))
                 {
                     midTurnFolds++;
-                    _output.WriteDebug($"[Checkpoint] Triggered mid-turn — messages={_session.Messages.Count} forward={iterForwardEstimate}");
-                    _session.Meta.IsCheckpointing = true;
-                    _output.ShowWaitingIndicator("Checkpointing");
-                    if (_sink is not null)
-                        await _sink.OnCheckpointStartedAsync("mid-turn", iterForwardEstimate);
-                    var cpSw = Stopwatch.StartNew();
-                    try
-                    {
-                        var entry = await _checkpointer.CreateCheckpointAsync(_session, ct);
-                        cpSw.Stop();
-                        await RenderCheckpoint(entry, cpSw.Elapsed, "mid-turn");
-                    }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
-                    {
-                        cpSw.Stop();
-                        _output.WriteDebug($"[Checkpoint] Failed mid-turn — {ex.GetType().Name}");
-                        if (_sink is not null)
-                            await _sink.OnSubAgentLogAsync($"Checkpoint failed: {ex.Message}");
-                        throw;
-                    }
-                    finally
-                    {
-                        _session.Meta.IsCheckpointing = false;
-                        _output.ClearWaitingIndicator();
-                    }
-                    _output.WriteDebug($"[Checkpoint] Done — effective window={_checkpointer.BuildContextWindow(_session).Count} messages");
-                    _doomLoop.Reset();
-                    i = -1; continue;
+                    foldAttempted = true;
+                    if (await TryCheckpointAsync("mid-turn", iterForwardEstimate, iterToolDefTokens, ct) == FoldResult.Failed)
+                        checkpointFailedThisTurn = true;
+                    else
+                        foldedThisIteration = true;
+                    (iterForwardEstimate, iterToolDefTokens) = EstimateForward();
                 }
-                else if (midTurnFolds < MaxMidTurnFolds && _compactor.NeedsCompaction(_checkpointer.BuildContextWindow(_session), iterForwardEstimate, iterToolDefTokens))
+
+                if (midTurnFolds < MaxMidTurnFolds && !compactionFailedThisTurn
+                    && _compactor.NeedsCompaction(_checkpointer.BuildContextWindow(_session), iterForwardEstimate, iterToolDefTokens))
                 {
                     midTurnFolds++;
-                    await RunCompactionAsync(iterForwardEstimate, customInstructions: null, ct, reason: "auto");
-                    _doomLoop.Reset();
-                    i = -1; continue;
+                    foldAttempted = true;
+                    var compacted = await TryAutoCompactAsync(iterForwardEstimate, "mid-turn", ct);
+                    if (compacted == FoldResult.Failed)
+                        compactionFailedThisTurn = true;
+                    else if (compacted == FoldResult.Folded)
+                        foldedThisIteration = true;
                 }
                 else if (midTurnFolds >= MaxMidTurnFolds &&
                          (_checkpointer.NeedsCheckpoint(_session, iterForwardEstimate) ||
                           _compactor.NeedsCompaction(_checkpointer.BuildContextWindow(_session), iterForwardEstimate)))
                 {
                     Log.Warn($"[OMA_TRIGGER] mid-turn folding capped at {MaxMidTurnFolds} per turn — not folding further (forward={iterForwardEstimate})");
+                }
+
+                // Same rule as the pre-turn and manual paths: when folding could not bring the
+                // window under the context size, end the turn with a clear error instead of
+                // sending a request that cannot fit (the overflow ladder would then drop the
+                // user's message). The history stays valid; the next turn folds this one away.
+                if (foldAttempted && TryAbortIfStillOverflows())
+                {
+                    _journal.FinishTurn("context_overflow");
+                    await EmitTurnUsageAsync();
+                    return;
+                }
+
+                if (foldedThisIteration)
+                {
+                    _doomLoop.Reset();
+                    i = -1; continue;
                 }
             }
 
@@ -1141,7 +1129,7 @@ public sealed class ConversationLoop : IDisposable
                 Log.Warn("[OMA_OVERFLOW] context filled during generation — compacting and retrying once");
                 _output.WriteWarning("Context overflow — compacting and retrying...");
                 await RefreshLiveContextAsync("overflow", ct);
-                await RunCompactionAsync(accumPromptTokens, customInstructions: null, ct, reason: "auto");
+                await TryAutoCompactAsync(accumPromptTokens, "overflow", ct);
                 _doomLoop.Reset();
                 i = -1;
                 continue;
@@ -1797,21 +1785,88 @@ public sealed class ConversationLoop : IDisposable
     public async Task RunManualCompactionAsync(string? customInstructions, CancellationToken ct)
     {
         var lastPromptTokens = _session.Meta.TokenTracker?.LastPromptTokens ?? 0;
-        await RunCompactionAsync(lastPromptTokens, customInstructions, ct, reason: "manual");
+        try
+        {
+            await RunCompactionAsync(lastPromptTokens, customInstructions, ct, reason: "manual");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Log.Warn($"[Compact] manual compaction failed: {ex.GetType().Name}: {ex.Message}");
+            _output.WriteError($"Compaction failed: {ex.Message} Nothing was removed from the conversation.");
+            return;
+        }
         TryAbortIfStillOverflows();
     }
 
-    private async Task TryCompactForOverflowAsync(int estimate, CancellationToken ct)
+    private Task TryCompactForOverflowAsync(int estimate, CancellationToken ct)
+        => TryAutoCompactAsync(estimate, "overflow", ct);
+
+    private enum FoldResult { Folded, Skipped, Failed }
+
+    /// <summary>
+    /// Runs one automatic checkpoint. A failure (no usable summary, the summary request
+    /// itself too large, …) leaves the history untouched and is reported as a non-fatal notice;
+    /// the caller decides whether the turn can go on. Only cancellation propagates.
+    /// </summary>
+    private async Task<FoldResult> TryCheckpointAsync(string trigger, int forwardEstimate, int toolDefTokens, CancellationToken ct)
+    {
+        _output.WriteDebug($"[Checkpoint] Triggered {trigger} — messages={_session.Messages.Count} forward={forwardEstimate}");
+        _session.Meta.IsCheckpointing = true;
+        _output.ShowWaitingIndicator("Checkpointing");
+        var cpSw = Stopwatch.StartNew();
+        CheckpointEntry entry;
+        try
+        {
+            if (_sink is not null)
+                await _sink.OnCheckpointStartedAsync(trigger, forwardEstimate);
+            entry = await _checkpointer.CreateCheckpointAsync(_session, ct, forwardEstimate, toolDefTokens);
+            cpSw.Stop();
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            cpSw.Stop();
+            _output.WriteDebug($"[Checkpoint] Failed {trigger} — {ex.GetType().Name}");
+            await NotifyFoldFailedAsync("Checkpoint", trigger, ex);
+            return FoldResult.Failed;
+        }
+        finally
+        {
+            _session.Meta.IsCheckpointing = false;
+            _output.ClearWaitingIndicator();
+        }
+        await RenderCheckpoint(entry, cpSw.Elapsed, trigger);
+        _output.WriteDebug($"[Checkpoint] Done — effective window={_checkpointer.BuildContextWindow(_session).Count} messages");
+        return FoldResult.Folded;
+    }
+
+    /// <summary>
+    /// Runs one automatic compaction with the same handling on every path (pre-turn, mid-turn,
+    /// overflow recovery): a failure leaves the history untouched and is reported as a notice.
+    /// </summary>
+    private async Task<FoldResult> TryAutoCompactAsync(int estimate, string trigger, CancellationToken ct)
     {
         try
         {
-            await RunCompactionAsync(estimate, customInstructions: null, ct, reason: "auto");
+            return await RunCompactionAsync(estimate, customInstructions: null, ct, reason: "auto")
+                ? FoldResult.Folded
+                : FoldResult.Skipped;
         }
-        catch (ContextOverflowException ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            // The summary prompt itself can be too big; the turn recovery continues without it.
-            Log.Warn($"[OMA_OVERFLOW] compaction could not run: {ex.Message}");
+            if (ex is ContextOverflowException)
+                Log.Warn($"[OMA_OVERFLOW] compaction could not run: {ex.Message}");
+            await NotifyFoldFailedAsync("Compaction", trigger, ex, sinkAlreadyTold: true);
+            return FoldResult.Failed;
         }
+    }
+
+    private async Task NotifyFoldFailedAsync(string kind, string trigger, Exception ex, bool sinkAlreadyTold = false)
+    {
+        Log.Warn($"[OMA_FOLD] {kind} failed ({trigger}): {ex.GetType().Name}: {ex.Message}");
+        var notice = $"{kind} failed: {ex.Message} Nothing was removed from the conversation; continuing with the full history.";
+        _output.WriteWarning("⚠ " + notice);
+        if (_sink is not null && !sinkAlreadyTold)
+            await _sink.OnSubAgentLogAsync(notice);
     }
 
     /// <summary>
@@ -1910,7 +1965,8 @@ public sealed class ConversationLoop : IDisposable
         }
     }
 
-    private async Task RunCompactionAsync(int promptTokens, string? customInstructions, CancellationToken ct, string reason)
+    /// <returns>True when the history was replaced by a compacted one.</returns>
+    private async Task<bool> RunCompactionAsync(int promptTokens, string? customInstructions, CancellationToken ct, string reason)
     {
         // Compaction summarizes the window that is actually sent (latest checkpoint summary +
         // messages after its cutoff), so judge compactability on that window.
@@ -1919,7 +1975,7 @@ public sealed class ConversationLoop : IDisposable
             _output.WriteDebug($"[Compact] Skipped ({reason}) — messages={_session.Messages.Count} lastPromptTokens={promptTokens}");
             if (reason == "manual")
                 _output.WriteInfo("Nothing to compact — conversation too short or already compact.");
-            return;
+            return false;
         }
 
         _output.WriteDebug($"[Compact] Triggered ({reason}) — messages={_session.Messages.Count} lastPromptTokens={promptTokens}");
@@ -1928,6 +1984,9 @@ public sealed class ConversationLoop : IDisposable
         if (_sink is not null)
             await _sink.OnCompactionStartedAsync(reason, promptTokens);
         CompactionReport report;
+        // Checkpoints the compaction folds away (they are cleared below).
+        var checkpointsFolded = _session.Checkpoints.Count;
+        var replaced = false;
         try
         {
             SessionState compacted;
@@ -1950,6 +2009,7 @@ public sealed class ConversationLoop : IDisposable
                 // History was rewritten: bump the revision so another process holding an
                 // older copy (with the old checkpoints) does not merge them back.
                 BumpHistoryRevision();
+                replaced = true;
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -1973,10 +2033,11 @@ public sealed class ConversationLoop : IDisposable
         _output.WriteDebug($"[Compact] Done — {_session.Messages.Count} messages remaining");
 
         if (_sink is not null)
-            await _sink.OnCompactionAsync(report.MessagesCompressed, report.Duration.TotalSeconds, _session.Checkpoints.Count, report.SummaryText, reason,
+            await _sink.OnCompactionAsync(report.MessagesCompressed, report.Duration.TotalSeconds, checkpointsFolded, report.SummaryText, reason,
                 report.MessagesBefore, report.MessagesAfter, report.TokensBefore, report.TokensAfter, report.Chunks);
 
         await EmitUsageAsync();
+        return replaced;
     }
 
     /// <summary>
