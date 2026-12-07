@@ -100,6 +100,7 @@ public static class ConfigLoader
             config.Llm.ApiKey = ReadDefaultKeyFromSecrets(config.DataDirectory);
 
         ApplyEnvironmentOverrides(config);
+        config.Context.HotReload = true;
         config.ResolveVision();
 
         if (!config.Llm.ContextSizeExplicit &&

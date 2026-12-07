@@ -83,10 +83,16 @@ public static class ContextBudget
         return Math.Max(1, Math.Min(Share(contextSize, checkpointPct), compactAt - gap));
     }
 
+    /// <summary>
+    /// The triggers to show on a gauge: from the thresholds as they are now, including a change
+    /// the loop has not reached a safe point for yet (see <see cref="ContextThresholdsLive"/>).
+    /// </summary>
     public static (int CheckpointAt, int CompactAt) Thresholds(int contextSize, AppConfig config, int toolDefTokens)
-        => (CheckpointAt(contextSize, config.Llm.MaxOutputTokens, toolDefTokens,
-                config.Context.CheckpointPctValue, config.Context.CompactPctCap),
-            CompactAt(contextSize, config.Llm.MaxOutputTokens, toolDefTokens, config.Context.CompactPctCap));
+    {
+        var state = ContextThresholdsLive.For(config).Pending;
+        return (CheckpointAt(contextSize, config.Llm.MaxOutputTokens, toolDefTokens, state.CheckpointPct, state.CompactCap),
+            CompactAt(contextSize, config.Llm.MaxOutputTokens, toolDefTokens, state.CompactCap));
+    }
 
     private static int Share(int contextSize, double pct) => Math.Max(0, (int)(contextSize * pct));
 

@@ -164,6 +164,7 @@ public sealed class AcpTurnRunner : IAcpEventSink
         "- `/compact [focus]` — summarize history to free context space\n" +
         "- `/playbook <name> [--resume] [--key=value...]` — run a playbook directly (no LLM narration)\n" +
         "- `/plans` — list this session's plans and their statuses\n" +
+        "- `/settings context [checkpoint <pct> | compact <pct|none> | reset]` — view or change the context thresholds live\n" +
         "- `/help` — show this list\n\n" +
         "Also available: `/clear`, `/sessions`, `/undo`, `/redo`, `/stop`.";
 
@@ -179,6 +180,17 @@ public sealed class AcpTurnRunner : IAcpEventSink
                 await OnTextDeltaAsync(SlashHelpText());
                 await _writer.WriteEventAsync("done", new { });
                 return true;
+
+            case "/settings":
+            case "/config":
+            {
+                var (reply, _) = OpenMono.Commands.SettingsCommand.Run(
+                    args.Split(' ', StringSplitOptions.RemoveEmptyEntries), _loopFactory.Config,
+                    _acpSession.State.ContextSizeOr(_loopFactory.Config.Llm.ContextSize), _acpSession.State.Meta.ToolDefTokens);
+                await OnTextDeltaAsync("```\n" + reply + "\n```");
+                await _writer.WriteEventAsync("done", new { });
+                return true;
+            }
 
             case "/mode":
                 await Settings.SetPlanModeAsync(!_acpSession.PlanMode, ct);

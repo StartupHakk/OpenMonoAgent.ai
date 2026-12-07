@@ -491,7 +491,7 @@ store is read-only, so grant and revoke run on the host. Restart the agent to ap
             $"set {key} = {fraction.ToString(CultureInfo.InvariantCulture)} ({fraction * 100:0.##}% of the context window)  [{path}]",
         };
         if (ContextThresholdsConfig.ConsistencyWarning(root) is { } warning) lines.Add(warning);
-        lines.Add("restart the agent to apply (a running agent keeps its current thresholds)." +
+        lines.Add("a running agent picks this up at its next step, no restart needed." +
                   ContextThresholdsConfig.EnvOverrideNote(key, Environment.GetEnvironmentVariable));
         return (string.Join('\n', lines), 0);
     }
@@ -522,7 +522,7 @@ store is read-only, so grant and revoke run on the host. Restart the agent to ap
         {
             return ($"error: could not write {path}: {ex.Message}", 1);
         }
-        var suffix = ContextThresholdsConfig.IsKey(key) ? "; restart the agent to apply" : "";
+        var suffix = ContextThresholdsConfig.IsKey(key) ? "; a running agent picks this up at its next step" : "";
         return ($"unset {key}  [{path}]{suffix}", 0);
     }
 

@@ -64,6 +64,9 @@ public static class AcpEndpoints
         // Plan history for the session (newest first) — extension side drawer /
         // TUI /plans hydrate from here after reload.
         app.MapGet("/api/v1/sessions/{id}/plans", GetPlansAsync);
+
+        // Context checkpoint/compaction thresholds, readable and changeable while the agent runs.
+        AcpContextThresholdEndpoints.Map(app);
     }
 
 

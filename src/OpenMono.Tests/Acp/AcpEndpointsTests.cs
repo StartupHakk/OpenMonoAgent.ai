@@ -139,6 +139,127 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
 
 
 
+    // ── live context thresholds ─────────────────────────────────────────────
+
+    private async Task<JsonDocument> PutThresholds(object body, HttpStatusCode expected = HttpStatusCode.OK)
+    {
+        var res = await _client.PutAsJsonAsync("/api/v1/context-thresholds", body);
+        res.StatusCode.Should().Be(expected);
+        return JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task ContextThresholds_get_reports_defaults_sources_and_trigger_tokens()
+    {
+        var res = await _client.GetAsync("/api/v1/context-thresholds");
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        var root = doc.RootElement;
+        root.GetProperty("checkpoint").GetProperty("percent").GetDouble().Should().Be(85);
+        root.GetProperty("checkpoint").GetProperty("source").GetString().Should().Be("default");
+        root.GetProperty("checkpoint").GetProperty("min_percent").GetInt32().Should().Be(50);
+        root.GetProperty("checkpoint").GetProperty("max_percent").GetInt32().Should().Be(95);
+        root.GetProperty("compact").GetProperty("percent").ValueKind.Should().Be(JsonValueKind.Null);
+        root.GetProperty("compact").GetProperty("max_percent").GetInt32().Should().Be(99);
+        root.GetProperty("checkpoint_at_tokens").GetInt32().Should().BeGreaterThan(0);
+        root.GetProperty("compact_at_tokens").GetInt32().Should().BeGreaterThan(root.GetProperty("checkpoint_at_tokens").GetInt32());
+    }
+
+    [Fact]
+    public async Task ContextThresholds_put_applies_live_writes_the_file_and_updates_the_triggers()
+    {
+        var cfg = _app.Services.GetRequiredService<AppConfig>();
+        var before = (await (await _client.GetAsync("/api/v1/context-thresholds")).Content.ReadAsStringAsync());
+        using var beforeDoc = JsonDocument.Parse(before);
+        var beforeAt = beforeDoc.RootElement.GetProperty("checkpoint_at_tokens").GetInt32();
+
+        using var doc = await PutThresholds(new { checkpoint_pct = 92 });
+        var root = doc.RootElement;
+        root.GetProperty("ok").GetBoolean().Should().BeTrue();
+        root.GetProperty("checkpoint").GetProperty("percent").GetDouble().Should().Be(92);
+        root.GetProperty("checkpoint").GetProperty("source").GetString().Should().Be("live");
+        root.GetProperty("checkpoint_at_tokens").GetInt32().Should().BeGreaterThan(beforeAt);
+        root.GetProperty("pending_apply").GetBoolean().Should().BeTrue("the loop switches at its next safe point");
+
+        File.ReadAllText(Path.Combine(_tempDir, "settings.json")).Should().Contain("0.92");
+
+        // The loop's own numbers move at the safe point, not before.
+        cfg.Context.CheckpointPct.Should().BeNull();
+        OpenMono.Session.ContextThresholdsLive.For(cfg).Refresh().Should().BeTrue();
+        cfg.Context.CheckpointPct.Should().Be(0.92);
+    }
+
+    [Fact]
+    public async Task ContextThresholds_put_accepts_strings_and_fractions_and_resets_with_null()
+    {
+        using (var d1 = await PutThresholds(new { checkpoint_pct = "90%", compact_pct = 0.95 }))
+        {
+            d1.RootElement.GetProperty("checkpoint").GetProperty("percent").GetDouble().Should().Be(90);
+            d1.RootElement.GetProperty("compact").GetProperty("percent").GetDouble().Should().Be(95);
+        }
+        using (var d2 = await PutThresholds(new { compact_pct = (string?)null }))
+        {
+            d2.RootElement.GetProperty("compact").GetProperty("percent").ValueKind.Should().Be(JsonValueKind.Null);
+            d2.RootElement.GetProperty("checkpoint").GetProperty("percent").GetDouble().Should().Be(90);
+        }
+        using var d3 = await PutThresholds(new { reset = true });
+        d3.RootElement.GetProperty("checkpoint").GetProperty("percent").GetDouble().Should().Be(85);
+        d3.RootElement.GetProperty("checkpoint").GetProperty("is_default").GetBoolean().Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData("""{"checkpoint_pct": 96}""")]
+    [InlineData("""{"checkpoint_pct": 49}""")]
+    [InlineData("""{"compact_pct": 100}""")]
+    [InlineData("""{"checkpoint_pct": "lots"}""")]
+    [InlineData("""{"checkpoint_pct": true}""")]
+    [InlineData("""{}""")]
+    [InlineData("""[1]""")]
+    public async Task ContextThresholds_put_rejects_bad_input_and_changes_nothing(string json)
+    {
+        var res = await _client.PutAsync("/api/v1/context-thresholds",
+            new StringContent(json, System.Text.Encoding.UTF8, "application/json"));
+        res.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        File.Exists(Path.Combine(_tempDir, "settings.json")).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task ContextThresholds_put_is_all_or_nothing()
+    {
+        using var _ = await PutThresholds(new { checkpoint_pct = 90, compact_pct = 100 }, HttpStatusCode.BadRequest);
+        File.Exists(Path.Combine(_tempDir, "settings.json")).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task ContextThresholds_put_warns_when_the_checkpoint_is_not_below_the_cap()
+    {
+        using var doc = await PutThresholds(new { checkpoint_pct = 90, compact_pct = 80 });
+        doc.RootElement.GetProperty("warnings").EnumerateArray().Select(w => w.GetString())
+            .Should().Contain(w => w!.Contains("at or above the compaction cap"));
+    }
+
+    [Fact]
+    public async Task ContextThresholds_use_the_selected_sessions_window()
+    {
+        var sid = await CreateSessionAsync();
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var window = store.TryGet(sid)!.State.ContextSizeOr(_app.Services.GetRequiredService<AppConfig>().Llm.ContextSize);
+        var res = await _client.GetAsync($"/api/v1/context-thresholds?session={sid}");
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("context_window").GetInt32().Should().Be(window);
+    }
+
+    [Fact]
+    public async Task ContextThresholds_require_the_token()
+    {
+        using var raw = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_port}") };
+        (await raw.GetAsync("/api/v1/context-thresholds")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        var put = await raw.PutAsync("/api/v1/context-thresholds",
+            new StringContent("""{"checkpoint_pct":90}""", System.Text.Encoding.UTF8, "application/json"));
+        put.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        File.Exists(Path.Combine(_tempDir, "settings.json")).Should().BeFalse();
+    }
+
     [Fact]
     public async Task GetDiscovery_returns_agent_metadata()
     {

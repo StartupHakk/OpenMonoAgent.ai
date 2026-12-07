@@ -435,6 +435,13 @@ public sealed class ContextConfig
     public double? CompactPct { get; set; }
     public int? ImageTokens { get; set; }
 
+    /// <summary>
+    /// True when this config came from <c>ConfigLoader.Load</c>: the settings files are the
+    /// source of the two thresholds above and a running agent re-reads them at its safe points
+    /// (see <c>ContextThresholdsLive</c>). Hand-built configs stay as constructed.
+    /// </summary>
+    public bool HotReload { get; set; }
+
     public double CheckpointPctValue => CheckpointPct is > 0 and < 1 ? CheckpointPct.Value : DefaultCheckpointPct;
     /// <summary>Optional cap on the compaction trigger as a share of the window; null = none.</summary>
     public double? CompactPctCap => CompactPct is > 0 and < 1 ? CompactPct : null;

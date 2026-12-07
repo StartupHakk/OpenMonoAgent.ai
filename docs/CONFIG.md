@@ -654,16 +654,55 @@ Thresholds for automatic checkpointing and compaction. All are optional.
 
 | Where | How | Wins over |
 |-------|-----|-----------|
-| Environment | `OPENMONO_CHECKPOINT_PCT=0.9`, `OPENMONO_COMPACT_PCT=0.95` (fractions between 0 and 1) | everything below |
-| VS Code extension | `openmono.context.checkpointPct`, `openmono.context.compactPct` (percent, empty by default). The extension passes them to the agent container as the two environment variables above, only when set | the files |
+| Live change | `/settings context ...` in the TUI or chat, the extension's Settings page, `PUT /api/v1/context-thresholds`; held by the running agent and also written to the user file | everything below, until the agent restarts |
+| Environment | `OPENMONO_CHECKPOINT_PCT=0.9`, `OPENMONO_COMPACT_PCT=0.95` (fractions between 0 and 1) | the files |
 | Project file | `<workspace>/.openmono/settings.json` | the user file |
 | User file | `~/.openmono/settings.json` (inside the extension's container: the same file, mounted from the host; `$OPENMONO_DATA_DIR/settings.json` when that is set) | the defaults |
 | Default | checkpoint 85%, no compaction cap | |
 
-The agent reads the files and the environment once, at start, so a change needs an agent restart
-(in VS Code, changing a context setting offers one; it never restarts on its own, because that
-ends a run in progress). An environment value wins over the files, so leave the VS Code settings
-empty when you manage the thresholds in the file.
+The VS Code settings `openmono.context.checkpointPct` / `compactPct` (percent, empty by default)
+are not a layer of their own: the extension pushes a filled-in one to the agent as a live change
+whenever it connects and whenever the setting changes, and its Settings page writes both.
+
+#### Changing them while the agent runs
+
+No restart is needed. The agent re-resolves the thresholds at a safe point: at the start of each
+turn and before each checkpoint/compaction check of a turn, never inside a summary call. A run in
+progress is never interrupted; it switches at its next step. Gauges (the extension's context ring)
+show the new trigger points at once, because they read the thresholds as they are now.
+
+- **Files.** The agent checks the modification time of the user and project `settings.json` (two
+  stat calls) at those points, so editing the file by hand, or `openmono config context set ...`
+  from another shell, is picked up without anything else. A hand edit of a key also drops a live
+  value for that key, so the later edit is never shadowed.
+- **Live change.** `/settings context checkpoint 90`, `/settings context compact none`,
+  `/settings context reset` (also `/config ...`), in the TUI and in the chat (ACP) slash commands,
+  and the endpoint below. A live change is validated like the CLI (checkpoint 50–95%, cap 50–99%),
+  written to the user file (so it survives a restart) and held in memory, where it outranks an
+  environment variable. That is why an `OPENMONO_*_PCT` set in the container does not mask it. A
+  reset removes the key from the user file and the live value, and the next layer (environment,
+  project file, user file, default) applies again.
+- **After a restart** the live layer is gone: the environment, then the files, apply as written.
+  If an environment variable or a project value outranks the saved one, the change reports what a
+  restart would use. The VS Code extension no longer passes the thresholds as container environment
+  for this reason.
+
+`GET|PUT /api/v1/context-thresholds` (same bearer token and Host/Origin checks as every ACP route;
+`?session=<id>` or `"session"` in the body selects the window the trigger tokens are for):
+
+```
+PUT {"checkpoint_pct": 90, "compact_pct": null}        # percent (90, "90%") or fraction (0.9); null/"default" resets; {"reset": true} resets both
+ -> {"ok": true,
+     "checkpoint": {"percent": 90, "source": "live", "source_detail": "...", "min_percent": 50, "max_percent": 95, ...},
+     "compact":    {"percent": null, "source": "default", "min_percent": 50, "max_percent": 99, ...},
+     "context_window": 65536, "checkpoint_at_tokens": 58982, "compact_at_tokens": 57344,
+     "applied": {"checkpoint_at_tokens": 55705, "compact_at_tokens": 57344}, "pending_apply": true,
+     "warnings": [...], "precedence": ["live", "env", "project", "user", "default"]}
+```
+
+A bad value answers 400 and nothing changes (all fields are checked before any is written). A
+checkpoint at or above the cap is accepted with a warning in `warnings`. While a turn streams, the
+session also gets a `usage` event with the new `checkpoint_at_tokens` / `compact_at_tokens`.
 
 Example `~/.openmono/settings.json` (shares are fractions of the window; other keys are untouched):
 
@@ -685,6 +724,15 @@ openmono config context --window 64k             # trigger tokens for a given wi
 openmono config context set checkpoint 90        # same as: openmono config set context.checkpoint_pct 90
 openmono config context set compact 95           # optional cap, same as: openmono config set context.compact_pct 95
 openmono config context unset compact            # back to the default (also: checkpoint, all)
+```
+
+Inside a running TUI or chat session:
+
+```
+/settings context                       # show values, sources and trigger tokens for this session's window
+/settings context checkpoint 90         # change live
+/settings context compact none          # remove the cap
+/settings context reset                 # remove both saved values
 ```
 
 The launcher's `openmono config` (bash, needs `jq`) has the same `context set|unset` and validation

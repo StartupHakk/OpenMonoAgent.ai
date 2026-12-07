@@ -98,7 +98,7 @@ public static class ContextThresholdsConfig
         var name = IsCompact(key) ? CompactEnv : CheckpointEnv;
         return string.IsNullOrEmpty(env(name))
             ? ""
-            : $"\nnote: {name} is set in this environment and overrides the settings file wherever it is set (the VS Code extension sets it when its context setting is filled in).";
+            : $"\nnote: {name} is set in this environment and overrides the settings file wherever it is set (a running agent applies a change made through /settings or the extension even so, until it restarts).";
     }
 
     private static double? ReadFraction(JsonNode? root, string dottedKey)
@@ -169,41 +169,16 @@ public static class ContextThresholdsConfig
         return tokens >= 2048;
     }
 
-    private sealed record Resolved(double? Value, bool Valid, string Source);
-
-    private static Resolved Resolve(string key, string envName, string userPath, string projectPath, Func<string, string?> env)
-    {
-        var fromEnv = env(envName);
-        if (!string.IsNullOrEmpty(fromEnv))
-        {
-            if (double.TryParse(fromEnv, NumberStyles.Float, CultureInfo.InvariantCulture, out var e) && e is > 0 and < 1)
-                return new(e, true, $"environment ({envName})");
-            // The loader ignores an unusable value and keeps what the files gave.
-        }
-        foreach (var (path, label) in new[] { (projectPath, $"project settings ({projectPath})"), (userPath, $"settings file ({userPath})") })
-        {
-            if (!File.Exists(path)) continue;
-            try
-            {
-                var root = JsonNode.Parse(File.ReadAllText(path));
-                var d = ReadFraction(root, key);
-                if (d is not null) return new(d, d is > 0 and < 1, label);
-            }
-            catch (Exception) { /* unreadable file: the agent skips it too */ }
-        }
-        return new(null, true, "default");
-    }
-
     /// <summary>The <c>config context</c> report.</summary>
     internal static string Show(string dataDir, string cwd, Func<string, string?> env, int? windowOverride)
     {
         var userPath = Path.Combine(dataDir, "settings.json");
-        var projectPath = Path.Combine(cwd, ".openmono", "settings.json");
-        var cp = Resolve(CheckpointKey, CheckpointEnv, userPath, projectPath, env);
-        var cap = Resolve(CompactKey, CompactEnv, userPath, projectPath, env);
+        var state = ContextThresholdsLive.Resolve(dataDir, cwd, env);
+        var cp = state.Checkpoint;
+        var cap = state.Compact;
 
-        var checkpointPct = cp.Valid && cp.Value is { } c ? c : ContextConfig.DefaultCheckpointPct;
-        double? compactCap = cap.Valid && cap.Value is { } k ? k : null;
+        var checkpointPct = state.CheckpointPct;
+        double? compactCap = state.CompactCap;
 
         var sb = new StringBuilder();
         sb.AppendLine("Context thresholds");
@@ -239,19 +214,19 @@ public static class ContextThresholdsConfig
         {
             ["context"] = new JsonObject
             {
-                ["checkpoint_pct"] = cp.Valid && cp.Value is not null ? cp.Value : null,
+                ["checkpoint_pct"] = cp.Valid && cp.Fraction is not null ? cp.Fraction : null,
                 ["compact_pct"] = compactCap,
             },
         });
         if (warning is not null) sb.AppendLine().AppendLine(warning);
-        if (!cp.Valid) sb.AppendLine().AppendLine($"warning: checkpoint_pct from {cp.Source} is not between 0 and 1, so the default applies.");
-        if (!cap.Valid) sb.AppendLine().AppendLine($"warning: compact_pct from {cap.Source} is not between 0 and 1, so it is ignored.");
+        if (!cp.Valid) sb.AppendLine().AppendLine($"warning: checkpoint_pct from {cp.Detail} is not between 0 and 1, so the default applies.");
+        if (!cap.Valid) sb.AppendLine().AppendLine($"warning: compact_pct from {cap.Detail} is not between 0 and 1, so it is ignored.");
         sb.AppendLine();
-        sb.Append("Change with: openmono config context set checkpoint <pct>   (a running agent applies it after a restart)");
+        sb.Append("Change with: openmono config context set checkpoint <pct>   (a running agent applies it at its next step; from inside a session use /settings)");
         return sb.ToString();
     }
 
-    private static string Describe(Resolved r) => r.Source == "default" ? "default" : r.Source + (r.Valid ? "" : " (invalid)");
+    private static string Describe(ThresholdValue r) => r.Kind == "default" ? "default" : r.Detail + (r.Valid ? "" : " (invalid)");
 
     private static string TriggerLine(int window, int maxOut, double checkpointPct, double? compactCap)
     {

@@ -605,6 +605,8 @@ public sealed class ConversationLoop : IDisposable
         // estimated or sent, so it never reaches the server whole.
         await SpillOversizedUserMessagesAsync(ct);
 
+        // Safe point: pick up a threshold change made while the agent runs (never inside a summary).
+        ContextThresholdsLive.For(_config).Refresh();
         var (preForwardEstimate, preToolDefTokens) = EstimateForward();
         _output.WriteDebug($"[OMA_TRIGGER] pre-turn forward={preForwardEstimate} contextSize={EffectiveContextSize} ratio={_serverTokenRatio:0.00} " +
                            $"checkpointAt={_checkpointer.CheckpointThreshold(preToolDefTokens)} compactAt={_compactor.CompactionThreshold(preToolDefTokens)}");
@@ -768,6 +770,7 @@ public sealed class ConversationLoop : IDisposable
                     }
                 }
 
+                ContextThresholdsLive.For(_config).Refresh();
                 var (iterForwardEstimate, iterToolDefTokens) = EstimateForward();
                 _output.WriteDebug($"[OMA_TRIGGER] mid-turn forward={iterForwardEstimate} contextSize={EffectiveContextSize} ratio={_serverTokenRatio:0.00}");
                 if (midTurnFolds < MaxMidTurnFolds && _checkpointer.NeedsCheckpoint(_session, iterForwardEstimate, iterToolDefTokens))

@@ -89,7 +89,7 @@ public sealed class ContextThresholdsConfigTests : IDisposable
         var (output, code) = ConfigCommand.Run(["set", "context.checkpoint_pct", "90"]);
 
         code.Should().Be(0, output);
-        output.Should().Contain("0.9 (90%").And.Contain("restart the agent");
+        output.Should().Contain("0.9 (90%").And.Contain("next step");
         var s = Settings();
         s["context"]!["checkpoint_pct"]!.GetValue<double>().Should().BeApproximately(0.9, 1e-9);
         s["context"]!["image_tokens"]!.GetValue<int>().Should().Be(900);

@@ -3794,7 +3794,7 @@ cmd_config() {
         echo "                      Show or change when the agent checkpoints and compacts"
         echo "  set context.checkpoint_pct <pct>   Checkpoint at this share of the context window (50-95)"
         echo "  set context.compact_pct <pct>      Optional cap on when compaction fires (50-99)"
-        echo "                      (90, 90% or 0.9; restart the agent to apply)"
+        echo "                      (90, 90% or 0.9; a running agent applies it at its next step)"
         echo "  list                Print the whole settings file (default)"
         echo "  backends <sub>      Manage inference backends (list|add|set|remove|set-default|set-key)"
         echo "  trust <sub>         Workspace trust (list|status|grant|revoke); see: openmono config trust --help"
@@ -4000,7 +4000,7 @@ cmd_config() {
                         printf '  %-16s %s\n' "$_cx_name" "$_cx_src"
                     done
                     echo "  order: environment, a workspace's .openmono/settings.json, settings file, default (this view reads the first and third)"
-                    echo "Change with: openmono config context set checkpoint <pct> (restart the agent to apply)"
+                    echo "Change with: openmono config context set checkpoint <pct> (a running agent applies it at its next step)"
                     ;;
                 *)
                     err "Usage: openmono config context [set <checkpoint|compact> <pct> | unset <checkpoint|compact>]"
