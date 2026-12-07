@@ -328,8 +328,8 @@ fi
 if [ "$OPENMONO_ROLE" != "agent" ]; then
     _INFERENCE_PORT="${OPENMONO_PORT:-${INFERENCE_PORT:-${LLAMA_PORT:-${STRATA_PORT:-}}}}"
     if [ -z "$_INFERENCE_PORT" ] && command -v jq &>/dev/null \
-        && [ -f "$HOME/.openmono/settings.json" ]; then
-        _INFERENCE_PORT="$(jq -r '.inference.port // empty' "$HOME/.openmono/settings.json" 2>/dev/null || true)"
+        && [ -f "$(_omc="$HOME/.openmono-config"; [[ -f "$_omc/settings.json" ]] || _omc="$HOME/.openmono"; printf %s "$_omc")/settings.json" ]; then
+        _INFERENCE_PORT="$(jq -r '.inference.port // empty' "$(_omc="$HOME/.openmono-config"; [[ -f "$_omc/settings.json" ]] || _omc="$HOME/.openmono"; printf %s "$_omc")/settings.json" 2>/dev/null || true)"
     fi
     if [ -z "$_INFERENCE_PORT" ] && [ -f "$HOME/.openmono/strata.env" ]; then
         _INFERENCE_PORT="$(bash -c 'source "$1" 2>/dev/null; printf "%s" "${INFERENCE_PORT:-${STRATA_PORT:-}}"' _ "$HOME/.openmono/strata.env")"

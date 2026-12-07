@@ -10,7 +10,7 @@ public static class ConfigLoader
     /// <summary>Default backend key from <c>backend-secrets.json</c>, or null.</summary>
     internal static string? ReadDefaultKeyFromSecrets(string dataDirectory)
     {
-        var path = Path.Combine(dataDirectory, "backend-secrets.json");
+        var path = ConfigPaths.Secrets(dataDirectory);
         try
         {
             if (!File.Exists(path)) return null;
@@ -59,7 +59,7 @@ public static class ConfigLoader
             RepetitionPenalty = 1.0,
         };
 
-        var userConfigPath = Path.Combine(config.DataDirectory, "settings.json");
+        var userConfigPath = ConfigPaths.Settings(config.DataDirectory);
         // OPENMONO_DATA_DIR must be applied BEFORE the merge below, otherwise a
         // relocated (or test-isolated) data directory is ignored for the user
         // settings file and the machine-global ~/.openmono/settings.json is
@@ -68,7 +68,7 @@ public static class ConfigLoader
         var dataDirOverride = Environment.GetEnvironmentVariable("OPENMONO_DATA_DIR");
         if (!string.IsNullOrEmpty(dataDirOverride))
             config.DataDirectory = dataDirOverride;
-        userConfigPath = Path.Combine(config.DataDirectory, "settings.json");
+        userConfigPath = ConfigPaths.Settings(config.DataDirectory);
         MergeFromFile(config, userConfigPath, warn, trustGitSection: true);
         // preferences.json: allowlisted keys only (git profiles/default, context
         // thresholds), overriding settings.json; everything below still wins.

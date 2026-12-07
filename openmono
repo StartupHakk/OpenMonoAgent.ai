@@ -224,7 +224,7 @@ _export_gateway_bind() {
 # has not run yet — the setup flow writes the key itself).
 _sync_api_key_to_settings() {
     local key="$1"
-    local settings="$HOME/.openmono/settings.json"
+    local settings; settings="$(_om_cfg settings.json)"
     [[ -n "$key" && -f "$settings" ]] || return 0
     command -v jq &>/dev/null || return 0
     om_bk_set_managed_key "$settings" "$key" >/dev/null 2>&1 || true
@@ -237,7 +237,7 @@ _sync_api_key_to_settings() {
 # the backends actually read. These helpers wire that into start/stop/restart.
 APPLY_SETTINGS="$REPO_DIR/scripts/apply_settings.sh"
 
-_settings_file() { printf '%s' "$HOME/.openmono/settings.json"; }
+_settings_file() { _om_cfg settings.json; }
 
 _refresh_inference_env() {
     INFERENCE_PORT="$(_env_get INFERENCE_PORT)"
@@ -480,7 +480,7 @@ _sync_agent_web_config() {
     local key; key="$(_env_get LLAMA_API_KEY)"
     if [[ -n "$key" ]]; then
         cmd_config set web.gateway_key "$key" >/dev/null
-        local _bk_dir="$HOME/.openmono"
+        local _bk_dir; _bk_dir="$(_om_cfg_dir)"
         if [[ -n "$(om_bk_managed_name "$_bk_dir")" ]]; then
             [[ -n "$(om_bk_managed_key "$_bk_dir")" ]] \
                 || om_bk_set_managed_key "$_bk_dir/settings.json" "$key" >/dev/null
@@ -902,7 +902,7 @@ cmd_setup() {
 
     INSTALL_DIR="${INSTALL_DIR:-$HOME/openmono.ai}"
     INFERENCE_PORT="${INFERENCE_PORT:-${LLAMA_PORT:-${STRATA_PORT:-7474}}}"
-    local settings_dir="$HOME/.openmono"
+    local settings_dir; settings_dir="$(_om_cfg_dir)"
     local settings_file="$settings_dir/settings.json"
     mkdir -p "$settings_dir"
     if [[ ! -f "$settings_file" ]]; then
@@ -1713,7 +1713,7 @@ cmd_agent_host() {
     done
 
     # Fail fast when no inference is configured (local or relay).
-    local settings="$HOME/.openmono/settings.json"
+    local settings; settings="$(_om_cfg settings.json)"
     local cfg_endpoint=""
     if [[ -f "$settings" ]] && command -v jq &>/dev/null; then
         if ! jq -e . "$settings" >/dev/null 2>&1; then
@@ -1831,15 +1831,84 @@ cmd_agent() {
     esac
 }
 
-# docker-compose.yml mounts settings.json and trusted-workspaces.json read-only over
-# the ~/.openmono mount in agent containers. Create them (0600) when missing so
-# Docker never makes a directory in their place.
+# Host side: settings.json, trusted-workspaces.json, backends.json and
+# backend-secrets.json live in <data-dir>-config/ (~/.openmono-config/, 0700), which agent
+# sessions mount read-only as ONE directory: a host-side atomic write (temp file + rename)
+# then reaches running sessions, which a single-file bind mount never shows. It sits beside
+# ~/.openmono rather than inside it because sessions mount ~/.openmono read-write.
+# First run: copy the files there (backup in backups/layout-<UTC>), seed settings and the
+# trust store. Every run: keep each legacy name a symlink into it for older tools, and set
+# aside (never read) anything that replaced one. Same steps as `config migrate --layout`.
+_om_config_layout() {
+    local data="${1:-$HOME/.openmono}"
+    local cfg="${data%/}-config"
+    local names=(settings.json trusted-workspaces.json backends.json backend-secrets.json)
+    local stamp migrated=0 n target
+    stamp="$(date -u +%Y%m%d%H%M%S)000"
+    mkdir -p "$data" || return 1
+    if [[ ! -f "$cfg/settings.json" ]]; then
+        if [[ -d "$cfg" ]] && ! rmdir "$cfg" 2>/dev/null; then
+            echo "openmono: $cfg exists but has no settings.json; move it aside and retry" >&2
+            return 1
+        fi
+        local stage
+        stage="$(mktemp -d "${cfg}.tmp-XXXXXX")" || return 1
+        chmod 700 "$stage"
+        if ! ( umask 077
+               mkdir -p "$stage/backups/layout-$stamp" || exit 1
+               for n in "${names[@]}"; do
+                   if [[ -f "$data/$n" ]]; then
+                       cp "$data/$n" "$stage/$n" && cp "$data/$n" "$stage/backups/layout-$stamp/$n" || exit 1
+                       chmod 600 "$stage/$n" "$stage/backups/layout-$stamp/$n"
+                   fi
+               done
+               [[ -f "$stage/settings.json" ]] || printf '{}\n' > "$stage/settings.json"
+               [[ -f "$stage/trusted-workspaces.json" ]] \
+                   || printf '{\n  "version": 1,\n  "workspaces": {}\n}\n' > "$stage/trusted-workspaces.json" ); then
+            rm -rf -- "$stage"
+            return 1
+        fi
+        if mv "$stage" "$cfg" 2>/dev/null; then
+            migrated=1
+            echo "openmono: moved the configuration files to $cfg (backup: backups/layout-$stamp)" >&2
+        else
+            rm -rf -- "$stage"
+            [[ -f "$cfg/settings.json" ]] || return 1
+        fi
+    fi
+    for n in "${names[@]}"; do
+        [[ -f "$cfg/$n" ]] || continue
+        target="../$(basename "$cfg")/$n"
+        [[ -L "$data/$n" && "$(readlink "$data/$n")" == "$target" ]] && continue
+        if [[ -d "$data/$n" && ! -L "$data/$n" ]]; then
+            echo "openmono: $data/$n is a directory; it is not used (the file lives in $cfg)" >&2
+            continue
+        fi
+        if [[ "$migrated" != 1 && ( -e "$data/$n" || -L "$data/$n" ) ]]; then
+            mkdir -p "$cfg/backups" && mkdir -p -m 700 "$cfg/backups/stray-$stamp" || return 1
+            mv -f "$data/$n" "$cfg/backups/stray-$stamp/$n" || return 1
+            echo "openmono: $data/$n was replaced by another file; it was set aside in $cfg/backups/stray-$stamp and is not used" >&2
+        fi
+        ln -s "$target" "$data/.$n.lnk-$$" && mv -f "$data/.$n.lnk-$$" "$data/$n" || return 1
+    done
+}
+
+# Directory holding settings.json, trusted-workspaces.json, backends.json and
+# backend-secrets.json: ~/.openmono-config once it is in use, else ~/.openmono.
+_om_cfg_dir() {
+    if [[ -f "${HOME}/.openmono-config/settings.json" ]]; then printf '%s' "${HOME}/.openmono-config"
+    else printf '%s' "${HOME}/.openmono"; fi
+}
+_om_cfg() { printf '%s/%s' "$(_om_cfg_dir)" "$1"; }
+
+# docker-compose.yml mounts ~/.openmono-config read-only in agent containers. Create it
+# (and move the files there) first so Docker never makes an empty directory instead.
 _seed_agent_ro_files() {
     mkdir -p "${HOME}/.openmono"
-    [[ -e "${HOME}/.openmono/settings.json" ]] \
-        || ( umask 077; printf '{}\n' > "${HOME}/.openmono/settings.json" )
-    [[ -e "${HOME}/.openmono/trusted-workspaces.json" ]] \
-        || ( umask 077; printf '{\n  "version": 1,\n  "workspaces": {}\n}\n' > "${HOME}/.openmono/trusted-workspaces.json" )
+    if ! _om_config_layout "${HOME}/.openmono"; then
+        err "could not prepare ~/.openmono-config (read-only settings, trust and backends for agent sessions)"
+        return 1
+    fi
     # Writable preferences (git profiles, context thresholds). Not bind-mounted on its
     # own: the sandbox reaches it through the read-write ~/.openmono mount.
     [[ -e "${HOME}/.openmono/preferences.json" || -L "${HOME}/.openmono/preferences.json" ]] \
@@ -1857,7 +1926,7 @@ _om_pref_key() {
 # binary does the move (same rules and backup as everywhere else) in a one-shot
 # container with no network; it only runs while settings.json still has such keys.
 _migrate_preferences() {
-    local s="${HOME}/.openmono/settings.json"
+    local s; s="$(_om_cfg settings.json)"
     [[ -f "$s" && ! -L "$s" ]] || return 0
     if command -v jq &>/dev/null; then
         jq -e '((.git? // {}) | type == "object" and (has("profiles") or has("default")))
@@ -1867,9 +1936,12 @@ _migrate_preferences() {
         grep -Eq '"(git|checkpoint_pct|compact_pct)"' "$s" || return 0
     fi
     docker image inspect openmono-agent:latest >/dev/null 2>&1 || return 0
+    local cfg_mount=()
+    [[ -d "${HOME}/.openmono-config" ]] && cfg_mount=(-v "${HOME}/.openmono-config:/home/agent/.openmono-config")
     docker run --rm --network none \
         --user "$(id -u):$(id -g)" \
         -v "${HOME}/.openmono:/home/agent/.openmono" \
+        "${cfg_mount[@]}" \
         -v "/dev/null:/home/agent/.openmono/host-bridge.json:ro" \
         -e HOME=/home/agent \
         -e OPENMONO_DATA_DIR=/home/agent/.openmono \
@@ -1883,7 +1955,7 @@ cmd_agent_sandbox() {
     export WORKSPACE
 
     mkdir -p "${HOME}/.openmono"
-    _seed_agent_ro_files
+    _seed_agent_ro_files || return 1
     _migrate_preferences
     _trust_env_warning
     # Defensive: keep host-bridge.json a file. The main compose shadows it with
@@ -1895,7 +1967,7 @@ cmd_agent_sandbox() {
 
     cd "$DOCKER_DIR"
 
-    local settings="$HOME/.openmono/settings.json"
+    local settings; settings="$(_om_cfg settings.json)"
     local cfg_endpoint cfg_web_gateway cfg_web_search cfg_web_scrape
     if [[ -f "$settings" ]] && command -v jq &>/dev/null; then
         if ! jq -e . "$settings" >/dev/null 2>&1; then
@@ -3033,8 +3105,8 @@ _openmono_host_key_to_jq() {
 # ~/.openmono/backend-secrets.json (0600), not in backends.json. jq rewrites
 # preserve unknown fields, same as the C# side.
 _cmd_config_backends() {
-    local backends="$HOME/.openmono/backends.json"
-    local settings="$HOME/.openmono/settings.json"
+    local backends; backends="$(_om_cfg backends.json)"
+    local settings; settings="$(_om_cfg settings.json)"
 
     _backends_usage() {
         cat <<'USAGE'
@@ -3084,8 +3156,8 @@ Examples:
   openmono config backends add relay --endpoint http://relay.openmonoagent.ai:10422 --key-stdin
   openmono config backends set-key relay --key-file ~/relay.key
 
-File: ~/.openmono/backends.json — shared with the agent and the extension.
-Keys: ~/.openmono/backend-secrets.json (0600). backends.json does not store API keys.
+File: ~/.openmono-config/backends.json (~/.openmono/ before the move) — shared with the agent and the extension.
+Keys: backend-secrets.json beside it (0600). backends.json does not store API keys.
 Web gateway keys: "<name>@web_gateway" in the same file; the global one is "@web_gateway"
 (openmono config set web.gateway_key --key-stdin).
 USAGE
@@ -3099,7 +3171,7 @@ USAGE
         echo "${name:-default}"
     }
 
-    local _bk_dir="$HOME/.openmono"
+    local _bk_dir; _bk_dir="$(_om_cfg_dir)"
     # Number of backend entries in the file.
     _backends_count() {
         [[ -f "$backends" ]] || { echo 0; return 0; }
@@ -3147,7 +3219,7 @@ USAGE
     # A third argument "keep" only adds the key when the name has none yet.
     _backends_secret_set() {
         local name="$1" key="$2" mode="${3:-}"
-        local secrets="$HOME/.openmono/backend-secrets.json"
+        local secrets="$(_om_cfg backend-secrets.json)"
         mkdir -p "$(dirname "$secrets")"
         if [[ ! -f "$secrets" ]]; then
             ( umask 077; printf '%s\n' '{}' > "$secrets" )
@@ -3240,12 +3312,12 @@ USAGE
                     def_key="set"
                 fi
             fi
-            if [[ -z "$def_key" && -n "$(om_secret_get "$HOME/.openmono/backend-secrets.json" default)" ]]; then
+            if [[ -z "$def_key" && -n "$(om_secret_get "$(_om_cfg backend-secrets.json)" default)" ]]; then
                 def_key="set"
             fi
             local active secrets secjson
             active="$(_backends_active_default)"
-            secrets="$HOME/.openmono/backend-secrets.json"
+            secrets="$(_om_cfg backend-secrets.json)"
             secjson='{}'
             if [[ -f "$secrets" ]]; then
                 secjson="$(cat "$secrets")"
@@ -3550,7 +3622,7 @@ USAGE
             fi
             # Store the change in the secrets file first; only then drop a legacy
             # api_key field, so a failed secrets write never loses the old key.
-            local secrets="$HOME/.openmono/backend-secrets.json"
+            local secrets="$(_om_cfg backend-secrets.json)"
             _backends_secret_set "$name" "$key" || return 1
             if ! ( umask 077; jq --arg n "$name" 'del(.[$n].api_key)' "$backends" > "$backends.tmp" ); then
                 rm -f "$backends.tmp"; err "could not write $backends"; return 1
@@ -3618,7 +3690,7 @@ _trust_env_warning() {
 # container (no network, workspace read-only, data dir writable) so the digest is
 # computed exactly as the agent computes it; nothing else runs there.
 _cmd_config_trust() {
-    local store="$HOME/.openmono/trusted-workspaces.json"
+    local store; store="$(_om_cfg trusted-workspaces.json)"
     local here="${WORKSPACE:-$(pwd)}"
     [[ "$here" != "/" ]] && here="${here%/}"
     local sub="${1:-list}"
@@ -3652,7 +3724,7 @@ _cmd_config_trust() {
                 filter='del(.workspaces[$k])'
             fi
             local tmp
-            tmp="$(mktemp "$HOME/.openmono/.trusted-workspaces.json.XXXXXX")" || return 1
+            tmp="$(mktemp "$(dirname "$store")/.trusted-workspaces.json.XXXXXX")" || return 1
             if jq --arg k "$key" "$filter" "$store" > "$tmp"; then
                 chmod 600 "$tmp" && mv -f "$tmp" "$store"
             else
@@ -3665,13 +3737,14 @@ _cmd_config_trust() {
             ;;
         status|grant)
             _ensure_docker
-            _seed_agent_ro_files
+            _seed_agent_ro_files || return 1
             local tty_args=(-i)
             [[ -t 0 && -t 1 ]] && tty_args=(-it)
             docker run --rm "${tty_args[@]}" --network none \
                 --user "$(id -u):$(id -g)" \
                 -v "${here}:/workspace:ro" \
                 -v "${HOME}/.openmono:/home/agent/.openmono" \
+                -v "${HOME}/.openmono-config:/home/agent/.openmono-config" \
                 -v "/dev/null:/home/agent/.openmono/host-bridge.json:ro" \
                 -e HOME=/home/agent \
                 -e OPENMONO_DATA_DIR=/home/agent/.openmono \
@@ -3697,7 +3770,7 @@ _cmd_config_trust() {
 }
 
 cmd_config() {
-    local settings="$HOME/.openmono/settings.json"
+    local settings; settings="$(_om_cfg settings.json)"
     # Inline-key tips are for keys typed on the command line, not for internal
     # callers (they pass keys between shell functions, never through argv).
     local _om_from_cli=""
@@ -3840,6 +3913,26 @@ cmd_config() {
         backends)
             shift || true
             _cmd_config_backends "$@"
+            ;;
+        backend)
+            # Short form: add | remove | default | list | set | set-key (host-side writes).
+            shift || true
+            local _bsub="${1:-}"
+            shift || true
+            case "$_bsub" in
+                add|remove|list|set|set-key) _cmd_config_backends "$_bsub" "$@" ;;
+                rm) _cmd_config_backends remove "$@" ;;
+                ls) _cmd_config_backends list "$@" ;;
+                default) _cmd_config_backends set-default "$@" ;;
+                *) echo "Usage: openmono config backend <add|remove|default|list|set|set-key> ..."; [[ "$_bsub" =~ ^(-h|--help|help)$ ]]; return ;;
+            esac
+            ;;
+        migrate)
+            case "${2:-}" in
+                --layout) _om_config_layout "${HOME}/.openmono" && echo "the configuration lives in $(_om_cfg_dir)" ;;
+                --preferences) _migrate_preferences ;;
+                *) err "Usage: openmono config migrate --layout | --preferences"; return 1 ;;
+            esac
             ;;
         trust)
             shift || true
@@ -4256,7 +4349,7 @@ cmd_tunnel() {
                     printf "    ${BOLD}openmono config set llm.endpoint  %s${NC}\n" "$endpoint"
                 printf "    ${BOLD}openmono config set llm.api_key   --key-stdin${NC}   # then paste the new key:\n"
                 printf "    %s\n" "$new_key"
-                [[ -f "$HOME/.openmono/settings.json" ]] && \
+                [[ -f "$(_om_cfg settings.json)" ]] && \
                     echo "  (this machine's settings.json was updated automatically; the lines above are for other agent boxes)"
                 echo ""
             fi

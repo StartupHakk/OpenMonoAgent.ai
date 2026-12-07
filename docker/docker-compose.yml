@@ -170,14 +170,15 @@ services:
     volumes:
       - ${WORKSPACE:-.}:/workspace
       - ${HOME}/.openmono:/home/agent/.openmono
-      # Workspace trust and user settings are read-only inside the sandbox: code the
-      # agent runs could otherwise trust a workspace for itself, or add user-level MCP
-      # servers and hooks that every later run starts. They are changed on the host
-      # (`openmono config set ...`, `openmono config trust grant|revoke`, an editor's
-      # trust prompt). The launcher and the host bridge create both files before they
-      # start this service, so Docker never makes a directory in their place.
-      - ${HOME}/.openmono/settings.json:/home/agent/.openmono/settings.json:ro
-      - ${HOME}/.openmono/trusted-workspaces.json:/home/agent/.openmono/trusted-workspaces.json:ro
+      # User settings, workspace trust, backends and backend keys are read-only inside
+      # the sandbox: code the agent runs could otherwise trust a workspace for itself,
+      # add user-level MCP servers and hooks, or point a backend somewhere else. They
+      # live in ~/.openmono-config/, mounted as ONE read-only directory so host-side
+      # edits (atomic temp + rename) reach running sessions; a single-file bind mount
+      # would keep the old inode. They are changed on the host (`openmono config set`,
+      # `openmono config backend ...`, `openmono config trust grant|revoke`). The
+      # launcher and the host bridge create the directory before they start this service.
+      - ${HOME}/.openmono-config:/home/agent/.openmono-config:ro
       # Host-bridge authority stays host-side. The pair secret file is
       # shadowed by /dev/null so the sandbox can never read, copy, flip
       # sudo_policy, or gut the deny-list. Pairing therefore runs on the
@@ -203,8 +204,8 @@ services:
       - OPENMONO_ENDPOINT=${OPENMONO_ENDPOINT:-http://llama-server:7474}
       - OPENMONO_WORKSPACE=/workspace
       - OPENMONO_HOST_WORKSPACE=${WORKSPACE:-.}
-      # settings.json and the trust store are read-only here (volumes above); git
-      # profiles and context thresholds go to the writable ~/.openmono/preferences.json.
+      # settings, trust and backends are read-only here (volumes above); git profiles
+      # and context thresholds go to the writable ~/.openmono/preferences.json.
       - OPENMONO_SETTINGS_READONLY=1
       # No API key here: anything in `environment` is readable with `docker inspect`.
       # The agent reads its keys from backend-secrets.json in the mounted

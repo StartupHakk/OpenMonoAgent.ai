@@ -16,13 +16,76 @@ mkdir -p "${CONFIG_DIR}" "${CONFIG_DIR}/sessions" "${CONFIG_DIR}/memory" "${CONF
 if [[ ! -e "${CONFIG_DIR}/host-bridge.json" ]]; then
   ( umask 077; printf '{}\n' > "${CONFIG_DIR}/host-bridge.json" ) 2>/dev/null || true
 fi
-# settings.json and the workspace trust store are mounted read-only into agent
-# sessions (below). Seed them (0600) so Docker never creates a directory instead.
-if [[ ! -e "${CONFIG_DIR}/settings.json" ]]; then
-  ( umask 077; printf '{}\n' > "${CONFIG_DIR}/settings.json" ) 2>/dev/null || true
+# Host side: settings.json, trusted-workspaces.json, backends.json and
+# backend-secrets.json live in <data-dir>-config/ (~/.openmono-config/, 0700), which agent
+# sessions mount read-only as ONE directory: a host-side atomic write (temp file + rename)
+# then reaches running sessions, which a single-file bind mount never shows. It sits beside
+# ~/.openmono rather than inside it because sessions mount ~/.openmono read-write.
+# First run: copy the files there (backup in backups/layout-<UTC>), seed settings and the
+# trust store. Every run: keep each legacy name a symlink into it for older tools, and set
+# aside (never read) anything that replaced one. Same steps as `config migrate --layout`.
+_om_config_layout() {
+    local data="${1:-$HOME/.openmono}"
+    local cfg="${data%/}-config"
+    local names=(settings.json trusted-workspaces.json backends.json backend-secrets.json)
+    local stamp migrated=0 n target
+    stamp="$(date -u +%Y%m%d%H%M%S)000"
+    mkdir -p "$data" || return 1
+    if [[ ! -f "$cfg/settings.json" ]]; then
+        if [[ -d "$cfg" ]] && ! rmdir "$cfg" 2>/dev/null; then
+            echo "openmono: $cfg exists but has no settings.json; move it aside and retry" >&2
+            return 1
+        fi
+        local stage
+        stage="$(mktemp -d "${cfg}.tmp-XXXXXX")" || return 1
+        chmod 700 "$stage"
+        if ! ( umask 077
+               mkdir -p "$stage/backups/layout-$stamp" || exit 1
+               for n in "${names[@]}"; do
+                   if [[ -f "$data/$n" ]]; then
+                       cp "$data/$n" "$stage/$n" && cp "$data/$n" "$stage/backups/layout-$stamp/$n" || exit 1
+                       chmod 600 "$stage/$n" "$stage/backups/layout-$stamp/$n"
+                   fi
+               done
+               [[ -f "$stage/settings.json" ]] || printf '{}\n' > "$stage/settings.json"
+               [[ -f "$stage/trusted-workspaces.json" ]] \
+                   || printf '{\n  "version": 1,\n  "workspaces": {}\n}\n' > "$stage/trusted-workspaces.json" ); then
+            rm -rf -- "$stage"
+            return 1
+        fi
+        if mv "$stage" "$cfg" 2>/dev/null; then
+            migrated=1
+            echo "openmono: moved the configuration files to $cfg (backup: backups/layout-$stamp)" >&2
+        else
+            rm -rf -- "$stage"
+            [[ -f "$cfg/settings.json" ]] || return 1
+        fi
+    fi
+    for n in "${names[@]}"; do
+        [[ -f "$cfg/$n" ]] || continue
+        target="../$(basename "$cfg")/$n"
+        [[ -L "$data/$n" && "$(readlink "$data/$n")" == "$target" ]] && continue
+        if [[ -d "$data/$n" && ! -L "$data/$n" ]]; then
+            echo "openmono: $data/$n is a directory; it is not used (the file lives in $cfg)" >&2
+            continue
+        fi
+        if [[ "$migrated" != 1 && ( -e "$data/$n" || -L "$data/$n" ) ]]; then
+            mkdir -p "$cfg/backups" && mkdir -p -m 700 "$cfg/backups/stray-$stamp" || return 1
+            mv -f "$data/$n" "$cfg/backups/stray-$stamp/$n" || return 1
+            echo "openmono: $data/$n was replaced by another file; it was set aside in $cfg/backups/stray-$stamp and is not used" >&2
+        fi
+        ln -s "$target" "$data/.$n.lnk-$$" && mv -f "$data/.$n.lnk-$$" "$data/$n" || return 1
+    done
+}
+
+SETTINGS_DIR="${CONFIG_DIR}-config"
+if ! _om_config_layout "${CONFIG_DIR}"; then
+  echo "openmono: could not prepare ${SETTINGS_DIR} (read-only settings, trust and backends for agent sessions)" >&2
+  exit 1
 fi
-if [[ ! -e "${CONFIG_DIR}/trusted-workspaces.json" ]]; then
-  ( umask 077; printf '{\n  "version": 1,\n  "workspaces": {}\n}\n' > "${CONFIG_DIR}/trusted-workspaces.json" ) 2>/dev/null || true
+if [[ "${1:-}" == "config" && "${2:-}" == "migrate" && "${3:-}" == "--layout" && $# -eq 3 ]]; then
+  echo "the configuration lives in ${SETTINGS_DIR}"
+  exit 0
 fi
 # Writable preferences (git profiles, context thresholds): reached through the
 # read-write data-dir mount, never bind-mounted on its own (a rename-based atomic
@@ -41,6 +104,7 @@ if [[ "${1:-}" == "config" ]]; then
     --user "$(id -u):$(id -g)" \
     -v "${WORKSPACE}:/workspace:ro" \
     -v "${CONFIG_DIR}:/home/agent/.openmono" \
+    -v "${SETTINGS_DIR}:/home/agent/.openmono-config" \
     -v "/dev/null:/home/agent/.openmono/host-bridge.json:ro" \
     -e "HOME=/home/agent" \
     -e "OPENMONO_DATA_DIR=/home/agent/.openmono" \
@@ -50,10 +114,11 @@ fi
 
 # settings.json is read-only in the session: move git profiles and context thresholds
 # to preferences.json first (host-side one-shot, only while settings.json has them).
-if [[ -f "${CONFIG_DIR}/settings.json" ]] && grep -Eq '"(git|checkpoint_pct|compact_pct)"' "${CONFIG_DIR}/settings.json"; then
+if [[ -f "${SETTINGS_DIR}/settings.json" ]] && grep -Eq '"(git|checkpoint_pct|compact_pct)"' "${SETTINGS_DIR}/settings.json"; then
   docker run --rm --network none \
     --user "$(id -u):$(id -g)" \
     -v "${CONFIG_DIR}:/home/agent/.openmono" \
+    -v "${SETTINGS_DIR}:/home/agent/.openmono-config" \
     -v "/dev/null:/home/agent/.openmono/host-bridge.json:ro" \
     -e "HOME=/home/agent" \
     -e "OPENMONO_DATA_DIR=/home/agent/.openmono" \
@@ -74,10 +139,10 @@ DOCKER_ARGS=(
   # Host-bridge authority stays host-side: the sandbox can neither read the pair
   # secret (and pair itself without approval) nor rewrite the host-exec policy.
   -v "/dev/null:/home/agent/.openmono/host-bridge.json:ro"
-  # Workspace trust and user settings: read-only in the sandbox, changed on the host
+  # Settings, workspace trust, backends and backend keys: one read-only directory in
+  # the sandbox (host edits reach running sessions), changed on the host
   # (`openmono config ...` above runs outside the session).
-  -v "${CONFIG_DIR}/settings.json:/home/agent/.openmono/settings.json:ro"
-  -v "${CONFIG_DIR}/trusted-workspaces.json:/home/agent/.openmono/trusted-workspaces.json:ro"
+  -v "${SETTINGS_DIR}:/home/agent/.openmono-config:ro"
   -e "HOME=/home/agent"
   -e "OPENMONO_DATA_DIR=/home/agent/.openmono"
   -e "OPENMONO_IN_CONTAINER=1"

@@ -210,6 +210,9 @@ public sealed class ConversationLoop : IDisposable
     {
         // Safe point: pick up preferences.json edits (git profiles, context thresholds).
         OpenMono.Config.UserPreferences.RefreshIfChanged(_config);
+        // Safe point: pick up host-side backends.json / backend-secrets.json / settings.json edits.
+        try { _config.BackendsReload?.Invoke(); }
+        catch (Exception ex) { Log.Warn($"backends reload failed: {ex.Message}"); }
         _doomLoop.Reset();
         _doomLoopState.Reset();
         _identicalOutput.Reset();

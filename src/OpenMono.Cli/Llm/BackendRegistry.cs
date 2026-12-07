@@ -48,6 +48,8 @@ public sealed class BackendRegistry : IDisposable
     private string? _trackedFile;
     private DateTime _trackedMtime;
     private DateTime _trackedSecretsMtime;
+    private long _trackedSize = -1;
+    private long _trackedSecretsSize = -1;
     private HashSet<string> _fileBackends = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Default backend name — the one a session uses when no backend is set.</summary>
@@ -108,24 +110,35 @@ public sealed class BackendRegistry : IDisposable
     /// a failed reload keeps the current state. First call for a path only records the
     /// mtime — it assumes the caller already loaded the file (see LoadFromFile).
     /// </summary>
-    public void ReloadIfChanged(string path)
+    public bool ReloadIfChanged(string path)
     {
         lock (_reloadLock)
         try
         {
-            if (!File.Exists(path)) { _trackedFile = null; return; }
+            if (!File.Exists(path)) { _trackedFile = null; return false; }
             if (!string.Equals(_trackedFile, path, StringComparison.Ordinal))
             {
                 _trackedFile = path;
                 _trackedMtime = default;
                 _trackedSecretsMtime = default;
+                _trackedSize = -1;
+                _trackedSecretsSize = -1;
             }
             var secretsPath = BackendSecretsFile.PathFor(path);
-            var secretsMtime = File.Exists(secretsPath) ? File.GetLastWriteTimeUtc(secretsPath) : default;
-            var mtime = File.GetLastWriteTimeUtc(path);
-            if (mtime == _trackedMtime && secretsMtime == _trackedSecretsMtime) return;
+            // mtime AND size: a host-side rewrite seen through a directory mount can keep the
+            // same timestamp granularity, and file-change notifications may never arrive.
+            var secretsInfo = new FileInfo(secretsPath);
+            var info = new FileInfo(path);
+            var secretsMtime = secretsInfo.Exists ? secretsInfo.LastWriteTimeUtc : default;
+            var secretsSize = secretsInfo.Exists ? secretsInfo.Length : -1;
+            var mtime = info.LastWriteTimeUtc;
+            var size = info.Length;
+            if (mtime == _trackedMtime && size == _trackedSize
+                && secretsMtime == _trackedSecretsMtime && secretsSize == _trackedSecretsSize) return false;
             _trackedMtime = mtime;
+            _trackedSize = size;
             _trackedSecretsMtime = secretsMtime;
+            _trackedSecretsSize = secretsSize;
 
             var secretsReadable = BackendSecretsFile.TryLoad(secretsPath, out var secrets);
             var hadLegacyKey = false;
@@ -218,10 +231,12 @@ public sealed class BackendRegistry : IDisposable
             }
 
             ApplyLoadedKeys(path, secrets, hadLegacyKey, secretsReadable, clearMissing: true);
+            return true;
         }
         catch (Exception ex)
         {
             Log.Warn($"BackendRegistry: reload of {path} failed: {ex.Message}");
+            return false;
         }
     }
 
@@ -242,6 +257,8 @@ public sealed class BackendRegistry : IDisposable
         var loadedMtime = File.GetLastWriteTimeUtc(path);
         var loadedSecretsPath = BackendSecretsFile.PathFor(path);
         var loadedSecretsMtime = File.Exists(loadedSecretsPath) ? File.GetLastWriteTimeUtc(loadedSecretsPath) : default;
+        var loadedSize = new FileInfo(path).Length;
+        var loadedSecretsSize = File.Exists(loadedSecretsPath) ? new FileInfo(loadedSecretsPath).Length : -1;
         var loadedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         string? json;
@@ -351,6 +368,8 @@ public sealed class BackendRegistry : IDisposable
                 _trackedFile = path;
                 _trackedMtime = loadedMtime;
                 _trackedSecretsMtime = loadedSecretsMtime;
+                _trackedSize = loadedSize;
+                _trackedSecretsSize = loadedSecretsSize;
                 _fileBackends = loadedNames;
             }
         }

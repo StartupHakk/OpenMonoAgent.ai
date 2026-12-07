@@ -115,7 +115,7 @@ public static class UnifiedConfigMigration
 
     private static PlanState? Plan(string dataDir, Action<string>? warn)
     {
-        var secretsPath = Path.Combine(dataDir, BackendSecretsFile.FileName);
+        var secretsPath = ConfigPaths.Secrets(dataDir);
         if (!BackendSecretsFile.TryLoad(secretsPath, out var secrets))
         {
             warn?.Invoke($"Configuration migration skipped: {secretsPath} could not be read.");
@@ -294,7 +294,7 @@ public static class UnifiedConfigMigration
     {
         try
         {
-            var path = Path.Combine(dataDir, "settings.json");
+            var path = ConfigPaths.Settings(dataDir);
             if (!File.Exists(path)) return (null, null, null, null);
             if (JsonNode.Parse(File.ReadAllText(path)) is not JsonObject root)
                 return (null, null, null, null);
@@ -326,7 +326,7 @@ public static class UnifiedConfigMigration
     private static void Apply(string dataDir, PlanState p)
     {
         if (p.SecretsChanged)
-            BackendSecretsFile.Update(Path.Combine(dataDir, BackendSecretsFile.FileName), all =>
+            BackendSecretsFile.Update(ConfigPaths.Secrets(dataDir), all =>
             {
                 all.Clear();
                 foreach (var kv in p.Secrets) all[kv.Key] = kv.Value;
@@ -342,7 +342,7 @@ public static class UnifiedConfigMigration
             throw new InvalidOperationException("no default backend after migration");
         foreach (var f in FileNames.Take(2))
         {
-            var path = Path.Combine(dataDir, f);
+            var path = ConfigPaths.For(dataDir, f);
             if (File.Exists(path)) using (JsonDocument.Parse(File.ReadAllText(path))) { }
         }
     }
@@ -360,7 +360,7 @@ public static class UnifiedConfigMigration
         var existed = new JsonObject();
         foreach (var f in FileNames)
         {
-            var src = Path.Combine(dataDir, f);
+            var src = ConfigPaths.For(dataDir, f);
             existed[f] = File.Exists(src);
             if (File.Exists(src)) ConfigStore.WriteAtomicPrivate(Path.Combine(dir, f), File.ReadAllText(src));
         }
@@ -377,7 +377,7 @@ public static class UnifiedConfigMigration
         foreach (var f in FileNames)
         {
             var src = Path.Combine(backupDir, f);
-            var dst = Path.Combine(dataDir, f);
+            var dst = ConfigPaths.For(dataDir, f);
             if (File.Exists(src)) ConfigStore.WriteAtomicPrivate(dst, File.ReadAllText(src));
             else if (existed?[f] is JsonValue v && v.TryGetValue<bool>(out var had) && !had && File.Exists(dst))
                 File.Delete(dst);

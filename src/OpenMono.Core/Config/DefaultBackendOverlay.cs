@@ -25,7 +25,7 @@ public static class DefaultBackendOverlay
     /// </summary>
     public static Connection? Read(string dataDirectory)
     {
-        var path = Path.Combine(dataDirectory, "backends.json");
+        var path = ConfigPaths.Backends(dataDirectory);
         try
         {
             if (!File.Exists(path)) return null;
@@ -80,7 +80,7 @@ public static class DefaultBackendOverlay
     /// <summary>One entry of <c>backend-secrets.json</c>, or null.</summary>
     public static string? ReadSecret(string dataDirectory, string name)
     {
-        var path = Path.Combine(dataDirectory, "backend-secrets.json");
+        var path = ConfigPaths.Secrets(dataDirectory);
         try
         {
             if (!File.Exists(path)) return null;

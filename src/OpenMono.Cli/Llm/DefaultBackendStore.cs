@@ -29,7 +29,7 @@ public static class DefaultBackendStore
 
     public sealed record ApplyResult(string Name, bool Created, string BackendsFile);
 
-    public static string BackendsPath(string dataDir) => Path.Combine(dataDir, "backends.json");
+    public static string BackendsPath(string dataDir) => ConfigPaths.Backends(dataDir);
 
     /// <summary>
     /// Name of the default backend in a parsed backends.json: the entry flagged
@@ -159,7 +159,7 @@ public static class DefaultBackendStore
         var legacyKey = DefaultBackendOverlay.ReadSecret(dataDir, "default");
         var r = Apply(dataDir, new BackendConfigWriter.Edit());
         if (legacyKey is not null && DefaultBackendOverlay.ReadSecret(dataDir, r.Name) is null)
-            BackendSecretsFile.Set(Path.Combine(dataDir, BackendSecretsFile.FileName), r.Name, legacyKey);
+            BackendSecretsFile.Set(ConfigPaths.Secrets(dataDir), r.Name, legacyKey);
     }
 
     /// <summary>
@@ -220,7 +220,7 @@ public static class DefaultBackendStore
         {
             foreach (var f in new[] { "default_model", "context_size", "nickname", "web_gateway" })
                 if (entry[f] is null && seeded[f] is not null) entry[f] = seeded[f]!.DeepClone();
-            var secretsFile = Path.Combine(dataDir, BackendSecretsFile.FileName);
+            var secretsFile = ConfigPaths.Secrets(dataDir);
             var all = BackendSecretsFile.Load(secretsFile);
             if (string.IsNullOrEmpty(key) && !all.ContainsKey(name) && all.TryGetValue("default", out var seededKey))
                 BackendSecretsFile.Set(secretsFile, name, seededKey);
@@ -229,7 +229,7 @@ public static class DefaultBackendStore
         }
 
         if (!string.IsNullOrEmpty(key))
-            BackendSecretsFile.Set(Path.Combine(dataDir, BackendSecretsFile.FileName), name, key);
+            BackendSecretsFile.Set(ConfigPaths.Secrets(dataDir), name, key);
 
         var take = makeDefault switch
         {
@@ -261,7 +261,7 @@ public static class DefaultBackendStore
             var conn = DefaultBackendOverlay.Read(dataDir);
             if (conn is null) return;
 
-            var settingsPath = Path.Combine(dataDir, "settings.json");
+            var settingsPath = ConfigPaths.Settings(dataDir);
             JsonObject settings;
             if (File.Exists(settingsPath))
             {
@@ -287,7 +287,7 @@ public static class DefaultBackendStore
             if (!conn.Name.Equals("default", StringComparison.OrdinalIgnoreCase)
                 && !root.Any(kv => kv.Key.Equals("default", StringComparison.OrdinalIgnoreCase) && kv.Value is JsonObject))
             {
-                var secretsPath = Path.Combine(dataDir, BackendSecretsFile.FileName);
+                var secretsPath = ConfigPaths.Secrets(dataDir);
                 var current = BackendSecretsFile.Load(secretsPath).GetValueOrDefault("default");
                 if (!string.Equals(current, conn.ApiKey, StringComparison.Ordinal))
                     BackendSecretsFile.Set(secretsPath, "default", conn.ApiKey);
@@ -311,7 +311,7 @@ public static class DefaultBackendStore
     {
         try
         {
-            var p = Path.Combine(dataDir, "settings.json");
+            var p = ConfigPaths.Settings(dataDir);
             if (!File.Exists(p)) return null;
             var e = (JsonNode.Parse(File.ReadAllText(p)) as JsonObject)?["llm"] is JsonObject l ? Str(l, "endpoint") : null;
             return string.IsNullOrWhiteSpace(e) ? null : e;
@@ -321,7 +321,7 @@ public static class DefaultBackendStore
 
     private static void StripLegacySettingsKey(string dataDir)
     {
-        var p = Path.Combine(dataDir, "settings.json");
+        var p = ConfigPaths.Settings(dataDir);
         if (!File.Exists(p)) return;
         if (JsonNode.Parse(File.ReadAllText(p)) is JsonObject root && root["llm"] is JsonObject llm && llm.Remove("api_key"))
             ConfigStore.WriteAtomicPrivate(p, root.ToJsonString(Indented));

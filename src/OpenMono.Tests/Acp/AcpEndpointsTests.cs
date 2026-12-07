@@ -455,6 +455,70 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Backend_write_routes_are_refused_read_only_with_the_host_command_and_listing_stays_key_free()
+    {
+        // Host mode first: a keyed backend saved normally.
+        (await _client.PostAsJsonAsync("/api/v1/backends", new
+        {
+            name = "keyed",
+            endpoint = "https://keyed.example.invalid/v1",
+            api_key = "sk-listing-must-hide",
+        })).StatusCode.Should().Be(HttpStatusCode.OK);
+        var backendsPath = Path.Combine(_tempDir, "backends.json");
+        var before = File.ReadAllText(backendsPath);
+        var secretsBefore = File.ReadAllText(Path.Combine(_tempDir, "backend-secrets.json"));
+
+        var prev = Environment.GetEnvironmentVariable("OPENMONO_SETTINGS_READONLY");
+        Environment.SetEnvironmentVariable("OPENMONO_SETTINGS_READONLY", "1");
+        try
+        {
+            var post = await _client.PostAsJsonAsync("/api/v1/backends", new
+            {
+                name = "ro-box",
+                endpoint = "https://box.example.invalid/v1",
+                api_key = "sk-ro-not-echoed",
+                default_model = "m",
+            });
+            post.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            var postBody = await post.Content.ReadAsStringAsync();
+            postBody.Should().Contain("backends_read_only")
+                .And.Contain("openmono config backend add ro-box --endpoint https://box.example.invalid/v1 --model m --key-stdin")
+                .And.NotContain("sk-ro-not-echoed");
+
+            // Changing a key is the same route: refused, key not echoed.
+            var rekey = await _client.PostAsJsonAsync("/api/v1/backends", new
+            {
+                name = "keyed",
+                endpoint = "https://keyed.example.invalid/v1",
+                api_key = "sk-new-not-echoed",
+            });
+            rekey.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await rekey.Content.ReadAsStringAsync()).Should().NotContain("sk-new-not-echoed").And.Contain("--key-stdin");
+
+            var del = await _client.DeleteAsync("/api/v1/backends/keyed");
+            del.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await del.Content.ReadAsStringAsync()).Should().Contain("openmono config backend remove keyed");
+
+            var put = await _client.PutAsync("/api/v1/backends/keyed/default", null);
+            put.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await put.Content.ReadAsStringAsync()).Should().Contain("openmono config backend default keyed");
+
+            File.ReadAllText(backendsPath).Should().Be(before);
+            File.ReadAllText(Path.Combine(_tempDir, "backend-secrets.json")).Should().Be(secretsBefore);
+
+            var list = await _client.GetAsync("/api/v1/backends");
+            list.StatusCode.Should().Be(HttpStatusCode.OK);
+            var listBody = await list.Content.ReadAsStringAsync();
+            listBody.Should().Contain("\"keyed\"").And.Contain("\"has_key\":true");
+            listBody.Should().NotContain("sk-listing-must-hide").And.NotContain("api_key");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("OPENMONO_SETTINGS_READONLY", prev);
+        }
+    }
+
+    [Fact]
     public async Task PostBackend_web_gateway_url_is_listed_but_its_key_is_write_only()
     {
         var res = await _client.PostAsJsonAsync("/api/v1/backends", new

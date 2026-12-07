@@ -87,7 +87,7 @@ public static class WorkspaceTrust
     public const string FileName = "trusted-workspaces.json";
     public const string EnvOverride = "OPENMONO_TRUST_WORKSPACE";
 
-    public static string StorePath(string dataDirectory) => Path.Combine(dataDirectory, FileName);
+    public static string StorePath(string dataDirectory) => ConfigPaths.Trust(dataDirectory);
 
     /// <summary>Shown at every start and by <c>openmono config trust list</c> while the override is set.</summary>
     public const string EnvWarning =
@@ -275,7 +275,7 @@ public static class WorkspaceTrust
     {
         Directory.CreateDirectory(dataDirectory);
         var path = StorePath(dataDirectory);
-        var tmp = Path.Combine(dataDirectory, $".{FileName}.{Guid.NewGuid():N}.tmp");
+        var tmp = Path.Combine(Path.GetDirectoryName(path)!, $".{FileName}.{Guid.NewGuid():N}.tmp");
         var json = new JsonObject { ["version"] = 1, ["workspaces"] = workspaces }
             .ToJsonString(new JsonSerializerOptions { WriteIndented = true });
         var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };

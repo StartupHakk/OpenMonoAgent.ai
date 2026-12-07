@@ -125,6 +125,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
 
     public async Task RunUserMessageAsync(string userText, IReadOnlyList<ContentPart>? imageParts, CancellationToken ct)
     {
+        // Safe point: re-read backends.json / backend-secrets.json when the host changed them.
+        _backendRegistry.RefreshFromDisk();
         await using var _ = new EventSinkScope(_acpSession, _writer);
         var trimmed = userText.TrimStart();
         if (trimmed.StartsWith('/') && await TryHandleSlashCommandAsync(trimmed.Trim(), ct))

@@ -17,7 +17,7 @@
 # jq is required to write settings.json. Fall back to echo-only (best effort):
 # apply_settings.sh pins the defaults into settings.json on first start anyway.
 _om_settings_file() {
-    printf '%s' "${OPENMONO_SETTINGS_FILE:-$HOME/.openmono/settings.json}"
+    printf '%s' "${OPENMONO_SETTINGS_FILE:-$(_omc="$HOME/.openmono-config"; [[ -f "$_omc/settings.json" ]] || _omc="$HOME/.openmono"; printf %s "$_omc")/settings.json}"
 }
 
 _om_settings_set() {

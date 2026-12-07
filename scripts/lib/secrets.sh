@@ -8,7 +8,7 @@
 
 # om_secrets_file_for <settings.json path>  -> sibling backend-secrets.json
 om_secrets_file_for() {
-    printf '%s/backend-secrets.json' "$(dirname "${1:-$HOME/.openmono/settings.json}")"
+    printf '%s/backend-secrets.json' "$(if [[ -n "${1:-}" ]]; then dirname "$1"; elif [[ -f "$HOME/.openmono-config/settings.json" ]]; then printf %s "$HOME/.openmono-config"; else printf %s "$HOME/.openmono"; fi)"
 }
 
 # om_secret_get <secrets file> <name>

@@ -639,7 +639,7 @@ public static class UserPreferences
     {
         var none = new MigrationResult(false, null, []);
         if (ConfigStore.InAgentContainer()) return none;
-        var settingsPath = Path.Combine(dataDir, "settings.json");
+        var settingsPath = ConfigPaths.Settings(dataDir);
         try
         {
             var sfi = new FileInfo(settingsPath);

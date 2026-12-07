@@ -31,9 +31,8 @@ public sealed class AgentContainer
 
     public static LlmSettings ReadSettings()
     {
-        var path = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            ".openmono", "settings.json");
+        var path = OpenMono.Config.ConfigPaths.Settings(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".openmono"));
         if (!File.Exists(path))
             return new LlmSettings("", "", "", "", "", "");
         try
@@ -113,6 +112,15 @@ public sealed class AgentContainer
         var endpoint = MapEndpoint(settings.Endpoint);
         var gateway = MapGateway(settings.Gateway);
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        // Host side: settings, trust and backends live in ~/.openmono-config/, which the
+        // compose service mounts read-only as one directory. Move them there first.
+        var layout = OpenMono.Config.ConfigLayout.Migrate(Path.Combine(home, ".openmono"),
+            msg => _log.WriteLine("[bridge] " + msg));
+        if (layout.Outcome is OpenMono.Config.ConfigLayout.Outcome.Failed or OpenMono.Config.ConfigLayout.Outcome.Refused)
+            throw new InvalidOperationException(
+                "Could not prepare ~/.openmono-config (read-only configuration for the agent): " + layout.Message);
+        if (layout.Outcome is not OpenMono.Config.ConfigLayout.Outcome.NothingToDo)
+            _log.WriteLine("[bridge] " + layout.Message);
         SeedReadOnlyShadowFiles(Path.Combine(home, ".openmono"));
         // Host side: move git profiles / context thresholds out of settings.json before
         // the container starts with settings.json read-only (backup kept, idempotent).
@@ -289,7 +297,7 @@ public sealed class AgentContainer
             return fromPrefs;
         try
         {
-            var path = Path.Combine(dataDir, "settings.json");
+            var path = OpenMono.Config.ConfigPaths.Settings(dataDir);
             if (!File.Exists(path))
                 return null;
             using var doc = JsonDocument.Parse(File.ReadAllText(path));
@@ -408,17 +416,17 @@ public sealed class AgentContainer
     }
 
     /// <summary>
-    /// The compose file mounts settings.json and trusted-workspaces.json read-only over the
-    /// data-dir mount. Docker would create a directory for a missing source, so create the
-    /// files first (0600): an empty settings object and an empty version-1 trust store.
+    /// Makes sure settings.json and trusted-workspaces.json exist (0600) where the agent reads
+    /// them: in ~/.openmono-config/ once <see cref="OpenMono.Config.ConfigLayout.Migrate"/> ran
+    /// (the compose file mounts that directory read-only), else in the data directory.
     /// </summary>
     internal static void SeedReadOnlyShadowFiles(string dataDir)
     {
         try
         {
             Directory.CreateDirectory(dataDir);
-            Seed(Path.Combine(dataDir, "settings.json"), "{}\n");
-            Seed(Path.Combine(dataDir, OpenMono.Config.WorkspaceTrust.FileName), "{\n  \"version\": 1,\n  \"workspaces\": {}\n}\n");
+            Seed(OpenMono.Config.ConfigPaths.Settings(dataDir), "{}\n");
+            Seed(OpenMono.Config.ConfigPaths.Trust(dataDir), "{\n  \"version\": 1,\n  \"workspaces\": {}\n}\n");
             // Writable preferences (git profiles, context thresholds): created 0600, reached
             // through the read-write data-dir mount, never bind-mounted on its own.
             OpenMono.Config.UserPreferences.Seed(dataDir);

@@ -28,7 +28,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-SETTINGS_FILE="${OPENMONO_SETTINGS_FILE:-$HOME/.openmono/settings.json}"
+SETTINGS_FILE="${OPENMONO_SETTINGS_FILE:-$(_omc="$HOME/.openmono-config"; [[ -f "$_omc/settings.json" ]] || _omc="$HOME/.openmono"; printf %s "$_omc")/settings.json}"
 STATE_DIR="${OPENMONO_STATE_DIR:-$HOME/.openmono}"
 DOCKER_ENV="${OPENMONO_DOCKER_ENV:-$REPO_DIR/docker/.env}"
 STRATA_ENV="$STATE_DIR/strata.env"

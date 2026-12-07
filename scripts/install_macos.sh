@@ -561,7 +561,7 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
 
     # Write the full inference config to ~/.openmono/settings.json.
     # This is the single source of truth for all runtime commands (start/stop/status).
-    SETTINGS_FILE="$HOME/.openmono/settings.json"
+    SETTINGS_FILE="$(_omc="$HOME/.openmono-config"; [[ -f "$_omc/settings.json" ]] || _omc="$HOME/.openmono"; printf %s "$_omc")/settings.json"
     mkdir -p "$(dirname "$SETTINGS_FILE")"
     [ ! -f "$SETTINGS_FILE" ] && echo '{}' > "$SETTINGS_FILE"
 

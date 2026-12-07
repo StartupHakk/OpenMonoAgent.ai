@@ -21,7 +21,12 @@ namespace OpenMono.Commands;
 ///   /models remove NAME     - delete a saved backend and its keys
 ///   /models set NAME        - switch to NAME (prompts for key if none stored)
 ///   /models gateway NAME URL|none - set or clear (and save) the web gateway used while NAME is active
+///   /models default NAME    - switch to NAME and save it as the default for new sessions
 ///   /models NAME            - same as set
+///
+/// Inside an agent container backends.json is read-only: add/edit/remove/gateway refuse
+/// with the host command, switching still works (session only), and "default" switches
+/// and prints the host command that saves it (see <see cref="IBackendPreferenceWriter"/>).
 /// </summary>
 public sealed class ModelsCommand : ICommand
 {
@@ -51,11 +56,42 @@ public sealed class ModelsCommand : ICommand
         var sub = parts[0].ToLowerInvariant();
         var rest = parts.Length > 1 ? parts[1].Trim() : "";
 
+        if (sub is "add" or "edit" or "gateway" or "remove" && BackendWriteGuard.ReadOnly)
+        {
+            context.Renderer.WriteError(BackendWriteGuard.Message(HostCommandFor(sub, rest)));
+            return;
+        }
+
         switch (sub)
         {
             case "list":
                 await ShowListAsync(context, registry, ct);
                 return;
+
+            case "default":
+            {
+                if (string.IsNullOrEmpty(rest))
+                {
+                    context.Renderer.WriteWarning("Usage: /models default NAME");
+                    return;
+                }
+                var target = registry.Resolve(rest);
+                if (target is null)
+                {
+                    context.Renderer.WriteWarning($"Unknown backend '{rest}'. Use /models list to see available backends.");
+                    return;
+                }
+                await SwitchBackendAsync(context, registry, target.Name, ct, defaultHint: false);
+                var saved = BackendPreferenceWriters.For(context.Config.DataDirectory).SaveDefault(target.Name);
+                if (saved.Saved)
+                {
+                    try { registry.SetDefault(target.Name, null); } catch (KeyNotFoundException) { }
+                    context.Renderer.WriteInfo(saved.Message);
+                }
+                else
+                    context.Renderer.WriteWarning(saved.Message);
+                return;
+            }
 
             case "add":
                 await AddBackendAsync(context, registry, rest, ct);
@@ -98,7 +134,7 @@ public sealed class ModelsCommand : ICommand
             default:
                 context.Renderer.WriteWarning(
                     "Usage: /models | /models list | /models add [NAME endpoint] | /models edit NAME | " +
-                    "/models remove NAME | /models set NAME | /models gateway NAME URL|none");
+                    "/models remove NAME | /models set NAME | /models default NAME | /models gateway NAME URL|none");
                 return;
         }
     }
@@ -263,7 +299,7 @@ public sealed class ModelsCommand : ICommand
     }
 
     private static string BackendsFile(CommandContext context)
-        => Path.Combine(context.Config.DataDirectory, "backends.json");
+        => OpenMono.Config.ConfigPaths.Backends(context.Config.DataDirectory);
 
     /// <summary>
     /// "/models add" with no arguments: name → endpoint → API key (masked) → default model →
@@ -682,7 +718,28 @@ public sealed class ModelsCommand : ICommand
         => $"'{name}' is not a saved backend (it comes from settings or the environment); " +
            "add it with /models add to manage it here.";
 
-    private async Task SwitchBackendAsync(CommandContext context, BackendRegistry registry, string name, CancellationToken ct)
+    /// <summary>The host command for a /models write refused inside the agent container.</summary>
+    internal static string HostCommandFor(string sub, string rest)
+    {
+        var words = rest.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var name = words.Length > 0 ? words[0] : null;
+        switch (sub)
+        {
+            case "add":
+                var model = words.FirstOrDefault(w => w.StartsWith("--model=", StringComparison.Ordinal))?["--model=".Length..];
+                var endpoint = words.Length > 1 && !words[1].StartsWith("--", StringComparison.Ordinal) ? words[1] : null;
+                return BackendHostCommands.Add(name, endpoint, model, withKey: endpoint is not null && !endpoint.Contains("localhost") && !endpoint.Contains("127.0.0.1"));
+            case "remove":
+                return BackendHostCommands.Remove(rest.Length > 0 ? rest : null);
+            case "gateway":
+                var url = words.Length > 1 ? words[1] : "<url|none>";
+                return BackendHostCommands.Set(name, $"--web-gateway {BackendHostCommands.Q(url)}");
+            default:
+                return BackendHostCommands.Set(name, "[--endpoint <url>] [--model <model>] [--key-stdin]");
+        }
+    }
+
+    private async Task SwitchBackendAsync(CommandContext context, BackendRegistry registry, string name, CancellationToken ct, bool defaultHint = true)
     {
         if (!registry.Has(name))
         {
@@ -761,6 +818,12 @@ public sealed class ModelsCommand : ICommand
             context.Renderer.WriteInfo(
                 $"Thinking level adjusted to '{context.Session.Meta.ThinkingLevel}' for '{context.Session.Model}'.");
         context.Renderer.WriteInfo("  Takes effect on your next message.");
+        // The switch is this session's (memory + session file). Inside the agent container
+        // the default for new sessions can only be saved on the host: say how.
+        if (defaultHint && BackendWriteGuard.ReadOnly
+            && !string.Equals(name, registry.DefaultName, StringComparison.OrdinalIgnoreCase))
+            context.Renderer.WriteInfo(
+                "  " + BackendPreferenceWriters.For(context.Config.DataDirectory).SaveDefault(name).Message);
     }
 
     private async Task<string> PromptForKeyAsync(CommandContext context, string name, CancellationToken ct, string? prompt = null)

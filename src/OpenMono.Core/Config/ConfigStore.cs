@@ -15,6 +15,15 @@ public static class ConfigStore
     /// <summary>Raised for a settings.json write attempted inside an agent container.</summary>
     public sealed class SettingsReadOnlyException(string message) : IOException(message);
 
+    /// <summary>Raised for a backends.json / backend-secrets.json write attempted inside an agent container.</summary>
+    public sealed class BackendsReadOnlyException(string message) : IOException(message);
+
+    public const string BackendsReadOnlyMessage =
+        "backends are read-only inside the agent container; change them on the host with `openmono config backend add|remove|default ...` (the running agent picks the change up)";
+
+    public const string TrustReadOnlyMessage =
+        "trusted-workspaces.json is read-only inside the agent container; trust a workspace on the host with `openmono config trust grant <path>`";
+
     public const string SettingsReadOnlyMessage =
         "settings.json is read-only inside the agent container; change it on the host with `openmono config set <key> <value>` and restart the agent";
 
@@ -40,7 +49,7 @@ public static class ConfigStore
            || !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("OPENMONO_HOST_WORKSPACE"));
 
     public static string UserSettingsPath(AppConfig config)
-        => Path.Combine(config.DataDirectory, "settings.json");
+        => ConfigPaths.Settings(config.DataDirectory);
 
     public static string PreferencesPath(AppConfig config)
         => UserPreferences.PathFor(config.DataDirectory);
@@ -156,8 +165,13 @@ public static class ConfigStore
     {
         // Inside an agent container settings.json is a read-only mount; refuse up front
         // with a message that names the host command instead of an opaque EBUSY/EROFS.
-        if (InAgentContainer() && string.Equals(Path.GetFileName(path), "settings.json", StringComparison.Ordinal))
-            throw new SettingsReadOnlyException(SettingsReadOnlyMessage);
+        if (InAgentContainer() && ConfigPaths.IsConfigFileName(path))
+            throw Path.GetFileName(path) switch
+            {
+                ConfigPaths.SettingsFile => new SettingsReadOnlyException(SettingsReadOnlyMessage),
+                ConfigPaths.TrustFile => new SettingsReadOnlyException(TrustReadOnlyMessage),
+                _ => new BackendsReadOnlyException(BackendsReadOnlyMessage),
+            };
         var dir = Path.GetDirectoryName(path) ?? ".";
         var tmp = Path.Combine(dir, $".{Path.GetFileName(path)}.tmp-{Guid.NewGuid():N}");
         try

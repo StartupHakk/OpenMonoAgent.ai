@@ -34,6 +34,27 @@ public static class ConfigCommand
         var cmd = args.Length > 0 ? args[0].ToLowerInvariant() : "";
         var rest = args.Length > 1 ? args[1..] : [];
 
+        // `config backend add|remove|default|list|set|set-key`: short form of `config backends`.
+        if (cmd == "backend")
+        {
+            if (rest.Length == 0) return (BackendAliasUsage, 2);
+            var mapped = rest[0].ToLowerInvariant() switch
+            {
+                "add" => "add",
+                "remove" or "rm" => "remove",
+                "default" => "set-default",
+                "list" or "ls" => "list",
+                "set" => "set",
+                "set-key" => "set-key",
+                "help" or "--help" or "-h" => "help",
+                _ => null,
+            };
+            if (mapped is null) return (BackendAliasUsage, 2);
+            if (mapped == "help") return (BackendAliasUsage, 0);
+            rest = [mapped, .. rest[1..]];
+            cmd = "backends";
+        }
+
         // --key-stdin / --key-file: resolve to the key text before the commands parse it.
         var (expanded, keyError) = ConfigKeyInput.Expand(cmd, rest);
         if (keyError is not null) return (keyError, 2);
@@ -172,6 +193,14 @@ store is read-only, so grant and revoke run on the host. Restart the agent to ap
     private static (string Output, int Code) Migrate(string[] args)
     {
         var dataDir = AppConfigDataDirectory();
+        if (args is ["--layout"])
+        {
+            var warnings = new List<string>();
+            var layout = OpenMono.Config.ConfigLayout.Migrate(dataDir, warnings.Add);
+            var text = string.Join('\n', warnings.Select(w => "warning: " + w).Append(layout.Message));
+            return (layout.Outcome is OpenMono.Config.ConfigLayout.Outcome.Refused or OpenMono.Config.ConfigLayout.Outcome.Failed
+                ? "error: " + text : text, layout.Outcome is OpenMono.Config.ConfigLayout.Outcome.Refused or OpenMono.Config.ConfigLayout.Outcome.Failed ? 1 : 0);
+        }
         if (args is ["--preferences"])
         {
             if (OpenMono.Config.ConfigStore.InAgentContainer())
@@ -184,7 +213,7 @@ store is read-only, so grant and revoke run on the host. Restart the agent to ap
         var dryRun = args.Contains("--dry-run");
         var rollbackIdx = Array.IndexOf(args, "--rollback");
         if (args.Any(a => a is not ("--dry-run" or "--rollback")) && rollbackIdx < 0 || (dryRun && rollbackIdx >= 0))
-            return ("usage: openmono config migrate [--dry-run | --rollback [backup-name] | --preferences]", 2);
+            return ("usage: openmono config migrate [--dry-run | --rollback [backup-name] | --preferences | --layout]", 2);
 
         UnifiedConfigMigration.Result r;
         if (rollbackIdx >= 0)
@@ -261,10 +290,10 @@ store is read-only, so grant and revoke run on the host. Restart the agent to ap
             return (NodeToText(node), 0);
         }
         if (key.Equals(DefaultKeyPath, StringComparison.OrdinalIgnoreCase)
-            && BackendSecretsFile.Contains(BackendSecretsFile.PathFor(Path.Combine(AppConfigDataDirectory(), "backends.json")), DefaultBackendName))
+            && BackendSecretsFile.Contains(BackendSecretsFile.PathFor(OpenMono.Config.ConfigPaths.Backends(AppConfigDataDirectory())), DefaultBackendName))
             return ($"{key} = (masked)", 0);   // legacy install, not migrated yet
         if (key.Equals(WebGatewayKeyPath, StringComparison.OrdinalIgnoreCase)
-            && BackendSecretsFile.Contains(BackendSecretsFile.PathFor(Path.Combine(AppConfigDataDirectory(), "backends.json")), BackendSecretsFile.WebGatewayKeyName(null)))
+            && BackendSecretsFile.Contains(BackendSecretsFile.PathFor(OpenMono.Config.ConfigPaths.Backends(AppConfigDataDirectory())), BackendSecretsFile.WebGatewayKeyName(null)))
             return ($"{key} = (masked)", 0);
         return ($"{key} = (not set)", 1);
     }
@@ -367,7 +396,7 @@ store is read-only, so grant and revoke run on the host. Restart the agent to ap
         // through the ACP backends API as "<name>@web_gateway").
         if (key.Equals(WebGatewayKeyPath, StringComparison.OrdinalIgnoreCase))
         {
-            var secretsPath = BackendSecretsFile.PathFor(Path.Combine(AppConfigDataDirectory(), "backends.json"));
+            var secretsPath = BackendSecretsFile.PathFor(OpenMono.Config.ConfigPaths.Backends(AppConfigDataDirectory()));
             try
             {
                 BackendSecretsFile.Set(secretsPath, BackendSecretsFile.WebGatewayKeyName(null), value);
@@ -446,8 +475,28 @@ store is read-only, so grant and revoke run on the host. Restart the agent to ap
 
     // ── backends ─────────────────────────────────────────────────────────────────
 
+    private const string BackendAliasUsage = """
+openmono config backend <add|remove|default|list|set|set-key>
+
+  list                                  list backends; '*' marks the default (keys: presence only)
+  add <name> --endpoint <url> [--model <m>] [--key-stdin]
+                                        add or update a backend
+  remove <name>                         remove a backend and its keys
+  default <name>                        make <name> the default backend for new sessions
+  set <name> [--endpoint ..] [--model ..] [--web-gateway <url|none>]
+  set-key <name> --key-stdin            store a backend's key in backend-secrets.json (0600)
+
+Runs on the host and writes backends.json / backend-secrets.json; running agents pick
+the change up at their next turn. Same as `openmono config backends ...`.
+""";
+
+    private static readonly string[] MutatingBackendCommands = ["add", "set", "set-default", "remove", "set-key", "ensure-managed"];
+
     private static (string Output, int Code) Backends(string[] args)
     {
+        // Inside an agent container backends.json and backend-secrets.json are read-only.
+        if (args.Length > 0 && MutatingBackendCommands.Contains(args[0].ToLowerInvariant()) && BackendWriteGuard.ReadOnly)
+            return ($"error: {BackendWriteGuard.Message(BackendHostCommands.FromCliArgs(args))}", 1);
         try
         {
             return BackendsCore(args);
@@ -465,7 +514,7 @@ store is read-only, so grant and revoke run on the host. Restart the agent to ap
 
         var (_, root, _) = LoadSettings();
         var dataDir = AppConfigDataDirectory();
-        var backendsFile = Path.Combine(dataDir, "backends.json");
+        var backendsFile = OpenMono.Config.ConfigPaths.Backends(dataDir);
 
         switch (sub)
         {
@@ -697,7 +746,7 @@ store is read-only, so grant and revoke run on the host. Restart the agent to ap
 
     private static (string Path, JsonNode Root, string? Error) LoadSettings()
     {
-        var path = Path.Combine(AppConfigDataDirectory(), "settings.json");
+        var path = OpenMono.Config.ConfigPaths.Settings(AppConfigDataDirectory());
         if (!File.Exists(path))
             return (path, new JsonObject(), null);
         try
@@ -976,6 +1025,8 @@ Usage:
   openmono config trust list|status            trusted workspaces / this folder's held project settings
   openmono config trust grant [--yes]          review and trust this folder's project settings and files
   openmono config trust revoke [<path>|--all]  forget a workspace's trust
+  openmono config migrate --layout             move settings, trust and backends files to ~/.openmono-config/
+  openmono config backend add|remove|default|list   short form of 'config backends' (host side)
   openmono config backends                     show backends help
   openmono config backends list                list configured inference backends
   openmono config backends add <name> --endpoint <url> [--model <m>] [--key <k>] [--provider-type <t>] [--local true]
@@ -989,7 +1040,7 @@ Notes:
     key; 'config set llm.*' edits it. settings.json keeps a mirror of endpoint and model for older agents.
   - backends.json is the persisted backend list the ACP server loads.
   - API keys live in backend-secrets.json (0600), not in backends.json.
-  - the agent picks up backends.json on next start (restart the agent to apply).
+  - running agents pick up backends.json / backend-secrets.json changes at their next turn.
 """;
 
     private static string BackendsUsage() =>

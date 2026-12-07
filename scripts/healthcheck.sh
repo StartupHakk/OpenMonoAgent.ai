@@ -15,7 +15,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_FILE="$SCRIPT_DIR/../docker/.env"
 # shellcheck source=scripts/lib/curl-key.sh
 source "$SCRIPT_DIR/lib/curl-key.sh"
-SETTINGS="$HOME/.openmono/settings.json"
+SETTINGS="$(_omc="$HOME/.openmono-config"; [[ -f "$_omc/settings.json" ]] || _omc="$HOME/.openmono"; printf %s "$_omc")/settings.json"
 SETTINGS_PORT=""
 if command -v jq &>/dev/null && [[ -f "$SETTINGS" ]]; then
     SETTINGS_PORT="$(jq -r '.inference.port // empty' "$SETTINGS" 2>/dev/null || true)"

@@ -1185,7 +1185,7 @@ public static class AcpEndpoints
     /// extension's Models page reflects the edit the next time it's opened.
     /// </summary>
     private static void TryReloadBackends(BackendRegistry registry, AppConfig config)
-        => registry.ReloadIfChanged(Path.Combine(config.DataDirectory, "backends.json"));
+        => registry.ReloadIfChanged(OpenMono.Config.ConfigPaths.Backends(config.DataDirectory));
 
     /// <summary>
     /// Lists all configured inference backends. Returns names, endpoints, default
@@ -1389,6 +1389,8 @@ public static class AcpEndpoints
                 return Results.BadRequest(new { error = "invalid_endpoint", detail = "endpoint is required" });
             if (BackendSecretsFile.IsWebGatewayKeyName(name, out _))
                 return Results.BadRequest(new { error = "invalid_name", detail = $"name must not end with '{BackendSecretsFile.WebGatewaySuffix}'" });
+            if (BackendWriteGuard.ReadOnly)
+                return BackendsReadOnly(BackendHostCommands.Add(name, endpoint, defaultModel, withKey: !string.IsNullOrEmpty(apiKey)));
 
             // web_gateway / web_gateway_key: absent = keep what is stored (older clients
             // that do not know the fields must not wipe them); "" or null = clear.
@@ -1449,6 +1451,7 @@ public static class AcpEndpoints
     /// </summary>
     private static IResult DeleteBackend(string name, BackendRegistry registry, LlmClientPool clientPool, AppConfig config)
     {
+        if (BackendWriteGuard.ReadOnly) return BackendsReadOnly(BackendHostCommands.Remove(name));
         if (!registry.Has(name)) return Results.NotFound();
         registry.Remove(name);
         clientPool.Invalidate(name);
@@ -1490,6 +1493,8 @@ public static class AcpEndpoints
             return Results.BadRequest(new { error = "invalid_json", detail = ex.Message });
         }
 
+        if (BackendWriteGuard.ReadOnly) return BackendsReadOnly(BackendHostCommands.Default(name, model));
+
         BackendDefinition def;
         try { def = registry.SetDefault(name, model); }
         catch (KeyNotFoundException) { return Results.NotFound(new { error = "unknown_backend" }); }
@@ -1510,11 +1515,23 @@ public static class AcpEndpoints
     /// Persists the registry best-effort — definitions to <c>backends.json</c>, keys to
     /// <c>backend-secrets.json</c>. A write failure must not fail a live API request.
     /// </summary>
+    /// <summary>
+    /// 403 for a backend write inside the agent container (backends.json and
+    /// backend-secrets.json are read-only there): names the exact host command.
+    /// </summary>
+    private static IResult BackendsReadOnly(string hostCommand)
+        => Results.Json(new
+        {
+            error = "backends_read_only",
+            detail = BackendWriteGuard.Message(hostCommand),
+            host_command = hostCommand,
+        }, statusCode: StatusCodes.Status403Forbidden);
+
     private static void TrySaveBackends(BackendRegistry registry, AppConfig config)
     {
         try
         {
-            registry.SaveToFile(Path.Combine(config.DataDirectory, "backends.json"));
+            registry.SaveToFile(OpenMono.Config.ConfigPaths.Backends(config.DataDirectory));
         }
         catch (BackendSecretsUnreadableException ex)
         {

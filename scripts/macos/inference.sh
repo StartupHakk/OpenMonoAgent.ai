@@ -11,7 +11,7 @@
 
 # Load settings.json and set native-specific variables
 native_load_config() {
-    local settings="$HOME/.openmono/settings.json"
+    local settings="$(_omc="$HOME/.openmono-config"; [[ -f "$_omc/settings.json" ]] || _omc="$HOME/.openmono"; printf %s "$_omc")/settings.json"
     if ! command -v jq &>/dev/null; then
         err "jq is required. Install: brew install jq"; return 1
     fi
@@ -345,7 +345,7 @@ native_cmd_tunnel_rotate_key() {
     # Mirror the key into the agent's default backend key (backend-secrets.json,
     # 0600; never settings.json) and the global web gateway key, so this machine's
     # agent never dials with a stale key after a rotation.
-    local settings="$HOME/.openmono/settings.json"
+    local settings="$(_omc="$HOME/.openmono-config"; [[ -f "$_omc/settings.json" ]] || _omc="$HOME/.openmono"; printf %s "$_omc")/settings.json"
     if [[ -f "$settings" ]] && command -v jq &>/dev/null; then
         # shellcheck source=../lib/secrets.sh
         declare -F om_bk_set_managed_key >/dev/null || source "$(dirname "${BASH_SOURCE[0]}")/../lib/secrets.sh"
@@ -397,7 +397,7 @@ native_cmd_tunnel_rotate_key() {
     [[ -n "$endpoint" ]] && \
         printf "    ${BOLD}openmono config set llm.endpoint  %s${NC}\n" "$endpoint"
     printf "    ${BOLD}openmono config set llm.api_key   %s${NC}\n" "$new_key"
-    [[ -f "$HOME/.openmono/settings.json" ]] && \
+    [[ -f "$(_omc="$HOME/.openmono-config"; [[ -f "$_omc/settings.json" ]] || _omc="$HOME/.openmono"; printf %s "$_omc")/settings.json" ]] && \
         echo "  (this machine's settings.json was updated automatically; the lines above are for other agent boxes)"
     echo ""
 }

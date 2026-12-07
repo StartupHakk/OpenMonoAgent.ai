@@ -21,8 +21,8 @@ public static class DefaultKeyMigration
 
     public static Outcome Run(string dataDirectory, Action<string>? warn = null)
     {
-        var settingsPath = Path.Combine(dataDirectory, "settings.json");
-        var secretsPath = Path.Combine(dataDirectory, BackendSecretsFile.FileName);
+        var settingsPath = OpenMono.Config.ConfigPaths.Settings(dataDirectory);
+        var secretsPath = OpenMono.Config.ConfigPaths.Secrets(dataDirectory);
         try
         {
             if (!File.Exists(settingsPath))

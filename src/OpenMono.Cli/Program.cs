@@ -144,12 +144,15 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
         LoopbackAlias.Set("host.docker.internal");
     // Move a plaintext llm.api_key out of settings.json into backend-secrets.json
     // (idempotent; backs settings.json up first). ConfigLoader reads it from there.
+    // Host only: inside an agent container these files are read-only.
+    if (!ConfigStore.InAgentContainer())
     DefaultKeyMigration.Run(
         Environment.GetEnvironmentVariable("OPENMONO_DATA_DIR") is { Length: > 0 } dataDirEnv
             ? dataDirEnv
             : new AppConfig().DataDirectory,
         msg => renderer.WriteWarning(msg));
     // Bring an older install to the unified backend layout (idempotent; backs up first).
+    if (!ConfigStore.InAgentContainer())
     UnifiedConfigMigration.Run(
         Environment.GetEnvironmentVariable("OPENMONO_DATA_DIR") is { Length: > 0 } migrationDirEnv
             ? migrationDirEnv
@@ -169,6 +172,11 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
         Log.Warn(WorkspaceTrust.EnvWarning);
     }
     var config = ConfigLoader.Load(workdir, configPath, warn: msg => renderer.WriteWarning(msg), trustMode: trustMode);
+    if (ConfigLayout.ContainerMountWarning(config.DataDirectory) is { } mountWarning)
+    {
+        renderer.WriteWarning(mountWarning);
+        Log.Warn(mountWarning);
+    }
     // preferences.json is re-read at safe points when it changes (turn start, git reads).
     config.PreferencesReload = () => ConfigLoader.Load(workdir, configPath, warn: msg => renderer.WriteWarning(msg), trustMode: trustMode);
     // Workspace trust comes before anything that runs or connects (model probe, MCP init,
@@ -276,7 +284,7 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
     // backend per LLM request; the ACP path resolves per turn via AcpTurnRunner.
     var backendRegistry = new BackendRegistry();
     OpenMono.Utils.ContextResolver.Shared.Registry = backendRegistry;
-    var backendsFile = Path.Combine(config.DataDirectory, "backends.json");
+    var backendsFile = ConfigPaths.Backends(config.DataDirectory);
     backendRegistry.LoadFromFile(backendsFile);
     // NOTE: backends.json freshness is handled by BackendRegistry.ReloadIfChanged,
     // called from the ACP read handlers (GET /backends, /models).
@@ -341,13 +349,22 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
     // from llm.*, the process-wide client is rebuilt when endpoint/api_key changed, and
     // the session's active model follows llm.model. See ReloadSettingsLlmAsync.
     using var settingsReloader = new SettingsReloader(
-        Path.Combine(config.DataDirectory, "settings.json"),
+        ConfigPaths.Settings(config.DataDirectory),
         () => ReloadSettingsLlmAsync(routingLlm),
         msg => renderer.WriteWarning(msg));
     // The default backend lives in backends.json / backend-secrets.json: a change there
     // (openmono config set llm.*, config backends ..., the extension) reloads the same way.
     using var backendsReloader = new SettingsReloader(
         backendsFile, () => ReloadSettingsLlmAsync(routingLlm, quietWhenUnchanged: true), _ => { });
+    // Safe points (turn start): mtime + size checks, which also work through the read-only
+    // configuration directory mount where host-side change notifications may not arrive.
+    config.BackendsReload = () =>
+    {
+        var registryChanged = backendRegistry.ReloadIfChanged(backendsFile);
+        var settingsChanged = settingsReloader.Poll();
+        var backendsChanged = backendsReloader.Poll();
+        if (registryChanged && !settingsChanged && !backendsChanged) backendsReloader.Trigger();
+    };
     using var secretsReloader = new SettingsReloader(
         BackendSecretsFile.PathFor(backendsFile), () => ReloadSettingsLlmAsync(routingLlm, quietWhenUnchanged: true), _ => { });
 

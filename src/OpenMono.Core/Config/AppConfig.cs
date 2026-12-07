@@ -94,6 +94,10 @@ public sealed class AppConfig
     [JsonIgnore]
     public Func<AppConfig>? PreferencesReload { get; set; }
 
+    /// <summary>Safe-point check of backends.json / backend-secrets.json / settings.json (mtime + size); set by the host process.</summary>
+    [JsonIgnore]
+    public Action? BackendsReload { get; set; }
+
     private ReasoningCapabilityCache? _capabilities;
 
     /// <summary>Shared (endpoint, model) → advertised reasoning capabilities cache.

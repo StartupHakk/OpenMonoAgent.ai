@@ -38,7 +38,7 @@ GATEWAY_PORT="$(om_gateway_port "$ENV_FILE")"
 # default, see docs/STRATA.md); the legacy llama.cpp path also serves :7474.
 # settings.json inference.port is desired state and wins when present.
 INFERENCE_BACKEND="$(grep '^INFERENCE_BACKEND=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- | tr -d '[:space:]' || true)"
-SETTINGS="$HOME/.openmono/settings.json"
+SETTINGS="$(_omc="$HOME/.openmono-config"; [[ -f "$_omc/settings.json" ]] || _omc="$HOME/.openmono"; printf %s "$_omc")/settings.json"
 SETTINGS_PORT=""
 if command -v jq &>/dev/null && [[ -f "$SETTINGS" ]]; then
     SETTINGS_PORT="$(jq -r '.inference.port // empty' "$SETTINGS" 2>/dev/null || true)"
