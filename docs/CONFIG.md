@@ -159,13 +159,68 @@ For the dual-box walkthrough, see [SETUP.md → Dual-box setup](SETUP.md#dual-bo
 Settings are loaded in this order, each layer overriding the previous:
 
 1. Built-in defaults
-2. `~/.openmono/settings.json` — user-level
-3. `.openmono/settings.json` — project-level (in cwd). Fields that run commands, redirect
+2. `~/.openmono/settings.json` — user-level. Holds every security-sensitive setting
+   (endpoints and keys, providers and presets, hooks, MCP servers, permissions, gateways)
+   and is read-only inside agent containers
+3. `~/.openmono/preferences.json` — user preferences the agent may change, **allowlisted
+   keys only** (see [User preferences](#user-preferences-preferencesjson)). For those keys it
+   overrides settings.json, which stays as a read-only fallback
+4. `.openmono/settings.json` — project-level (in cwd). Fields that run commands, redirect
    traffic or allow tools without asking apply only once the workspace is trusted (see
-   [Workspace trust](#workspace-trust))
-4. `--config <path>` — load settings from a specific file
-5. Environment variables
-6. CLI flags (`--model`, `--endpoint`, etc.) — highest priority
+   [Workspace trust](#workspace-trust)). A project never sets `git`
+5. `--config <path>` — load settings from a specific file
+6. Environment variables (for git: `OPENMONO_GIT_PROFILE` selects the session's profile
+   ahead of `git.default`)
+7. CLI flags (`--model`, `--endpoint`, `--git-profile`, etc.) — highest priority
+
+### User preferences (`preferences.json`)
+
+`~/.openmono/preferences.json` is the writable half of the user config: the `/git add` wizard,
+the extension's Git panel (ACP git routes) and `openmono config set` for these keys write it on
+the host and inside agent containers. It accepts only this allowlist:
+
+| Key | Type and limits |
+|---|---|
+| `git.default` | profile name: letters, digits, `-`, `_`, at most 32 |
+| `git.profiles.<name>` | at most 32 profiles; fields `label`, `type` (`ssh` or `https`), `ssh_key` (`~/.ssh/<file>`, `openmono://git-profiles/<file>` or an absolute path; confined to `~/.ssh` or the data dir at use), `token`, `token_env` (an env var name), `host` (a plain hostname), `user`, `email`; strings up to 1024 characters, no control characters |
+| `context.checkpoint_pct`, `context.compact_pct` | number between 0 and 1 (exclusive) |
+
+```jsonc
+{
+  "version": 1,
+  "git": {
+    "default": "work",
+    "profiles": { "work": { "type": "ssh", "ssh_key": "~/.ssh/id_ed25519_work", "user": "Jane Dev", "email": "jane@work.dev" } }
+  },
+  "context": { "checkpoint_pct": 0.65, "compact_pct": 0.8 }
+}
+```
+
+- **Anything else is ignored with a warning and never merged** — hooks, MCP servers, permissions,
+  `llm`, providers, presets, gateways, unknown profile fields (a stored `passphrase`), `include`-style
+  keys. There are no include, import or path-indirection features.
+- **File checks:** at most 64 KB; a malformed file or one whose top level is not an object is ignored
+  with a warning (settings.json still applies); a symlink is followed only when it resolves to a file
+  inside `~/.openmono`. When a write finds an unusable file it moves it aside to
+  `preferences.json.bad-<timestamp>` and starts a new one; a write never follows a symlink.
+- **Writes** are atomic: an owner-only (`0600`) temp file in `~/.openmono`, fsync, then rename, under an
+  advisory lock (`~/.openmono/.preferences.json.lock`). The file is never bind-mounted on its own (a
+  rename cannot replace a single-file bind mount, and a container keeps the old inode after a host-side
+  rename); containers reach it through the read-write `~/.openmono` mount, so both sides see every write.
+  Each write keeps only allowlisted keys, so a key planted by hand disappears on the next write.
+- **Reload:** a running agent re-reads the file when its modification time or size changes, at safe
+  points (the start of each turn, and the ACP git profile list).
+- **Migration:** on the host (CLI start, `openmono config set|migrate`, the launcher and the wrapper
+  before a sandbox starts, the host bridge before it starts its container) git profiles, `git.default`
+  and the two thresholds move from settings.json to preferences.json. settings.json is first copied to
+  `settings.json.bak-preferences-<timestamp>` (`0600`). Values already in preferences.json win, profiles
+  merge by name, a legacy `passphrase` is dropped, and a profile that fails the allowlist (for example a
+  name with a dot) stays in settings.json, where it still works as a fallback. Run it by hand with
+  `openmono config migrate --preferences`. Inside a container nothing is migrated and settings.json is
+  only read.
+- **Inside a container,** `openmono config set` for any other key fails with a message naming the host
+  command (`openmono config set <key> <value>` on the host). Removing a profile that only settings.json
+  defines fails the same way (`openmono config unset git.profiles.<name>` on the host).
 
 ### Workspace trust
 
@@ -223,14 +278,16 @@ and the user-level `~/.openmono/settings.json` (and `--config`) never needs trus
   workspace read-only) so the digest is computed exactly as the agent computes it.
 - **Read-only inside agent containers.** The compose file, the launcher, the host bridge and
   `docker/openmono-wrapper.sh` mount `trusted-workspaces.json` and the user-level `settings.json`
-  read-only over the `~/.openmono` mount, so code the agent runs cannot trust a workspace for itself
-  or add user-level MCP servers and hooks. Answering **Trust** at the prompt inside a container
+  read-only over the `~/.openmono` mount (and set `OPENMONO_SETTINGS_READONLY=1`), so code the agent
+  runs cannot trust a workspace for itself or add user-level MCP servers and hooks. Answering **Trust** at the prompt inside a container
   applies the settings for that run and tells you to run `openmono config trust grant` on the host to
   remember it. Settings changes are made on the host (`openmono config set …`, which the launcher runs
   outside any container; the wrapper runs `openmono config …` in a separate one-shot container) and
-  apply when the agent restarts. Writes from inside the sandbox that touch `settings.json` (adding a
-  git profile with `/git` or over ACP) fail with a message naming the host command. The rest of
-  `~/.openmono` (sessions, memory, artifacts, `backends.json`) stays writable.
+  apply when the agent restarts. Git profiles and context thresholds live in the writable
+  `preferences.json` instead (see [User preferences](#user-preferences-preferencesjson)), so `/git add`
+  and the extension's Git panel keep working in the sandbox. Any other settings write from inside the
+  sandbox fails with a message naming the host command. The rest of `~/.openmono` (sessions, memory,
+  artifacts, `backends.json`, `preferences.json`) stays writable.
 - **Editors and ACP clients** can read this run's trust status with `GET /api/v1/workspace/trust`
   (token required, like every route) and `project_trust` in discovery. The API is read-only: code in
   the container can read the ACP token, so no route grants, changes or revokes trust. An editor grants
@@ -693,7 +750,7 @@ Every way of creating or editing a backend takes the same two fields, validates 
 
 ## `git`
 
-Named git auth profiles for the agent's commits and pushes. A session uses its own saved selection if it made one (via `/git <name>` or `/git off`, which is persisted with the session and restored on resume), otherwise `--git-profile`/`OPENMONO_GIT_PROFILE` if given, otherwise `git.default`, otherwise the host's own credentials are passed through (legacy behaviour). The profile applies per session to every git command the session runs. Create a new profile interactively with `/git add` (a wizard that walks you through SSH-key or PAT setup and writes the section for you) instead of hand-editing JSON. See **[GIT-AUTH.md](GIT-AUTH.md)** for the full reference, PAT scoping, hot-swap, resume behaviour, and troubleshooting.
+Named git auth profiles for the agent's commits and pushes. A session uses its own saved selection if it made one (via `/git <name>` or `/git off`, which is persisted with the session and restored on resume), otherwise `--git-profile`/`OPENMONO_GIT_PROFILE` if given, otherwise `git.default`, otherwise the host's own credentials are passed through (legacy behaviour). The profile applies per session to every git command the session runs. Create a new profile interactively with `/git add` (a wizard that walks you through SSH-key or PAT setup and writes the section for you) instead of hand-editing JSON. Profiles and `git.default` are stored in `~/.openmono/preferences.json` (writable from the sandbox, allowlisted); the same section in `settings.json` still works as a read-only fallback and is moved to preferences.json on the host. See **[GIT-AUTH.md](GIT-AUTH.md)** for the full reference, PAT scoping, hot-swap, resume behaviour, and troubleshooting.
 
 ```jsonc
 {
