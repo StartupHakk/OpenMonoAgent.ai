@@ -103,6 +103,22 @@ public static class SummarySafety
         return $"{body}\n\n{SavedOutputsHeading} {string.Join(", ", kept)}";
     }
 
+    /// <summary>Artifact ids <paramref name="messages"/> reference (spilled tool results and saved-output lists), in order, once each.</summary>
+    public static List<string> ArtifactIdsIn(IEnumerable<Message> messages)
+    {
+        var ids = new List<string>();
+        foreach (var msg in messages)
+        {
+            if (string.IsNullOrEmpty(msg.Content)) continue;
+            var found = msg.Role == MessageRole.Tool
+                ? SpilledArtifactPattern.Matches(msg.Content).Select(m => m.Groups[1].Value)
+                : SavedOutputIds(msg.Content);
+            foreach (var id in found)
+                if (!ids.Contains(id)) ids.Add(id);
+        }
+        return ids;
+    }
+
     private static IEnumerable<string> SavedOutputIds(string text) =>
         SavedOutputsLinePattern.Matches(text)
             .SelectMany(line => ArtifactIdInLine.Matches(line.Groups[1].Value).Select(m => m.Value));

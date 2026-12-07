@@ -23,6 +23,14 @@ public sealed class SessionManager
         var fileName = $"{session.StartedAt:yyyy-MM-dd}_{session.Id}.jsonl";
         var filePath = Path.Combine(_sessionDir, fileName);
 
+        // Messages a compaction removed go to the append-only archive first; if that write
+        // fails, the session file is not rewritten either, so nothing is lost.
+        if (session.PendingArchive.Count > 0)
+        {
+            await SessionArchive.AppendAsync(ArchivePath(session), session.PendingArchive.ToList(), ct);
+            session.PendingArchive.Clear();
+        }
+
         var header = BuildHeader(session);
 
         var sb = new StringBuilder();
@@ -46,6 +54,18 @@ public sealed class SessionManager
         }
 
         await UpdateIndexAsync(session, ct);
+    }
+
+    /// <summary>The session's compaction archive (see <see cref="SessionArchive"/>), next to its session file.</summary>
+    public string ArchivePath(SessionState session) => Path.Combine(_sessionDir, SessionArchive.FileName(session));
+
+    /// <summary>Archived compactions of a session, oldest first (empty when it was never compacted).</summary>
+    public async Task<List<SessionArchive.Compaction>> LoadArchiveAsync(string sessionId, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || sessionId.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            return [];
+        var files = Directory.GetFiles(_sessionDir, $"*_{sessionId}{SessionArchive.FileSuffix}");
+        return files.Length == 0 ? [] : await SessionArchive.ReadAsync(files[0], ct);
     }
 
     public async Task AppendMessageAsync(SessionState session, Message message, CancellationToken ct)
@@ -216,6 +236,8 @@ public sealed class SessionManager
         foreach (var f in Directory.GetFiles(_sessionDir, $"*_{sessionId}.jsonl"))
             File.Delete(f);
         foreach (var f in Directory.GetFiles(_sessionDir, $"*_{sessionId}.checkpoints.json"))
+            File.Delete(f);
+        foreach (var f in Directory.GetFiles(_sessionDir, $"*_{sessionId}{SessionArchive.FileSuffix}"))
             File.Delete(f);
 
         ContentCache.DeleteForSession(Path.GetDirectoryName(_sessionDir)!, sessionId);

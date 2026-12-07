@@ -706,6 +706,7 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
     commands.Register(new ExportCommand());
     commands.Register(new ClearCommand());
     commands.Register(new CheckpointCommand(checkpointer));
+    commands.Register(new ArchiveCommand());
     commands.Register(new ThinkCommand());
     commands.Register(new SettingsCommand());
     commands.Register(new SettingsCommand("config"));

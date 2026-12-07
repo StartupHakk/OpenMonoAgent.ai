@@ -1997,6 +1997,27 @@ public sealed class ConversationLoop : IDisposable
             // re-adding from it would wipe the history.
             if (!ReferenceEquals(compacted, _session) && report.MessagesCompressed > 0)
             {
+                // Archive what the compaction removes (every message not carried over, plus the
+                // checkpoints it folds) before replacing the history; the session manager appends
+                // it to the session's archive file before it rewrites the session file.
+                var kept = new HashSet<Message>(compacted.Messages, ReferenceEqualityComparer.Instance);
+                var removed = _session.Messages
+                    .Select((m, idx) => new ArchivedMessage(idx, m))
+                    .Where(a => !kept.Contains(a.Message))
+                    .ToList();
+                _session.PendingArchive.Add(new CompactionArchiveEntry
+                {
+                    ArchivedAt = DateTime.UtcNow,
+                    Reason = reason,
+                    TurnIndex = _session.TurnCount,
+                    MessagesBefore = _session.Messages.Count,
+                    MessagesAfter = compacted.Messages.Count,
+                    Summary = report.SummaryText,
+                    Messages = removed,
+                    Checkpoints = _session.Checkpoints.ToList(),
+                    ArtifactIds = SummarySafety.ArtifactIdsIn(removed.Select(a => a.Message)),
+                });
+
                 _session.Messages.Clear();
                 foreach (var msg in compacted.Messages)
                     _session.AddMessage(msg);
@@ -2030,6 +2051,8 @@ public sealed class ConversationLoop : IDisposable
         _session.Meta.TokenTracker?.SetEstimatedPromptTokens(report.TokensAfter);
 
         report.RenderTo(_output.WriteInfo, promptTokens);
+        if (replaced)
+            _output.WriteInfo("The original messages are kept in the session archive (/archive to list or export them).");
         _output.WriteDebug($"[Compact] Done — {_session.Messages.Count} messages remaining");
 
         if (_sink is not null)

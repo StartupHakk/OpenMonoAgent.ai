@@ -44,6 +44,13 @@ public sealed class SessionState
 
     public List<CheckpointEntry> Checkpoints { get; } = [];
 
+    /// <summary>
+    /// Compactions whose removed messages are not yet in the session archive. The session
+    /// manager appends them to the archive file before it rewrites the session file. Not persisted.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public List<CompactionArchiveEntry> PendingArchive { get; } = [];
+
     public int CheckpointCutoffIndex { get; set; }
 
     /// <summary>
