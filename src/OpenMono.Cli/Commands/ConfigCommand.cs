@@ -64,6 +64,9 @@ public static class ConfigCommand
         {
             "get" => Get(rest),
             "set" => Set(rest),
+            "unset" => Unset(rest),
+            "context" => ContextThresholdsConfig.Run(rest, AppConfigDataDirectory(), Directory.GetCurrentDirectory(),
+                Environment.GetEnvironmentVariable, (key, v) => Set([key, .. v]), key => Unset([key])),
             "backends" => Backends(rest),
             "migrate" => Migrate(rest),
             "trust" => Trust(rest, Directory.GetCurrentDirectory(), Console.In, interactive: !Console.IsInputRedirected),
@@ -413,6 +416,17 @@ store is read-only, so grant and revoke run on the host. Restart the agent to ap
         if (IsDefaultBackendField(key))
             return SetDefaultBackendField(key, value);
 
+        // The context thresholds are checked and stored as fractions of the window.
+        if (ContextThresholdsConfig.IsKey(key))
+        {
+            key = key.ToLowerInvariant();
+            if (ContextThresholdsConfig.IsClearWord(value))
+                return Unset([key]);
+            if (!ContextThresholdsConfig.TryParse(key, value, out var fraction, out var parseError))
+                return (parseError, 2);
+            return WriteContextThreshold(path, root, key, fraction);
+        }
+
         if (!TrySet(root, key, ParseValue(value), out var target))
             return ($"error: could not set '{key}' in {path}", 1);
 
@@ -457,6 +471,59 @@ store is read-only, so grant and revoke run on the host. Restart the agent to ap
         }
         var shown = IsSecretPath(key) ? "(masked)" : value;
         return ($"set {key} = {shown}  [{prefsPath}]", 0);
+    }
+
+    private static (string Output, int Code) WriteContextThreshold(string path, JsonNode root, string key, double fraction)
+    {
+        if (!TrySet(root, key, fraction, out _))
+            return ($"error: could not set '{key}' in {path}", 1);
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path) ?? ".");
+            OpenMono.Config.ConfigStore.WriteAtomicPrivate(path, root.ToJsonString(Indented));
+        }
+        catch (Exception ex)
+        {
+            return ($"error: could not write {path}: {ex.Message}", 1);
+        }
+        var lines = new List<string>
+        {
+            $"set {key} = {fraction.ToString(CultureInfo.InvariantCulture)} ({fraction * 100:0.##}% of the context window)  [{path}]",
+        };
+        if (ContextThresholdsConfig.ConsistencyWarning(root) is { } warning) lines.Add(warning);
+        lines.Add("restart the agent to apply (a running agent keeps its current thresholds)." +
+                  ContextThresholdsConfig.EnvOverrideNote(key, Environment.GetEnvironmentVariable));
+        return (string.Join('\n', lines), 0);
+    }
+
+    /// <summary><c>config unset &lt;key&gt;</c>: remove a dotted key from settings.json (no-op when absent).</summary>
+    private static (string Output, int Code) Unset(string[] rest)
+    {
+        if (rest.Length != 1) return ("usage: openmono config unset <key>", 2);
+        var key = rest[0];
+        if (IsDefaultBackendField(key) || key.Equals(WebGatewayKeyPath, StringComparison.OrdinalIgnoreCase))
+            return ($"error: {key} is stored with the backends: use 'openmono config backends set ...' or 'config set {key} <value>'", 2);
+        var (path, root, err) = LoadSettings();
+        if (err is not null) return (err, 1);
+
+        var parts = key.Split('.', StringSplitOptions.RemoveEmptyEntries);
+        JsonNode? current = root;
+        for (var i = 0; i < parts.Length - 1 && current is JsonObject o; i++)
+            current = o.TryGetPropertyValue(parts[i], out var child) ? child : null;
+        if (parts.Length == 0 || current is not JsonObject parent || !parent.ContainsKey(parts[^1]))
+            return ($"{key} was not set  [{path}]", 0);
+
+        parent.Remove(parts[^1]);
+        try
+        {
+            OpenMono.Config.ConfigStore.WriteAtomicPrivate(path, root.ToJsonString(Indented));
+        }
+        catch (Exception ex)
+        {
+            return ($"error: could not write {path}: {ex.Message}", 1);
+        }
+        var suffix = ContextThresholdsConfig.IsKey(key) ? "; restart the agent to apply" : "";
+        return ($"unset {key}  [{path}]{suffix}", 0);
     }
 
     /// <summary>Name of the default backend in backends.json (flag, legacy pointer, or only entry);
@@ -1020,6 +1087,10 @@ Usage:
   openmono config set <key> <value>            set a dotted key in settings.json (e.g. web.enabled)
   openmono config set llm.endpoint|model|api_key|context_size <v>
                                                edit the default backend (backends.json / backend-secrets.json)
+  openmono config unset <key>                  remove a dotted key from settings.json
+  openmono config context                      show the context thresholds, their source and the tokens they trigger
+  openmono config context set checkpoint|compact <pct>   set a threshold (50-95 / 50-99 % of the window)
+  openmono config context unset checkpoint|compact|all   back to the default
   openmono config set web.gateway_key <key>    store the global web gateway key in backend-secrets.json
   openmono config migrate [--dry-run|--rollback]  move an older install to the unified backend layout
   openmono config trust list|status            trusted workspaces / this folder's held project settings

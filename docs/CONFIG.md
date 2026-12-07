@@ -650,6 +650,51 @@ Thresholds for automatic checkpointing and compaction. All are optional.
 | `compact_pct` | float (0–1) | unset | Optional cap: compact the current window no later than this share of the context window. Unset = no percentage cap (see below). Env `OPENMONO_COMPACT_PCT` |
 | `image_tokens` | int | `1280` | Tokens counted per attached image when estimating the prompt |
 
+#### Where to set them
+
+| Where | How | Wins over |
+|-------|-----|-----------|
+| Environment | `OPENMONO_CHECKPOINT_PCT=0.9`, `OPENMONO_COMPACT_PCT=0.95` (fractions between 0 and 1) | everything below |
+| VS Code extension | `openmono.context.checkpointPct`, `openmono.context.compactPct` (percent, empty by default). The extension passes them to the agent container as the two environment variables above, only when set | the files |
+| Project file | `<workspace>/.openmono/settings.json` | the user file |
+| User file | `~/.openmono/settings.json` (inside the extension's container: the same file, mounted from the host; `$OPENMONO_DATA_DIR/settings.json` when that is set) | the defaults |
+| Default | checkpoint 85%, no compaction cap | |
+
+The agent reads the files and the environment once, at start, so a change needs an agent restart
+(in VS Code, changing a context setting offers one; it never restarts on its own, because that
+ends a run in progress). An environment value wins over the files, so leave the VS Code settings
+empty when you manage the thresholds in the file.
+
+Example `~/.openmono/settings.json` (shares are fractions of the window; other keys are untouched):
+
+```json
+{
+  "context": {
+    "checkpoint_pct": 0.9,
+    "compact_pct": 0.95
+  }
+}
+```
+
+From the command line (writes the user file; values are checked: checkpoint 50–95%, compaction cap
+50–99%, written as fractions; `90`, `90%` and `0.9` all mean 90%):
+
+```bash
+openmono config context                          # effective values, where each comes from, trigger tokens
+openmono config context --window 64k             # trigger tokens for a given window (default: the default backend's context_size)
+openmono config context set checkpoint 90        # same as: openmono config set context.checkpoint_pct 90
+openmono config context set compact 95           # optional cap, same as: openmono config set context.compact_pct 95
+openmono config context unset compact            # back to the default (also: checkpoint, all)
+```
+
+The launcher's `openmono config` (bash, needs `jq`) has the same `context set|unset` and validation
+for `config set context.*_pct`, and `openmono config context` prints the values and where they come
+from; the trigger tokens and the project-file layer are shown by the agent's own CLI.
+
+Setting a checkpoint that is not below the compaction cap is allowed but warns: the agent pulls
+the checkpoint down to stay just below compaction. `openmono config unset <key>` removes any
+dotted key from the user file.
+
 The checkpoint share is of the whole window, the same denominator as the context
 gauge, and the prompt it is compared with includes the tool definitions.
 

@@ -90,6 +90,7 @@ for (var i = 0; i < args.Length; i++)
             Console.WriteLine("Subcommands:");
             Console.WriteLine("  config get [key]   Read settings.json (or a dotted key)");
             Console.WriteLine("  config set k v     Set a settings.json key (e.g. llm.endpoint)");
+            Console.WriteLine("  config context     Show/set when the agent checkpoints and compacts");
             Console.WriteLine("  config backends    Manage inference backends (list/add/remove/set-key)");
             Console.WriteLine();
             Console.WriteLine("Slash commands (type / inside the REPL, or use Ctrl+P):");
