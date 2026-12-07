@@ -84,6 +84,53 @@ public class ReadOutputToolTests : IDisposable
     }
 
     [Fact]
+    public async Task PagePastEnd_NamesTotalAndValidRange()
+    {
+        var id = PersistId(string.Concat(Enumerable.Range(1, 5000).Select(i => $"x{i}\n")));
+
+        var res = await _tool.ExecuteAsync(Input(new { id, offset = 270 + 5000 }), _context, CancellationToken.None);
+
+        res.Content.Should().Contain("offset 5270 is past the end").And.Contain("5000 lines").And.Contain("valid offsets 1-5000");
+    }
+
+    [Theory]
+    [InlineData("offset", 0)]
+    [InlineData("offset", -3)]
+    [InlineData("limit", 0)]
+    public async Task NonPositiveOffsetOrLimit_IsAnExplainedError(string name, int value)
+    {
+        var id = PersistId(string.Concat(Enumerable.Range(1, 5000).Select(i => $"x{i}\n")));
+        var args = new Dictionary<string, object> { ["id"] = id, [name] = value };
+
+        var res = await _tool.ExecuteAsync(Input(args), _context, CancellationToken.None);
+
+        res.IsError.Should().BeTrue();
+        res.Content.Should().Contain($"{name} must be a whole number of at least 1");
+    }
+
+    [Fact]
+    public async Task FractionalOffset_IsAnExplainedErrorNotACrash()
+    {
+        var id = PersistId(string.Concat(Enumerable.Range(1, 5000).Select(i => $"x{i}\n")));
+
+        var res = await _tool.ExecuteAsync(Input(new { id, offset = 2.5 }), _context, CancellationToken.None);
+
+        res.IsError.Should().BeTrue();
+        res.Content.Should().Contain("offset must be a whole number");
+    }
+
+    [Fact]
+    public async Task LimitAboveMax_IsCappedAndSaysSo()
+    {
+        var id = PersistId(string.Concat(Enumerable.Range(1, 5000).Select(i => $"x{i}\n")));
+
+        var res = await _tool.ExecuteAsync(Input(new { id, offset = 1, limit = 5000 }), _context, CancellationToken.None);
+
+        res.IsError.Should().BeFalse();
+        res.Content.Should().Contain("[limit capped at 1000]");
+    }
+
+    [Fact]
     public async Task Pattern_FindsLastLineMarkerWithCorrectLineNumber()
     {
         var sb = new StringBuilder();

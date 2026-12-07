@@ -55,6 +55,58 @@ public static class SummarySafety
             : $"[Tool result evicted — was {content.Length} chars from {from}]";
     }
 
+    /// <summary>Heading of the line a summary ends with, listing the saved outputs ReadOutput can still read.</summary>
+    public const string SavedOutputsHeading = "Saved tool outputs (read with ReadOutput):";
+
+    private const int MaxListedArtifactIds = 30;
+
+    private const string ArtifactIdShape = @"[a-z][a-z0-9_-]*_\d{14}_[0-9a-f]{8}";
+
+    private static readonly Regex SpilledArtifactPattern = new(
+        @"\bartifact\s+(" + ArtifactIdShape + ")", RegexOptions.Compiled);
+
+    private static readonly Regex SavedOutputsLinePattern = new(
+        @"^" + Regex.Escape(SavedOutputsHeading) + @"(.*)$", RegexOptions.Compiled | RegexOptions.Multiline);
+
+    private static readonly Regex ArtifactIdInLine = new(ArtifactIdShape, RegexOptions.Compiled);
+
+    /// <summary>
+    /// Ends a checkpoint or compaction summary with the artifact ids the summarised messages
+    /// referenced (spilled tool results, plus any list an earlier summary already carried).
+    /// Artifacts stay on disk for the whole session; without this the id lives only in a tool
+    /// result that is about to be folded away, and the model forgets it can still read the output.
+    /// The model's own summary text is never trusted to keep them.
+    /// </summary>
+    public static string WithArtifactIds(string summary, IEnumerable<Message> summarised, string? earlierSummary = null)
+    {
+        var ids = new List<string>();
+        void Add(string id) { ids.Remove(id); ids.Add(id); }
+
+        if (earlierSummary is not null) foreach (var id in SavedOutputIds(earlierSummary)) Add(id);
+        foreach (var msg in summarised)
+        {
+            if (string.IsNullOrEmpty(msg.Content)) continue;
+            if (msg.Role == MessageRole.Tool)
+            {
+                foreach (Match m in SpilledArtifactPattern.Matches(msg.Content)) Add(m.Groups[1].Value);
+            }
+            else
+            {
+                foreach (var id in SavedOutputIds(msg.Content)) Add(id);
+            }
+        }
+
+        if (ids.Count == 0) return summary;
+
+        var body = SavedOutputsLinePattern.Replace(summary, "").TrimEnd();
+        var kept = ids.Skip(Math.Max(0, ids.Count - MaxListedArtifactIds));
+        return $"{body}\n\n{SavedOutputsHeading} {string.Join(", ", kept)}";
+    }
+
+    private static IEnumerable<string> SavedOutputIds(string text) =>
+        SavedOutputsLinePattern.Matches(text)
+            .SelectMany(line => ArtifactIdInLine.Matches(line.Groups[1].Value).Select(m => m.Value));
+
     /// <summary>Token budget for a summary request (the rule <see cref="EnsureSummaryFits"/> enforces).</summary>
     public static int SummaryBudget(int contextSize) => ContextBudget.SummaryBudget(contextSize);
 

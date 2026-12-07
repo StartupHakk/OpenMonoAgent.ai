@@ -122,7 +122,7 @@ public sealed class Compactor
         var (evictedMessages, evictedCount, evictedBytes) = SummarySafety.EvictLargeToolOutputs(toSummarize);
 
         var (summary, chunks) = await GenerateSummaryAsync(evictedMessages, customInstructions, ct);
-        var formatted = SummaryPrompt.FormatSummary(summary);
+        var formatted = SummarySafety.WithArtifactIds(SummaryPrompt.FormatSummary(summary), toSummarize);
 
         var compacted = new SessionState();
         foreach (var msg in systemMessages)

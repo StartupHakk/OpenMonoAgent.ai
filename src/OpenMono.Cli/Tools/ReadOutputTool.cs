@@ -58,16 +58,20 @@ public sealed class ReadOutputTool : ToolBase
                     : "Use one of the listed artifact ids exactly, or stop calling ReadOutput."));
         }
 
-        var offset = input.TryGetProperty("offset", out var o) ? Math.Max(1, o.GetInt32()) : 1;
-        var limit = input.TryGetProperty("limit", out var l)
-            ? Math.Clamp(l.GetInt32(), 1, MaxLimit)
-            : DefaultLimit;
-        var pattern = input.TryGetProperty("pattern", out var p) ? p.GetString() : null;
+        var pattern = input.TryGetProperty("pattern", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
+        var byPattern = !string.IsNullOrEmpty(pattern);
+
+        var offset = ReadPositiveInt(input, "offset", 1, byPattern ? "the 1-based match to start from" : "the 1-based line to start from", out var offsetError);
+        if (offsetError is not null) return Task.FromResult(offsetError);
+        var requestedLimit = ReadPositiveInt(input, "limit", DefaultLimit, "the number of lines to return", out var limitError);
+        if (limitError is not null) return Task.FromResult(limitError);
+        var limit = Math.Min(requestedLimit, MaxLimit);
+        var limitNote = requestedLimit > MaxLimit && !byPattern ? $" [limit capped at {MaxLimit}]" : "";
 
         try
         {
             return Task.FromResult(string.IsNullOrEmpty(pattern)
-                ? PageLines(id, path, offset, limit, ct)
+                ? PageLines(id, path, offset, limit, limitNote, ct)
                 : SearchLines(id, path, pattern!, offset, ct));
         }
         catch (IOException ex)
@@ -77,6 +81,30 @@ public sealed class ReadOutputTool : ToolBase
     }
 
     private const int MaxListedIds = 10;
+
+    /// <summary>
+    /// Reads an optional integer argument that must be at least 1. Accepts a JSON number or a
+    /// numeric string; anything else (0, negative, 2.5, "abc") is an error that says what the
+    /// argument means and which value to use, instead of a silent clamp or an exception.
+    /// </summary>
+    private static int ReadPositiveInt(JsonElement input, string name, int defaultValue, string meaning, out ToolResult? error)
+    {
+        error = null;
+        if (!input.TryGetProperty(name, out var el) || el.ValueKind == JsonValueKind.Null) return defaultValue;
+
+        var ok = el.ValueKind switch
+        {
+            JsonValueKind.Number => el.TryGetInt32(out var n) ? (true, n) : (false, 0),
+            JsonValueKind.String => int.TryParse(el.GetString(), out var s) ? (true, s) : (false, 0),
+            _ => (false, 0),
+        };
+        if (ok.Item1 && ok.Item2 >= 1) return ok.Item2;
+
+        error = ToolResult.InvalidInput(
+            $"Invalid {name} {el.GetRawText()}: {name} must be a whole number of at least 1 ({meaning}).",
+            $"Pass {name} as an integer >= 1, or omit it to use the default ({defaultValue}).");
+        return defaultValue;
+    }
 
     /// <summary>
     /// The model-facing "no such artifact" text: says what ReadOutput is for, lists the ids this
@@ -106,7 +134,7 @@ public sealed class ReadOutputTool : ToolBase
         return sb.ToString();
     }
 
-    private static ToolResult PageLines(string id, string path, int offset, int limit, CancellationToken ct)
+    private static ToolResult PageLines(string id, string path, int offset, int limit, string limitNote, CancellationToken ct)
     {
         var total = 0;
         var linesShown = 0;
@@ -151,13 +179,17 @@ public sealed class ReadOutputTool : ToolBase
             linesShown++;
         }
 
-        var header = $"[artifact {id}: {total} lines; showing {from}-{lastShown}]";
+        var header = linesShown == 0
+            ? $"[artifact {id}: {total} lines; showing none]{limitNote}"
+            : $"[artifact {id}: {total} lines; showing {from}-{lastShown}]{limitNote}";
 
         string? footer;
         if (capped)
             footer = $"[output capped at {MaxOutputChars} chars — continue with offset={lastShown + 1}]";
         else if (linesShown == 0)
-            footer = offset > 1 ? $"[no lines in that range — offset is past the end of the artifact ({total} lines)]" : null;
+            footer = offset > 1
+                ? $"[no lines in that range — offset {offset} is past the end of the artifact, which has {total} lines (valid offsets 1-{total}); use offset=1 to start over or pattern to search]"
+                : null;
         else if (total > lastShown)
             footer = $"[next: offset={lastShown + 1}]";
         else
@@ -240,7 +272,9 @@ public sealed class ReadOutputTool : ToolBase
 
         string? footer;
         if (shownMatches == 0)
-            footer = totalMatches == 0 ? "[no lines matched]" : "[no matches in that range — offset is past the end]";
+            footer = totalMatches == 0
+                ? "[no lines matched]"
+                : $"[no matches in that range — offset {offset} is past the end: the pattern has {totalMatches} matching lines (valid offsets 1-{totalMatches})]";
         else if (capped)
             footer = $"[output capped at {MaxOutputChars} chars — continue with offset={lastMatch + 1}]";
         else if (totalMatches > lastMatch)

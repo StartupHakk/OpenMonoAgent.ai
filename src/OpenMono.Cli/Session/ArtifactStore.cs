@@ -20,43 +20,74 @@ public sealed class ArtifactStore : IDisposable
     private static readonly Regex ValidArtifactIdPattern =
         new("^[-a-z0-9_]+$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
-    private readonly string _artifactDirectory;
+    private readonly string _dataDirectory;
+    private readonly Func<string> _sessionIdProvider;
+    private readonly object _directoryLock = new();
+    private string _artifactDirectory;
+    private string _directorySessionId;
     private readonly int _largeOutputThreshold;
     private readonly ConcurrentDictionary<string, ArtifactMetadata> _artifacts = new();
     private bool _disposed;
 
     public ArtifactStore(string sessionId, string dataDirectory, int? largeOutputThreshold = null)
+        : this(() => sessionId, dataDirectory, largeOutputThreshold)
+    {
+    }
+
+    /// <summary>
+    /// Store that follows the session's current id. <c>/clear</c> gives a live session a new id,
+    /// and <c>ReadOutput</c> looks files up under the session's current id, so a store pinned to
+    /// the id it was built with would write where ReadOutput never looks.
+    /// </summary>
+    public ArtifactStore(Func<string> sessionIdProvider, string dataDirectory, int? largeOutputThreshold = null)
     {
         _largeOutputThreshold = largeOutputThreshold ?? DefaultLargeOutputThreshold;
-        _artifactDirectory = Path.Combine(dataDirectory, "artifacts", sessionId);
+        _dataDirectory = dataDirectory;
+        _sessionIdProvider = sessionIdProvider;
+        _directorySessionId = sessionIdProvider();
+        _artifactDirectory = OpenDirectory(_directorySessionId);
+    }
 
+    private string OpenDirectory(string sessionId)
+    {
+        var directory = Path.Combine(_dataDirectory, "artifacts", sessionId);
         try
         {
-            Directory.CreateDirectory(_artifactDirectory);
+            Directory.CreateDirectory(directory);
+            return directory;
         }
-        catch (UnauthorizedAccessException)
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
         {
-            _artifactDirectory = Path.Combine(
-                Path.GetTempPath(), "openmono", "artifacts", sessionId);
-            Directory.CreateDirectory(_artifactDirectory);
-        }
-        catch (IOException)
-        {
-            _artifactDirectory = Path.Combine(
-                Path.GetTempPath(), "openmono", "artifacts", sessionId);
-            Directory.CreateDirectory(_artifactDirectory);
+            directory = Path.Combine(Path.GetTempPath(), "openmono", "artifacts", sessionId);
+            Directory.CreateDirectory(directory);
+            return directory;
         }
     }
 
     public static ArtifactStore ForSession(SessionState session, string dataDirectory)
     {
-        var sessionId = session.Id ?? Guid.NewGuid().ToString("N")[..8];
-        return new ArtifactStore(sessionId, dataDirectory);
+        var unnamed = Guid.NewGuid().ToString("N")[..8];
+        return new ArtifactStore(() => string.IsNullOrEmpty(session.Id) ? unnamed : session.Id, dataDirectory);
     }
 
     public int LargeOutputThreshold => _largeOutputThreshold;
 
-    public string ArtifactDirectory => _artifactDirectory;
+    public string ArtifactDirectory
+    {
+        get
+        {
+            lock (_directoryLock)
+            {
+                var id = _sessionIdProvider();
+                if (!string.Equals(id, _directorySessionId, StringComparison.Ordinal))
+                {
+                    _artifactDirectory = OpenDirectory(id);
+                    _directorySessionId = id;
+                }
+                return _artifactDirectory;
+            }
+        }
+    }
 
     /// <summary>
     /// Resolves an artifact id to its on-disk path, checking the primary data
@@ -132,7 +163,7 @@ public sealed class ArtifactStore : IDisposable
             return result;
 
         var artifactId = GenerateArtifactId(toolName, content);
-        var artifactPath = Path.Combine(_artifactDirectory, $"{artifactId}.txt");
+        var artifactPath = Path.Combine(ArtifactDirectory, $"{artifactId}.txt");
 
         try
         {

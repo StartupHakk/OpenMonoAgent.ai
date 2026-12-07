@@ -224,7 +224,8 @@ public sealed class Checkpointer
                              && !string.IsNullOrWhiteSpace(previous.Summary)
             ? previous.Summary
             : null;
-        var summary = await GenerateSummaryAsync(evictedMessages, earlierSummary, ct, inTurn);
+        var summary = SummarySafety.WithArtifactIds(
+            await GenerateSummaryAsync(evictedMessages, earlierSummary, ct, inTurn), toSummarise, earlierSummary);
 
         var entry = new CheckpointEntry
         {
