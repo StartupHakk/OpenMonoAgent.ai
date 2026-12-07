@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Text;
+using OpenMono.Config;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using OpenMono.Llm;
@@ -43,9 +45,127 @@ public static class ConfigCommand
             "set" => Set(rest),
             "backends" => Backends(rest),
             "migrate" => Migrate(rest),
+            "trust" => Trust(rest, Directory.GetCurrentDirectory(), Console.In, interactive: !Console.IsInputRedirected),
             "" or "help" or "--help" or "-h" => (Usage(), 0),
             _ => (Usage(), 2),
         };
+    }
+
+    // ── trust ─────────────────────────────────────────────────────────────────────
+
+    private const string TrustUsage = """
+openmono config trust <list|status|grant|revoke>
+
+  list                      list trusted workspaces ('*' marks this folder)
+  status                    show what this folder's project settings and files would apply, and whether it is trusted
+  grant [--yes]             review this folder's held project settings and files and trust them (asks unless --yes)
+  revoke [<path>|--all]     forget the trust for this folder, <path>, or every workspace
+
+Trust is stored on the host in ~/.openmono/trusted-workspaces.json (0600) as the workspace path
+-> a sha256 of the held settings and files; any change asks again. Inside agent containers the
+store is read-only, so grant and revoke run on the host. Restart the agent to apply a change.
+""";
+
+    /// <summary><c>config trust list|status|grant|revoke</c>. Grant and revoke write the trust store.</summary>
+    internal static (string Output, int Code) Trust(string[] args, string workingDirectory, TextReader input, bool interactive)
+    {
+        var sub = args.Length > 0 ? args[0].ToLowerInvariant() : "list";
+        var rest = args.Length > 1 ? args[1..] : [];
+        var dataDir = AppConfigDataDirectory();
+        var envWarning = WorkspaceTrust.EnvTrusts() ? WorkspaceTrust.EnvWarning + "\n\n" : "";
+        var here = WorkspaceTrust.WorkspaceKey(workingDirectory);
+        try
+        {
+            switch (sub)
+            {
+                case "list":
+                {
+                    var entries = WorkspaceTrust.List(dataDir);
+                    var sb = new StringBuilder(envWarning);
+                    if (entries.Count == 0)
+                        return (sb.Append($"No trusted workspaces ({WorkspaceTrust.StorePath(dataDir)}).").ToString(), 0);
+                    sb.AppendLine($"Trusted workspaces ({WorkspaceTrust.StorePath(dataDir)}):");
+                    foreach (var e in entries)
+                    {
+                        var digest = e.Digest is { Length: > 19 } d ? d[..19] + "…" : e.Digest ?? "?";
+                        sb.AppendLine($"{(e.Workspace == here ? "*" : " ")} {ProjectHeldFieldsText.Clean(e.Workspace)}   trusted {e.TrustedAt ?? "?"}   {digest}");
+                    }
+                    return (sb.Append("(* = this folder)").ToString(), 0);
+                }
+                case "status":
+                {
+                    var cfg = ConfigLoader.Load(workingDirectory, trustMode: WorkspaceTrustMode.Untrusted);
+                    var sb = new StringBuilder(envWarning);
+                    sb.AppendLine($"Workspace: {ProjectHeldFieldsText.Clean(here)}");
+                    if (cfg.ProjectTrust is not { } t)
+                        return (sb.Append("Nothing held: no project settings or files here need workspace trust.").ToString(), 0);
+                    var trusted = WorkspaceTrust.IsTrusted(cfg.DataDirectory, t.WorkspacePath, t.Digest);
+                    sb.AppendLine(trusted ? "Trusted (these exact settings and files)." : "Not trusted: these are held (not applied):");
+                    foreach (var item in t.Items) sb.AppendLine($"  • {item.Text}");
+                    return (sb.Append($"Digest: {t.Digest}").ToString(), 0);
+                }
+                case "grant":
+                {
+                    var yes = rest.Any(a => a is "--yes" or "-y");
+                    if (rest.Any(a => a is not ("--yes" or "-y")))
+                        return ("usage: openmono config trust grant [--yes]", 2);
+                    var cfg = ConfigLoader.Load(workingDirectory, trustMode: WorkspaceTrustMode.Untrusted);
+                    if (cfg.ProjectTrust is not { } t)
+                        return (envWarning + "Nothing to trust: no project settings or files here need workspace trust.", 0);
+                    if (WorkspaceTrust.IsTrusted(cfg.DataDirectory, t.WorkspacePath, t.Digest))
+                        return (envWarning + $"Already trusted: {ProjectHeldFieldsText.Clean(t.WorkspacePath)} (these exact settings and files).", 0);
+                    var review = new StringBuilder(envWarning);
+                    review.AppendLine($"Workspace: {ProjectHeldFieldsText.Clean(t.WorkspacePath)}");
+                    review.AppendLine("Trusting it applies these project settings and files:");
+                    foreach (var item in t.Items) review.AppendLine($"  • {item.Text}");
+                    review.AppendLine("Only trust a workspace whose settings you have read. Any change asks again.");
+                    if (!yes)
+                    {
+                        if (!interactive)
+                            return (review.Append("Not trusted: re-run with --yes to trust non-interactively.").ToString(), 2);
+                        Console.Write(review.ToString());
+                        Console.Write("Trust this workspace? [y/N] ");
+                        var answer = input.ReadLine()?.Trim().ToLowerInvariant();
+                        if (answer is not ("y" or "yes" or "t" or "trust"))
+                            return ("Not trusted.", 1);
+                        review.Clear();
+                    }
+                    WorkspaceTrust.Trust(cfg.DataDirectory, t.WorkspacePath, t.Digest);
+                    return (review.Append($"Trusted {ProjectHeldFieldsText.Clean(t.WorkspacePath)}. Restart the agent to apply.").ToString(), 0);
+                }
+                case "revoke":
+                {
+                    if (rest.Length > 1) return ("usage: openmono config trust revoke [<path>|--all]", 2);
+                    if (rest.Length == 1 && rest[0] == "--all")
+                    {
+                        var n = WorkspaceTrust.RevokeAll(dataDir);
+                        return ($"Revoked trust for {n} workspace(s). Restart running agents to apply.", 0);
+                    }
+                    var key = rest.Length == 1 ? TrustKeyFor(rest[0], dataDir) : here;
+                    return WorkspaceTrust.Revoke(dataDir, key)
+                        ? ($"Revoked trust for {ProjectHeldFieldsText.Clean(key)}. Restart its agent to apply.", 0)
+                        : ($"{ProjectHeldFieldsText.Clean(key)} was not trusted.", 1);
+                }
+                case "help" or "--help" or "-h":
+                    return (TrustUsage, 0);
+                default:
+                    return (TrustUsage, 2);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return ($"error: the trust store ({WorkspaceTrust.StorePath(dataDir)}) cannot be written here: {ex.Message}. " +
+                    "Inside an agent container it is read-only; run this on the host.", 1);
+        }
+    }
+
+    /// <summary>A stored key as given, else the canonical form of the path.</summary>
+    private static string TrustKeyFor(string arg, string dataDir)
+    {
+        if (WorkspaceTrust.List(dataDir).Any(e => e.Workspace == arg)) return arg;
+        if (Directory.Exists(arg)) return WorkspaceTrust.CanonicalPath(arg);
+        var full = Path.GetFullPath(arg).TrimEnd('/', '\\');
+        return full.Length == 0 ? arg : full;
     }
 
     /// <summary><c>config migrate [--dry-run | --rollback [backup-name]]</c>.</summary>
@@ -795,6 +915,9 @@ Usage:
                                                edit the default backend (backends.json / backend-secrets.json)
   openmono config set web.gateway_key <key>    store the global web gateway key in backend-secrets.json
   openmono config migrate [--dry-run|--rollback]  move an older install to the unified backend layout
+  openmono config trust list|status            trusted workspaces / this folder's held project settings
+  openmono config trust grant [--yes]          review and trust this folder's project settings and files
+  openmono config trust revoke [<path>|--all]  forget a workspace's trust
   openmono config backends                     show backends help
   openmono config backends list                list configured inference backends
   openmono config backends add <name> --endpoint <url> [--model <m>] [--key <k>] [--provider-type <t>] [--local true]

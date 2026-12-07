@@ -47,6 +47,15 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
         cfg.Llm.Model = "test-model";
         cfg.Git.Profiles["work"] = new GitProfile { Type = "ssh", SshKey = "~/.ssh/id_ed25519" };
         cfg.Git.Profiles["personal"] = new GitProfile { Type = "https", Token = "ghp_test" };
+        cfg.ProjectTrust = new ProjectTrustStatus
+        {
+            WorkspacePath = "/host/repo",
+            SettingsPath = Path.Combine(cfg.WorkingDirectory, ".openmono", "settings.json"),
+            Digest = "sha256:" + new string('f', 64),
+            Summary = ["MCP server 'x' starts: /bin/echo hi"],
+            Items = [new ProjectHeldItem(ProjectHeldKinds.McpServer, "MCP server 'x' starts: /bin/echo hi")],
+            Applied = false,
+        };
         var settings = new AcpServerSettings
         {
             Port = _port,
@@ -146,6 +155,76 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
         root.GetProperty("container_workspace").GetString().Should().Be("/workspace");
         root.GetProperty("status").GetString().Should().Be("ready");
         root.GetProperty("uptime_seconds").GetInt32().Should().BeGreaterThanOrEqualTo(0);
+    }
+
+    // ── workspace trust status (read-only) ───────────────────────────────────
+
+    [Fact]
+    public async Task Discovery_reports_project_trust_summary()
+    {
+        using var doc = JsonDocument.Parse(await _client.GetStringAsync("/api/v1/discovery"));
+        var pt = doc.RootElement.GetProperty("project_trust");
+        pt.GetProperty("state").GetString().Should().Be("held");
+        pt.GetProperty("held_count").GetInt32().Should().Be(1);
+    }
+
+    [Fact]
+    public async Task GetWorkspaceTrust_returns_held_status()
+    {
+        var res = await _client.GetAsync("/api/v1/workspace/trust");
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        var root = doc.RootElement;
+        root.GetProperty("state").GetString().Should().Be("held");
+        root.GetProperty("applied").GetBoolean().Should().BeFalse();
+        root.GetProperty("workspace_key").GetString().Should().Be("/host/repo");
+        root.GetProperty("digest").GetString().Should().Be("sha256:" + new string('f', 64));
+        root.GetProperty("kinds")[0].GetString().Should().Be("mcp_server");
+        root.GetProperty("items")[0].GetProperty("kind").GetString().Should().Be("mcp_server");
+        root.GetProperty("read_only").GetBoolean().Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task GetWorkspaceTrust_requires_token()
+    {
+        using var raw = new HttpClient { BaseAddress = new Uri($"http://localhost:{_port}") };
+        var res = await raw.GetAsync("/api/v1/workspace/trust");
+        res.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+    }
+
+    [Theory]
+    [InlineData("POST")]
+    [InlineData("PUT")]
+    [InlineData("PATCH")]
+    [InlineData("DELETE")]
+    public async Task WorkspaceTrust_has_no_write_method(string method)
+    {
+        foreach (var path in new[] { "/api/v1/workspace/trust", "/api/v1/workspace/trust/grant", "/api/v1/trust" })
+        {
+            using var req = new HttpRequestMessage(new HttpMethod(method), path)
+            {
+                Content = new StringContent(
+                    "{ \"workspace_key\": \"/host/repo\", \"digest\": \"sha256:" + new string('f', 64) + "\" }",
+                    System.Text.Encoding.UTF8, "application/json"),
+            };
+            var res = await _client.SendAsync(req);
+            ((int)res.StatusCode).Should().BeOneOf([404, 405], $"{method} {path} must not exist");
+        }
+        File.Exists(Path.Combine(_tempDir, WorkspaceTrust.FileName)).Should().BeFalse("nothing may write the trust store over ACP");
+    }
+
+    [Fact]
+    public void No_route_other_than_the_GET_status_mentions_trust()
+    {
+        var sources = _app.Services.GetServices<Microsoft.AspNetCore.Routing.EndpointDataSource>();
+        var trustRoutes = sources.SelectMany(s => s.Endpoints)
+            .OfType<Microsoft.AspNetCore.Routing.RouteEndpoint>()
+            .Where(e => (e.RoutePattern.RawText ?? "").Contains("trust", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        trustRoutes.Should().ContainSingle();
+        trustRoutes[0].RoutePattern.RawText.Should().Be("/api/v1/workspace/trust");
+        trustRoutes[0].Metadata.GetMetadata<Microsoft.AspNetCore.Routing.HttpMethodMetadata>()!.HttpMethods
+            .Should().Equal("GET");
     }
 
     [Fact]

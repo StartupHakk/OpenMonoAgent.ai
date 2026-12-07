@@ -24,6 +24,12 @@ public static class AcpEndpoints
     public static void Map(WebApplication app)
     {
         app.MapGet("/api/v1/discovery", GetDiscovery);
+        // Workspace trust status: READ-ONLY by design. Code running inside the agent's
+        // container can read its ACP token, so no ACP route may grant, change or revoke
+        // trust. Trust is granted host-side only (the interactive start-up prompt on the host,
+        // `openmono config trust grant`, or an editor's native confirmation that writes the
+        // host's trust store). Do not add POST/PUT/PATCH/DELETE here.
+        app.MapGet("/api/v1/workspace/trust", GetWorkspaceTrust);
         app.MapGet("/api/v1/sessions", GetSessions);
         app.MapPost("/api/v1/sessions", PostSession);
         app.MapGet("/api/v1/sessions/{id}", GetSession);
@@ -62,7 +68,9 @@ public static class AcpEndpoints
 
 
 
-    private static IResult GetDiscovery(AcpLockFileWriter lockfile)
+    private static IResult GetWorkspaceTrust(AppConfig config) => Results.Ok(WorkspaceTrustView.Build(config));
+
+    private static IResult GetDiscovery(AcpLockFileWriter lockfile, AppConfig config)
     {
         var uptime = (int)(DateTime.UtcNow - Process.GetCurrentProcess().StartTime.ToUniversalTime()).TotalSeconds;
         return Results.Ok(new
@@ -73,6 +81,7 @@ public static class AcpEndpoints
             container_workspace = lockfile.ContainerWorkspace,
             status = "ready",
             uptime_seconds = uptime,
+            project_trust = WorkspaceTrustView.Summary(config),
         });
     }
 
@@ -727,7 +736,7 @@ public static class AcpEndpoints
         }
         catch (Exception ex)
         {
-            return Results.Ok(new { ok = false, name = (string?)null, label = (string?)null, error = $"could not save settings.json: {ex.Message}" });
+            return Results.Ok(new { ok = false, name = (string?)null, label = (string?)null, error = $"could not save settings.json: {ex.Message}{ConfigStore.WriteFailureHint(ex)}" });
         }
 
         // Reflect in the live config so the picker + /git list update without a restart.
@@ -756,7 +765,7 @@ public static class AcpEndpoints
         }
         catch (Exception ex)
         {
-            return Results.Ok(new { ok = false, @default = config.Git.Default, error = $"could not save settings.json: {ex.Message}" });
+            return Results.Ok(new { ok = false, @default = config.Git.Default, error = $"could not save settings.json: {ex.Message}{ConfigStore.WriteFailureHint(ex)}" });
         }
 
         config.Git.Default = name;
@@ -786,7 +795,7 @@ public static class AcpEndpoints
         }
         catch (Exception ex)
         {
-            return Results.Ok(new { ok = false, error = $"could not save settings.json: {ex.Message}" });
+            return Results.Ok(new { ok = false, error = $"could not save settings.json: {ex.Message}{ConfigStore.WriteFailureHint(ex)}" });
         }
 
         config.Git.Profiles.TryRemove(name, out _);
