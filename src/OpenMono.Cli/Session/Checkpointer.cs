@@ -67,43 +67,120 @@ public sealed class Checkpointer
 
     private int MinFoldTokens => (int)(ContextSize * 0.02);
 
-    private record struct CutoffPlan(int Cutoff, int[] Pinned);
+    /// <summary>
+    /// Share of the window a checkpoint folds down to. Keeping a fixed number of recent turns
+    /// verbatim lets the kept set grow with the turns: once a few recent turns fill most of the
+    /// window, each checkpoint frees only the oldest turn and the next one fires a turn later.
+    /// Folding down to a target fill instead keeps as many recent turns verbatim as fit under it.
+    /// </summary>
+    public const double FoldTargetPct = 0.60;
 
-    private CutoffPlan? FindCutoff(SessionState session)
+    /// <summary>Forward-estimate tokens a checkpoint aims to leave: 60% of the window, at most ¾ of the checkpoint trigger.</summary>
+    public int FoldTarget(int toolDefTokens = 0)
     {
-        var recent = FindRecentTurnCutoff(session);
-        if (recent is not null) return recent;
-        return FindInTurnCutoff(session);
+        var at = CheckpointThreshold(toolDefTokens);
+        return Math.Max(1, Math.Min((int)(ContextSize * FoldTargetPct), at * 3 / 4));
     }
 
-    private CutoffPlan? FindRecentTurnCutoff(SessionState session)
+    private record struct CutoffPlan(int Cutoff, int[] Pinned);
+
+    /// <summary>Maps a message estimate to the forward estimate: <c>messages × Factor + Fixed</c> (tool definitions, server ratio).</summary>
+    private readonly record struct EstimateScale(double Factor, int Fixed)
+    {
+        public static readonly EstimateScale Identity = new(1.0, 0);
+    }
+
+    private static EstimateScale ScaleFor(SessionState session, int forwardEstimate, int toolDefTokens)
+    {
+        if (forwardEstimate <= 0) return EstimateScale.Identity;
+        var fixedTokens = Math.Max(0, toolDefTokens);
+        var messages = TokenEstimator.EstimateMessages(BuildWindow(session));
+        if (messages <= 0) return new EstimateScale(1.0, fixedTokens);
+        var factor = Math.Clamp((double)(forwardEstimate - fixedTokens) / messages, 1.0, 4.0);
+        return new EstimateScale(factor, fixedTokens);
+    }
+
+    /// <summary>Room the new (merged) summary is expected to take: the previous one plus 1K, between 1K and the summary output cap.</summary>
+    private static int SummaryAllowance(SessionState session)
+    {
+        var previous = session.Checkpoints.LastOrDefault()?.Summary;
+        var previousTokens = previous is null ? 0 : TokenEstimator.EstimateForChars(previous.Length);
+        return Math.Min(ContextBudget.SummaryOutputReserve, Math.Max(1024, previousTokens + 1024));
+    }
+
+    /// <summary>Estimated forward size of the window <paramref name="plan"/> would leave (mirrors <see cref="BuildWindow"/>).</summary>
+    private static int PostFoldEstimate(SessionState session, CutoffPlan plan, EstimateScale scale)
+    {
+        var messages = session.Messages;
+        var tokens = SummaryAllowance(session) + 48; // + the checkpoint header and acknowledgement
+        foreach (var m in messages)
+            if (m.Role == MessageRole.System) tokens += TokenEstimator.EstimateMessage(m);
+        foreach (var i in plan.Pinned)
+            if (i >= 0 && i < messages.Count) tokens += TokenEstimator.EstimateMessage(messages[i]);
+        for (var i = plan.Cutoff; i < messages.Count; i++)
+            tokens += TokenEstimator.EstimateMessage(messages[i]);
+        return (int)(tokens * scale.Factor) + scale.Fixed;
+    }
+
+    private CutoffPlan? FindCutoff(SessionState session)
+        => FindCutoff(session, EstimateScale.Identity, toolDefTokens: 0);
+
+    /// <summary>
+    /// The fold to make: the recent-turns fold that keeps the most turns verbatim while leaving at
+    /// most <see cref="FoldTarget"/>; when no recent-turns fold gets there, whichever of the
+    /// smallest recent-turns fold and the in-turn fold leaves less.
+    /// </summary>
+    private CutoffPlan? FindCutoff(SessionState session, EstimateScale scale, int toolDefTokens)
+    {
+        var target = FoldTarget(toolDefTokens);
+        var recent = FindRecentTurnCutoff(session, target, scale);
+        if (recent is { } r && PostFoldEstimate(session, r, scale) <= target) return recent;
+
+        var inTurn = FindInTurnCutoff(session, target, scale);
+        if (recent is null) return inTurn;
+        if (inTurn is null) return recent;
+        return PostFoldEstimate(session, inTurn.Value, scale) < PostFoldEstimate(session, recent.Value, scale) ? inTurn : recent;
+    }
+
+    private CutoffPlan? FindRecentTurnCutoff(SessionState session, int target, EstimateScale scale)
     {
         var prevCutoff = session.CheckpointCutoffIndex;
+        CutoffPlan? best = null;
         for (var keep = KeepRecentTurns; keep >= 1; keep--)
         {
             var candidate = FindRecentStartIndex(session.Messages, keep);
             if (candidate <= prevCutoff) continue;
+            if (best is { } b && b.Cutoff == candidate) continue;
 
             var foldable = session.Messages
                 .Skip(prevCutoff)
                 .Take(candidate - prevCutoff)
                 .Where(m => m.Role != MessageRole.System)
                 .ToList();
-
             if (foldable.Count == 0) continue;
             if (TokenEstimate.EstimatePayload(foldable) < MinFoldTokens) continue;
 
-            return new CutoffPlan(candidate, Array.Empty<int>());
+            var plan = new CutoffPlan(candidate, Array.Empty<int>());
+            best = plan;
+            if (PostFoldEstimate(session, plan, scale) <= target) return plan;
         }
-        return null;
+        return best;
     }
+
+    /// <summary>
+    /// A user message inside the in-flight turn that stays verbatim across an in-turn fold: the
+    /// task, mid-turn input and mode notices. Harness steering notes are folded like the rest —
+    /// pinning every one of them would grow the kept set for as long as the turn runs.
+    /// </summary>
+    private static bool IsPinnedInTurn(Message m)
+        => m.Role == MessageRole.User && !m.IsInternal && !InternalNotices.LooksLikeSystemNote(m.Content);
 
     /// <summary>
     /// Folds messages inside the in-flight turn (one user message followed by many
     /// assistant/tool messages). The recent-turns path cannot fold anything there, so a
     /// long turn would grow unbounded until the next user message.
     /// </summary>
-    private CutoffPlan? FindInTurnCutoff(SessionState session)
+    private CutoffPlan? FindInTurnCutoff(SessionState session, int target, EstimateScale scale)
     {
         var prevCutoff = session.CheckpointCutoffIndex;
         var messages = session.Messages;
@@ -140,40 +217,49 @@ public sealed class Checkpointer
         if (groupStarts.Count < KeepRecentGroups + 1) return null;
 
         var pendingIndex = FindEarliestUnansweredToolCallIndex(messages);
-        var cutoff = groupStarts[groupStarts.Count - KeepRecentGroups];
-        // Never fold past a pending tool call: resolving it later needs the message in history.
-        if (pendingIndex is int p && cutoff > p)
-            cutoff = groupStarts.Where(g => g <= p).Last();
-
-        if (cutoff <= prevCutoff) return null;
-
-        var foldable = new List<Message>();
-        for (var i = prevCutoff; i < cutoff; i++)
+        CutoffPlan? best = null;
+        for (var keep = KeepRecentGroups; keep >= 1; keep--)
         {
-            if (messages[i].Role == MessageRole.System) continue;
-            if (messages[i].Role == MessageRole.User && i >= turnStart) continue; // pinned
-            foldable.Add(messages[i]);
+            var cutoff = groupStarts[groupStarts.Count - keep];
+            // Never fold past a pending tool call: resolving it later needs the message in history.
+            if (pendingIndex is int p && cutoff > p)
+                cutoff = groupStarts.Where(g => g <= p).Last();
+            if (cutoff <= prevCutoff) continue;
+            if (best is { } b && b.Cutoff == cutoff) continue;
+
+            // User messages inside the in-flight turn (the task, mid-turn input, mode notices)
+            // are pinned verbatim — they must survive the fold.
+            var pinned = new List<int>();
+            for (var i = turnStart; i < cutoff; i++)
+                if (IsPinnedInTurn(messages[i])) pinned.Add(i);
+            var pinnedSet = pinned.ToHashSet();
+
+            var foldable = new List<Message>();
+            for (var i = prevCutoff; i < cutoff; i++)
+            {
+                if (messages[i].Role == MessageRole.System) continue;
+                if (pinnedSet.Contains(i)) continue;
+                foldable.Add(messages[i]);
+            }
+
+            if (foldable.Count == 0) continue;
+            if (TokenEstimate.EstimatePayload(foldable) < MinFoldTokens) continue;
+
+            var plan = new CutoffPlan(cutoff, pinned.ToArray());
+            best = plan;
+            if (PostFoldEstimate(session, plan, scale) <= target) return plan;
         }
-
-        if (foldable.Count == 0) return null;
-        if (TokenEstimate.EstimatePayload(foldable) < MinFoldTokens) return null;
-
-        // User messages inside the in-flight turn (the task, mid-turn input, mode notices)
-        // are pinned verbatim — they must survive the fold.
-        var pinned = messages
-            .Select((m, idx) => (m, idx))
-            .Where(x => x.m.Role == MessageRole.User && x.idx >= turnStart && x.idx < cutoff)
-            .Select(x => x.idx)
-            .ToArray();
-
-        return new CutoffPlan(cutoff, pinned);
+        return best;
     }
 
-    public async Task<CheckpointEntry> CreateCheckpointAsync(SessionState session, CancellationToken ct)
+    /// <param name="forwardEstimate">The loop's forward estimate for the current window (0 = unknown); sizes the fold.</param>
+    /// <param name="toolDefTokens">Tool-definition tokens included in <paramref name="forwardEstimate"/>.</param>
+    public async Task<CheckpointEntry> CreateCheckpointAsync(SessionState session, CancellationToken ct,
+        int forwardEstimate = 0, int toolDefTokens = 0)
     {
         var prevCutoff = session.CheckpointCutoffIndex;
 
-        var plan = FindCutoff(session);
+        var plan = FindCutoff(session, ScaleFor(session, forwardEstimate, toolDefTokens), toolDefTokens);
 
         if (plan is null || plan.Value.Cutoff <= prevCutoff)
             throw new InvalidOperationException(
@@ -317,7 +403,8 @@ public sealed class Checkpointer
         var startIndex = 0;
         for (var i = messages.Count - 1; i >= 0; i--)
         {
-            if (messages[i].Role == MessageRole.User)
+            // Harness notes and mode notices are User-role but are not turns.
+            if (messages[i].Role == MessageRole.User && !InternalNotices.IsInternal(messages[i]))
             {
                 userTurnsSeen++;
                 if (userTurnsSeen >= keepTurns)
