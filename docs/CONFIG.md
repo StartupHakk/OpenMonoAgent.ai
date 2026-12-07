@@ -10,7 +10,9 @@ Commands are grouped by which box they run on.
 |---------|-------------|
 | `openmono setup [--full\|--inference\|--agent] [--gpu\|--cpu] [--model=NAME] [--vision=on\|off] [--options]` | Install and configure a box role |
 | `openmono config <list\|get\|set\|unset> [key] [value]` | Read/write `~/.openmono/settings.json`. `llm.endpoint`, `llm.model`, `llm.context_size` and `llm.api_key` are the **default backend's** connection: they are read from and written to `backends.json` / `backend-secrets.json` (same code path as `config backends set`), not stored in `settings.json` |
-| `openmono config backends <list\|add\|set\|remove\|set-default\|set-key\|ensure-managed>` | Read/write `~/.openmono/backends.json` (inference backends). API keys are stored in `~/.openmono/backend-secrets.json` (0600), not in `backends.json` |
+| `openmono config backends <list\|add\|set\|remove\|set-default\|set-key\|ensure-managed>` | Read/write `backends.json` (inference backends) in `~/.openmono-config/`. API keys are stored in `backend-secrets.json` (0600), not in `backends.json` |
+| `openmono config backend <add\|remove\|default\|list\|set\|set-key>` | Short form of `config backends`, run on the host |
+| `openmono config migrate --layout` | Move settings, trust and backends files to `~/.openmono-config/` (the launcher does this before a session) |
 | `openmono config migrate [--dry-run\|--rollback]` | Run (or preview, or undo) the one-time move of the connection fields into the backend files; see [One connection model](#one-connection-model) |
 | `openmono config set llm.api_key\|web.gateway_key --key-file PATH\|--key-stdin` | Store a key without putting it on the command line (see [Passing keys](#passing-keys)) |
 | `openmono help` | Show help |
@@ -159,9 +161,10 @@ For the dual-box walkthrough, see [SETUP.md → Dual-box setup](SETUP.md#dual-bo
 Settings are loaded in this order, each layer overriding the previous:
 
 1. Built-in defaults
-2. `~/.openmono/settings.json` — user-level. Holds every security-sensitive setting
-   (endpoints and keys, providers and presets, hooks, MCP servers, permissions, gateways)
-   and is read-only inside agent containers
+2. `~/.openmono-config/settings.json` (`~/.openmono/settings.json` before the move, see
+   [Configuration directory](#configuration-directory-openmono-config)) — user-level. Holds
+   every security-sensitive setting (endpoints and keys, providers and presets, hooks, MCP
+   servers, permissions, gateways) and is read-only inside agent containers
 3. `~/.openmono/preferences.json` — user preferences the agent may change, **allowlisted
    keys only** (see [User preferences](#user-preferences-preferencesjson)). For those keys it
    overrides settings.json, which stays as a read-only fallback
@@ -286,8 +289,9 @@ and the user-level `~/.openmono/settings.json` (and `--config`) never needs trus
   apply when the agent restarts. Git profiles and context thresholds live in the writable
   `preferences.json` instead (see [User preferences](#user-preferences-preferencesjson)), so `/git add`
   and the extension's Git panel keep working in the sandbox. Any other settings write from inside the
-  sandbox fails with a message naming the host command. The rest of `~/.openmono` (sessions, memory,
-  artifacts, `backends.json`, `preferences.json`) stays writable.
+  sandbox fails with a message naming the host command. Backends and their keys are read-only there
+  too (see [Configuration directory](#configuration-directory-openmono-config)). The rest of
+  `~/.openmono` (sessions, memory, artifacts, `preferences.json`) stays writable.
 - **Editors and ACP clients** can read this run's trust status with `GET /api/v1/workspace/trust`
   (token required, like every route) and `project_trust` in discovery. The API is read-only: code in
   the container can read the ACP token, so no route grants, changes or revokes trust. An editor grants
@@ -296,6 +300,113 @@ and the user-level `~/.openmono/settings.json` (and `--config`) never needs trus
   goes to the endpoints in your own settings and backends.
 
 ---
+
+### Configuration directory (`~/.openmono-config/`)
+
+The four host-owned files live together in `~/.openmono-config/` (directory `0700`, files `0600`):
+
+| File | Holds |
+|---|---|
+| `settings.json` | user settings (endpoints, providers, hooks, MCP servers, permissions, gateways) |
+| `trusted-workspaces.json` | the workspace trust store |
+| `backends.json` | inference backends (no keys) |
+| `backend-secrets.json` | backend and gateway keys |
+
+Agent containers mount that directory **read-only as one directory** at
+`/home/agent/.openmono-config`. A whole-directory mount matters: host-side writes are atomic
+(temp file, then rename), and a single-file bind mount keeps showing the file's old inode, so a
+running session would never see the edit. Through the directory mount, running agents pick up
+host-side changes to `backends.json` / `backend-secrets.json` (and the `llm.*` settings) at their
+next turn, checked by modification time **and** size, so no restart or signal is needed.
+
+The directory sits beside `~/.openmono` rather than inside it because agent containers mount
+`~/.openmono` read-write: a directory inside it could be created or filled from a sandbox and then
+read by the host. `~/.openmono` itself (sessions, memory, artifacts, `preferences.json`) stays
+writable as before.
+
+**Moving the files.** The launcher (`openmono agent`), the wrapper and the host bridge move them
+on the host before starting a session; `openmono config migrate --layout` does it on demand. The
+first run copies each existing file into the new directory, keeps the originals in
+`~/.openmono-config/backups/layout-<UTC timestamp>/`, and creates `settings.json` and
+`trusted-workspaces.json` when they did not exist. The old names in `~/.openmono` become relative
+symlinks into the new directory, so older tools that read the old paths still see the current
+files. Once the directory holds `settings.json`, the old paths are never read; if something
+replaces one of the symlinks with a regular file, the next launch sets it aside in
+`backups/stray-<UTC timestamp>/` and restores the link. Until the move, everything is read and
+written at the old paths, exactly as before. The move refuses to run inside a container.
+
+**Backend changes go through the host.** Inside an agent container (`OPENMONO_SETTINGS_READONLY=1`)
+the backend write routes of the ACP API (`POST /api/v1/backends`, including keys,
+`DELETE /api/v1/backends/{name}`, `PUT /api/v1/backends/{name}/default`), `openmono config backends`
+writes and the TUI's `/models add|edit|remove|gateway` are refused with the exact host command, for
+example `openmono config backend add NAME --endpoint URL --key-stdin`. Listing keeps working
+(`GET /api/v1/backends`, `/models list`, `config backend list`) and shows only whether a key is
+stored. Switching the session's backend with `/models NAME` or the extension's picker keeps
+working (the choice is kept in memory and in the session file); `/models default NAME` also tries to
+save it as the default for new sessions and, inside the container, prints the host command instead.
+
+```bash
+openmono config backend list
+openmono config backend add box --endpoint https://box.example.invalid/v1 --model some-model --key-stdin < key.txt
+openmono config backend default box
+openmono config backend remove box
+```
+
+`config backend` is the short form of `config backends` (`default` = `set-default`; `set` and
+`set-key` work too). The launcher runs it on the host; the wrapper runs it in its host-side
+one-shot container, with the configuration directory mounted writable.
+
+**`backends.json` format.** A JSON object; each key is a backend name, each value an entry:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | string | the backend name (same as the key) |
+| `endpoint` | string | OpenAI-compatible base URL |
+| `default_model` | string, optional | model used when none is chosen |
+| `provider_type` | string | `openai-compat` (default) |
+| `is_local` | bool | a local server (no key prompt) |
+| `nickname` | string, optional | display name |
+| `context_size` | int, optional | context cap for this backend |
+| `web_gateway` | string, optional | per-backend web gateway URL |
+| `managed` | string, optional | `local` for the server this machine runs |
+| `default` | bool, optional | `true` on the default backend only |
+
+A top-level `"_default_backend": "<name>"` mirrors the default for older readers. No keys appear here.
+
+```json
+{
+  "box": {
+    "name": "box",
+    "endpoint": "https://box.example.invalid/v1",
+    "default_model": "some-model",
+    "provider_type": "openai-compat",
+    "is_local": false,
+    "default": true
+  },
+  "local": {
+    "name": "local",
+    "endpoint": "http://localhost:7474",
+    "default_model": "local-model",
+    "provider_type": "openai-compat",
+    "is_local": true,
+    "context_size": 32768,
+    "managed": "local"
+  },
+  "_default_backend": "box"
+}
+```
+
+**`backend-secrets.json` format.** A flat JSON object of strings, `0600`: `<backend>` is that
+backend's model key, `<backend>@web_gateway` its gateway key, `@web_gateway` the global gateway
+key. Every write re-reads the file and changes only the named entries.
+
+```json
+{
+  "@web_gateway": "example-gateway-key",
+  "box": "example-model-key",
+  "box@web_gateway": "example-box-gateway-key"
+}
+```
 
 ## CLI flags
 
