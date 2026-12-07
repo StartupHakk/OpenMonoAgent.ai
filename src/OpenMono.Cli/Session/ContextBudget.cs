@@ -8,12 +8,16 @@ namespace OpenMono.Session;
 /// conversation loop. All numbers are tokens for the window that serves the session.
 /// <list type="bullet">
 /// <item><c>reserve = min(maxOutput, max(4096, ctx/8))</c> — room kept for the response.</item>
-/// <item><c>budget = ctx − reserve − toolDefTokens</c> — room for the conversation itself.</item>
-/// <item>checkpoint at <c>checkpoint_pct</c> (0.65) and compaction at <c>compact_pct</c> (0.80) of the budget.</item>
+/// <item><c>headroom = min(max(reserve, 4096), ctx/2)</c> — room every trigger leaves free for
+/// the reply and for the checkpoint/summary call's own output.</item>
+/// <item>compaction at <c>min(compact_pct × ctx, ctx − headroom)</c>.</item>
+/// <item>checkpoint at <c>checkpoint_pct × ctx</c>; when the headroom clamp moved compaction,
+/// the checkpoint moves down with it in proportion, so it still fires first.</item>
 /// </list>
-/// Thresholds returned here are in "forward estimate" units (conversation + tool
-/// definitions), i.e. <c>toolDefTokens + pct × budget</c>, so they compare directly with the
-/// payload estimate the loop computes and with the server-reported prompt_tokens.
+/// The percentages are shares of the whole window — the same denominator as the context
+/// gauge — and the thresholds are in "forward estimate" units (conversation + tool
+/// definitions), so they compare directly with the payload estimate the loop computes and
+/// with the server-reported prompt_tokens.
 /// </summary>
 public static class ContextBudget
 {
@@ -27,18 +31,44 @@ public static class ContextBudget
         return maxOutputTokens > 0 ? Math.Min(maxOutputTokens, floor) : floor;
     }
 
+    /// <summary>
+    /// Tokens kept free above both triggers: the response reserve, never less than the
+    /// summary call's output, and never more than half the window so small windows still work.
+    /// </summary>
+    public static int Headroom(int contextSize, int maxOutputTokens)
+        => contextSize <= 0
+            ? 0
+            : Math.Min(Math.Max(Reserve(contextSize, maxOutputTokens), SummaryOutputReserve), contextSize / 2);
+
+    /// <summary>Highest prompt size either trigger may use: <c>ctx − headroom</c>.</summary>
+    public static int Ceiling(int contextSize, int maxOutputTokens)
+        => Math.Max(0, contextSize - Headroom(contextSize, maxOutputTokens));
+
     public static int Budget(int contextSize, int maxOutputTokens, int toolDefTokens)
         => Math.Max(0, contextSize - Reserve(contextSize, maxOutputTokens) - Math.Max(0, toolDefTokens));
 
-    public static int CheckpointAt(int contextSize, int maxOutputTokens, int toolDefTokens, double checkpointPct)
-        => Math.Max(0, toolDefTokens) + (int)(Budget(contextSize, maxOutputTokens, toolDefTokens) * checkpointPct);
-
+    /// <param name="toolDefTokens">Unused: tool definitions are part of the measured prompt, like on the gauge.</param>
     public static int CompactAt(int contextSize, int maxOutputTokens, int toolDefTokens, double compactPct)
-        => Math.Max(0, toolDefTokens) + (int)(Budget(contextSize, maxOutputTokens, toolDefTokens) * compactPct);
+        => Math.Min(Share(contextSize, compactPct), Ceiling(contextSize, maxOutputTokens));
+
+    /// <param name="toolDefTokens">Unused: tool definitions are part of the measured prompt, like on the gauge.</param>
+    /// <param name="compactPct">Compaction share, so a clamped compaction drags the checkpoint down with it.</param>
+    public static int CheckpointAt(int contextSize, int maxOutputTokens, int toolDefTokens, double checkpointPct,
+        double compactPct = ContextConfig.DefaultCompactPct)
+    {
+        var compactAt = CompactAt(contextSize, maxOutputTokens, toolDefTokens, compactPct);
+        var at = Share(contextSize, checkpointPct);
+        if (compactAt < Share(contextSize, compactPct) && checkpointPct < compactPct)
+            at = Math.Min(at, (int)(compactAt * (checkpointPct / compactPct)));
+        return Math.Min(at, compactAt);
+    }
 
     public static (int CheckpointAt, int CompactAt) Thresholds(int contextSize, AppConfig config, int toolDefTokens)
-        => (CheckpointAt(contextSize, config.Llm.MaxOutputTokens, toolDefTokens, config.Context.CheckpointPctValue),
+        => (CheckpointAt(contextSize, config.Llm.MaxOutputTokens, toolDefTokens,
+                config.Context.CheckpointPctValue, config.Context.CompactPctValue),
             CompactAt(contextSize, config.Llm.MaxOutputTokens, toolDefTokens, config.Context.CompactPctValue));
+
+    private static int Share(int contextSize, double pct) => Math.Max(0, (int)(contextSize * pct));
 
     /// <summary>
     /// max_tokens for one request: never more than what is left of the window after the

@@ -647,6 +647,19 @@ public static class ConfigLoader
         if (!string.IsNullOrEmpty(postSuccessFinish) && int.TryParse(postSuccessFinish, out var psVal) && psVal >= 0)
             config.PostSuccessFinishAfter = psVal;
 
+        // Context trigger knobs: fractions of the context window, strictly between 0 and 1.
+        var checkpointPct = Environment.GetEnvironmentVariable("OPENMONO_CHECKPOINT_PCT");
+        if (!string.IsNullOrEmpty(checkpointPct)
+            && double.TryParse(checkpointPct, NumberStyles.Float, CultureInfo.InvariantCulture, out var cpVal)
+            && cpVal is > 0 and < 1)
+            config.Context.CheckpointPct = cpVal;
+
+        var compactPct = Environment.GetEnvironmentVariable("OPENMONO_COMPACT_PCT");
+        if (!string.IsNullOrEmpty(compactPct)
+            && double.TryParse(compactPct, NumberStyles.Float, CultureInfo.InvariantCulture, out var compVal)
+            && compVal is > 0 and < 1)
+            config.Context.CompactPct = compVal;
+
         // Per-session git auth profile selection (openmono agent --git-profile).
         // Transient: never written back to settings.json.
         var gitProfile = Environment.GetEnvironmentVariable("OPENMONO_GIT_PROFILE");

@@ -33,7 +33,7 @@ public sealed class Compactor
 
     /// <summary>
     /// Source of max_output_tokens and the context.* percentages. Null = defaults
-    /// (16384 max output, compaction at 80% of the output-aware budget).
+    /// (16384 max output, compaction at 87% of the window, clamped to leave the headroom).
     /// </summary>
     public AppConfig? Config { get; init; }
 

@@ -188,12 +188,12 @@ public class CheckpointerTests
         var cp = new Checkpointer(new UnusedLlm(), contextSize: 100_000);
 
         var longTurn = BuildLongTurn(12, 6000);
-        cp.NeedsCheckpoint(longTurn, 70_000).Should().BeTrue(
+        cp.NeedsCheckpoint(longTurn, 80_000).Should().BeTrue(
             "a single long turn with many tool groups must be foldable even though no turn boundary exists");
         cp.NeedsCheckpoint(longTurn, 10_000).Should().BeFalse();
 
         var shortTurn = BuildLongTurn(3, 6000);
-        cp.NeedsCheckpoint(shortTurn, 70_000).Should().BeFalse(
+        cp.NeedsCheckpoint(shortTurn, 80_000).Should().BeFalse(
             "fewer than KeepRecentGroups+1 groups leaves nothing to fold inside the turn");
     }
 

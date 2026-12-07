@@ -15,16 +15,17 @@ public sealed class Checkpointer
 
     /// <summary>
     /// Source of max_output_tokens and the context.* percentages. Null = defaults
-    /// (16384 max output, checkpoint at 65% of the output-aware budget).
+    /// (16384 max output, checkpoint at 78% of the window, below the compaction clamp).
     /// </summary>
     public AppConfig? Config { get; init; }
 
     private int MaxOutputTokens => Config?.Llm.MaxOutputTokens ?? 16384;
     private double CheckpointPct => Config?.Context.CheckpointPctValue ?? ContextConfig.DefaultCheckpointPct;
+    private double CompactPct => Config?.Context.CompactPctValue ?? ContextConfig.DefaultCompactPct;
 
     /// <summary>Absolute checkpoint threshold (forward-estimate tokens) for the current window.</summary>
     public int CheckpointThreshold(int toolDefTokens = 0)
-        => ContextBudget.CheckpointAt(ContextSize, MaxOutputTokens, toolDefTokens, CheckpointPct);
+        => ContextBudget.CheckpointAt(ContextSize, MaxOutputTokens, toolDefTokens, CheckpointPct, CompactPct);
 
     public Checkpointer(ILlmClient llm, int contextSize)
         : this(llm, () => contextSize)

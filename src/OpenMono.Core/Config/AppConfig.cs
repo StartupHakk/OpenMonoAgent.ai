@@ -421,13 +421,14 @@ public sealed class PlaybookConfig
 
 /// <summary>
 /// Context budget settings ("context" section): when to checkpoint and compact, as fractions
-/// of the output-aware budget (window − response reserve − tool definitions), and the token
-/// estimate charged per image part. Nullable so a missing key keeps the default.
+/// of the whole context window (the gauge's denominator; clamped so the response and summary
+/// headroom always fits), and the token estimate charged per image part. Nullable so a missing
+/// key keeps the default. Env: OPENMONO_CHECKPOINT_PCT / OPENMONO_COMPACT_PCT.
 /// </summary>
 public sealed class ContextConfig
 {
-    public const double DefaultCheckpointPct = 0.65;
-    public const double DefaultCompactPct = 0.80;
+    public const double DefaultCheckpointPct = 0.78;
+    public const double DefaultCompactPct = 0.87;
     public const int DefaultImageTokens = 1280;
 
     public double? CheckpointPct { get; set; }
