@@ -60,4 +60,30 @@ public interface IInputReader
     /// implement this explicitly (TUI: input-lane overlay; terminal: numbered prompt).
     /// </summary>
     Task<string?> SelectOptionAsync(string title, IReadOnlyList<string> options, int initial, CancellationToken ct);
+
+    /// <summary>
+    /// Opens a scope in which a single Ctrl+C at any prompt (text, masked, menu) throws
+    /// <see cref="PromptCancelledException"/> instead of arming the double-Ctrl+C exit.
+    /// Multi-step wizards wrap their prompts in it so one Ctrl+C abandons the whole
+    /// flow and returns to the TUI. Dispose to restore the normal behaviour.
+    /// Default: no-op (renderers whose Ctrl+C is handled by the OS).
+    /// </summary>
+    IDisposable BeginCancellablePrompts() => PromptCancelScope.None;
+}
+
+/// <summary>Thrown by a prompt inside <see cref="IInputReader.BeginCancellablePrompts"/>
+/// when the user presses Ctrl+C. Derives from <see cref="OperationCanceledException"/> so
+/// an uncaught one is treated as a cancel, never as a crash.</summary>
+public sealed class PromptCancelledException : OperationCanceledException
+{
+    public PromptCancelledException() : base("Prompt cancelled (Ctrl+C).") { }
+}
+
+/// <summary>Reference-counted scope used by <see cref="IInputReader.BeginCancellablePrompts"/>.</summary>
+public sealed class PromptCancelScope : IDisposable
+{
+    public static readonly IDisposable None = new PromptCancelScope(null);
+    private Action? _onDispose;
+    public PromptCancelScope(Action? onDispose) => _onDispose = onDispose;
+    public void Dispose() => Interlocked.Exchange(ref _onDispose, null)?.Invoke();
 }

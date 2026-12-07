@@ -147,8 +147,26 @@ public sealed class Bridge
             case "permission_request":
             {
                 NotePause("permission_request");
-                var allow = await ResolveToolPermissionAsync(
-                    Str(evt.Data, "tool"), Str(evt.Data, "summary"), IsDangerous(evt.Data), ct);
+                // Root/sudo host commands are never auto-approved: denied outright in
+                // non-interactive runs, otherwise always put to the operator.
+                var elevated = IsTrue(evt.Data, "elevated") || IsTrue(evt.Data, "needs_password");
+                bool allow;
+                if (elevated && _nonInteractive)
+                {
+                    _ui.Info($"[bridge] deny elevated {Str(evt.Data, "tool")} ({Str(evt.Data, "summary")}) — non-interactive runs never approve root/sudo.");
+                    allow = false;
+                }
+                else if (elevated)
+                {
+                    var (ok, _) = await _ui.PermissionAsync(Str(evt.Data, "tool"),
+                        $"Allow ELEVATED (root/sudo) {Str(evt.Data, "tool")}? {Str(evt.Data, "summary")}", ct);
+                    allow = ok;
+                }
+                else
+                {
+                    allow = await ResolveToolPermissionAsync(
+                        Str(evt.Data, "tool"), Str(evt.Data, "summary"), IsDangerous(evt.Data), ct);
+                }
                 return await PumpAsync(baseUrl, sessionId,
                     _acp.PostTurnStreamAsync(baseUrl, sessionId,
                         AcpClient.PermissionPayload(Str(evt.Data, "id"), allow, _config.PermissionScope), ct),
@@ -346,6 +364,10 @@ public sealed class Bridge
         }
         return tools;
     }
+
+    private static bool IsTrue(JsonElement data, string name) =>
+        data.ValueKind == JsonValueKind.Object &&
+        data.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.True;
 
     private static bool IsDangerous(JsonElement data) =>
         data.TryGetProperty("dangerous", out var el) && el.ValueKind == JsonValueKind.True;

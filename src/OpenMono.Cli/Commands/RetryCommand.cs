@@ -19,7 +19,8 @@ public sealed class RetryCommand : ICommand
         var lastUserIdx = -1;
         for (var i = session.Messages.Count - 1; i >= 0; i--)
         {
-            if (session.Messages[i].Role == MessageRole.User)
+            if (session.Messages[i].Role == MessageRole.User
+                && !ModeInstructions.IsStateNotice(session.Messages[i].Content))
             {
                 lastUserIdx = i;
                 break;

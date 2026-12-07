@@ -17,6 +17,9 @@ public sealed record CompactionReport
     public string? SummaryText { get; init; }
     public string? Reason { get; init; }
 
+    /// <summary>Number of chunk summaries produced (1 = summarized in a single request).</summary>
+    public int Chunks { get; init; } = 1;
+
     public void RenderTo(Action<string> writeInfo, int promptTokensBefore = 0)
     {
         const string sep = "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━";

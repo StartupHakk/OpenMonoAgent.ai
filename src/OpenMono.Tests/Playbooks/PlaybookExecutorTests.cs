@@ -334,6 +334,161 @@ public class PlaybookExecutorTests : IDisposable
             Directory.Delete(_tempDir, recursive: true);
     }
 
+    [Fact]
+    public async Task ExecuteDetailedAsync_WithRouting_UsesSessionClientAndModel()
+    {
+        var playbook = new PlaybookDefinition
+        {
+            Name = "routed",
+            Description = "routed",
+            Steps = [new StepDefinition { Id = "s1", InlinePrompt = "hello" }],
+        };
+        var config = new AppConfig { WorkingDirectory = _tempDir, DataDirectory = _tempDir };
+        config.Llm.Model = "default-model";
+        var renderer = new TerminalRenderer();
+        var permissions = new PermissionEngine(config, renderer, renderer);
+        var routed = new ScriptedLlmClient();
+        using var executor = new PlaybookExecutor(new ThrowingLlmClient(), new ToolRegistry(), renderer, config, permissions);
+
+        var result = await executor.ExecuteDetailedAsync(
+            playbook, new Dictionary<string, object>(), null, "sess-routed",
+            new PlaybookExecutor.PlaybookCallRouting(routed, "session-model", null, 32768),
+            CancellationToken.None);
+
+        result.Abort.Should().BeNull();
+        routed.Models.Should().NotBeEmpty().And.OnlyContain(m => m == "session-model");
+    }
+
+    [Fact]
+    public async Task RunStep_ContextOverflow_TrimsOlderToolResultsAndRetriesOnce()
+    {
+        var playbook = new PlaybookDefinition
+        {
+            Name = "overflow",
+            Description = "overflow",
+            Steps = [new StepDefinition { Id = "s1", InlinePrompt = "work" }],
+        };
+        var config = new AppConfig { WorkingDirectory = _tempDir, DataDirectory = _tempDir };
+        var renderer = new TerminalRenderer();
+        var permissions = new PermissionEngine(config, renderer, renderer);
+        var llm = new ScriptedLlmClient { ToolCallsBeforeOverflow = 2, OverflowTimes = 1 };
+        using var executor = new PlaybookExecutor(llm, new ToolRegistry(), renderer, config, permissions);
+
+        var result = await executor.ExecuteDetailedAsync(
+            playbook, new Dictionary<string, object>(), null, "sess-overflow", CancellationToken.None);
+
+        result.Abort.Should().BeNull();
+        llm.Calls.Should().Be(4, "2 tool turns, 1 overflow, 1 retried request");
+        var retried = llm.Messages.Last();
+        var toolMsgs = retried.Where(m => m.Role == MessageRole.Tool).ToList();
+        toolMsgs.Should().HaveCount(2);
+        toolMsgs[0].Content.Should().StartWith("[Tool result trimmed");
+        toolMsgs[1].Content.Should().NotStartWith("[Tool result trimmed");
+    }
+
+    [Fact]
+    public async Task RunStep_ContextOverflowTwice_DoesNotRetryAgain()
+    {
+        var playbook = new PlaybookDefinition
+        {
+            Name = "overflow2",
+            Description = "overflow2",
+            Steps = [new StepDefinition { Id = "s1", InlinePrompt = "work" }],
+        };
+        var config = new AppConfig { WorkingDirectory = _tempDir, DataDirectory = _tempDir };
+        var renderer = new TerminalRenderer();
+        var permissions = new PermissionEngine(config, renderer, renderer);
+        var llm = new ScriptedLlmClient { ToolCallsBeforeOverflow = 0, OverflowTimes = 2 };
+        using var executor = new PlaybookExecutor(llm, new ToolRegistry(), renderer, config, permissions);
+
+        var act = () => executor.ExecuteDetailedAsync(
+            playbook, new Dictionary<string, object>(), null, "sess-overflow2", CancellationToken.None);
+
+        await act.Should().ThrowAsync<ContextOverflowException>();
+        llm.Calls.Should().Be(2);
+    }
+
+    [Fact]
+    public void TrimmedToolResultPlaceholder_KeepsArtifactId()
+    {
+        PlaybookExecutor.TrimmedToolResultPlaceholder("big output ... saved as artifact out_abc-123 (40 KB)")
+            .Should().Contain("artifact out_abc-123");
+        PlaybookExecutor.TrimmedToolResultPlaceholder("plain").Should().StartWith("[Tool result trimmed");
+    }
+
+    [Fact]
+    public void TrimStepHistoryToBudget_TrimsOldestUntilUnderThreshold_KeepsLast()
+    {
+        var big = new string('x', 8000);
+        var messages = new List<Message>
+        {
+            new() { Role = MessageRole.System, Content = "sys" },
+            new() { Role = MessageRole.User, Content = "go" },
+            new() { Role = MessageRole.Tool, ToolCallId = "a", Content = big },
+            new() { Role = MessageRole.Tool, ToolCallId = "b", Content = big },
+            new() { Role = MessageRole.Tool, ToolCallId = "c", Content = big },
+        };
+
+        var trimmed = PlaybookExecutor.TrimStepHistoryToBudget(messages, null, contextSize: 4000);
+
+        trimmed.Should().Be(2);
+        messages[2].Content.Should().StartWith("[Tool result trimmed");
+        messages[3].Content.Should().StartWith("[Tool result trimmed");
+        messages[4].Content.Should().Be(big);
+        messages[2].ToolCallId.Should().Be("a");
+    }
+
+    private sealed class ThrowingLlmClient : ILlmClient
+    {
+        public IAsyncEnumerable<StreamChunk> StreamChatAsync(
+            IReadOnlyList<Message> messages, JsonElement? tools, LlmOptions options, CancellationToken ct)
+            => throw new InvalidOperationException("constructor client must not be used when routing is supplied");
+
+        public void Dispose() { }
+    }
+
+    // Emits N distinct tool calls, then throws ContextOverflowException OverflowTimes times,
+    // then answers with plain text. Records every request's messages and model.
+    private sealed class ScriptedLlmClient : ILlmClient
+    {
+        public int ToolCallsBeforeOverflow { get; init; }
+        public int OverflowTimes { get; init; }
+        public int Calls { get; private set; }
+        public readonly List<string?> Models = [];
+        public readonly List<List<Message>> Messages = [];
+
+        public async IAsyncEnumerable<StreamChunk> StreamChatAsync(
+            IReadOnlyList<Message> messages,
+            JsonElement? tools,
+            LlmOptions options,
+            [EnumeratorCancellation] CancellationToken ct)
+        {
+            Calls++;
+            Models.Add(options.Model);
+            Messages.Add(messages.ToList());
+            await Task.CompletedTask;
+            if (Calls <= ToolCallsBeforeOverflow)
+            {
+                yield return new StreamChunk
+                {
+                    ToolCallDelta = new ToolCall
+                    {
+                        Id = $"t{Calls}",
+                        Name = "Bash",
+                        Arguments = $"{{\"command\":\"echo step{Calls}\"}}",
+                    },
+                    IsComplete = true,
+                };
+                yield break;
+            }
+            if (Calls <= ToolCallsBeforeOverflow + OverflowTimes)
+                throw new ContextOverflowException("prompt is too long for the context window");
+            yield return new StreamChunk { TextDelta = "done", IsComplete = true };
+        }
+
+        public void Dispose() { }
+    }
+
     private sealed class UsageLlmClient : ILlmClient
     {
         public async IAsyncEnumerable<StreamChunk> StreamChatAsync(

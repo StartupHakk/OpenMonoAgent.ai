@@ -864,7 +864,7 @@ internal sealed partial class AnsiPainter(AppConfig config, SessionState session
     internal void OnTokensUpdated()
     {
         var tracker = session.Meta.TokenTracker;
-        var ctx = config.Llm.ContextSize;
+        var ctx = session.ContextSizeOr(config.Llm.ContextSize);
         if (ctx > 0)
         {
             var lastPrompt = tracker?.LastPromptTokens ?? 0;
@@ -1874,7 +1874,7 @@ internal sealed partial class AnsiPainter(AppConfig config, SessionState session
         lines.Add($"{B}{Fw}{(!string.IsNullOrEmpty(lastUserText) ? Trunc(lastUserText, _sideW - 2) : "New session")}{R}");
         lines.Add("");
 
-        var (lastPrompt, window, promptPct) = BuildContextUsage(session.Meta.TokenTracker, config.Llm.ContextSize);
+        var (lastPrompt, window, promptPct) = BuildContextUsage(session.Meta.TokenTracker, session.ContextSizeOr(config.Llm.ContextSize));
         var promptColor = promptPct >= 95 ? Fr : promptPct >= 80 ? Fy : Fk;
         lines.Add($"{B}Context{R}");
         lines.Add($"{promptColor}{lastPrompt:N0} tokens · {promptPct}% used{R}");
@@ -1930,8 +1930,23 @@ internal sealed partial class AnsiPainter(AppConfig config, SessionState session
         }
     }
 
+    // Screen cells (1-based, as SGR mouse reports them) of the HOST:ON/OFF chip in
+    // the status bar, refreshed on every status paint; row -1 when the chip is hidden.
+    private volatile int _hostChipRow = -1;
+    private volatile int _hostChipFrom;
+    private volatile int _hostChipTo;
+
+    /// <summary>The slash command a click at (col, row) on the HOST chip stands for —
+    /// "/host on" while off, "/host off" while on — or null when the click missed it.</summary>
+    internal string? HostChipCommandAt(int col, int row)
+    {
+        if (row != _hostChipRow || col < _hostChipFrom || col > _hostChipTo) return null;
+        return session.Meta.HostEnabled ? "/host off" : "/host on";
+    }
+
     private void PaintStatusBar(StringBuilder sb)
     {
+        _hostChipRow = -1;
         if (_toast is not null && DateTime.UtcNow < _toastExpiry)
         {
             var toast = $" {B}{Fbb}✓ {_toast}{R}{BgStatus}";
@@ -1945,7 +1960,7 @@ internal sealed partial class AnsiPainter(AppConfig config, SessionState session
         sb.Append($"{E}[?7l{E}[{_th};1H{E}[2K{BgStatus}");
         var tracker = session.Meta.TokenTracker;
         var tok     = tracker?.LastPromptTokens ?? 0;
-        var ctx     = config.Llm.ContextSize;
+        var ctx     = session.ContextSizeOr(config.Llm.ContextSize);
         var pct     = ctx > 0 ? (int)((double)tok / ctx * 100) : 0;
 
         var now = Stopwatch.GetTimestamp();
@@ -1990,6 +2005,7 @@ internal sealed partial class AnsiPainter(AppConfig config, SessionState session
         var cancelHint = canCancel ? $"{Fk}esc{R}{BgStatus} {Fw}cancel{R}{BgStatus}" : "";
 
         string mid;
+        var hostChipLen = 0;
         var toolProg = _toolProgress;
         if (toolProg is not null)
         {
@@ -2011,6 +2027,7 @@ internal sealed partial class AnsiPainter(AppConfig config, SessionState session
                 : session.Meta.ThinkingLevel is { Length: > 0 } lvl && lvl != "off"
                     ? $"{Fk}[{R}{Fc}THINK:{R}{Fw}{lvl.ToUpperInvariant()}{R}{Fk}]{R}{BgStatus} "
                     : $"{Fk}[{R}{Fc}THINK{R}{Fk}]{R}{BgStatus} ";
+            hostChipLen = VisLen(hostIndicator) - 1; // trailing space is not part of the chip
             mid = $"{hostIndicator}{modeIndicator}{thinkIndicator}{scrollIndicator}{cancelHint}";
         }
         var right = $"{Fk}ctrl+c{R}{BgStatus} {Fw}quit{R}{BgStatus}   {Fk}ctrl+p{R}{BgStatus} {Fw}commands{R}{BgStatus} ";
@@ -2018,6 +2035,12 @@ internal sealed partial class AnsiPainter(AppConfig config, SessionState session
         var visR  = VisLen(right);
         var g1    = Math.Max(0, (_tw - visL - visM - visR) / 2);
         var g2    = Math.Max(0, _tw - visL - g1 - visM - visR);
+        if (hostChipLen > 0)
+        {
+            _hostChipFrom = visL + g1 + 1;
+            _hostChipTo = _hostChipFrom + hostChipLen - 1;
+            _hostChipRow = _th;
+        }
         sb.Append(new string(' ', g1));
         sb.Append(mid);
         sb.Append(new string(' ', g2));

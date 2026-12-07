@@ -58,7 +58,9 @@ pass-through, exactly as before.
 
 You don't have to hand-edit JSON. From inside a session, the `/git add`
 wizard walks you through one profile end to end and writes it into
-`~/.openmono/settings.json` (preserving every other section of the file):
+`~/.openmono/preferences.json`, the writable, allowlisted preferences file
+(settings.json is read-only inside agent containers; profiles already in it
+keep working and move to preferences.json on the host):
 
 ```
 /git add            # start the wizard
@@ -98,7 +100,7 @@ Resolution order (highest first):
    silently re-enable `git.default`.
 2. `--git-profile NAME` / `OPENMONO_GIT_PROFILE` — the launch-time selection.
    Applies to a session that has not chosen a profile of its own yet.
-3. `git.default` in settings.json — the standing default.
+3. `git.default` in preferences.json (falling back to settings.json) — the standing default.
 4. Nothing selected → legacy pass-through: the host's own git config and
    credentials, no profile env vars set.
 

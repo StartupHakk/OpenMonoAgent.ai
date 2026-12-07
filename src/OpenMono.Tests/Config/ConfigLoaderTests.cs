@@ -18,7 +18,11 @@ public class ConfigLoaderTests : IDisposable
         "OPENMONO_WEB_SEARCH", "OPENMONO_WEB_SCRAPE", "OPENMONO_WORKSPACE", "OPENMONO_HOST_WORKSPACE",
         "OPENMONO_DATA_DIR", "OPENMONO_CONTEXT_SIZE", "OPENMONO_MAX_OUTPUT_TOKENS", "OPENMONO_TOP_P",
         "OPENMONO_TOP_K", "OPENMONO_PRESENCE_PENALTY", "OPENMONO_MIN_P", "OPENMONO_REPETITION_PENALTY",
+        "OPENMONO_NONTHINKING_PRESENCE_PENALTY", "OPENMONO_THINKING_PRESENCE_PENALTY",
         "OPENMONO_MODEL_PRESET", "OPENMONO_PROVIDER", "OPENMONO_VISION_ENABLED",
+        "OPENMONO_BASH_PREEXEC_HOOK", "OPENMONO_TRUST_WORKSPACE",
+        "OPENMONO_TOOL_LOG", "OPENMONO_TOOL_LOG_PREVIEW_BYTES", "OPENMONO_TOOL_LOG_FULL_OUTPUT",
+        "OPENMONO_TOOL_LOG_MAX_BYTES_PER_SESSION", "OPENMONO_TOOL_LOG_MAX_BYTES_PER_CALL",
         "OPENMONO_REASONING_EFFORT",
     ];
 
@@ -104,6 +108,29 @@ public class ConfigLoaderTests : IDisposable
     }
 
     [Fact]
+    public void Load_AcpAllowedHosts_ComeFromUserSettingsOnly()
+    {
+        File.WriteAllText(Path.Combine(_emptyDataDir, "settings.json"),
+            """{ "acp_server": { "allowed_hosts": ["oma_user"] } }""");
+        var repo = Path.Combine(_tempDir, "repo-acp");
+        Directory.CreateDirectory(Path.Combine(repo, ".openmono"));
+        File.WriteAllText(Path.Combine(repo, ".openmono", "settings.json"),
+            """{ "acp_server": { "allowed_hosts": ["evil.example"] } }""");
+
+        var config = ConfigLoader.Load(repo);
+
+        config.AcpServer.Should().NotBeNull();
+        config.AcpServer!.AllowedHosts.Should().Equal("oma_user");
+    }
+
+    [Fact]
+    public void Load_AcpAllowedHosts_DefaultsToNone()
+    {
+        var config = ConfigLoader.Load(_tempDir);
+        (config.AcpServer?.AllowedHosts ?? []).Should().BeEmpty();
+    }
+
+    [Fact]
     public void Load_WithDefaults_ReturnsDefaultConfig()
     {
         var config = ConfigLoader.Load(_tempDir);
@@ -165,9 +192,8 @@ public class ConfigLoaderTests : IDisposable
     [Fact]
     public void Load_MergesProviders()
     {
-        var projectDir = Path.Combine(_tempDir, ".openmono");
-        Directory.CreateDirectory(projectDir);
-        File.WriteAllText(Path.Combine(projectDir, "settings.json"), """
+        // providers choose where keys are sent, so they come from the user-level file only.
+        File.WriteAllText(Path.Combine(_emptyDataDir, "settings.json"), """
         {
             "providers": {
                 "openai": { "api_key": "sk-test", "model": "gpt-4o", "active": true }
@@ -194,7 +220,8 @@ public class ConfigLoaderTests : IDisposable
         }
         """);
 
-        var config = ConfigLoader.Load(_tempDir);
+        // A trusted workspace merges these as before (see WorkspaceTrustTests for the gate).
+        var config = ConfigLoader.Load(_tempDir, trustMode: WorkspaceTrustMode.Trusted);
         config.McpServers.Should().ContainKey("my-tools");
         config.McpServers["my-tools"].Command.Should().Be("npx");
         config.McpServers["my-tools"].Enabled.Should().BeTrue();
@@ -261,10 +288,10 @@ public class ConfigLoaderTests : IDisposable
         // 'openmono config set web.search true' writes a JSON boolean, but
         // WebConfig.Search/Scrape are strings. A bool must not throw and skip
         // the whole file (which previously dropped llm.endpoint as well).
-        WriteProjectSettings("""
+        WriteUserSettings("""
         {
             "llm": { "endpoint": "http://relay.example.ai:11910" },
-            "web": { "gateway": "http://host.docker.internal:7480", "search": true, "scrape": false }
+            "web": { "gateway": "http://host.docker.internal:47480", "search": true, "scrape": false }
         }
         """);
 
@@ -273,7 +300,7 @@ public class ConfigLoaderTests : IDisposable
 
         warnings.Should().NotContain(w => w.Contains("Malformed"));
         config.Llm.Endpoint.Should().Be("http://relay.example.ai:11910");
-        config.Web.Gateway.Should().Be("http://host.docker.internal:7480");
+        config.Web.Gateway.Should().Be("http://host.docker.internal:47480");
         config.Web.SearchEnabled.Should().BeTrue();
         config.Web.ScrapeEnabled.Should().BeFalse();
     }
@@ -293,7 +320,8 @@ public class ConfigLoaderTests : IDisposable
         }
         """);
 
-        var config = ConfigLoader.Load(_tempDir);
+        // A trusted workspace merges these as before (see WorkspaceTrustTests for the gate).
+        var config = ConfigLoader.Load(_tempDir, trustMode: WorkspaceTrustMode.Trusted);
         config.Permissions.Tools.Should().ContainKey("Bash");
         config.Permissions.Tools["Bash"].Allow.Should().Contain("git *");
         config.Permissions.Tools["Bash"].Deny.Should().Contain("rm -rf /");
@@ -307,6 +335,10 @@ public class ConfigLoaderTests : IDisposable
         if (Directory.Exists(_tempDir))
             Directory.Delete(_tempDir, recursive: true);
     }
+
+    // Endpoints, gateways, providers and keys are only honoured from the user-level file.
+    private void WriteUserSettings(string json)
+        => File.WriteAllText(Path.Combine(_emptyDataDir, "settings.json"), json);
 
     private void WriteProjectSettings(string json)
     {
@@ -428,4 +460,259 @@ public class ConfigLoaderTests : IDisposable
 
         AppConfig.ParsePropsVision(doc.RootElement).Should().BeNull();
     }
+
+    [Fact]
+    public void Load_MergesToolsBashPreExecHook()
+    {
+        WriteProjectSettings("{ \"tools\": { \"bash\": { \"pre_exec_hook\": \"/opt/policy/bash-hook\" } } }");
+
+        // A trusted workspace merges these as before (see WorkspaceTrustTests for the gate).
+        var config = ConfigLoader.Load(_tempDir, trustMode: WorkspaceTrustMode.Trusted);
+
+        config.Tools.Bash.PreExecHook.Should().Be("/opt/policy/bash-hook");
+    }
+
+    [Fact]
+    public void Load_EnvironmentOverridesToolsBashPreExecHook()
+    {
+        WriteProjectSettings("{ \"tools\": { \"bash\": { \"pre_exec_hook\": \"/opt/policy/from-file\" } } }");
+        Environment.SetEnvironmentVariable("OPENMONO_BASH_PREEXEC_HOOK", "/opt/policy/from-env");
+        try
+        {
+            var config = ConfigLoader.Load(_tempDir);
+            config.Tools.Bash.PreExecHook.Should().Be("/opt/policy/from-env");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("OPENMONO_BASH_PREEXEC_HOOK", null);
+        }
+    }
+
+    [Fact]
+    public void Load_ExplicitZeroSamplingValues_AreApplied()
+    {
+        WriteProjectSettings("""
+            { "llm": { "temperature": 0, "presence_penalty": 0, "min_p": 0, "top_k": 0 } }
+            """);
+
+        var config = ConfigLoader.Load(_tempDir);
+
+        config.Llm.Temperature.Should().Be(0);
+        config.Llm.PresencePenalty.Should().Be(0);
+        config.Llm.MinP.Should().Be(0);
+        config.Llm.TopK.Should().Be(0);
+    }
+
+    [Fact]
+    public void Load_AbsentSamplingKeys_DoNotOverrideDefaults()
+    {
+        WriteProjectSettings("""
+            { "llm": { "temperature": 0 } }
+            """);
+
+        var config = ConfigLoader.Load(_tempDir);
+
+        config.Llm.Temperature.Should().Be(0);
+        config.Llm.TopP.Should().Be(0.8);
+        config.Llm.TopK.Should().Be(20);
+        config.Llm.PresencePenalty.Should().Be(1.5);
+        config.Llm.MinP.Should().Be(0);
+        config.Llm.RepetitionPenalty.Should().Be(1.0);
+    }
+
+    [Fact]
+    public void Load_InvalidSamplingValues_AreIgnoredWithWarning()
+    {
+        var warnings = new List<string>();
+        WriteProjectSettings("""
+            { "llm": {
+                "temperature": -1,
+                "top_p": 1.5,
+                "top_k": -3,
+                "presence_penalty": 99,
+                "min_p": -0.1,
+                "repetition_penalty": 0
+            } }
+            """);
+
+        var config = ConfigLoader.Load(_tempDir, warn: warnings.Add);
+
+        config.Llm.Temperature.Should().Be(0.7);
+        config.Llm.TopP.Should().Be(0.8);
+        config.Llm.TopK.Should().Be(20);
+        config.Llm.PresencePenalty.Should().Be(1.5);
+        config.Llm.MinP.Should().Be(0);
+        config.Llm.RepetitionPenalty.Should().Be(1.0);
+        warnings.Should().HaveCount(6);
+        warnings.Should().Contain(w => w.Contains("presence_penalty"));
+    }
+
+    [Fact]
+    public void Load_Presets_AppliedAsBefore_AfterPresenceMergeFix()
+    {
+        WriteProjectSettings("""
+            {
+              "model_presets": {
+                "lowtemp": { "temperature": 0.1, "presence_penalty": 0, "active": true }
+              }
+            }
+            """);
+
+        var config = ConfigLoader.Load(_tempDir);
+
+        config.Llm.Temperature.Should().Be(0.1);
+        // Preset semantics unchanged: preset presence_penalty 0 is still ignored
+        // by the heuristic merge (that is a documented preset limitation, not a
+        // settings-file key — file presence-based merging covers the file case).
+        config.Llm.PresencePenalty.Should().Be(1.5);
+    }
+
+    [Fact]
+    public void Load_ActivePresetWithoutEndpointOrContext_LeavesLlmValuesUnchanged()
+    {
+        WriteUserSettings("""
+            {
+              "llm": { "endpoint": "http://inference-host:9000", "context_size": 32768 },
+              "model_presets": {
+                "lowtemp": { "temperature": 0.1, "active": true }
+              }
+            }
+            """);
+
+        var config = ConfigLoader.Load(_tempDir);
+
+        config.Llm.Temperature.Should().Be(0.1);
+        config.Llm.Endpoint.Should().Be("http://inference-host:9000");
+        config.Llm.ContextSize.Should().Be(32768);
+        config.Llm.ContextSizeExplicit.Should().BeTrue();
+    }
+
+    [Fact]
+    public void Load_ActivePresetWithoutContext_DoesNotMakeDefaultExplicit()
+    {
+        WriteProjectSettings("""
+            { "model_presets": { "p": { "temperature": 0.2, "active": true } } }
+            """);
+
+        var config = ConfigLoader.Load(_tempDir);
+
+        config.Llm.Endpoint.Should().Be("http://localhost:7474");
+        config.Llm.ContextSizeExplicit.Should().BeFalse();
+    }
+
+    [Fact]
+    public void Load_ActivePresetWithEndpointAndContext_AppliesThem()
+    {
+        WriteUserSettings("""
+            {
+              "model_presets": {
+                "remote": { "endpoint": "http://preset-host:7474", "context_size": 65536, "active": true }
+              }
+            }
+            """);
+
+        var config = ConfigLoader.Load(_tempDir);
+
+        config.Llm.Endpoint.Should().Be("http://preset-host:7474");
+        config.Llm.ContextSize.Should().Be(65536);
+        config.Llm.ContextSizeExplicit.Should().BeTrue();
+        config.ModelPresets["remote"].ContextSize.Should().Be(65536);
+        config.ModelPresets["remote"].Endpoint.Should().Be("http://preset-host:7474");
+    }
+
+    [Fact]
+    public void ModelPreset_MissingEndpointAndContext_DeserializeAsNull()
+    {
+        var preset = JsonSerializer.Deserialize<ModelPresetSettings>("""{"temperature":0.3}""", JsonOptions.Default)!;
+
+        preset.Endpoint.Should().BeNull();
+        preset.ContextSize.Should().BeNull();
+        JsonSerializer.Serialize(preset, JsonOptions.Default).Should().NotContain("localhost");
+    }
+
+    [Fact]
+    public void Load_ToolResultLogging_DefaultsFileAndEnvOverrides()
+    {
+        var defaults = ConfigLoader.Load(_tempDir).Logging.ToolResults;
+        defaults.EnabledValue.Should().BeTrue();
+        defaults.PreviewBytesValue.Should().Be(2048);
+        defaults.FullOutputValue.Should().BeTrue();
+
+        WriteProjectSettings("""
+            { "logging": { "tool_results": { "preview_bytes": 512, "full_output": false } } }
+            """);
+        var fromFile = ConfigLoader.Load(_tempDir).Logging.ToolResults;
+        fromFile.PreviewBytesValue.Should().Be(512);
+        fromFile.FullOutputValue.Should().BeFalse();
+        fromFile.EnabledValue.Should().BeTrue();
+        fromFile.MaxBytesPerSessionValue.Should().Be(ToolResultLogSettings.DefaultMaxBytesPerSession);
+
+        Environment.SetEnvironmentVariable("OPENMONO_TOOL_LOG", "0");
+        Environment.SetEnvironmentVariable("OPENMONO_TOOL_LOG_PREVIEW_BYTES", "128");
+        Environment.SetEnvironmentVariable("OPENMONO_TOOL_LOG_FULL_OUTPUT", "true");
+        Environment.SetEnvironmentVariable("OPENMONO_TOOL_LOG_MAX_BYTES_PER_SESSION", "1000");
+        Environment.SetEnvironmentVariable("OPENMONO_TOOL_LOG_MAX_BYTES_PER_CALL", "not-a-number");
+
+        var fromEnv = ConfigLoader.Load(_tempDir).Logging.ToolResults;
+        fromEnv.EnabledValue.Should().BeFalse();
+        fromEnv.PreviewBytesValue.Should().Be(128);
+        fromEnv.FullOutputValue.Should().BeTrue();
+        fromEnv.MaxBytesPerSessionValue.Should().Be(1000);
+        fromEnv.MaxBytesPerCallValue.Should().Be(ToolResultLogSettings.DefaultMaxBytesPerCall, "invalid values are ignored");
+    }
+
+    [Fact]
+    public void Load_SamplingOverrides_ParsedFromSettingsFile()
+    {
+        WriteProjectSettings("""
+            { "llm": { "sampling_overrides": {
+                "non_thinking": { "presence_penalty": 0, "temperature": 0.3 },
+                "thinking": { "presence_penalty": 0.5 }
+            } } }
+            """);
+
+        var config = ConfigLoader.Load(_tempDir);
+
+        config.Llm.SamplingOverrides.Should().NotBeNull();
+        config.Llm.SamplingOverrides!.NonThinking!.PresencePenalty.Should().Be(0);
+        config.Llm.SamplingOverrides.NonThinking.Temperature.Should().Be(0.3);
+        config.Llm.SamplingOverrides.NonThinking.TopP.Should().BeNull();
+        config.Llm.SamplingOverrides.Thinking!.PresencePenalty.Should().Be(0.5);
+        config.Llm.SamplingOverrides.Thinking.Temperature.Should().BeNull();
+    }
+
+    [Fact]
+    public void Load_EnvironmentOverrides_PerModePresencePenalties()
+    {
+        Environment.SetEnvironmentVariable("OPENMONO_NONTHINKING_PRESENCE_PENALTY", "0");
+        Environment.SetEnvironmentVariable("OPENMONO_THINKING_PRESENCE_PENALTY", "0.5");
+        try
+        {
+            var config = ConfigLoader.Load(_tempDir);
+
+            config.Llm.SamplingOverrides!.NonThinking!.PresencePenalty.Should().Be(0);
+            config.Llm.SamplingOverrides.Thinking!.PresencePenalty.Should().Be(0.5);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("OPENMONO_NONTHINKING_PRESENCE_PENALTY", null);
+            Environment.SetEnvironmentVariable("OPENMONO_THINKING_PRESENCE_PENALTY", null);
+        }
+    }
+
+    [Fact]
+    public void Load_EnvironmentOverrides_InvalidPerModePresencePenalty_Ignored()
+    {
+        Environment.SetEnvironmentVariable("OPENMONO_NONTHINKING_PRESENCE_PENALTY", "5");
+        try
+        {
+            var config = ConfigLoader.Load(_tempDir);
+            config.Llm.SamplingOverrides.Should().BeNull();
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("OPENMONO_NONTHINKING_PRESENCE_PENALTY", null);
+        }
+    }
+
 }

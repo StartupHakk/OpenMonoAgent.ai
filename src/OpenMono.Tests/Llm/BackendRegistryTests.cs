@@ -11,6 +11,67 @@ public class BackendRegistryTests : IDisposable
     public BackendRegistryTests() => Directory.CreateDirectory(_tempDir);
 
     [Fact]
+    public void ManagedFlag_RoundTripsThroughTheFile_AndIsOmittedWhenAbsent()
+    {
+        var path = Path.Combine(_tempDir, "backends.json");
+        var r = new BackendRegistry();
+        r.Add(Def("mine", "http://127.0.0.1:7474") with { Managed = BackendDefinition.ManagedLocal });
+        r.Add(Def("relay", "https://api.example"));
+        r.SetDefault("mine");
+        r.SaveToFile(path);
+
+        var json = File.ReadAllText(path);
+        json.Should().Contain("\"managed\": \"local\"");
+        System.Text.RegularExpressions.Regex.Matches(json, "\"managed\"").Count.Should().Be(1);
+
+        var loaded = new BackendRegistry();
+        loaded.LoadFromFile(path);
+        loaded.Get("mine")!.IsManagedLocal.Should().BeTrue();
+        loaded.Get("relay")!.IsManagedLocal.Should().BeFalse();
+    }
+
+    [Fact]
+    public void DefaultAlias_ResolvesToTheFlaggedBackend_WhenNoEntryIsNamedDefault()
+    {
+        var r = new BackendRegistry();
+        r.Add(Def("mine", "http://127.0.0.1:7474"));
+        r.Add(Def("relay", "https://api.example"));
+        r.SetDefault("relay");
+
+        r.Has("default").Should().BeTrue();
+        r.Get("default")!.Name.Should().Be("relay");
+
+        r.SetKey("default", "k1");
+        r.GetKey("relay").Should().Be("k1");
+        r.GetKey("default").Should().Be("k1");
+        r.HasKey("mine").Should().BeFalse();
+
+        r.SetWebGatewayKey("default", "gk");
+        r.GetWebGatewayKey("relay").Should().Be("gk");
+    }
+
+    [Fact]
+    public void DefaultAlias_ARealEntryNamedDefaultWins()
+    {
+        var r = new BackendRegistry();
+        r.Add(Def("default", "http://localhost:7474"));
+        r.Add(Def("relay", "https://api.example"));
+        r.SetDefault("relay");
+
+        r.Get("default")!.Endpoint.Should().Be("http://localhost:7474");
+        r.SetKey("default", "own");
+        r.GetKey("relay").Should().BeNull();
+    }
+
+    [Fact]
+    public void DefaultAlias_IsNotCreatedWhenNothingIsConfigured()
+    {
+        var r = new BackendRegistry();
+        r.Has("default").Should().BeFalse();
+        r.Get("default").Should().BeNull();
+    }
+
+    [Fact]
     public void ResolveEndpoint_ResolvesNamedBackend()
     {
         var r = new BackendRegistry();
@@ -94,14 +155,53 @@ public class BackendRegistryTests : IDisposable
         r.SaveToFile(path);
 
         var onDisk = File.ReadAllText(path);
-        onDisk.Should().Contain("sk-secret", "keys are now persisted alongside backend defs");
+        onDisk.Should().NotContain("sk-secret");
+        onDisk.Should().NotContain("api_key");
         onDisk.Should().Contain("\"default_model\": \"gpt-4o\"");
+
+        var secrets = File.ReadAllText(Path.Combine(_tempDir, "backend-secrets.json"));
+        secrets.Should().Contain("sk-secret");
 
         var r2 = new BackendRegistry();
         r2.LoadFromFile(path);
         r2.Get("relay")?.DefaultModel.Should().Be("gpt-4o");
-        r2.HasKey("relay").Should().BeTrue("keys are restored from disk");
+        r2.HasKey("relay").Should().BeTrue("keys are restored from the secrets file");
         r2.GetKey("relay").Should().Be("sk-secret");
+        File.ReadAllText(path).Should().NotContain("api_key");
+    }
+
+    [Fact]
+    public void LoadFromFile_MigratesLegacyApiKeyOutOfBackendsJson()
+    {
+        var path = Path.Combine(_tempDir, "backends.json");
+        File.WriteAllText(path, """
+        {
+          "relay": {
+            "endpoint": "https://api.example",
+            "default_model": "gpt-4o",
+            "api_key": "sk-legacy",
+            "nickname": "keep-me"
+          }
+        }
+        """);
+
+        var r = new BackendRegistry();
+        r.LoadFromFile(path);
+        r.GetKey("relay").Should().Be("sk-legacy");
+        r.Get("relay")!.Nickname.Should().Be("keep-me");
+
+        var onDisk = File.ReadAllText(path);
+        onDisk.Should().NotContain("sk-legacy");
+        onDisk.Should().NotContain("api_key");
+        onDisk.Should().Contain("keep-me");
+
+        var secrets = File.ReadAllText(Path.Combine(_tempDir, "backend-secrets.json"));
+        secrets.Should().Contain("sk-legacy");
+
+        var r2 = new BackendRegistry();
+        r2.LoadFromFile(path);
+        r2.GetKey("relay").Should().Be("sk-legacy");
+        File.ReadAllText(path).Should().NotContain("api_key");
     }
 
     [Fact]
@@ -207,6 +307,23 @@ public class BackendRegistryTests : IDisposable
     }
 
     [Fact]
+    public void ContextSize_RoundTripsThroughBackendsJson()
+    {
+        var r = new BackendRegistry();
+        r.Add(Def("sized") with { ContextSize = 32_768 });
+        r.Add(Def("plain"));
+        var path = Path.Combine(_tempDir, "backends-ctx.json");
+        r.SaveToFile(path);
+
+        File.ReadAllText(path).Should().Contain("\"context_size\": 32768");
+
+        var loaded = new BackendRegistry();
+        loaded.LoadFromFile(path);
+        loaded.Get("sized")!.ContextSize.Should().Be(32_768);
+        loaded.Get("plain")!.ContextSize.Should().BeNull();
+    }
+
+    [Fact]
     public void SaveToFile_IsOwnerOnlyAndLeavesNoTempFile()
     {
         var r = new BackendRegistry();
@@ -214,10 +331,8 @@ public class BackendRegistryTests : IDisposable
         var path = Path.Combine(_tempDir, "backends.json");
         r.SaveToFile(path);
 
-        // AUDIT #11: backends.json can hold API keys — it must go through the
-        // same owner-only atomic path as settings.json and never leave a
-        // leftover temp file (the old fixed "backends.json.tmp" could hold a
-        // key world-readable after a crash mid-write).
+        // backends.json and backend-secrets.json both go through the owner-only
+        // atomic path and never leave a leftover temp file.
         if (!OperatingSystem.IsWindows())
         {
             var mode = File.GetUnixFileMode(path);

@@ -58,4 +58,30 @@ public class TerminalRendererTests
             output.Should().Contain(word);
         output.Should().NotContain("…");
     }
+
+    [Fact]
+    public async Task ClearWaitingIndicator_ConcurrentCalls_DoNotThrow()
+    {
+        // Regression: two completion paths (e.g. parallel sub-agents in AgentTool's
+        // finally block) can clear the indicator at the same time. The old check-then-act
+        // on _thinkingCts let a second thread Cancel() an already-Disposed CTS.
+        var (renderer, _) = MakeRenderer();
+        renderer.ShowWaitingIndicator();
+
+        const int threads = 16;
+        using var gate = new ManualResetEventSlim(false);
+        var failures = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
+
+        var runners = Enumerable.Range(0, threads).Select(_ => Task.Run(() =>
+        {
+            gate.Wait();
+            try { renderer.ClearWaitingIndicator(); }
+            catch (Exception ex) { failures.Enqueue(ex); }
+        })).ToArray();
+
+        gate.Set();
+        await Task.WhenAll(runners);
+
+        failures.Should().BeEmpty();
+    }
 }

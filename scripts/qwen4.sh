@@ -686,11 +686,12 @@ port_busy() {
     return 1
 }
 
-# Default gateway port 7480 is also Strata's control server. If it is busy and
-# the user did not pin a port, use the next free port. A pinned busy port fails.
+# Default gateway port is 47480 (scripts/lib/ports.sh; the old default collided with
+# Strata's control server). If it is busy and the user did not pin a port, use the
+# next free port. A pinned busy port fails.
 cmd_gateway_port() {
     local explicit="${OPENMONO_GATEWAY_PORT:-}"
-    local desired="${explicit:-${GATEWAY_PORT:-7480}}"
+    local desired="${explicit:-${GATEWAY_PORT:-47480}}"
     local p
     if ! [[ "$desired" =~ ^[0-9]+$ ]]; then
         die "Gateway port '${desired}' is not a number. Set OPENMONO_GATEWAY_PORT."
@@ -700,7 +701,7 @@ cmd_gateway_port() {
         return 0
     fi
     if [[ -n "$explicit" ]]; then
-        die "Gateway port ${desired} is already in use. Set OPENMONO_GATEWAY_PORT to a free port (7480 is often Strata's control server)."
+        die "Gateway port ${desired} is already in use. Set OPENMONO_GATEWAY_PORT to a free port (Strata's control server often holds the old default)."
     fi
     for ((p = desired + 1; p <= desired + 20; p++)); do
         if ! port_busy "$p"; then
@@ -1101,12 +1102,12 @@ cmd_self_test() {
     info "ok reused models"
     unset QWEN4_MOCK_MODELS_PRESENT QWEN4_MOCK_FREE_BYTES QWEN4_MOCK_PREPARED
 
-    # Default gateway port 7480 is busy (Strata control). Pick the next free port.
-    export QWEN4_MOCK_BUSY_PORTS=7480
+    # Default gateway port is busy. Pick the next free port.
+    export QWEN4_MOCK_BUSY_PORTS=47480
     unset OPENMONO_GATEWAY_PORT GATEWAY_PORT || true
-    assert_eq "gateway moves off 7480" "$(cmd_gateway_port 2>/tmp/qwen4-port.err)" "7481"
-    grep -q "7480 is already in use" /tmp/qwen4-port.err || die "FAIL gateway warning missing"
-    export OPENMONO_GATEWAY_PORT=7480
+    assert_eq "gateway moves off 47480" "$(cmd_gateway_port 2>/tmp/qwen4-port.err)" "47481"
+    grep -q "47480 is already in use" /tmp/qwen4-port.err || die "FAIL gateway warning missing"
+    export OPENMONO_GATEWAY_PORT=47480
     if bash "$0" gateway-port >/dev/null 2>/tmp/qwen4-port.err; then
         die "FAIL pinned busy gateway port should fail"
     fi

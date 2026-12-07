@@ -26,6 +26,9 @@ public sealed class AnsiTuiRenderer : IRenderer
         _painter.SetBgInputProvider(() => _inputReader.BgInputText);
         _painter.SetTurnActiveProvider(() => _inputReader.CurrentTurnCts is { } cts && !cts.IsCancellationRequested);
         _inputReader.OnSafeExit = SafeExit;
+        // Warn at paste time when the active model can't see images.
+        _inputReader.ImagesUnsupported = () => !config.VisionEnabled
+            || OpenMono.Utils.ModelVision.Get(config.Llm.Endpoint, config.Llm.Model) == OpenMono.Utils.VisionState.No;
 
         terminal.InterruptRequested += _ => SafeExit();
         AppDomain.CurrentDomain.ProcessExit += (_, _) => SafeExit();
@@ -34,6 +37,8 @@ public sealed class AnsiTuiRenderer : IRenderer
     public void AddUserMessage(string text) => _painter.AddUserMessage(text);
 
     public char ReadMenuKey(params char[] allowed) => _inputReader.ReadMenuKey(allowed);
+
+    public IDisposable BeginCancellablePrompts() => _inputReader.BeginCancellablePrompts();
 
     public void OnTokensUpdated() => _painter.OnTokensUpdated();
 
@@ -105,7 +110,7 @@ public sealed class AnsiTuiRenderer : IRenderer
     public void ClearToolProgress()            => _painter.ClearToolProgress();
 
     private static readonly HashSet<string> _silentTools =
-        ["Glob", "FileRead", "FileWrite", "ListDirectory", "ToolSearch", "Grep"];
+        ["Glob", "FileRead", "ReadOutput", "FileWrite", "ListDirectory", "ToolSearch", "Grep"];
 
     public void WriteWelcome(string model, string endpoint) => _painter.WriteWelcome();
     public void WriteMarkdown(string md)                    => _painter.WriteMarkdown(md);

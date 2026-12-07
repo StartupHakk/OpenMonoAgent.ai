@@ -38,6 +38,19 @@ dotnet_activate_best || true
 # shellcheck source=scripts/lib/versions.sh
 source "$REPO_DIR/scripts/lib/versions.sh"
 
+# Web gateway port default + helpers (single source of truth for shell callers).
+# shellcheck source=scripts/lib/ports.sh
+source "$REPO_DIR/scripts/lib/ports.sh"
+# backend-secrets.json helpers (default backend key, web gateway keys).
+# shellcheck source=scripts/lib/secrets.sh
+source "$REPO_DIR/scripts/lib/secrets.sh"
+# shellcheck source=scripts/lib/curl-key.sh
+source "$REPO_DIR/scripts/lib/curl-key.sh"
+# shellcheck source=scripts/lib/llama-key.sh
+source "$REPO_DIR/scripts/lib/llama-key.sh"
+# shellcheck source=scripts/lib/llama-compose.sh
+source "$REPO_DIR/scripts/lib/llama-compose.sh"
+
 # On macOS Apple Silicon, llama-server runs natively via Homebrew (Metal GPU).
 # It is never started/stopped via Docker on this platform.
 _OPENMONO_OS=$(uname -s)
@@ -148,13 +161,7 @@ INFERENCE_PORT="${INFERENCE_PORT:-7474}"
 # /health and /v1/health without one, but /props and /v1/models are gated, and
 # Strata gates more than llama.cpp — so send the key on every call.
 _inference_curl() {
-    local key
-    key="$(_env_get LLAMA_API_KEY)"
-    if [[ -n "$key" ]]; then
-        curl -H "Authorization: Bearer $key" "$@"
-    else
-        curl "$@"
-    fi
+    om_bearer_curl "$(_env_get LLAMA_API_KEY)" "$@"
 }
 
 _env_set() {
@@ -165,19 +172,63 @@ _env_set() {
     printf '%s=%s\n' "$key" "$val" >> "$tmp"
     mv "$tmp" "$env_file"
     chmod 0600 "$env_file"
+    # The servers read the key from its own 0600 file, never a container env var.
+    if [[ "$key" == "LLAMA_API_KEY" && -n "$val" ]]; then
+        om_llama_key_file_write "$(om_llama_key_file_path "$DOCKER_DIR")" "$val" \
+            || warn "Could not write the inference key file $(om_llama_key_file_path "$DOCKER_DIR")"
+    fi
 }
 
-# Mirror the LLAMA_API_KEY into ~/.openmono/settings.json (llm.api_key) so the
-# local agent's config never drifts from the backend's live key: docker/.env is
-# what llama-server/gateway start with, settings.json is what the agent dials
-# with. Only touches an existing settings file (a missing one means setup has
-# not run yet — the setup flow writes the key itself).
+# Before any compose call: mirror docker/.env's LLAMA_API_KEY into the key file
+# the llama_api_key secret mounts, and repair an installer-generated override
+# that still passes the key as argv or a container env var. The compose file's
+# llama-key-check refuses to start llama-server or the gateway on an empty file.
+_llama_key_prepare() {
+    om_llama_key_file_sync "$DOCKER_DIR" \
+        || warn "Could not write the inference key file $(om_llama_key_file_path "$DOCKER_DIR")"
+    local override="$DOCKER_DIR/docker-compose.override.yml"
+    if om_llama_override_needs_key_repair "$override"; then
+        om_llama_repair_legacy_api_key "$override" \
+            && info "Updated docker-compose.override.yml to read the inference key file" \
+            || warn "Could not update $override (llama-server key wiring)"
+    fi
+}
+
+# Effective web gateway port: docker/.env GATEWAY_PORT, else the shared default
+# in scripts/lib/ports.sh — the single source of truth for every gateway-port
+# consumer (settings.json web.gateway, the frpc tunnel target, status probes).
+_gateway_port() { om_gateway_port "$DOCKER_DIR/.env"; }
+
+# Gateway publish addresses (see scripts/lib/ports.sh). GATEWAY_BIND comes from
+# docker/.env (default loopback). On Linux the docker bridge gateway IP is added
+# as a second publish address so `docker run` agents using host.docker.internal
+# still reach a loopback-bound gateway; exported for compose, never persisted.
+_export_gateway_bind() {
+    local bind bridge_ip=""
+    bind="$(om_gateway_bind "$DOCKER_DIR/.env")"
+    if [[ "$(uname -s)" == "Linux" ]]; then
+        bridge_ip="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null || true)"
+    fi
+    export GATEWAY_BRIDGE_BIND="${GATEWAY_BRIDGE_BIND:-$(om_gateway_bridge_bind "$(uname -s)" "$bridge_ip")}"
+    # The Docker llama-server publishes the same way (loopback + Linux bridge IP).
+    export INFERENCE_BRIDGE_BIND="${INFERENCE_BRIDGE_BIND:-$(om_gateway_bridge_bind "$(uname -s)" "$bridge_ip")}"
+    case "$bind" in
+        127.*|0.0.0.0|"") ;;                          # loopback / all interfaces: probe loopback
+        *) export OM_GATEWAY_PROBE_HOST="$bind" ;;    # a specific interface: probe that address
+    esac
+}
+
+# Mirror a newly generated LLAMA_API_KEY into the managed local backend's key
+# (backend-secrets.json; never a relay default's) and the global web gateway
+# key, so the local agent never drifts from the backend's live key. Only touches an existing settings file (a missing one means setup
+# has not run yet — the setup flow writes the key itself).
 _sync_api_key_to_settings() {
     local key="$1"
-    local settings="$HOME/.openmono/settings.json"
+    local settings; settings="$(_om_cfg settings.json)"
     [[ -n "$key" && -f "$settings" ]] || return 0
     command -v jq &>/dev/null || return 0
-    cmd_config set llm.api_key "$key" >/dev/null 2>&1 || true
+    om_bk_set_managed_key "$settings" "$key" >/dev/null 2>&1 || true
+    cmd_config set web.gateway_key "$key" >/dev/null 2>&1 || true
 }
 
 # ── Settings -> applied inference state ──────────────────────────────────────
@@ -186,7 +237,7 @@ _sync_api_key_to_settings() {
 # the backends actually read. These helpers wire that into start/stop/restart.
 APPLY_SETTINGS="$REPO_DIR/scripts/apply_settings.sh"
 
-_settings_file() { printf '%s' "$HOME/.openmono/settings.json"; }
+_settings_file() { _om_cfg settings.json; }
 
 _refresh_inference_env() {
     INFERENCE_PORT="$(_env_get INFERENCE_PORT)"
@@ -327,13 +378,16 @@ _apply_llama_key_restart() {
             bash "$REPO_DIR/scripts/strata.sh" start || \
                 warn "Restart Strata manually: openmono restart"
         fi
+        # Recreate: compose does not notice a changed secret file by itself.
         if (cd "$DOCKER_DIR" && _compose ps --services 2>/dev/null | grep -q '^caddy$'); then
-            (cd "$DOCKER_DIR" && _compose up -d caddy) || \
+            (cd "$DOCKER_DIR" && _compose up -d --force-recreate caddy) || \
                 warn "Restart gateway manually: openmono restart"
         fi
     else
         _apply_inference_settings
         if (cd "$DOCKER_DIR" && docker compose ps --services 2>/dev/null | grep -q '^llama-server$'); then
+            _export_gateway_bind
+            _llama_key_prepare
             (cd "$DOCKER_DIR" && docker compose up -d --force-recreate llama-server) || \
                 warn "Restart manually: cd $DOCKER_DIR && docker compose up -d --force-recreate llama-server"
         fi
@@ -344,6 +398,8 @@ _apply_llama_key_restart() {
 # docker-compose.strata.yml so the Caddy gateway fronts the host's Strata
 # (host.docker.internal:7474) instead of the llama-server container.
 _compose() {
+    _export_gateway_bind
+    _llama_key_prepare
     if [[ "$(_inference_backend)" == "strata" && -f "$DOCKER_DIR/docker-compose.strata.yml" ]]; then
         docker compose -f docker-compose.yml -f docker-compose.strata.yml "$@"
     else
@@ -387,7 +443,7 @@ _start_web_services() {
 
 # Install/refresh the Caddy gateway baseline — the single front door the frpc
 # tunnel routes through, whether or not SearXNG/Scrapling are added.
-# 7480 is the launcher default and is also Strata's control port. qwen4.sh
+# The legacy launcher default is also Strata's control port. qwen4.sh
 # gateway-port moves to the next free port unless OPENMONO_GATEWAY_PORT pins one.
 _resolve_gateway_port() {
     local saved=""
@@ -414,10 +470,11 @@ _setup_gateway() {
         err "Failed to start the gateway. Check: docker compose ps"; return 1
     }
     _apply_llama_key_restart
-    local gw_port; gw_port="$(_env_get GATEWAY_PORT)"; gw_port="${gw_port:-7480}"
+    local gw_port; gw_port="$(_gateway_port)"
     _retarget_tunnel_to_gateway "$gw_port"
     _sync_agent_web_config "$gw_port"
     ok "Caddy gateway running on port ${gw_port}"
+    _warn_gateway_unreachable "http://host.docker.internal:${gw_port}"
 }
 
 # Mirror the server-side registry (WEB_*_ENABLED) into the local agent config so
@@ -436,8 +493,74 @@ _sync_agent_web_config() {
     else
         cmd_config set web.scrape false >/dev/null
     fi
+    # The gateway checks its own bearer (LLAMA_API_KEY): store it as the global web
+    # gateway key. The local backend's key is seeded when it has none; a relay default's key
+    # is never touched.
     local key; key="$(_env_get LLAMA_API_KEY)"
-    [[ -n "$key" ]] && cmd_config set llm.api_key "$key" >/dev/null
+    if [[ -n "$key" ]]; then
+        cmd_config set web.gateway_key "$key" >/dev/null
+        local _bk_dir; _bk_dir="$(_om_cfg_dir)"
+        if [[ -n "$(om_bk_managed_name "$_bk_dir")" ]]; then
+            [[ -n "$(om_bk_managed_key "$_bk_dir")" ]] \
+                || om_bk_set_managed_key "$_bk_dir/settings.json" "$key" >/dev/null
+        else
+            local _dn; _dn="$(om_bk_default_name "$_bk_dir")"
+            if [[ -z "$_dn" ]] || om_bk_is_loopback "$(om_bk_field "$_bk_dir" "$_dn" endpoint)"; then
+                [[ -n "$(om_default_key_get "$_bk_dir/settings.json")" ]] \
+                    || cmd_config set llm.api_key "$key" >/dev/null
+            fi
+        fi
+    fi
+}
+
+# Probe the web gateway's /services endpoint with the shared bearer key. web.gateway
+# is normally host.docker.internal (a name meant for containers), which usually
+# does not resolve on the host, so probe om_host_probe_url (127.0.0.1) while the
+# caller's original URL stays in messages. The bearer is read from docker/.env and
+# passed to curl on stdin via -H @- (never argv, which is visible in ps, and never
+# echoed). Prints "ok" on HTTP 200, else "fail:<code or reason>". Never prints the key.
+_probe_web_gateway() {
+    local url="${1%/}" probe_url key code
+    probe_url="$(om_host_probe_url "$url")"
+    key="$(_env_get LLAMA_API_KEY)"
+    if [[ -n "$key" ]]; then
+        code="$(printf 'Authorization: Bearer %s\n' "$key" | \
+            curl -s -o /dev/null --max-time 3 -w '%{http_code}' -H @- "$probe_url/services" 2>/dev/null || true)"
+    else
+        code="$(curl -s -o /dev/null --max-time 3 -w '%{http_code}' "$probe_url/services" 2>/dev/null || true)"
+    fi
+    [[ "$code" == "200" ]] && { printf 'ok'; return 0; }
+    printf 'fail:%s' "${code:-no-response}"
+    return 1
+}
+
+# Loud post-setup / status warning when the gateway does not answer /services.
+_warn_gateway_unreachable() {
+    local url="$1" probe
+    probe="$(_probe_web_gateway "$url")" && return 0
+    warn "Web gateway not reachable at ${url}/services (${probe#fail:}) — run: openmono start"
+    local port; port="${url#*://}"; port="${port%%/*}"; port="${port##*:}"
+    if [[ "$port" == "$OM_GATEWAY_PORT_LEGACY" ]]; then
+        warn "The configured URL still uses the legacy gateway port ${OM_GATEWAY_PORT_LEGACY}; 'openmono start' migrates it"
+    fi
+}
+
+# ── Status: web gateway section (printed when settings.json has .web.gateway) ──
+_web_gateway_status() {
+    command -v jq &>/dev/null || return 0
+    local settings url
+    settings="$(_settings_file)"
+    [[ -f "$settings" ]] || return 0
+    url="$(jq -r '.web.gateway // empty' "$settings" 2>/dev/null || true)"
+    [[ -n "$url" ]] || return 0
+    echo -e "${BLUE}── Web gateway ──────────────────────────────────────${NC}"
+    echo "  url     : ${url}"
+    if [[ "$(_probe_web_gateway "$url")" == "ok" ]]; then
+        ok "${url}/services → OK"
+    else
+        _warn_gateway_unreachable "$url"
+    fi
+    echo ""
 }
 
 # If an frpc tunnel already exists, re-point it at the gateway so the single
@@ -488,6 +611,7 @@ cmd_setup_search() {
     _sync_agent_web_config "$gw_port"
 
     ok "SearXNG installed. WebSearch routes through the gateway on port ${gw_port}"
+    _warn_gateway_unreachable "http://host.docker.internal:${gw_port}"
 }
 
 cmd_setup_scraper() {
@@ -514,6 +638,7 @@ cmd_setup_scraper() {
     _sync_agent_web_config "$gw_port"
 
     ok "Scrapling installed. WebFetch routes through the gateway on port ${gw_port}"
+    _warn_gateway_unreachable "http://host.docker.internal:${gw_port}"
 }
 
 # Offered at the end of a fresh full/inference install. Skipped when stdin is
@@ -692,7 +817,7 @@ cmd_setup() {
                 echo "  --model=flash-next   Qwen3.8-Flash-Next via Strata (~70GB, Linux + NVIDIA / CUDA 13, 48GB-class RAM+)"
                 echo "  --qwen4-profile=ID   Force a row from scripts/qwen4-profiles.json (or llama)"
                 echo "  --models-dir=PATH    Reuse GGUFs already in PATH (also OPENMONO_MODELS_DIR)"
-                echo "  --gateway-port=PORT  Caddy port (default 7480; also OPENMONO_GATEWAY_PORT)"
+                echo "  --gateway-port=PORT  Caddy port (default 47480; also OPENMONO_GATEWAY_PORT)"
                 echo "  --bonsai / --bonsai-ptq1 / --qwen / --qwen4 / --flash-next   shorthands for the above"
                 echo ""
                 echo "GPU mode (applies to --full and --inference):"
@@ -723,7 +848,7 @@ cmd_setup() {
                 echo "                 openmono tunnel setup"
                 echo "  Agent box:     openmono setup --agent"
                 echo "                 openmono config set llm.endpoint http://<frpsAddress>:<remotePort>"
-                echo "                 openmono config set llm.api_key <llama_api_key>"
+                echo "                 openmono config set llm.api_key --key-stdin   # paste the llama API key"
                 echo "                 openmono agent"
                 return 0
                 ;;
@@ -808,7 +933,7 @@ cmd_setup() {
 
     INSTALL_DIR="${INSTALL_DIR:-$HOME/openmono.ai}"
     INFERENCE_PORT="${INFERENCE_PORT:-${LLAMA_PORT:-${STRATA_PORT:-7474}}}"
-    local settings_dir="$HOME/.openmono"
+    local settings_dir; settings_dir="$(_om_cfg_dir)"
     local settings_file="$settings_dir/settings.json"
     mkdir -p "$settings_dir"
     if [[ ! -f "$settings_file" ]]; then
@@ -898,7 +1023,7 @@ EOF
             echo "  That prints the endpoint + API key to use here. Configure this box with:"
             echo ""
             echo -e "    ${BOLD}openmono config set llm.endpoint  http://relay.openmonoagent.ai:<port>${NC}"
-            echo -e "    ${BOLD}openmono config set llm.api_key   <key from tunnel setup>${NC}"
+            echo -e "    ${BOLD}openmono config set llm.api_key   --key-stdin${NC}   # paste the key from tunnel setup"
             echo ""
             echo "  Then run the agent:"
             echo -e "    ${BOLD}cd your-project/${NC}"
@@ -986,6 +1111,8 @@ cmd_start() {
         exit 1
     fi
     info "Starting llama-server on port ${INFERENCE_PORT}..."
+    _export_gateway_bind
+    _llama_key_prepare
     docker compose up -d llama-server
 
     info "Waiting for llama-server to be healthy (model load can take 1-3 min)..."
@@ -1518,7 +1645,7 @@ cmd_host() {
             local secret inv
             secret="$(_host_daemon_pair_secret)"
             [[ -z "$secret" ]] && { err "no pair_secret in ~/.openmono/host-bridge.json"; return 1; }
-            inv="$(curl -sf --max-time 3 -X POST -d '' -H "X-Pair-Secret: $secret" \
+            inv="$(curl -sf --max-time 3 -X POST -H "Content-Type: application/json" -d '{}' -H "X-Pair-Secret: $secret" \
                 "http://127.0.0.1:${HOST_DAEMON_PORT}/admin/invite" 2>/dev/null \
                 | jq -r '.invite // empty' 2>/dev/null)"
             if [[ -z "$inv" ]]; then err "daemon did not issue an invite (old daemon version?)"; return 1; fi
@@ -1617,7 +1744,7 @@ cmd_agent_host() {
     done
 
     # Fail fast when no inference is configured (local or relay).
-    local settings="$HOME/.openmono/settings.json"
+    local settings; settings="$(_om_cfg settings.json)"
     local cfg_endpoint=""
     if [[ -f "$settings" ]] && command -v jq &>/dev/null; then
         if ! jq -e . "$settings" >/dev/null 2>&1; then
@@ -1633,7 +1760,7 @@ cmd_agent_host() {
         err "Point at local inference or your relay:"
         err "  openmono config set llm.endpoint http://localhost:7474      # local inference (Strata / llama.cpp)"
         err "  openmono config set llm.endpoint http://<relay-host>:<remotePort>"
-        err "  openmono config set llm.api_key <token>"
+        err "  openmono config set llm.api_key --key-stdin                # paste the token (not echoed)"
         exit 1
     fi
 
@@ -1682,7 +1809,7 @@ cmd_agent_host() {
     # Preferred path: a TTL-bounded invite (every session in the run may pair
     # with it). If the daemon is
     # too old to have /admin/invite, fall back to the shared secret.
-    invite="$(curl -sf --max-time 3 -X POST -d '' \
+    invite="$(curl -sf --max-time 3 -X POST -H "Content-Type: application/json" -d '{}' \
         -H "X-Pair-Secret: $secret" \
         "http://127.0.0.1:${HOST_DAEMON_PORT}/admin/invite" 2>/dev/null \
         | jq -r '.invite // empty' 2>/dev/null)"
@@ -1735,12 +1862,133 @@ cmd_agent() {
     esac
 }
 
+# Host side: settings.json, trusted-workspaces.json, backends.json and
+# backend-secrets.json live in <data-dir>-config/ (~/.openmono-config/, 0700), which agent
+# sessions mount read-only as ONE directory: a host-side atomic write (temp file + rename)
+# then reaches running sessions, which a single-file bind mount never shows. It sits beside
+# ~/.openmono rather than inside it because sessions mount ~/.openmono read-write.
+# First run: copy the files there (backup in backups/layout-<UTC>), seed settings and the
+# trust store. Every run: keep each legacy name a symlink into it for older tools, and set
+# aside (never read) anything that replaced one. Same steps as `config migrate --layout`.
+_om_config_layout() {
+    local data="${1:-$HOME/.openmono}"
+    local cfg="${data%/}-config"
+    local names=(settings.json trusted-workspaces.json backends.json backend-secrets.json)
+    local stamp migrated=0 n target
+    stamp="$(date -u +%Y%m%d%H%M%S)000"
+    mkdir -p "$data" || return 1
+    if [[ ! -f "$cfg/settings.json" ]]; then
+        if [[ -d "$cfg" ]] && ! rmdir "$cfg" 2>/dev/null; then
+            echo "openmono: $cfg exists but has no settings.json; move it aside and retry" >&2
+            return 1
+        fi
+        local stage
+        stage="$(mktemp -d "${cfg}.tmp-XXXXXX")" || return 1
+        chmod 700 "$stage"
+        if ! ( umask 077
+               mkdir -p "$stage/backups/layout-$stamp" || exit 1
+               for n in "${names[@]}"; do
+                   if [[ -f "$data/$n" ]]; then
+                       cp "$data/$n" "$stage/$n" && cp "$data/$n" "$stage/backups/layout-$stamp/$n" || exit 1
+                       chmod 600 "$stage/$n" "$stage/backups/layout-$stamp/$n"
+                   fi
+               done
+               [[ -f "$stage/settings.json" ]] || printf '{}\n' > "$stage/settings.json"
+               [[ -f "$stage/trusted-workspaces.json" ]] \
+                   || printf '{\n  "version": 1,\n  "workspaces": {}\n}\n' > "$stage/trusted-workspaces.json" ); then
+            rm -rf -- "$stage"
+            return 1
+        fi
+        if mv "$stage" "$cfg" 2>/dev/null; then
+            migrated=1
+            echo "openmono: moved the configuration files to $cfg (backup: backups/layout-$stamp)" >&2
+        else
+            rm -rf -- "$stage"
+            [[ -f "$cfg/settings.json" ]] || return 1
+        fi
+    fi
+    for n in "${names[@]}"; do
+        [[ -f "$cfg/$n" ]] || continue
+        target="../$(basename "$cfg")/$n"
+        [[ -L "$data/$n" && "$(readlink "$data/$n")" == "$target" ]] && continue
+        if [[ -d "$data/$n" && ! -L "$data/$n" ]]; then
+            echo "openmono: $data/$n is a directory; it is not used (the file lives in $cfg)" >&2
+            continue
+        fi
+        if [[ "$migrated" != 1 && ( -e "$data/$n" || -L "$data/$n" ) ]]; then
+            mkdir -p "$cfg/backups" && mkdir -p -m 700 "$cfg/backups/stray-$stamp" || return 1
+            mv -f "$data/$n" "$cfg/backups/stray-$stamp/$n" || return 1
+            echo "openmono: $data/$n was replaced by another file; it was set aside in $cfg/backups/stray-$stamp and is not used" >&2
+        fi
+        ln -s "$target" "$data/.$n.lnk-$$" && mv -f "$data/.$n.lnk-$$" "$data/$n" || return 1
+    done
+}
+
+# Directory holding settings.json, trusted-workspaces.json, backends.json and
+# backend-secrets.json: ~/.openmono-config once it is in use, else ~/.openmono.
+_om_cfg_dir() {
+    if [[ -f "${HOME}/.openmono-config/settings.json" ]]; then printf '%s' "${HOME}/.openmono-config"
+    else printf '%s' "${HOME}/.openmono"; fi
+}
+_om_cfg() { printf '%s/%s' "$(_om_cfg_dir)" "$1"; }
+
+# docker-compose.yml mounts ~/.openmono-config read-only in agent containers. Create it
+# (and move the files there) first so Docker never makes an empty directory instead.
+_seed_agent_ro_files() {
+    mkdir -p "${HOME}/.openmono"
+    if ! _om_config_layout "${HOME}/.openmono"; then
+        err "could not prepare ~/.openmono-config (read-only settings, trust and backends for agent sessions)"
+        return 1
+    fi
+    # Writable preferences (git profiles, context thresholds). Not bind-mounted on its
+    # own: the sandbox reaches it through the read-write ~/.openmono mount.
+    [[ -e "${HOME}/.openmono/preferences.json" || -L "${HOME}/.openmono/preferences.json" ]] \
+        || ( umask 077; printf '{\n  "version": 1\n}\n' > "${HOME}/.openmono/preferences.json" )
+}
+
+# Preference keys (git profiles/default, context thresholds) live in preferences.json.
+_om_pref_key() {
+    [[ "$1" =~ ^git\.(default|profiles(\.[A-Za-z0-9_-]{1,32}(\.(label|type|ssh_key|token|token_env|host|user|email))?)?)$ ]] \
+        || [[ "$1" =~ ^context\.(checkpoint_pct|compact_pct)$ ]]
+}
+
+# settings.json is read-only inside the sandbox, so move git profiles and context
+# thresholds into preferences.json on the host before a session starts. The agent
+# binary does the move (same rules and backup as everywhere else) in a one-shot
+# container with no network; it only runs while settings.json still has such keys.
+_migrate_preferences() {
+    local s; s="$(_om_cfg settings.json)"
+    [[ -f "$s" && ! -L "$s" ]] || return 0
+    if command -v jq &>/dev/null; then
+        jq -e '((.git? // {}) | type == "object" and (has("profiles") or has("default")))
+               or ((.context? // {}) | type == "object" and (has("checkpoint_pct") or has("compact_pct")))' \
+            "$s" >/dev/null 2>&1 || return 0
+    else
+        grep -Eq '"(git|checkpoint_pct|compact_pct)"' "$s" || return 0
+    fi
+    docker image inspect openmono-agent:latest >/dev/null 2>&1 || return 0
+    local cfg_mount=()
+    [[ -d "${HOME}/.openmono-config" ]] && cfg_mount=(-v "${HOME}/.openmono-config:/home/agent/.openmono-config")
+    docker run --rm --network none \
+        --user "$(id -u):$(id -g)" \
+        -v "${HOME}/.openmono:/home/agent/.openmono" \
+        "${cfg_mount[@]}" \
+        -v "/dev/null:/home/agent/.openmono/host-bridge.json:ro" \
+        -e HOME=/home/agent \
+        -e OPENMONO_DATA_DIR=/home/agent/.openmono \
+        openmono-agent:latest config migrate --preferences >&2 \
+        || warn "could not move git profiles / context thresholds to ~/.openmono/preferences.json (run: openmono config migrate)"
+}
+
 cmd_agent_sandbox() {
     _ensure_docker
     WORKSPACE="${WORKSPACE:-$(pwd)}"
     export WORKSPACE
 
     mkdir -p "${HOME}/.openmono"
+    _seed_agent_ro_files || return 1
+    _migrate_preferences
+    _trust_env_warning
     # Defensive: keep host-bridge.json a file. The main compose shadows it with
     # /dev/null inside the sandbox, but any variant that bind-mounts the file
     # directly would have Docker create a DIRECTORY at that host path when the
@@ -1750,8 +1998,8 @@ cmd_agent_sandbox() {
 
     cd "$DOCKER_DIR"
 
-    local settings="$HOME/.openmono/settings.json"
-    local cfg_endpoint cfg_key cfg_web_gateway cfg_web_search cfg_web_scrape
+    local settings; settings="$(_om_cfg settings.json)"
+    local cfg_endpoint cfg_web_gateway cfg_web_search cfg_web_scrape
     if [[ -f "$settings" ]] && command -v jq &>/dev/null; then
         if ! jq -e . "$settings" >/dev/null 2>&1; then
             err "~/.openmono/settings.json is corrupt — cannot read llm.endpoint."
@@ -1760,8 +2008,9 @@ cmd_agent_sandbox() {
             exit 1
         fi
         cfg_endpoint=$(jq -r '.llm.endpoint // empty' "$settings")
-        cfg_key=$(jq -r '.llm.api_key // empty' "$settings")
-        [[ -n "$cfg_key" ]] && export OPENMONO_API_KEY="$cfg_key"
+        # The API key is NOT exported into the container environment (it would be
+        # readable with `docker inspect`); the agent reads llm.api_key from the
+        # mounted ~/.openmono/settings.json.
         cfg_web_gateway=$(jq -r '.web.gateway // empty' "$settings")
         cfg_web_search=$(jq -r '.web.search // empty' "$settings")
         cfg_web_scrape=$(jq -r '.web.scrape // empty' "$settings")
@@ -1827,6 +2076,7 @@ cmd_agent_sandbox() {
             fi
             if ! _inference_curl -sf "http://localhost:${_hport}/health" &>/dev/null; then
                 info "llama-server not responding on port ${_hport} — restarting..."
+                _llama_key_prepare
                 docker compose up -d llama-server
                 info "Waiting for llama-server to be healthy (model load can take 1-2 min)..."
                 for i in $(seq 1 36); do
@@ -2035,6 +2285,8 @@ cmd_status() {
         fi
         echo ""
     fi
+
+    _web_gateway_status
 
     if [[ "$NATIVE_INFERENCE" == "true" ]]; then
         native_cmd_status
@@ -2416,6 +2668,7 @@ _om_upgrade_refresh_llama() {
     # Point the override at the new image, then recreate so it applies.
     _om_upgrade_set_llama_image_env "$target"
     if (cd "$DOCKER_DIR" && docker compose ps --services 2>/dev/null | grep -q '^llama-server$'); then
+        _llama_key_prepare
         (cd "$DOCKER_DIR" && docker compose up -d --force-recreate llama-server >/dev/null 2>&1) \
             || warn "llama-server recreate failed — run: openmono start"
     fi
@@ -2452,6 +2705,7 @@ _om_upgrade_refresh_image_service() {
         return 1
     fi
     info "Updating ${service} image: ${current_img} → $target"
+    _llama_key_prepare
     if (cd "$DOCKER_DIR" && docker pull "$target" >/dev/null 2>&1) \
         && (cd "$DOCKER_DIR" && docker compose up -d --force-recreate "$service" >/dev/null 2>&1); then
         # Record what actually landed; status (pin vs latest) is preserved.
@@ -2875,49 +3129,84 @@ _openmono_host_key_to_jq() {
 
 # ── openmono config backends — manage ~/.openmono/backends.json ────────────────
 # Same file the agent's BackendRegistry reads/writes and the extension reads off
-# disk. Running agents pick up changes live (ReloadIfChanged). Keys mirror the
-# C# writer: one object per backend (name, endpoint, default_model, nickname,
-# provider_type, is_local, api_key, default flag) plus a legacy
-# "_default_backend" pointer; exactly one entry carries "default": true; file
-# mode 0600. jq rewrites preserve unknown fields, same as the C# side.
+# disk. Running agents pick up changes live (ReloadIfChanged). One object per
+# backend (name, endpoint, default_model, nickname, provider_type, is_local,
+# default flag) plus a legacy "_default_backend" pointer; exactly one entry
+# carries "default": true; file mode 0600. API keys live in
+# ~/.openmono/backend-secrets.json (0600), not in backends.json. jq rewrites
+# preserve unknown fields, same as the C# side.
 _cmd_config_backends() {
-    local backends="$HOME/.openmono/backends.json"
-    local settings="$HOME/.openmono/settings.json"
+    local backends; backends="$(_om_cfg backends.json)"
+    local settings; settings="$(_om_cfg settings.json)"
 
     _backends_usage() {
         cat <<'USAGE'
-openmono config backends <list|add|remove|set-default|set-key>
+openmono config backends <list|add|set|remove|set-default|set-key|ensure-managed>
 
-  list                                  list backends; '*' marks the default
+  list                                  list backends; '*' marks the default (keys: presence only)
   add <name> --endpoint <url>           add or update a backend
       [--model <m>]                     default model for the backend — omit it
                                         to auto-fill from the server's /v1/models
                                         (single-model servers only; multi-model
                                         servers and offline ones stay blank)
       [--nickname <n>]                  display label shown in menus
-      [--key <k>]                       persist the API key (0600)
+      [--key-file <path>]               read the API key from a file (first line) — recommended
+      [--key-stdin]                     read the API key from stdin (hidden prompt on a terminal)
+      [--key <k>]                       the key inline (lands in shell history and ps — avoid)
+                                        keys are stored in backend-secrets.json (0600)
       [--provider-type <t>]             openai-compat (default) | anthropic
       [--local true|false]              override the loopback-based local flag
-  remove <name>                         remove a backend (not 'default' while it is the default)
+      [--context-size <n>]              cap this backend's context window (tokens)
+      [--managed local]                 mark it as the inference server this machine runs
+      [--default]                       make it the default (the first backend always is)
+      [--web-gateway <url>]             web gateway (search/scrape) used while this backend is active
+      [--web-gateway-key-file <path>]   its key, stored in backend-secrets.json as <name>@web_gateway
+      [--web-gateway-key-stdin]         (or --web-gateway-key <k> inline)
+  set <name> [flags]                    change fields of an existing backend (only the flags given):
+                                        --endpoint, --model, --nickname, --context-size <n|0>,
+                                        --managed <local|none>,
+                                        --key-file <path> | --key-stdin | --key <k>,
+                                        --web-gateway <url|none>,
+                                        --web-gateway-key-file <path> | --web-gateway-key-stdin |
+                                        --web-gateway-key <k> ("" clears)
+  remove <name>                         remove a backend (move the default off it first)
   set-default <name>                    make <name> the default for new sessions
-  set-key <name> <key>                  persist (or clear, with an empty key) a backend's API key
+  set-key <name> --key-file <path>      persist a backend's API key in backend-secrets.json
+  set-key <name> --key-stdin            ... read from stdin (hidden prompt on a terminal)
+  set-key <name> <key>                  ... inline (avoid: shell history, ps); "" clears the key
+
+  ensure-managed --endpoint <url> [--name local] [--model <m>] [--context-size <n>]
+                 [--key-file <path> | --key-stdin] [--default auto|yes|no]
+                                        record the inference server this machine runs; idempotent, never
+                                        rotates a key, and (auto) never takes the default from a relay
+
+Only one flag per command can read stdin.
 
 Examples:
   openmono config backends add local --endpoint http://localhost:7474
-  openmono config backends add relay --endpoint http://relay.openmonoagent.ai:10422 --key <key>
+  openmono config backends add relay --endpoint http://relay.openmonoagent.ai:10422 --key-stdin
+  openmono config backends set-key relay --key-file ~/relay.key
 
-File: ~/.openmono/backends.json — shared with the agent and the extension.
+File: ~/.openmono-config/backends.json (~/.openmono/ before the move) — shared with the agent and the extension.
+Keys: backend-secrets.json beside it (0600). backends.json does not store API keys.
+Web gateway keys: "<name>@web_gateway" in the same file; the global one is "@web_gateway"
+(openmono config set web.gateway_key --key-stdin).
 USAGE
     }
 
-    # Name the registry treats as default: the entry flagged "default": true,
-    # else the legacy "_default_backend" string, else the seeded name 'default'.
+    # Name the registry treats as default: the entry flagged "default": true, else the
+    # legacy "_default_backend" string, else the only entry; 'default' when none is.
     _backends_active_default() {
-        [[ -f "$backends" ]] || { echo "default"; return 0; }
         local name
-        name="$(jq -r '([to_entries[] | select((.value|type)=="object" and .value.default==true) | .key][0]
-                        // (._default_backend // empty) // "default")' "$backends" 2>/dev/null || echo "default")"
-        echo "$name"
+        name="$(om_bk_default_name "$HOME/.openmono")"
+        echo "${name:-default}"
+    }
+
+    local _bk_dir; _bk_dir="$(_om_cfg_dir)"
+    # Number of backend entries in the file.
+    _backends_count() {
+        [[ -f "$backends" ]] || { echo 0; return 0; }
+        jq -r '[to_entries[] | select((.value|type)=="object")] | length' "$backends" 2>/dev/null || echo 0
     }
 
     # True if the file contains a 'default' backend object.
@@ -2927,6 +3216,17 @@ USAGE
 
     # Portable lowercasing (macOS bash 3.2 has no ${var,,}).
     _backends_lower() { echo "$1" | tr '[:upper:]' '[:lower:]'; }
+
+    # Normalize a --web-gateway value: "" / none / off → "" (clear); an absolute
+    # http(s) URL → without trailing slash; anything else → failure.
+    _backends_gateway_url() {
+        local v="$1"
+        case "$(_backends_lower "$v")" in
+            ""|none|off) printf ''; return 0 ;;
+            http://?*|https://?*) printf '%s' "${v%/}"; return 0 ;;
+        esac
+        return 1
+    }
 
     # Refuse to operate on a corrupt file; treat missing as not-present.
     _backends_ensure_valid() {
@@ -2944,6 +3244,41 @@ USAGE
         [[ -f "$backends" ]] || echo '{}' > "$backends"
     }
 
+    # API keys live in backend-secrets.json (0600). An empty key removes the entry.
+    # Files are created under umask 077 so a key is never readable by others, even
+    # for the moment before the chmod. A file jq cannot parse is left untouched.
+    # A third argument "keep" only adds the key when the name has none yet.
+    _backends_secret_set() {
+        local name="$1" key="$2" mode="${3:-}"
+        local secrets="$(_om_cfg backend-secrets.json)"
+        mkdir -p "$(dirname "$secrets")"
+        if [[ ! -f "$secrets" ]]; then
+            ( umask 077; printf '%s\n' '{}' > "$secrets" )
+            chmod 0600 "$secrets"
+        fi
+        local tmp="$secrets.tmp.$$"
+        if [[ -z "$key" ]]; then
+            if ! ( umask 077; jq --arg n "$name" 'del(.[$n])' "$secrets" > "$tmp" ); then
+                rm -f "$tmp"
+                err "could not write $secrets"
+                return 1
+            fi
+        else
+            # The key reaches jq through its environment, never argv (the
+            # process list is readable by every user).
+            local filter='(env.OM_SECRET_VALUE) as $k | .[$n] = $k'
+            [[ "$mode" == keep ]] && filter='(env.OM_SECRET_VALUE) as $k | if (.[$n] // "") != "" then . else .[$n] = $k end'
+            if ! ( umask 077; OM_SECRET_VALUE="$key" jq --arg n "$name" "$filter" "$secrets" > "$tmp" ); then
+                rm -f "$tmp"
+                err "could not write $secrets"
+                return 1
+            fi
+        fi
+        chmod 0600 "$tmp"
+        mv "$tmp" "$secrets"
+        chmod 0600 "$secrets"
+    }
+
     # Probe <endpoint>/v1/models and print one model id per line, like the
     # agent's ModelCatalog.FetchAsync. Nonzero when unreachable or it advertises
     # nothing (gateways/anthropic-style endpoints have no /v1/models — the
@@ -2951,7 +3286,10 @@ USAGE
     _backends_probe_models() {
         local ep="${1%/}" key="${2:-}" json="" ids=""
         if [[ -n "$key" ]]; then
-            json="$(curl -sf --max-time 4 -H "Authorization: Bearer $key" "$ep/v1/models" 2>/dev/null || true)"
+            # Header through a curl config on stdin, not argv (process list).
+            local hk="${key//\\/\\\\}"; hk="${hk//\"/\\\"}"
+            json="$(printf 'header = "Authorization: Bearer %s"\n' "$hk" \
+                | curl -sf --max-time 4 -K - "$ep/v1/models" 2>/dev/null || true)"
         else
             json="$(curl -sf --max-time 4 "$ep/v1/models" 2>/dev/null || true)"
         fi
@@ -2959,6 +3297,21 @@ USAGE
         ids="$(printf '%s' "$json" | jq -r '[.data[]? | .id // empty] | .[]' 2>/dev/null || true)"
         [[ -n "$ids" ]] || return 1
         printf '%s\n' "$ids"
+    }
+
+    # Keys from --*-file / --*-stdin (stdin can be read only once per command).
+    local _stdin_taken=""
+    # Runs in the parent shell (not inside $(...)) so the flag sticks.
+    _backends_stdin_once() {
+        if [[ -n "$_stdin_taken" ]]; then
+            err "only one key can be read from stdin per command"; return 1
+        fi
+        _stdin_taken=1
+    }
+    _backends_key_from() { om_secret_read "$1"; }
+    _backends_inline_key_hint() {
+        [[ -n "${_om_from_cli:-}" ]] || return 0
+        echo "  tip: --key-file <path> or --key-stdin keep the key out of shell history and the process list" >&2
     }
 
     local sub="${1:-help}"
@@ -2990,11 +3343,19 @@ USAGE
                     def_key="set"
                 fi
             fi
-            local active
+            if [[ -z "$def_key" && -n "$(om_secret_get "$(_om_cfg backend-secrets.json)" default)" ]]; then
+                def_key="set"
+            fi
+            local active secrets secjson
             active="$(_backends_active_default)"
+            secrets="$(_om_cfg backend-secrets.json)"
+            secjson='{}'
+            if [[ -f "$secrets" ]]; then
+                secjson="$(cat "$secrets")"
+            fi
             echo "Backend (inference endpoint):"
             if [[ -f "$backends" ]]; then
-                jq -r --arg def "$active" '
+                jq -r --arg def "$active" --argjson sec "$secjson" '
                     def pad($n): . as $s | $s + (" " * ([$n - ($s|length), 0] | max));
                     to_entries
                     | map(select((.value|type)=="object"))
@@ -3003,12 +3364,13 @@ USAGE
                     | . as $e | ($e.value) as $v
                     | ((if ($v.nickname // "") != "" then "\($e.key) \"\($v.nickname)\"" else $e.key end) | pad(27)) as $label
                     | "  \(if ($e.key|ascii_downcase) == ($def|ascii_downcase) then "*" else " " end) \($label)  endpoint=\(($v.endpoint // "-") | pad(40)) model=\(($v.default_model // "-") | pad(32))" +
-                      (if (($v.api_key // "") | length) > 0 then "key=set" elif $v.is_local == true then "(local)" else "key=NONE" end)
+                      (if ((($sec[$e.key] // "") | length) > 0) or ((($v.api_key // "") | length) > 0) then "key=set" elif $v.is_local == true then "(local)" else "key=NONE" end) +
+                      (if ($v.web_gateway // "") != "" then "  web_gateway=\($v.web_gateway)" + (if (($sec[$e.key + "@web_gateway"] // "") | length) > 0 then " (gateway key=set)" else "" end) else "" end)
                 ' "$backends"
             fi
-            if ! _backends_has_default_entry; then
-                # No 'default' entry in backends.json — show the one implied by
-                # settings.json (llm.endpoint), exactly like the agent does.
+            if [[ "$(_backends_count)" == "0" ]]; then
+                # Not migrated yet: no entries in backends.json — show the one
+                # settings.json (llm.endpoint) describes, like the agent does.
                 local keycol
                 if [[ -n "$def_key" ]]; then keycol="key=set"
                 elif [[ -z "$def_ep" ]]; then keycol="key=NONE"
@@ -3023,20 +3385,46 @@ USAGE
         add)
             local name="${1:-}"; shift || true
             local endpoint="" model="" nickname="" key="" provider_type="openai-compat" is_local="false"
+            local web_gateway="" web_gateway_key="" gw_given="" gwkey_given=""
+            local ctx_size="" managed="" make_default=""
             while [[ $# -gt 0 ]]; do
                 case "$1" in
+                    --web-gateway)     web_gateway="${2:-}"; gw_given=1; shift 2 || true ;;
+                    --web-gateway-key) web_gateway_key="${2:-}"; gwkey_given=1; _backends_inline_key_hint; shift 2 || true ;;
+                    --web-gateway-key-file)
+                        web_gateway_key="$(_backends_key_from "${2:-}")" || return 2; gwkey_given=1; shift 2 || true ;;
+                    --web-gateway-key-stdin)
+                        _backends_stdin_once || return 2; web_gateway_key="$(_backends_key_from -)" || return 2; gwkey_given=1; shift ;;
                     --endpoint)      endpoint="${2:-}"; shift 2 || true ;;
                     --model)         model="${2:-}"; shift 2 || true ;;
                     --nickname)      nickname="${2:-}"; shift 2 || true ;;
-                    --key)           key="${2:-}"; shift 2 || true ;;
+                    --key)           key="${2:-}"; _backends_inline_key_hint; shift 2 || true ;;
+                    --key-file)      key="$(_backends_key_from "${2:-}")" || return 2; shift 2 || true ;;
+                    --key-stdin)     _backends_stdin_once || return 2; key="$(_backends_key_from -)" || return 2; shift ;;
                     --provider-type) provider_type="${2:-}"; shift 2 || true ;;
+                    --context-size)  ctx_size="${2:-}"; shift 2 || true ;;
+                    --managed)       managed="${2:-}"; shift 2 || true ;;
+                    --default)       make_default=1; shift ;;
                     --local)         case "${2:-}" in 1|true|yes|TRUE|True) is_local="true" ;; *) is_local="false" ;; esac; shift 2 || true ;;
                     *) err "unknown flag '$1' — see: openmono config backends"; return 2 ;;
                 esac
             done
             if [[ -z "$name" || -z "$endpoint" ]]; then
-                err "usage: openmono config backends add <name> --endpoint <url> [--model <m>] [--nickname <n>] [--key <k>] [--provider-type <t>] [--local true|false]"
+                err "usage: openmono config backends add <name> --endpoint <url> [--model <m>] [--nickname <n>] [--key-file <path>|--key-stdin|--key <k>] [--provider-type <t>] [--local true|false]"
                 return 2
+            fi
+            case "$name" in *@web_gateway)
+                err "backend name must not end with '@web_gateway'"; return 2 ;;
+            esac
+            if [[ -n "$gw_given" ]] && ! web_gateway="$(_backends_gateway_url "$web_gateway")"; then
+                err "--web-gateway must be an absolute http(s) URL"
+                return 2
+            fi
+            if [[ -n "$ctx_size" && ! "$ctx_size" =~ ^[0-9]+$ ]]; then
+                err "--context-size must be a whole number of tokens"; return 2
+            fi
+            if [[ -n "$managed" && "$managed" != "local" ]]; then
+                err "--managed must be 'local'"; return 2
             fi
             # Derive is_local from the endpoint host (same rule ModelsCommand
             # uses) unless --local overrode it.
@@ -3070,24 +3458,119 @@ USAGE
                 return 1
             fi
             _backends_seed
-            if ! jq --arg name "$name" --arg endpoint "$endpoint" --arg ptype "$provider_type" \
-                    --argjson local "$is_local" --arg model "$model" --arg nickname "$nickname" --arg key "$key" '
+            # An install that has not been migrated: record the endpoint settings.json holds as
+            # the default first, and pin an implicit default as an explicit flag, so adding a
+            # backend never silently replaces or loses the default.
+            om_bk_ensure_default_from_legacy "$_bk_dir" || return 1
+            local prior_default
+            prior_default="$(om_bk_default_name "$_bk_dir")"
+            if [[ -n "$prior_default" ]]; then
+                ( umask 077; jq --arg n "$prior_default" "$_OM_BK_FLAG" "$backends" > "$backends.tmp" ) \
+                    && mv "$backends.tmp" "$backends" && chmod 0600 "$backends" || { rm -f "$backends.tmp"; err "could not write $backends"; return 1; }
+            fi
+            # Secrets first. Without --key, a legacy api_key on an existing entry moves
+            # to the secrets file (an existing secrets entry wins) before the rewrite
+            # below drops the field.
+            if [[ -n "$key" ]]; then
+                _backends_secret_set "$name" "$key" || return 1
+            else
+                local legacy_key
+                legacy_key="$(jq -r --arg n "$name" '(.[$n] // {}) | objects | .api_key // empty | strings' "$backends" 2>/dev/null || true)"
+                if [[ -n "$legacy_key" ]]; then
+                    _backends_secret_set "$name" "$legacy_key" keep || return 1
+                fi
+            fi
+            if ! ( umask 077; jq --arg name "$name" --arg endpoint "$endpoint" --arg ptype "$provider_type" \
+                    --argjson local "$is_local" --arg model "$model" --arg nickname "$nickname" '
                 (. + {})
                 | .[$name] = (
                     ((.[$name] // {}) | if type == "object" then . else {} end)
                     + { name: $name, endpoint: $endpoint, provider_type: $ptype, is_local: $local }
                     + (if $model    != "" then { default_model: $model }    else {} end)
                     + (if $nickname != "" then { nickname: $nickname }      else {} end)
-                    + (if $key      != "" then { api_key: $key }            else {} end)
+                    + (if $gw       != "" then { web_gateway: $gw }         else {} end)
                 )
-            ' "$backends" > "$backends.tmp"; then
+                | del(.[$name].api_key)
+            ' --arg gw "$web_gateway" "$backends" > "$backends.tmp" ); then
                 rm -f "$backends.tmp"
                 err "could not write $backends"
                 return 1
             fi
             mv "$backends.tmp" "$backends"
             chmod 0600 "$backends"
-            ok "added backend '$name' -> $endpoint$([[ -n "$key" ]] && echo ' (key persisted)')  [$backends]"
+            # context cap / managed flag; a remote endpoint ends managed-local status.
+            if ! ( umask 077; jq --arg n "$name" --argjson c "${ctx_size:-0}" --arg mg "$managed" --argjson loc "$(om_bk_is_loopback "$endpoint" && echo true || echo false)" '
+                    (if $c > 0 then .[$n].context_size = $c else . end)
+                    | (if $mg != "" then .[$n].managed = $mg elif ($loc | not) then del(.[$n].managed) else . end)
+                ' "$backends" > "$backends.tmp" ); then
+                rm -f "$backends.tmp"; err "could not write $backends"; return 1
+            fi
+            mv "$backends.tmp" "$backends"; chmod 0600 "$backends"
+            if [[ -n "$make_default" || -z "$prior_default" ]]; then
+                ( umask 077; jq --arg n "$name" "$_OM_BK_FLAG" "$backends" > "$backends.tmp" ) \
+                    && mv "$backends.tmp" "$backends" && chmod 0600 "$backends" || { rm -f "$backends.tmp"; err "could not write $backends"; return 1; }
+            fi
+            if [[ -n "$gwkey_given" && -n "$web_gateway_key" ]]; then
+                _backends_secret_set "$name@web_gateway" "$web_gateway_key" || return 1
+            fi
+            om_bk_mirror "$_bk_dir"
+            ok "added backend '$name' -> $endpoint$([[ -n "$key" ]] && echo ' (key persisted)')$([[ -n "$web_gateway" ]] && echo " web_gateway=$web_gateway")$([[ -n "$web_gateway_key" ]] && echo ' (gateway key persisted)')  [$backends]"
+            ;;
+        set)
+            local name="${1:-}"; shift || true
+            if [[ -z "$name" || $# -lt 1 ]]; then
+                err "usage: openmono config backends set <name> [--endpoint <url>] [--model <m>] [--nickname <n>] [--key-file <path>|--key-stdin|--key <k>] [--web-gateway <url|none>] [--web-gateway-key-file <path>|--web-gateway-key-stdin|--web-gateway-key <k>]"
+                return 2
+            fi
+            if [[ ! -f "$backends" ]] || ! jq -e --arg n "$name" '((.[$n] // empty) | type) == "object"' "$backends" >/dev/null 2>&1; then
+                err "backend '$name' not found — add it first: openmono config backends add $name --endpoint <url>"
+                return 1
+            fi
+            _backends_ensure_valid || return 1
+            local filter='.' changed="" s_key="" s_key_given="" s_gwkey="" s_gwkey_given="" v
+            local -a jqargs=()
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    --key-stdin)
+                        _backends_stdin_once || return 2; s_key="$(_backends_key_from -)" || return 2; s_key_given=1; changed="$changed key"; shift; continue ;;
+                    --web-gateway-key-stdin)
+                        _backends_stdin_once || return 2; s_gwkey="$(_backends_key_from -)" || return 2; s_gwkey_given=1; changed="$changed web-gateway-key"; shift; continue ;;
+                esac
+                [[ $# -ge 2 ]] || { err "missing value for '$1'"; return 2; }
+                case "$1" in
+                    --key-file) s_key="$(_backends_key_from "$2")" || return 2; s_key_given=1; changed="$changed key" ;;
+                    --web-gateway-key-file) s_gwkey="$(_backends_key_from "$2")" || return 2; s_gwkey_given=1; changed="$changed web-gateway-key" ;;
+                    --endpoint) jqargs+=(--arg ep "$2"); filter="$filter | .[\$n].endpoint = \$ep"; changed="$changed endpoint" ;;
+                    --model)    jqargs+=(--arg dm "$2"); filter="$filter | (if \$dm == \"\" then del(.[\$n].default_model) else .[\$n].default_model = \$dm end)"; changed="$changed model" ;;
+                    --nickname) jqargs+=(--arg nk "$2"); filter="$filter | (if \$nk == \"\" then del(.[\$n].nickname) else .[\$n].nickname = \$nk end)"; changed="$changed nickname" ;;
+                    --context-size)
+                        if [[ ! "$2" =~ ^[0-9]+$ ]]; then err "--context-size must be a whole number of tokens (0 clears it)"; return 2; fi
+                        jqargs+=(--argjson cs "$2"); filter="$filter | (if \$cs > 0 then .[\$n].context_size = \$cs else del(.[\$n].context_size) end)"; changed="$changed context_size" ;;
+                    --managed)
+                        case "$2" in
+                            ""|none|NONE) filter="$filter | del(.[\$n].managed)" ;;
+                            local|LOCAL) filter="$filter | .[\$n].managed = \"local\"" ;;
+                            *) err "--managed must be 'local' or 'none'"; return 2 ;;
+                        esac
+                        changed="$changed managed" ;;
+                    --key)      s_key="$2"; s_key_given=1; changed="$changed key"; [[ -n "$2" ]] && _backends_inline_key_hint ;;
+                    --web-gateway)
+                        if ! v="$(_backends_gateway_url "$2")"; then err "--web-gateway must be an absolute http(s) URL (or none)"; return 2; fi
+                        jqargs+=(--arg gw "$v"); filter="$filter | (if \$gw == \"\" then del(.[\$n].web_gateway) else .[\$n].web_gateway = \$gw end)"; changed="$changed web_gateway" ;;
+                    --web-gateway-key) s_gwkey="$2"; s_gwkey_given=1; changed="$changed web-gateway-key"; [[ -n "$2" ]] && _backends_inline_key_hint ;;
+                    *) err "unknown flag '$1' — see: openmono config backends"; return 2 ;;
+                esac
+                shift 2
+            done
+            # Secrets first; the definitions file never carries a key.
+            if [[ -n "$s_key_given" ]]; then _backends_secret_set "$name" "$s_key" || return 1; fi
+            if [[ -n "$s_gwkey_given" ]]; then _backends_secret_set "$name@web_gateway" "$s_gwkey" || return 1; fi
+            if ! ( umask 077; jq --arg n "$name" ${jqargs[@]+"${jqargs[@]}"} "$filter | del(.[\$n].api_key)" "$backends" > "$backends.tmp" ); then
+                rm -f "$backends.tmp"; err "could not write $backends"; return 1
+            fi
+            mv "$backends.tmp" "$backends"; chmod 0600 "$backends"
+            om_bk_mirror "$_bk_dir"
+            ok "updated backend '$name':$changed  [$backends]"
             ;;
         remove)
             local name="${1:-}"
@@ -3102,21 +3585,24 @@ USAGE
             local active active_l name_l
             active="$(_backends_active_default)"
             active_l="$(_backends_lower "$active")"; name_l="$(_backends_lower "$name")"
-            if [[ "$name_l" == "default" && "$active_l" == "default" ]]; then
-                err "the 'default' backend (from llm.endpoint) cannot be removed while it is the default; move the default first: openmono config backends set-default <name>"
+            if [[ "$name" == "$active" && "$(_backends_count)" -gt 1 ]]; then
+                err "'$name' is the default backend; move the default first: openmono config backends set-default <name>"
                 return 1
             fi
             if ! jq -e --arg n "$name" '((.[$n] // empty) | type) == "object"' "$backends" >/dev/null 2>&1; then
                 err "backend '$name' not found."
                 return 1
             fi
-            if ! jq --arg n "$name" 'del(.[$n])' "$backends" > "$backends.tmp"; then
+            if ! ( umask 077; jq --arg n "$name" 'del(.[$n])' "$backends" > "$backends.tmp" ); then
                 rm -f "$backends.tmp"
                 err "could not write $backends"
                 return 1
             fi
             mv "$backends.tmp" "$backends"
             chmod 0600 "$backends"
+            _backends_secret_set "$name" "" || true
+            _backends_secret_set "$name@web_gateway" "" || true
+            om_bk_mirror "$_bk_dir"
             ok "removed backend '$name'  [$backends]"
             ;;
         set-default)
@@ -3132,26 +3618,32 @@ USAGE
             if ! _backends_ensure_valid; then
                 return 1
             fi
-            if ! jq --arg n "$name" '
+            if ! ( umask 077; jq --arg n "$name" '
                 ((.[] | select(type == "object") | .default) = false)
                 | .[$n].default = true
                 | ._default_backend = $n
-            ' "$backends" > "$backends.tmp"; then
+            ' "$backends" > "$backends.tmp" ); then
                 rm -f "$backends.tmp"
                 err "could not write $backends"
                 return 1
             fi
             mv "$backends.tmp" "$backends"
             chmod 0600 "$backends"
+            om_bk_mirror "$_bk_dir"
             ok "default backend is now '$name'  [$backends]"
             ;;
         set-key)
             local name="${1:-}"; shift || true
-            local key="${*:-}"
-            if [[ -z "$name" || $# -eq 0 && -z "$key" ]]; then
-                err "usage: openmono config backends set-key <name> <key>"
+            local key
+            if [[ -z "$name" || $# -eq 0 ]]; then
+                err "usage: openmono config backends set-key <name> --key-file <path> | --key-stdin | <key>"
                 return 2
             fi
+            case "$1" in
+                --key-file)  key="$(_backends_key_from "${2:-}")" || return 2 ;;
+                --key-stdin) _backends_stdin_once || return 2; key="$(_backends_key_from -)" || return 2 ;;
+                *)           key="${*:-}"; [[ -n "$key" ]] && _backends_inline_key_hint ;;
+            esac
             if [[ ! -f "$backends" ]] || ! jq -e --arg n "$name" '((.[$n] // empty) | type) == "object"' "$backends" >/dev/null 2>&1; then
                 err "backend '$name' not found — add it first: openmono config backends add $name --endpoint <url>"
                 return 1
@@ -3159,19 +3651,53 @@ USAGE
             if ! _backends_ensure_valid; then
                 return 1
             fi
-            if [[ -z "$key" ]]; then
-                if ! jq --arg n "$name" 'del(.[$n].api_key)' "$backends" > "$backends.tmp"; then
-                    rm -f "$backends.tmp"; err "could not write $backends"; return 1
-                fi
-                mv "$backends.tmp" "$backends"; chmod 0600 "$backends"
-                ok "cleared key for '$name'  [$backends]"
-            else
-                if ! jq --arg n "$name" --arg key "$key" '.[$n].api_key = $key' "$backends" > "$backends.tmp"; then
-                    rm -f "$backends.tmp"; err "could not write $backends"; return 1
-                fi
-                mv "$backends.tmp" "$backends"; chmod 0600 "$backends"
-                ok "set key for '$name' (persisted, 0600)  [$backends]"
+            # Store the change in the secrets file first; only then drop a legacy
+            # api_key field, so a failed secrets write never loses the old key.
+            local secrets="$(_om_cfg backend-secrets.json)"
+            _backends_secret_set "$name" "$key" || return 1
+            if ! ( umask 077; jq --arg n "$name" 'del(.[$n].api_key)' "$backends" > "$backends.tmp" ); then
+                rm -f "$backends.tmp"; err "could not write $backends"; return 1
             fi
+            mv "$backends.tmp" "$backends"; chmod 0600 "$backends"
+            om_bk_mirror "$_bk_dir"
+            if [[ -z "$key" ]]; then
+                ok "cleared key for '$name'  [$secrets]"
+            else
+                ok "set key for '$name' (persisted, 0600)  [$secrets]"
+            fi
+            ;;
+        ensure-managed)
+            local m_name="local" m_ep="" m_model="" m_ctx="" m_key="" m_def="auto"
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    --key-stdin) _backends_stdin_once || return 2; m_key="$(_backends_key_from -)" || return 2; shift; continue ;;
+                esac
+                [[ $# -ge 2 ]] || { err "missing value for '$1'"; return 2; }
+                case "$1" in
+                    --name)         m_name="$2" ;;
+                    --endpoint)     m_ep="$2" ;;
+                    --model)        m_model="$2" ;;
+                    --context-size)
+                        [[ "$2" =~ ^[0-9]+$ ]] || { err "--context-size must be a whole number of tokens"; return 2; }
+                        m_ctx="$2" ;;
+                    --key-file)     m_key="$(_backends_key_from "$2")" || return 2 ;;
+                    --default)
+                        case "$2" in auto|yes|no) m_def="$2" ;; *) err "--default must be auto, yes or no"; return 2 ;; esac ;;
+                    *) err "unknown flag '$1' — see: openmono config backends"; return 2 ;;
+                esac
+                shift 2
+            done
+            if [[ -z "$m_ep" ]]; then
+                err "usage: openmono config backends ensure-managed --endpoint <url> [--name <n>] [--model <m>] [--context-size <n>] [--key-file <path>|--key-stdin] [--default auto|yes|no]"
+                return 2
+            fi
+            case "$m_name" in *@web_gateway) err "backend name must not end with '@web_gateway'"; return 2 ;; esac
+            _backends_ensure_valid || return 1
+            om_bk_ensure_default_from_legacy "$_bk_dir" || return 1
+            local existed=""
+            [[ -f "$backends" ]] && jq -e --arg n "$m_name" '((.[$n] // empty) | type) == "object"' "$backends" >/dev/null 2>&1 && existed=1
+            om_bk_ensure_managed "$_bk_dir" "$m_name" "$m_ep" "$m_model" "$m_ctx" "$m_key" "$m_def" || return 1
+            ok "$([[ -n "$existed" ]] && echo updated || echo added) managed backend '$m_name' -> $m_ep  [$backends]"
             ;;
         *)
             err "unknown backend subcommand '$sub' — see: openmono config backends"
@@ -3180,8 +3706,106 @@ USAGE
     esac
 }
 
+# OPENMONO_TRUST_WORKSPACE=1 trusts every workspace. Containers started by the
+# launcher do not receive it, but a native agent run from this shell would.
+_trust_env_warning() {
+    case "${OPENMONO_TRUST_WORKSPACE:-}" in
+        1|true|TRUE|True|yes|YES|Yes)
+            warn "OPENMONO_TRUST_WORKSPACE=${OPENMONO_TRUST_WORKSPACE} is set in this shell: an agent run with it applies EVERY workspace's project settings and files (MCP servers, hooks, allow rules, endpoints, prompt overrides, playbook scripts) without asking. Unset it, keep it out of shell rc files, and trust workspaces one at a time: openmono config trust grant" >&2
+            ;;
+    esac
+}
+
+# Workspace trust (docs/CONFIG.md#workspace-trust). list and revoke edit the host's
+# trust store with jq. status and grant run the agent binary once in a throwaway
+# container (no network, workspace read-only, data dir writable) so the digest is
+# computed exactly as the agent computes it; nothing else runs there.
+_cmd_config_trust() {
+    local store; store="$(_om_cfg trusted-workspaces.json)"
+    local here="${WORKSPACE:-$(pwd)}"
+    [[ "$here" != "/" ]] && here="${here%/}"
+    local sub="${1:-list}"
+    shift || true
+    _trust_env_warning
+    case "$sub" in
+        list)
+            if [[ ! -s "$store" ]] || [[ "$(jq -r '(.workspaces // {}) | length' "$store" 2>/dev/null || echo 0)" == "0" ]]; then
+                echo "No trusted workspaces ($store)."
+                return 0
+            fi
+            echo "Trusted workspaces ($store):"
+            jq -r --arg here "$here" '(.workspaces // {}) | to_entries | sort_by(.key)[]
+                | "\(if .key == $here then "*" else " " end) \(.key)   trusted \(.value.trusted_at // "?")   \((.value.digest // "?") | .[0:19])…"' "$store" \
+                || { err "could not read $store"; return 1; }
+            echo "(* = this folder)"
+            ;;
+        revoke)
+            if [[ ! -s "$store" ]]; then echo "No trusted workspaces."; return 0; fi
+            local key="" filter
+            if [[ "${1:-}" == "--all" ]]; then
+                filter='.workspaces = {}'
+            else
+                key="${1:-$here}"
+                [[ -d "$key" ]] && key="$(cd "$key" && pwd)"
+                [[ "$key" != "/" ]] && key="${key%/}"
+                if ! jq -e --arg k "$key" '(.workspaces // {}) | has($k)' "$store" >/dev/null 2>&1; then
+                    echo "$key was not trusted."
+                    return 1
+                fi
+                filter='del(.workspaces[$k])'
+            fi
+            local tmp
+            tmp="$(mktemp "$(dirname "$store")/.trusted-workspaces.json.XXXXXX")" || return 1
+            if jq --arg k "$key" "$filter" "$store" > "$tmp"; then
+                chmod 600 "$tmp" && mv -f "$tmp" "$store"
+            else
+                rm -f "$tmp"
+                err "could not update $store"
+                return 1
+            fi
+            if [[ -n "$key" ]]; then ok "Revoked trust for $key. Restart its agent to apply."
+            else ok "Revoked trust for every workspace. Restart running agents to apply."; fi
+            ;;
+        status|grant)
+            _ensure_docker
+            _seed_agent_ro_files || return 1
+            local tty_args=(-i)
+            [[ -t 0 && -t 1 ]] && tty_args=(-it)
+            docker run --rm "${tty_args[@]}" --network none \
+                --user "$(id -u):$(id -g)" \
+                -v "${here}:/workspace:ro" \
+                -v "${HOME}/.openmono:/home/agent/.openmono" \
+                -v "${HOME}/.openmono-config:/home/agent/.openmono-config" \
+                -v "/dev/null:/home/agent/.openmono/host-bridge.json:ro" \
+                -e HOME=/home/agent \
+                -e OPENMONO_DATA_DIR=/home/agent/.openmono \
+                -e OPENMONO_HOST_WORKSPACE="${here}" \
+                -w /workspace \
+                openmono-agent:latest config trust "$sub" "$@"
+            ;;
+        -h|--help|help)
+            echo "Usage: openmono config trust <list|status|grant|revoke>"
+            echo ""
+            echo "  list                    Trusted workspaces ('*' marks this folder)"
+            echo "  status                  This folder's held project settings and files"
+            echo "  grant [--yes]           Review them and trust this folder (asks unless --yes)"
+            echo "  revoke [<path>|--all]   Forget the trust for this folder, <path> or every workspace"
+            echo ""
+            echo "Store: ~/.openmono/trusted-workspaces.json (0600, host-side; read-only in agent containers)"
+            ;;
+        *)
+            err "Usage: openmono config trust <list|status|grant [--yes]|revoke [<path>|--all]>"
+            return 1
+            ;;
+    esac
+}
+
 cmd_config() {
-    local settings="$HOME/.openmono/settings.json"
+    local settings; settings="$(_om_cfg settings.json)"
+    # Inline-key tips are for keys typed on the command line, not for internal
+    # callers (they pass keys between shell functions, never through argv).
+    local _om_from_cli=""
+    [[ "${FUNCNAME[1]:-main}" == "main" ]] && _om_from_cli=1
     local bridgecfg="$HOME/.openmono/host-bridge.json"
 
     # Help works even without jq installed
@@ -3190,13 +3814,26 @@ cmd_config() {
         echo ""
         echo "  get <key>           Read a setting (dotted path, e.g. llm.endpoint)"
         echo "  set <key> <value>   Write a setting (type-aware: number/bool/array)"
+        echo "  set llm.endpoint|model|api_key|context_size <v>"
+        echo "                      Edit the default backend (backends.json / backend-secrets.json)"
+        echo "  set llm.api_key --key-file <path> | --key-stdin"
+        echo "  set web.gateway_key --key-file <path> | --key-stdin"
+        echo "                      Store a key without putting it on the command line"
+        echo "                      (--key-stdin prompts without echo on a terminal)"
         echo "  unset <key>         Remove a setting"
+        echo "  context [set|unset <checkpoint|compact> [<pct>]]"
+        echo "                      Show or change when the agent checkpoints and compacts"
+        echo "  set context.checkpoint_pct <pct>   Checkpoint at this share of the context window (50-95)"
+        echo "  set context.compact_pct <pct>      Optional cap on when compaction fires (50-99)"
+        echo "                      (90, 90% or 0.9; a running agent applies it at its next step)"
         echo "  list                Print the whole settings file (default)"
-        echo "  backends <sub>      Manage inference backends (list|add|remove|set-default|set-key)"
+        echo "  backends <sub>      Manage inference backends (list|add|set|remove|set-default|set-key)"
+        echo "  trust <sub>         Workspace trust (list|status|grant|revoke); see: openmono config trust --help"
         echo ""
         echo "Settings file:  ~/.openmono/settings.json  (get/set/unset/list)"
         echo "Backend file:   ~/.openmono/backends.json  (backends; shared with the"
         echo "                agent and the extension — running agents pick up changes live)"
+        echo "Backend keys:   ~/.openmono/backend-secrets.json  (0600; not stored in backends.json)"
         echo ""
         echo "Host-bridge settings (openmono agent --host) live in"
         echo "~/.openmono/host-bridge.json and use host.* keys:"
@@ -3213,6 +3850,8 @@ cmd_config() {
         echo "  openmono config set inference.port 7474             # local inference port"
         echo "  openmono config set inference.parallel_slots 2      # concurrent slots"
         echo "  openmono config set frp.version 0.71.1              # frp client version (tunnel setup)"
+        echo "  openmono config set llm.api_key --key-stdin            # prompts; key not echoed"
+        echo "  openmono config set web.gateway_key --key-file ~/gw.key"
         echo "  openmono config get llm.endpoint"
         echo "  openmono config set host.sudo_policy allow"
         echo "  openmono config set host.exec_default ask"
@@ -3269,6 +3908,23 @@ cmd_config() {
                 err "host.timeout_ms must be a whole number of milliseconds (got: $value)"
                 return 1
                 ;;
+            context.checkpoint_pct|context.compact_pct)
+                # Shares of the context window, stored as fractions (90, 90% and 0.9 all
+                # mean 90%). The agent ignores anything outside (0, 1), so refuse it here.
+                local ctx_hi=95 ctx_frac
+                [[ "$key" == "context.compact_pct" ]] && ctx_hi=99
+                if ctx_frac="$(awk -v raw="$value" -v lo=50 -v hi="$ctx_hi" 'BEGIN {
+                        pct = (raw ~ /%[[:space:]]*$/); s = raw; gsub(/[[:space:]%]/, "", s)
+                        if (s !~ /^[0-9]+(\.[0-9]+)?$/) exit 1
+                        n = s + 0; if (!pct && n > 0 && n < 1) n = n * 100
+                        if (n < lo || n > hi) exit 1
+                        printf "%.4g", n / 100 }')"; then
+                    printf '%s' "$ctx_frac"
+                    return 0
+                fi
+                err "$key must be a percentage of the context window between 50 and $ctx_hi, e.g. 90, 90% or 0.9 (got: $value)"
+                return 1
+                ;;
             frp.version)
                 # frp release tags look like 0.71.1 (or 0.71.1-rc.1) — keep as
                 # a string so tunnel setup can use it in the GitHub download URL.
@@ -3311,12 +3967,115 @@ cmd_config() {
             shift || true
             _cmd_config_backends "$@"
             ;;
+        context)
+            # Context thresholds: when the agent checkpoints and compacts. The agent's own
+            # CLI adds trigger tokens for a window; here: the values and where they come from.
+            shift || true
+            local _cx_sub="${1:-}" _cx_key
+            case "$_cx_sub" in
+                set|unset)
+                    case "${2:-}" in
+                        checkpoint|checkpoint_pct|context.checkpoint_pct) _cx_key=context.checkpoint_pct ;;
+                        compact|compaction|compact_pct|context.compact_pct) _cx_key=context.compact_pct ;;
+                        *) err "Usage: openmono config context set <checkpoint|compact> <pct> | unset <checkpoint|compact>"; return 2 ;;
+                    esac
+                    if [[ "$_cx_sub" == "set" ]]; then
+                        [[ -n "${3:-}" ]] || { err "Usage: openmono config context set <checkpoint|compact> <pct>"; return 2; }
+                        cmd_config set "$_cx_key" "$3"
+                    else
+                        cmd_config unset "$_cx_key"
+                    fi
+                    ;;
+                "")
+                    local _cx_name _cx_env _cx_default _cx_val _cx_src
+                    local _cx_prefs="$HOME/.openmono/preferences.json" _cx_pval
+                    echo "Context thresholds (preferences: $_cx_prefs, fallback: $settings)"
+                    for _cx_name in checkpoint_pct compact_pct; do
+                        if [[ "$_cx_name" == "checkpoint_pct" ]]; then
+                            _cx_env="${OPENMONO_CHECKPOINT_PCT:-}"; _cx_default="85% (default)"
+                        else
+                            _cx_env="${OPENMONO_COMPACT_PCT:-}"; _cx_default="(none, default)"
+                        fi
+                        _cx_val="" _cx_pval=""
+                        [[ -f "$_cx_prefs" && ! -L "$_cx_prefs" ]] && _cx_pval="$(jq -r ".context.$_cx_name // empty" "$_cx_prefs" 2>/dev/null)"
+                        [[ -f "$settings" ]] && _cx_val="$(jq -r ".context.$_cx_name // empty" "$settings" 2>/dev/null)"
+                        if [[ -n "$_cx_env" ]]; then
+                            _cx_src="environment: $(awk -v v="$_cx_env" 'BEGIN { printf "%.4g%%", v * 100 }')"
+                        elif [[ -n "$_cx_pval" ]]; then
+                            _cx_src="$(awk -v v="$_cx_pval" 'BEGIN { printf "%.4g%%", v * 100 }') (preferences file)"
+                        elif [[ -n "$_cx_val" ]]; then
+                            _cx_src="$(awk -v v="$_cx_val" 'BEGIN { printf "%.4g%%", v * 100 }') (settings file)"
+                        else
+                            _cx_src="$_cx_default"
+                        fi
+                        printf '  %-16s %s\n' "$_cx_name" "$_cx_src"
+                    done
+                    echo "  order: environment, a workspace's .openmono/settings.json, preferences file, settings file, default (this view skips the workspace file)"
+                    echo "Change with: openmono config context set checkpoint <pct> (a running agent applies it at its next step)"
+                    ;;
+                *)
+                    err "Usage: openmono config context [set <checkpoint|compact> <pct> | unset <checkpoint|compact>]"
+                    return 2 ;;
+            esac
+            ;;
+        backend)
+            # Short form: add | remove | default | list | set | set-key (host-side writes).
+            shift || true
+            local _bsub="${1:-}"
+            shift || true
+            case "$_bsub" in
+                add|remove|list|set|set-key) _cmd_config_backends "$_bsub" "$@" ;;
+                rm) _cmd_config_backends remove "$@" ;;
+                ls) _cmd_config_backends list "$@" ;;
+                default) _cmd_config_backends set-default "$@" ;;
+                *) echo "Usage: openmono config backend <add|remove|default|list|set|set-key> ..."; [[ "$_bsub" =~ ^(-h|--help|help)$ ]]; return ;;
+            esac
+            ;;
+        migrate)
+            case "${2:-}" in
+                --layout) _om_config_layout "${HOME}/.openmono" && echo "the configuration lives in $(_om_cfg_dir)" ;;
+                --preferences) _migrate_preferences ;;
+                *) err "Usage: openmono config migrate --layout | --preferences"; return 1 ;;
+            esac
+            ;;
+        trust)
+            shift || true
+            _cmd_config_trust "$@"
+            ;;
         get)
             if [[ -z "${2:-}" ]]; then
                 err "Usage: openmono config get <key>"
                 return 1
             fi
+            # Keys kept in backend-secrets.json: report presence only.
+            case "$2" in
+                llm.api_key)
+                    [[ -n "$(om_default_key_get "$settings")" ]] && echo "(masked)"
+                    return 0 ;;
+                web.gateway_key)
+                    [[ -n "$(om_secret_get "$(om_secrets_file_for "$settings")" "@web_gateway")" ]] && echo "(masked)"
+                    return 0 ;;
+                llm.endpoint|llm.model|llm.context_size)
+                    # The default backend holds these; settings.json is only a mirror
+                    # (and the source on an install that has not been migrated yet).
+                    local _gdir _gname _gfield _gval
+                    _gdir="$(dirname "$settings")"; _gname="$(om_bk_default_name "$_gdir")"
+                    case "$2" in
+                        llm.endpoint) _gfield=endpoint ;;
+                        llm.model) _gfield=default_model ;;
+                        *) _gfield=context_size ;;
+                    esac
+                    [[ -n "$_gname" ]] && _gval="$(om_bk_field "$_gdir" "$_gname" "$_gfield")" || _gval=""
+                    if [[ -n "$_gval" ]]; then echo "$_gval"; return 0; fi ;;
+            esac
             local key="$2" target file
+            local prefs="$HOME/.openmono/preferences.json"
+            if _om_pref_key "$key" && [[ -f "$prefs" && ! -L "$prefs" ]]; then
+                # preferences.json wins for preference keys; settings.json is the fallback.
+                local _pv
+                _pv="$(jq -r "$(_openmono_redact_filter) redact | $(_openmono_jq_path "$key") // empty" "$prefs" 2>/dev/null)"
+                if [[ -n "$_pv" ]]; then echo "$_pv"; return 0; fi
+            fi
             if target="$(_openmono_host_key_to_jq "$key")"; then
                 file="$bridgecfg"
             else
@@ -3332,8 +4091,67 @@ cmd_config() {
                 return 1
             fi
             local path="$2" value="$3"
+            # Secrets never go into settings.json: the default backend key and the
+            # global web gateway key are stored in backend-secrets.json (0600).
+            # --key-file <path> / --key-stdin read them without putting the key
+            # on the command line (shell history, process list).
+            case "$value" in
+                --key-file|--key-stdin)
+                    case "$path" in
+                        llm.api_key|web.gateway_key) ;;
+                        *) err "$value is only for llm.api_key and web.gateway_key"; return 1 ;;
+                    esac
+                    if [[ "$value" == "--key-file" ]]; then
+                        value="$(om_secret_read "${4:-}")" || return 1
+                    else
+                        value="$(om_secret_read -)" || return 1
+                    fi
+                    ;;
+                *)
+                    case "$path" in
+                        llm.api_key|web.gateway_key)
+                            [[ -n "$_om_from_cli" ]] && echo "  tip: openmono config set $path --key-file <path> | --key-stdin keeps the key out of shell history and the process list" >&2 ;;
+                    esac
+                    ;;
+            esac
+            case "$path" in
+                llm.endpoint|llm.model|llm.context_size)
+                    # The default model's connection lives on the default backend
+                    # (backends.json), the same record `config backends set` edits;
+                    # settings.json only keeps a mirror for older agents.
+                    local _ddir _dres
+                    _ddir="$(dirname "$settings")"
+                    case "$path" in
+                        llm.endpoint)
+                            om_bk_valid_endpoint "$value" || { err "llm.endpoint must be an absolute http(s) URL"; return 2; }
+                            _dres="$(om_bk_set_endpoint "$_ddir" "$value")" || { err "failed to update the default backend"; return 1; } ;;
+                        llm.model)
+                            _dres="$(om_bk_set_model "$_ddir" "$value")" || { err "failed to update the default backend"; return 1; } ;;
+                        llm.context_size)
+                            [[ "$value" =~ ^[0-9]+$ ]] || { err "llm.context_size must be a whole number of tokens (0 clears it)"; return 2; }
+                            _dres="$(om_bk_set_context "$_ddir" "$value")" || { err "failed to update the default backend"; return 1; } ;;
+                    esac
+                    om_bk_mirror "$_ddir"
+                    ok "$path = $value  [default backend '$_dres', $(om_bk_file "$_ddir")]"
+                    return 0 ;;
+                llm.api_key)
+                    om_default_key_set "$settings" "$value" || { err "failed to store llm.api_key"; return 1; }
+                    ok "$path = (masked)  [$(om_secrets_file_for "$settings")]"
+                    return 0 ;;
+                web.gateway_key)
+                    om_secret_set "$(om_secrets_file_for "$settings")" "@web_gateway" "$value" \
+                        || { err "failed to store web.gateway_key"; return 1; }
+                    ok "$path = (masked)  [$(om_secrets_file_for "$settings")]"
+                    return 0 ;;
+            esac
             local target file
-            if target="$(_openmono_host_key_to_jq "$path")"; then
+            if _om_pref_key "$path"; then
+                # Git profiles / context thresholds: preferences.json (writable from the
+                # sandbox too); the agent validates it against its allowlist on load.
+                file="$HOME/.openmono/preferences.json"
+                target=""
+                [[ -L "$file" ]] && { err "$file is a symlink; refusing to write through it"; return 1; }
+            elif target="$(_openmono_host_key_to_jq "$path")"; then
                 file="$bridgecfg"
             else
                 file="$settings"
@@ -3389,8 +4207,41 @@ cmd_config() {
                 return 1
             fi
             local upath="$2"
+            case "$upath" in
+                llm.api_key)
+                    om_default_key_set "$settings" "" || { err "failed to clear llm.api_key"; return 1; }
+                    ok "unset $upath"; return 0 ;;
+                llm.model|llm.context_size)
+                    local _udir; _udir="$(dirname "$settings")"
+                    if [[ -n "$(om_bk_default_name "$_udir")" ]]; then
+                        if [[ "$upath" == llm.model ]]; then om_bk_set_model "$_udir" "" >/dev/null; else om_bk_set_context "$_udir" 0 >/dev/null; fi \
+                            || { err "failed to update the default backend"; return 1; }
+                        ok "unset $upath"; return 0
+                    fi ;;
+                llm.endpoint)
+                    if [[ -n "$(om_bk_default_name "$(dirname "$settings")")" ]]; then
+                        err "llm.endpoint is the default backend's endpoint; change it with 'config set llm.endpoint <url>' or remove the backend"
+                        return 1
+                    fi ;;
+                web.gateway_key)
+                    om_secret_set "$(om_secrets_file_for "$settings")" "@web_gateway" ""
+                    ok "unset $upath"; return 0 ;;
+            esac
             local ufile
-            if _openmono_host_key_to_jq "$upath" >/dev/null; then
+            if _om_pref_key "$upath"; then
+                # Remove it from preferences.json and from the settings.json fallback.
+                local _pf="$HOME/.openmono/preferences.json" _uj
+                _uj="$(_openmono_jq_path "$upath")"
+                local _f
+                for _f in "$_pf" "$settings"; do
+                    [[ -f "$_f" && ! -L "$_f" ]] || continue
+                    # Rewrite only a file that has the key (leave the others byte- and mode-identical).
+                    jq -e "$_uj != null" "$_f" >/dev/null 2>&1 || continue
+                    ( umask 077; jq "del($_uj)" "$_f" > "$_f.tmp" ) && chmod 0600 "$_f.tmp" && mv "$_f.tmp" "$_f"
+                done
+                ok "unset $upath"
+                return 0
+            elif _openmono_host_key_to_jq "$upath" >/dev/null; then
                 ufile="$bridgecfg"
             else
                 ufile="$settings"
@@ -3402,7 +4253,7 @@ cmd_config() {
             else
                 ujq="$(_openmono_jq_path "$upath")"
             fi
-            jq "del($ujq)" "$ufile" > "$ufile.tmp"
+            ( umask 077; jq "del($ujq)" "$ufile" > "$ufile.tmp" )
             mv "$ufile.tmp" "$ufile"
             chmod 0600 "$ufile"
             ok "unset $upath"
@@ -3541,6 +4392,8 @@ cmd_tunnel() {
                 echo "LLAMA_API_KEY=$new_key" >> "$tmp"
                 mv "$tmp" "$env_file"
                 chmod 0600 "$env_file"
+                om_llama_key_file_write "$(om_llama_key_file_path "$REPO_DIR/docker")" "$new_key" \
+                    || warn "Could not write the inference key file $(om_llama_key_file_path "$REPO_DIR/docker")"
                 _sync_api_key_to_settings "$new_key"
                 _apply_inference_settings
                 ok "LLAMA_API_KEY rotated in docker/.env (docker/.env + settings.json)"
@@ -3554,10 +4407,10 @@ cmd_tunnel() {
                         bash "$REPO_DIR/scripts/strata.sh" start || \
                             warn "Strata restart failed — run: openmono restart"
                     fi
-                    # Restart Caddy when present so it picks up the new env.
+                    # Recreate Caddy when present so it mounts the new key file.
                     if (cd "$REPO_DIR/docker" && _compose ps --services 2>/dev/null | grep -q '^caddy$'); then
                         info "Restarting Caddy gateway with new API key..."
-                        (cd "$REPO_DIR/docker" && _compose up -d caddy) || \
+                        (cd "$REPO_DIR/docker" && _compose up -d --force-recreate caddy) || \
                             warn "Restart failed — run manually: openmono restart"
                         ok "Gateway restarted"
                     else
@@ -3571,6 +4424,11 @@ cmd_tunnel() {
                         ok "llama-server recreated"
                     else
                         warn "llama-server is not running — start it with: openmono start"
+                    fi
+                    # The gateway checks the same key (read from the key file).
+                    if (cd "$REPO_DIR/docker" && _compose ps --services 2>/dev/null | grep -q '^caddy$'); then
+                        (cd "$REPO_DIR/docker" && _compose up -d --force-recreate caddy) || \
+                            warn "Gateway restart failed — run manually: openmono restart"
                     fi
                 else
                     warn "docker compose not found — restart llama-server manually to enforce the new key"
@@ -3593,8 +4451,9 @@ cmd_tunnel() {
                 echo ""
                 [[ -n "$endpoint" ]] && \
                     printf "    ${BOLD}openmono config set llm.endpoint  %s${NC}\n" "$endpoint"
-                printf "    ${BOLD}openmono config set llm.api_key   %s${NC}\n" "$new_key"
-                [[ -f "$HOME/.openmono/settings.json" ]] && \
+                printf "    ${BOLD}openmono config set llm.api_key   --key-stdin${NC}   # then paste the new key:\n"
+                printf "    %s\n" "$new_key"
+                [[ -f "$(_om_cfg settings.json)" ]] && \
                     echo "  (this machine's settings.json was updated automatically; the lines above are for other agent boxes)"
                 echo ""
             fi

@@ -141,6 +141,11 @@ public static class PathGuard
         if (resolvedPath.Contains(Path.Combine(".openmono", "settings"), PathComparison))
             return true;
 
+        // The host-owned configuration directory (settings, trust, backends, keys).
+        if (resolvedPath.Contains(Path.DirectorySeparatorChar + ".openmono" + OpenMono.Config.ConfigPaths.DirSuffix + Path.DirectorySeparatorChar, PathComparison)
+            || resolvedPath.EndsWith(Path.DirectorySeparatorChar + ".openmono" + OpenMono.Config.ConfigPaths.DirSuffix, PathComparison))
+            return true;
+
         return false;
     }
 

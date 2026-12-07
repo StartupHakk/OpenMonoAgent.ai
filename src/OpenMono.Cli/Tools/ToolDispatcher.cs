@@ -23,8 +23,12 @@ public sealed class ToolDispatcher : IDisposable
     private readonly ArtifactStore _artifactStore;
     private readonly IToolExecutor _executor;
     private readonly int _maxReadOnlyConcurrency;
+    private readonly ToolResultLog _toolLog;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<ToolCall, TimeSpan> _durations =
+        new(ReferenceEqualityComparer.Instance);
 
     private readonly DoomLoopDetector _doomLoop = new();
+    private readonly IdenticalOutputGuard _identicalOutput;
 
     /// <summary>Shared per-session tiered escalation state (nudge → strong nudge → escalate).</summary>
     public DoomLoopState DoomLoop { get; } = new();
@@ -51,9 +55,15 @@ public sealed class ToolDispatcher : IDisposable
         _doomLoop.Reset();
         DoomLoop.Reset();
         LastDoomPattern = "";
+        // Intentionally do not reset _identicalOutput — PlaybookExecutor calls this at
+        // every step start, which is what wiped a playbook step's identical-output streak.
         if (!string.IsNullOrEmpty(reason))
             Log.Info($"[DOOMLOOP] reset ({reason})");
     }
+
+    /// <summary>Clears the identical-output counter. Call only on a brand-new user turn
+    /// or a brand-new playbook run — never on playbook step start / re-entry.</summary>
+    public void ResetIdenticalOutput() => _identicalOutput.Reset();
 
     public ToolDispatcher(
         ToolRegistry tools,
@@ -67,7 +77,8 @@ public sealed class ToolDispatcher : IDisposable
         ToolResultCache? cache = null,
         ArtifactStore? artifactStore = null,
         IToolExecutor? executor = null,
-        int? maxReadOnlyConcurrency = null)
+        int? maxReadOnlyConcurrency = null,
+        ToolResultLog? toolResultLog = null)
     {
         _maxReadOnlyConcurrency = maxReadOnlyConcurrency is { } cap && cap > 0
             ? cap
@@ -82,13 +93,20 @@ public sealed class ToolDispatcher : IDisposable
         _cursorStore = cursorStore ?? new CursorStore();
         _cache = cache ?? new ToolResultCache();
         _artifactStore = artifactStore ?? ArtifactStore.ForSession(session, config.DataDirectory);
+        _toolLog = toolResultLog ?? new ToolResultLog(_config.Logging.ToolResults, _artifactStore.ArtifactDirectory);
         _executor = executor ?? new LocalToolExecutor(
             _journal, _renderer, _config, _session, _permissions, _cache, _artifactStore, _hookRunner);
+        _identicalOutput = new IdenticalOutputGuard(
+            _config.IdenticalOutput.WarnAfterOrDefault,
+            _config.IdenticalOutput.BlockAfterOrDefault);
     }
 
     public CursorStore Cursors => _cursorStore;
 
     public ArtifactStore Artifacts => _artifactStore;
+
+    /// <summary>Operator tool-result log for this session (never part of the model context).</summary>
+    public ToolResultLog ToolLog => _toolLog;
 
     public ToolResultCache Cache => _cache;
 
@@ -103,6 +121,36 @@ public sealed class ToolDispatcher : IDisposable
     {
         if (toolCalls.Count == 0)
             return [];
+
+        // Operator log: one [OMA_TOOLCALL] / [OMA_TOOLRESULT] pair per call, covering every
+        // outcome (executed, blocked, nudged, unknown tool, crash, cancellation). The results
+        // returned to the loop are exactly what the core produced.
+        foreach (var call in toolCalls) _toolLog.LogCall(call);
+        try
+        {
+            var results = await ExecuteToolCallsCoreAsync(toolCalls, ct);
+            for (var i = 0; i < toolCalls.Count && i < results.Length; i++)
+            {
+                _durations.TryRemove(toolCalls[i], out var took);
+                if (results[i] is not null) _toolLog.LogResult(toolCalls[i], results[i], took);
+            }
+            return results;
+        }
+        catch (OperationCanceledException)
+        {
+            foreach (var call in toolCalls)
+            {
+                _durations.TryRemove(call, out var took);
+                _toolLog.LogResult(call, ToolResult.Error("Cancelled before the tool finished."), took);
+            }
+            throw;
+        }
+    }
+
+    private async Task<ToolResult[]> ExecuteToolCallsCoreAsync(
+        List<ToolCall> toolCalls,
+        CancellationToken ct)
+    {
 
         // Mechanical escalation barrier: after a playbook abort the session waits for genuine
         // new direction (new user message / explicit invocation clears the flag). Prose
@@ -199,7 +247,7 @@ public sealed class ToolDispatcher : IDisposable
                 try
                 {
                     Log.Info($"[OMA_DISPATCH] Executing (read-only, parallel): {item.Tool.Name}");
-                    results[item.Index] = await _executor.ExecuteAsync(item.Call, item.Tool, context, ct);
+                    results[item.Index] = await ExecuteGuardedAsync(item.Call, item.Tool, context, ct);
                 }
                 catch (Exception ex)
                 {
@@ -218,7 +266,7 @@ public sealed class ToolDispatcher : IDisposable
             try
             {
                 Log.Info($"[OMA_DISPATCH] Executing (write, sequential): {item.Tool.Name}");
-                results[item.Index] = await _executor.ExecuteAsync(item.Call, item.Tool, context, ct);
+                results[item.Index] = await ExecuteGuardedAsync(item.Call, item.Tool, context, ct);
             }
             catch (Exception ex)
             {
@@ -229,8 +277,13 @@ public sealed class ToolDispatcher : IDisposable
         return results;
     }
 
+    /// <summary>Session-routed client for tool contexts built by this dispatcher (see <see cref="ToolContext.LlmClientFactory"/>).</summary>
+    public Func<OpenMono.Llm.ILlmClient>? LlmClientFactory { get; set; }
+
     public ToolContext BuildToolContext() => new()
     {
+        LlmClientFactory = LlmClientFactory,
+        EffectiveContext = _session.EffectiveContext,
         ToolRegistry = _tools,
         Session = _session,
         Permissions = _permissions,
@@ -272,5 +325,41 @@ public sealed class ToolDispatcher : IDisposable
     {
         if (value.Length <= max) return value;
         return value[..max] + "…";
+    }
+
+    private async Task<ToolResult> ExecuteGuardedAsync(ToolCall call, ITool tool, ToolContext context, CancellationToken ct)
+    {
+        var key = IdenticalOutputGuard.KeyFor(call);
+        var nearKey = IdenticalOutputGuard.NearKeyFor(call);
+        if (_identicalOutput.CheckBefore(key, nearKey) == IdenticalOutputAction.Block)
+        {
+            Log.Warn($"[IDENTICAL_OUTPUT] blocked {call.Name} — exact/near-identical call not executed");
+            return ToolResult.Error($"Blocked: identical output unchanged; {call.Name} not executed. " +
+                                    IdenticalOutputGuard.HintFor(call.Arguments, _config.WorkingDirectory));
+        }
+
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        try
+        {
+            var result = await _executor.ExecuteAsync(call, tool, context, ct);
+            return ApplyIdenticalOutput(call, result, key, nearKey);
+        }
+        finally
+        {
+            _durations[call] = System.Diagnostics.Stopwatch.GetElapsedTime(started);
+        }
+    }
+
+    private ToolResult ApplyIdenticalOutput(ToolCall call, ToolResult result, string key, string? nearKey)
+    {
+        var action = _identicalOutput.RecordAfter(key, IdenticalOutputGuard.OutputForCompare(result.Content), nearKey);
+        if (action != IdenticalOutputAction.Warn)
+            return result;
+        Log.Warn($"[IDENTICAL_OUTPUT] warn {call.Name} — {_identicalOutput.ConsecutiveIdentical} identical/near-identical results");
+        var hint = IdenticalOutputGuard.HintFor(call.Arguments, _config.WorkingDirectory);
+        return result with
+        {
+            RetryHint = string.IsNullOrEmpty(result.RetryHint) ? hint : result.RetryHint + "\n" + hint,
+        };
     }
 }

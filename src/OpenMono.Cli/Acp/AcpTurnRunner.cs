@@ -56,10 +56,7 @@ public sealed class AcpTurnRunner : IAcpEventSink
         ??= OpenMono.Session.SessionSettings.Attach(
             _acpSession.State, "acp",
             reasoningProfile: () => ModelReasoningProfile.Resolve(
-                _acpSession.State.Model,
-                _backendRegistry.ResolveEndpoint(_acpSession.State.ActiveBackend) is { } ep
-                    ? _loopFactory.Config.Capabilities.Get(ep, _acpSession.State.Model) ?? _loopFactory.Config.Llm.ServerReasoning
-                    : _loopFactory.Config.Llm.ServerReasoning));
+                _acpSession.State.Model, ResolvedServerReasoning(_acpSession.State.Model)));
 
     public AcpTurnRunner(
         AcpSession session,
@@ -128,6 +125,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
 
     public async Task RunUserMessageAsync(string userText, IReadOnlyList<ContentPart>? imageParts, CancellationToken ct)
     {
+        // Safe point: re-read backends.json / backend-secrets.json when the host changed them.
+        _backendRegistry.RefreshFromDisk();
         await using var _ = new EventSinkScope(_acpSession, _writer);
         var trimmed = userText.TrimStart();
         if (trimmed.StartsWith('/') && await TryHandleSlashCommandAsync(trimmed.Trim(), ct))
@@ -165,6 +164,7 @@ public sealed class AcpTurnRunner : IAcpEventSink
         "- `/compact [focus]` — summarize history to free context space\n" +
         "- `/playbook <name> [--resume] [--key=value...]` — run a playbook directly (no LLM narration)\n" +
         "- `/plans` — list this session's plans and their statuses\n" +
+        "- `/settings context [checkpoint <pct> | compact <pct|none> | reset]` — view or change the context thresholds live\n" +
         "- `/help` — show this list\n\n" +
         "Also available: `/clear`, `/sessions`, `/undo`, `/redo`, `/stop`.";
 
@@ -180,6 +180,17 @@ public sealed class AcpTurnRunner : IAcpEventSink
                 await OnTextDeltaAsync(SlashHelpText());
                 await _writer.WriteEventAsync("done", new { });
                 return true;
+
+            case "/settings":
+            case "/config":
+            {
+                var (reply, _) = OpenMono.Commands.SettingsCommand.Run(
+                    args.Split(' ', StringSplitOptions.RemoveEmptyEntries), _loopFactory.Config,
+                    _acpSession.State.ContextSizeOr(_loopFactory.Config.Llm.ContextSize), _acpSession.State.Meta.ToolDefTokens);
+                await OnTextDeltaAsync("```\n" + reply + "\n```");
+                await _writer.WriteEventAsync("done", new { });
+                return true;
+            }
 
             case "/mode":
                 await Settings.SetPlanModeAsync(!_acpSession.PlanMode, ct);
@@ -220,7 +231,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
             {
                 var llm = ResolveLlmClient();
                 var loop = _loopFactory.Create(llm, _acpSession.State, this, _interaction, _acpSession.Store,
-                    popPendingModeAction: _acpSession.PopPendingModeAction);
+                    popPendingModeAction: _acpSession.PopPendingModeAction,
+            reasoningProfile: () => Settings.ReasoningProfile);
                 var before = _acpSession.State.Messages.Count;
                 await loop.RunManualCompactionAsync(string.IsNullOrWhiteSpace(args) ? null : args, ct);
                 var after = _acpSession.State.Messages.Count;
@@ -303,14 +315,12 @@ public sealed class AcpTurnRunner : IAcpEventSink
             }
 
             // Host mode: pair with the host daemon when the launcher injected
-            // the host env, and append the standing orders once so the model
-            // knows its own tools see only the container workspace.
+            // the host env. The standing orders reach the model through the
+            // session-state notice, not the system prompt.
             var gateway = await HostGatewayBootstrap.GetOrCreateAsync(_acpSession.State, ct);
             if (gateway is not null)
             {
                 _acpSession.State.Meta.HostEnabled = true;
-                if (!_cachedSystemPrompt.Contains(HostStandingOrders.Marker))
-                    _cachedSystemPrompt += "\n\n" + gateway.BuildStandingOrders();
                 Log.Info($"[OMA_SYSTEMPROMPT] Host mode ON for ACP session {_acpSession.Id} at {gateway.BaseUrl}");
             }
 
@@ -330,6 +340,18 @@ public sealed class AcpTurnRunner : IAcpEventSink
         // Transform relative @ file references to absolute paths (e.g., @file.md → @/workspace/file.md)
         var transformedText = FileReferenceResolver.TransformRelativeReferences(userText, _loopFactory.Config.WorkingDirectory);
 
+        // Vision gate (mirrors ConversationLoop.RunTurnAsync): an image can only be sent
+        // to the model when it can see it. Otherwise keep the turn going with a text
+        // note in place of each image and tell the user, instead of dropping the turn.
+        if (imageParts is { Count: > 0 } && !_loopFactory.Config.VisionEnabled)
+        {
+            var dropped = imageParts.Count(p => p is ImagePart);
+            imageParts = [.. ModelVision.ReplaceImages(imageParts)];
+            var warning = "\u26a0 Image attached but vision is not enabled \u2014 it was not sent; the model only got a note that an image was attached. Enable it with: openmono config set inference.vision_enabled true (the inference server must serve a vision-capable model, i.e. llama-server needs --mmproj).";
+            await _writer.WriteEventAsync("text_delta", new { content = warning + "\n\n" });
+            Log.Info($"[OMA_VISION] Session {_acpSession.Id}: {dropped} image(s) attached but vision disabled \u2014 replaced by a text note.");
+        }
+
         _acpSession.Messages.Add(new Message
         {
             Role = MessageRole.User,
@@ -340,17 +362,6 @@ public sealed class AcpTurnRunner : IAcpEventSink
                 ? [new TextPart(transformedText), ..imageParts]
                 : null
         });
-
-        // Vision gate (mirrors ConversationLoop.RunTurnAsync): an image can only be
-        // sent to the model when the inference server actually supports it.
-        if (imageParts is { Count: > 0 } && !_loopFactory.Config.VisionEnabled)
-        {
-            var warning = "Image attached but vision is not enabled \u2014 enable it with: openmono config set inference.vision_enabled true (the inference server must serve a vision-capable model). Re-run 'openmono setup' on the inference box to install the projector.";
-            await _writer.WriteEventAsync("text_delta", new { content = warning });
-            await _writer.WriteEventAsync("done", new { });
-            Log.Info($"[OMA_VISION] Session {_acpSession.Id}: {imageParts.Count} image(s) attached but vision disabled \u2014 turn not run.");
-            return;
-        }
 
         _acpSession.TurnCount++;
         Log.Info($"[OMA_TURN] Session {_acpSession.Id} turn {_acpSession.TurnCount}: Processing message with {_acpSession.Messages.Count} total messages (first is System: {_acpSession.Messages[0].Role == MessageRole.System})");
@@ -409,7 +420,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
         var sessionState = _acpSession.State;
         sessionState.Meta.TokenTracker ??= new TokenTracker();
         using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store,
-            popPendingModeAction: _acpSession.PopPendingModeAction);
+            popPendingModeAction: _acpSession.PopPendingModeAction,
+            reasoningProfile: () => Settings.ReasoningProfile);
         try
         {
             var result = await loop.ExecutePlaybookDirectAsync(name, playbookArgs, resume, ct);
@@ -603,7 +615,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
         var sessionState = _acpSession.State;
         sessionState.Meta.TokenTracker ??= new TokenTracker();
         using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store,
-            popPendingModeAction: _acpSession.PopPendingModeAction);
+            popPendingModeAction: _acpSession.PopPendingModeAction,
+            reasoningProfile: () => Settings.ReasoningProfile);
         try
         {
             try
@@ -802,7 +815,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
         _acpSession.PreservedGrant = null;
 
         using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store,
-            popPendingModeAction: _acpSession.PopPendingModeAction);
+            popPendingModeAction: _acpSession.PopPendingModeAction,
+            reasoningProfile: () => Settings.ReasoningProfile);
         try
         {
             // Re-drive the suspended Bash call. Its permission grant was deliberately
@@ -939,7 +953,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
         var sessionState = _acpSession.State;
         sessionState.Meta.TokenTracker ??= new TokenTracker();
         using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store,
-            popPendingModeAction: _acpSession.PopPendingModeAction);
+            popPendingModeAction: _acpSession.PopPendingModeAction,
+            reasoningProfile: () => Settings.ReasoningProfile);
         try
         {
             await loop.ResolvePendingToolCallsAsync(true, ct);
@@ -999,7 +1014,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
         var sessionState = _acpSession.State;
         sessionState.Meta.TokenTracker ??= new TokenTracker();
         using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store,
-            popPendingModeAction: _acpSession.PopPendingModeAction);
+            popPendingModeAction: _acpSession.PopPendingModeAction,
+            reasoningProfile: () => Settings.ReasoningProfile);
         try
         {
             try
@@ -1042,7 +1058,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
         sessionState.Meta.TokenTracker ??= new TokenTracker();
 
         using var loop = _loopFactory.Create(ResolveLlmClient(), sessionState, sink: this, interaction: _interaction, store: _acpSession.Store,
-            popPendingModeAction: _acpSession.PopPendingModeAction);
+            popPendingModeAction: _acpSession.PopPendingModeAction,
+            reasoningProfile: () => Settings.ReasoningProfile);
 
         try
         {
@@ -1189,8 +1206,8 @@ public sealed class AcpTurnRunner : IAcpEventSink
     public Task OnToolStatusAsync(string callId, string status)
         => _writer.WriteEventAsync("tool_status", new { id = callId, status });
 
-    public Task OnToolEndAsync(string callId, string name, bool ok, double durationMs, string? reason = null, string? errorCode = null)
-        => _writer.WriteEventAsync("tool_end", new { id = callId, name, ok, duration_ms = durationMs, reason, error_code = errorCode });
+    public Task OnToolEndAsync(string callId, string name, bool ok, double durationMs, string? reason = null, string? errorCode = null, int? exitCode = null)
+        => _writer.WriteEventAsync("tool_end", new { id = callId, name, ok, duration_ms = durationMs, reason, error_code = errorCode, exit_code = exitCode });
 
     public Task OnToolResultPreviewAsync(string callId, string preview, string? artifactId)
         => _writer.WriteEventAsync("tool_result_preview", new
@@ -1221,15 +1238,33 @@ public sealed class AcpTurnRunner : IAcpEventSink
             description = description,
         });
 
+    /// <summary>
+    /// Server-advertised reasoning for a model: the capability cache first, keyed
+    /// by the endpoint the session actually resolves to (the backend endpoint when
+    /// one is active, else the config endpoint), falling back to the global startup
+    /// probe result. Same precedence as the conversation loop's per-turn lookup.
+    /// </summary>
+    private OpenMono.Utils.ServerReasoningInfo? ResolvedServerReasoning(string? model)
+    {
+        var cfg = _loopFactory.Config;
+        var endpoint = _acpSession.State.EffectiveContext?.Endpoint
+            ?? _backendRegistry.Get(_acpSession.State.ActiveBackend ?? BackendRegistry.DefaultBackendName)?.Endpoint
+            ?? cfg.Llm.Endpoint;
+        // One resolver for every surface: the capability cache for this endpoint+model, and
+        // the startup probe only when this session is on the default endpoint.
+        return OpenMono.Llm.ReasoningResolver.Info(cfg, endpoint, model);
+    }
+
     private Task EmitThinkingChangedAsync()
     {
-        var profile = ModelReasoningProfile.Resolve(_loopFactory.Config.Llm.Model, _loopFactory.Config.Llm.ServerReasoning);
+        var sessionModel = _acpSession.State.Model ?? _loopFactory.Config.Llm.Model;
+        var profile = ModelReasoningProfile.Resolve(sessionModel, ResolvedServerReasoning(sessionModel));
         var level = _acpSession.State.Meta.ThinkingLevel ?? profile.DefaultLevel;
         var enabled = _acpSession.State.Meta.ThinkingLevel is null
             ? profile.DefaultEnabled && profile.DefaultLevel != "off"
             : _acpSession.State.Meta.ThinkingEnabled;
-        var levels = profile.Kind == ReasoningKind.EffortLevels ? profile.Levels : ["off", "on"];
-        var description = profile.Kind == ReasoningKind.EffortLevels ? ThinkingLevels.Describe(level) : "";
+        var levels = profile.Levels;
+        var description = profile.Kind != ReasoningKind.None ? ThinkingLevels.Describe(level) : "";
         return OnThinkingChangedAsync(level, enabled, levels, description);
     }
 
@@ -1239,14 +1274,14 @@ public sealed class AcpTurnRunner : IAcpEventSink
         {
             kind = "compaction",
             status = "started",
-            title = "Compacting context…",
+            title = "Compacting context",
             reason = reason,
             prompt_tokens = promptTokens,
         });
         await _writer.WriteEventAsync("compacting", new { });
     }
 
-    public Task OnCompactionAsync(int messagesCompressed, double durationSeconds, int checkpointIndex, string? summaryText = null, string? reason = null, int messagesBefore = 0, int messagesAfter = 0, int tokensBefore = 0, int tokensAfter = 0)
+    public Task OnCompactionAsync(int messagesCompressed, double durationSeconds, int checkpointIndex, string? summaryText = null, string? reason = null, int messagesBefore = 0, int messagesAfter = 0, int tokensBefore = 0, int tokensAfter = 0, int chunks = 1)
     {
         var reductionPct = tokensBefore > 0 ? 100 - (tokensAfter * 100 / tokensBefore) : 0;
         var reasonTag = string.IsNullOrWhiteSpace(reason) ? "" : reason == "manual" ? " (manual)" : " (auto)";
@@ -1265,6 +1300,7 @@ public sealed class AcpTurnRunner : IAcpEventSink
             tokens_after = tokensAfter,
             summary_text = summaryText,
             reason = reason,
+            chunks = chunks,
         });
     }
 
@@ -1273,12 +1309,12 @@ public sealed class AcpTurnRunner : IAcpEventSink
         {
             kind = "checkpoint",
             status = "started",
-            title = "Checkpointing context…",
+            title = "Checkpointing context",
             trigger = trigger,
             prompt_tokens = promptTokens,
         });
 
-    public Task OnCheckpointAsync(int messagesCompressed, double durationSeconds, int checkpointIndex, string? summaryText = null, string? trigger = null, int messagesKept = 0, int tokensAfter = 0)
+    public Task OnCheckpointAsync(int messagesCompressed, double durationSeconds, int checkpointIndex, string? summaryText = null, string? trigger = null, int messagesKept = 0, int tokensAfter = 0, bool mergedPrevious = false)
         => _writer.WriteEventAsync("checkpoint", new
         {
             kind = "checkpoint",
@@ -1291,25 +1327,38 @@ public sealed class AcpTurnRunner : IAcpEventSink
             checkpoint_index = checkpointIndex,
             summary_text = summaryText,
             tokens_after = tokensAfter,
+            merged_previous = mergedPrevious,
         });
 
     public Task OnUsageAsync(int inputTokens, int outputTokens, int totalTokens, int contextTokens, int contextWindow, double genTps, double avgTps)
-        => _writer.WriteEventAsync("usage", new
+    {
+        var (checkpointAt, compactAt) = ContextBudget.Thresholds(
+            contextWindow, _loopFactory.Config, _acpSession.State.Meta.ToolDefTokens);
+        return _writer.WriteEventAsync("usage", new
         {
             input_tokens = inputTokens,
             output_tokens = outputTokens,
             total_tokens = totalTokens,
             context_tokens = contextTokens,
             context_window = contextWindow,
+            context_source = _acpSession.State.EffectiveContext is { } eff
+                ? OpenMono.Utils.ContextResolver.SourceName(eff.Source)
+                : null,
+            checkpoint_at_tokens = checkpointAt,
+            compact_at_tokens = compactAt,
             gen_tps = genTps,
             avg_tps = avgTps,
         });
+    }
 
     public Task OnSubAgentLogAsync(string line)
         => _writer.WriteEventAsync("sub_agent_log", new { line });
 
     public Task OnOutputTruncatedAsync(string toolName)
         => _writer.WriteEventAsync("output_truncated", new { tool_name = toolName });
+
+    public Task OnOutputTruncatedAsync(string toolName, string? reason, int thinkingChars)
+        => _writer.WriteEventAsync("output_truncated", new { tool_name = toolName, reason, thinking_chars = thinkingChars });
 
     public Task OnEscalatedAsync(string kind, string scope, string? errorCode = null)
         => _writer.WriteEventAsync("escalated", new { kind, scope, error_code = errorCode });

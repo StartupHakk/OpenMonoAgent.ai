@@ -39,8 +39,35 @@ internal sealed class FakeScriptedRenderer : IRenderer
     public string ReadInput() => string.Empty;
     public string? ShowCommandPicker(CommandRegistry registry) => null;
 
+    /// <summary>Scripted answer that simulates a single Ctrl+C at a prompt. Inside a
+    /// <see cref="BeginCancellablePrompts"/> scope it throws like the TUI does; outside
+    /// one it is answered as an empty line (the TUI just clears the input then).</summary>
+    public const string CtrlC = "\u0003";
+
+    private int _cancelScopes;
+    public int OpenCancelScopes => _cancelScopes;
+    public List<string> Questions { get; } = new();
+
+    public IDisposable BeginCancellablePrompts()
+    {
+        _cancelScopes++;
+        return new PromptCancelScope(() => _cancelScopes--);
+    }
+
+    private string Next(string question)
+    {
+        Questions.Add(question);
+        var a = _answers.Count > 0 ? _answers.Dequeue() : "";
+        if (a == CtrlC)
+        {
+            if (_cancelScopes > 0) throw new PromptCancelledException();
+            return "";
+        }
+        return a;
+    }
+
     public Task<string> AskUserAsync(string question, CancellationToken ct)
-        => Task.FromResult(_answers.Count > 0 ? _answers.Dequeue() : "");
+        => Task.FromResult(Next(question));
 
     public Task<PermissionResponse> AskPermissionAsync(string toolName, string summary, CancellationToken ct)
         => Task.FromResult(PermissionAnswer);
@@ -66,6 +93,11 @@ internal sealed class FakeScriptedRenderer : IRenderer
         if (_secrets.Count > 0)
         {
             var s = _secrets.Dequeue();
+            if (s == CtrlC)
+            {
+                if (_cancelScopes > 0) throw new PromptCancelledException();
+                return Task.FromResult<char[]?>(Array.Empty<char>());
+            }
             return Task.FromResult(s is null ? null : s.ToCharArray());
         }
         return Task.FromResult<char[]?>(Array.Empty<char>());
@@ -83,7 +115,7 @@ internal sealed class FakeScriptedRenderer : IRenderer
 
     public Task<string?> SelectOptionAsync(string title, IReadOnlyList<string> options, int initial, CancellationToken ct)
     {
-        var a = (_answers.Count > 0 ? _answers.Dequeue() : "").Trim();
+        var a = Next(title).Trim();
         if (a.Length == 0) return Task.FromResult<string?>(null);
         return Task.FromResult<string?>(int.TryParse(a, out var idx) && idx >= 1 && idx <= options.Count ? options[idx - 1] : a);
     }

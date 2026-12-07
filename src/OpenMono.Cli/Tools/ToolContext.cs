@@ -41,6 +41,23 @@ public sealed class ToolContext
 
     public int AgentDepth { get; init; } = 0;
 
+    /// <summary>
+    /// Returns the LLM client that serves this session (session backend + model). Sub-agents
+    /// and playbooks use it so their requests go to the same backend, key and model as the
+    /// parent turn. The returned client is shared — callers must not dispose it. Null =
+    /// surface without routing (callers fall back to the default endpoint client).
+    /// </summary>
+    public Func<OpenMono.Llm.ILlmClient>? LlmClientFactory { get; init; }
+
+    /// <summary>The parent session's effective context window (null until resolved).</summary>
+    public EffectiveContext? EffectiveContext { get; init; }
+
+    /// <summary>
+    /// Backend registry used to resolve per-backend web gateway routing for this session.
+    /// Null = use the process-wide registry (<see cref="GatewayCapabilities.SharedRegistry"/>).
+    /// </summary>
+    public OpenMono.Llm.BackendRegistry? Backends { get; init; }
+
     public ToolContext WithAgentDepth(int newDepth) => new()
     {
         ToolRegistry     = this.ToolRegistry,
@@ -62,5 +79,8 @@ public sealed class ToolContext
         Output           = this.Output,
         Interaction      = this.Interaction,
         AgentDepth       = newDepth,
+        LlmClientFactory = this.LlmClientFactory,
+        EffectiveContext = this.EffectiveContext,
+        Backends         = this.Backends,
     };
 }

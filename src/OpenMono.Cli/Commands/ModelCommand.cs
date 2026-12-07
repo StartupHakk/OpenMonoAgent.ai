@@ -84,7 +84,6 @@ public sealed class ModelCommand : ICommand
                 return;
             }
 
-            context.Session.Model = picked;
             Log.Info($"<---SWITCHED-MODEL-TO-{picked}--->");
             await ApplyModelSwitchAsync(context, picked, ct);
             WriteModelDivider(context, picked);
@@ -111,7 +110,6 @@ public sealed class ModelCommand : ICommand
             if (match is not null) target = match;
         }
 
-        context.Session.Model = target;
         Log.Info($"<---SWITCHED-MODEL-TO-{target}--->");
         await ApplyModelSwitchAsync(context, target, ct);
         WriteModelDivider(context, target);
@@ -132,34 +130,56 @@ public sealed class ModelCommand : ICommand
     {
         var endpoint = context.BackendRegistry?.Get(ResolveBackendName(context.Session.ActiveBackend))?.Endpoint
             ?? context.Config.Llm.Endpoint;
-        // Probe with the ACTIVE backend's key — not the default backend's key on
-        // config.Llm — or keyed non-default backends fail the /props probe.
-        var activeName = ResolveBackendName(context.Session.ActiveBackend);
-        string? apiKey = context.BackendRegistry is not null && context.BackendRegistry.HasKey(activeName)
-            ? context.BackendRegistry.GetKey(activeName)
-            : context.Config.Llm.ApiKey;
+        // With a per-backend key the server is remote: never send the default
+        // backend's key there. A keyed non-default backend probes with its own key;
+        // the config key is only a fallback for the default backend.
+        var backendName = ResolveBackendName(context.Session.ActiveBackend);
+        var registryForProbe = context.BackendRegistry;
+        var isDefaultBackend = registryForProbe is null
+            || string.Equals(backendName, BackendRegistry.DefaultBackendName, StringComparison.OrdinalIgnoreCase);
+        var apiKey = registryForProbe?.GetKey(backendName)
+            ?? (isDefaultBackend ? context.Config.Llm.ApiKey : null);
         context.Config.Capabilities.Invalidate(endpoint, model);
         var info = await Utils.ReasoningCapabilityCache
             .ProbeAsync(endpoint, apiKey, ct).ConfigureAwait(false);
         if (info is not null)
             context.Config.Capabilities.Set(endpoint, model, info);
 
-        // Adopt the new model's advertised n_ctx so the ctx gauge denominator
-        // follows the active model. An explicit llm.context_size always wins.
-        if (info?.ContextWindow is > 0 && !context.Config.Llm.ContextSizeExplicit)
-            context.Config.Llm.ContextSize =
-                Utils.ContextSizeResolver.ResolveContextSize(info.ContextWindow, context.Config.Llm.ContextSize);
-
         var settings = context.Session.Settings
             ??= OpenMono.Session.SessionSettings.Attach(
                 context.Session, "tui",
-                reasoningProfile: () => OpenMono.Utils.ModelReasoningProfile.Resolve(
-                    context.Session.Model,
-                    context.Config.Capabilities.Get(endpoint, context.Session.Model) ?? context.Config.Llm.ServerReasoning));
+                reasoningProfile: () => OpenMono.Llm.ReasoningResolver.Profile(context.Config, endpoint, context.Session.Model));
 
-        if (await settings.ClampThinkingToCapabilitiesAsync(ct))
+        // Pipeline-owned switch: the model write + revision bump happen inside the
+        // pipeline, then the new window becomes the ctx gauge denominator (an
+        // explicit llm.context_size always wins via the fallback). When the switch
+        // SHRANK the window below the current forward estimate, the pipeline marks
+        // the session so the next turn folds history (checkpoint, else compaction)
+        // before its request.
+        var clamped = false;
+        var result = await settings.ApplyBackendModelAsync(
+            context.Session.ActiveBackend,
+            model,
+            resolveWindow: async c =>
+            {
+                var resolver = Utils.ContextResolver.Shared;
+                resolver.Invalidate(endpoint, model);
+                return await resolver.ResolveForSessionAsync(
+                    context.Session, context.BackendRegistry ?? resolver.Registry, context.Config, c)
+                    .ConfigureAwait(false);
+            },
+            fallbackContextSize: () => context.Config.Llm.ContextSize,
+            estimateForward: () => Utils.TokenEstimate.EstimatePayload(context.Session.Messages),
+            clampThinking: async c => clamped = await settings.ClampThinkingToCapabilitiesAsync(c),
+            ct).ConfigureAwait(false);
+
+        if (clamped)
             context.Renderer.WriteInfo(
                 $"Thinking level adjusted to '{context.Session.Meta.ThinkingLevel}' for '{model}'.");
+        if (result is { PendingShrink: true })
+            context.Renderer.WriteInfo(
+                $"Context window is now {result.NewWindow} tokens; the conversation will be " +
+                "checkpointed or compacted before the next request.");
     }
 
     /// <summary>

@@ -310,7 +310,7 @@ Override any of these in `settings.json` under `llm.*` or per-model under `model
 
 ## Context window and parallel users
 
-The KV cache for the full context is allocated at startup. `--parallel N` splits it equally across slots:
+The KV cache for the full context is allocated at startup. On llama.cpp, `--parallel N` splits it equally across slots (unless `LLAMA_KV_UNIFIED=1`, where all slots share one pool on demand):
 
 | Mode | Context | Per-user context |
 |------|---------|-----------------|
@@ -320,6 +320,23 @@ The KV cache for the full context is allocated at startup. `--parallel N` splits
 
 For a single-user setup (typical), keep `--parallel 1` to maximise context. To add users, edit `docker/docker-compose.override.yml`.
 
+Strata is different: every slot keeps its own K/V for the whole context, so
+adding slots does not shorten anyone's window (see [STRATA.md](STRATA.md)).
+
+What the agent reads: `/props` `default_generation_settings.n_ctx` (already the
+per-slot value on llama.cpp — never multiplied by `total_slots`), `/props`
+`n_ctx`, `/slots` `n_ctx`, and Strata's `/health` `max_context`. A backend in
+`backends.json` may carry `"context_size"` as a fallback for servers that
+report nothing. See [CONFIG.md](CONFIG.md#context-window-per-session).
+
+The optional llama-server knobs `LLAMA_SPEC_TYPE`, `LLAMA_CACHE_RAM`,
+`LLAMA_CTX_CHECKPOINTS`, `LLAMA_CHECKPOINT_MIN_STEP` and `LLAMA_KV_UNIFIED` are
+only written into the generated compose file when the image's llama.cpp build
+supports them (b11723+ for `--spec-type`, b10969+ for the others). Stock images
+carry the build in their tag; for the Prism fork the upstream base build is
+`prism_upstream_build` in `versions.json` — while it is `unknown`, those knobs
+are skipped with a warning instead of stopping the server.
+
 ---
 
 ## Backends (multiple inference endpoints)
@@ -328,10 +345,12 @@ A **backend** is a named inference endpoint (e.g. your local llama.cpp server, a
 Ollama, OpenAI). You can configure several and switch between them **at runtime, per session,
 without restarting the agent.**
 
-Backends live in `~/.openmono/backends.json` (0600). **Which backend is the default is a flag
+Backends live in `~/.openmono/backends.json` (0600). API keys live in `~/.openmono/backend-secrets.json` (0600) and are not written to `backends.json`. **Which backend is the default is a flag
 on the entry itself** — exactly one entry carries `"default": true`, and that is what a new
 session starts on; every other entry is reachable via `/models`. If no entry is flagged, the
-one named `default` (seeded from `llm.endpoint` in `settings.json`) is used.
+legacy `_default_backend` pointer, then a lone entry, is used. (`default` is also accepted as an alias for
+the flagged default; an older seeded entry literally named `default` is merged or renamed by the
+one-time migration, see [`CONFIG.md`](CONFIG.md#one-connection-model).)
 
 ### Config file format
 
@@ -342,8 +361,7 @@ one named `default` (seeded from `llm.endpoint` in `settings.json`) is used.
     "endpoint": "http://relay.example:10422",   // OpenAI-compatible endpoint
     "default_model": "Qwen3.8-27B-UD-Q4_K_M",  // model used when switching to this backend
     "provider_type": "openai-compat",           // only "openai-compat" is supported
-    "is_local": false,
-    "api_key": "..."                            // optional; 0600 file, never logged
+    "is_local": false
   },
   "local": {
     "name": "local",
@@ -357,8 +375,7 @@ one named `default` (seeded from `llm.endpoint` in `settings.json`) is used.
     "name": "remote-gpu",
     "nickname": "remote-gpu",                     // optional display name shown in menus
     "endpoint": "http://relay.example:10070",
-    "default_model": "qwen3.8-flash-next-iq3_s",
-    "api_key": "..."
+    "default_model": "qwen3.8-flash-next-iq3_s"
   }
 }
 ```
@@ -371,7 +388,7 @@ one named `default` (seeded from `llm.endpoint` in `settings.json`) is used.
 | `default_model` | no | Model adopted when you switch to this backend. Leave unset and the backend's own `/v1/models` response is the truth. |
 | `is_local` | no | `true` for on-box servers (endpoint reachable via loopback on the host). A key is still required whenever the server enforces one. |
 | `default` | no | `true` marks this entry as the default backend new sessions start on. Only one entry should carry it; the first one wins. Written by the extension's "make default" control or `openmono config backends set-default`. |
-| `api_key` | no | Persisted in the 0600 file so the backend survives restarts. Can also be supplied at runtime (kept in memory only). |
+| `api_key` | no | Not stored in this file. `openmono config backends set-key` / `--key-file` / `--key-stdin` and the ACP create endpoint write it to `backend-secrets.json` (0600). A legacy `api_key` left in `backends.json` is moved there the next time the agent loads the file. |
 
 ### Runtime commands (TUI / terminal)
 
@@ -381,8 +398,11 @@ one named `default` (seeded from `llm.endpoint` in `settings.json`) is used.
 | `/models list` | Non-interactive listing, same offline annotation. |
 | `/models set NAME` | Switch the current session to `NAME` (name or nickname). Takes effect on the next message. |
 | `/models NAME` | Shorthand for `set`. |
-| `/models add NAME endpoint [--model=X] [--nickname=N]` | Add a backend (prompts for the API key, stored in memory). |
-| `/models remove NAME` | Remove a backend from the registry. |
+| `/models add` | Wizard: name, endpoint, API key (masked), default model, nickname, web gateway and its key (masked), then confirm. Saved to `backends.json` (key in `backend-secrets.json`, 0600) — the same writer as `openmono config backends add`. A single **Ctrl+C** at any step cancels, saves nothing and returns to the TUI. |
+| `/models add NAME endpoint [--model=X] [--nickname=N] [--web-gateway=URL]` | One-line add; prompts for the key with a masked prompt and saves like the wizard. |
+| `/models edit NAME` | Wizard over a saved backend's fields (Enter keeps a value, `-` clears it); saves only what changed, like `openmono config backends set`. Ctrl+C cancels without saving. |
+| `/models remove NAME` | Delete a saved backend from `backends.json` and its keys from `backend-secrets.json` (same writer as `openmono config backends remove`), then from the running registry. |
+| `/models gateway NAME URL\|none` | Set (masked prompt for its key; Ctrl+C cancels, saves nothing) or clear a saved backend's web gateway; saved like `openmono config backends set --web-gateway`. |
 
 Switching is **session-scoped**: other sessions keep their own backend. The active backend's
 default model is adopted automatically (you can still override the model name with `/model`).
@@ -395,10 +415,10 @@ one; both paths edit the identical shared file.
 
 ```
 openmono config backends list
-openmono config backends add <name> --endpoint <url> [--model <m>] [--nickname <n>] [--key <k>] [--local true|false]
+openmono config backends add <name> --endpoint <url> [--model <m>] [--nickname <n>] [--key-file <path> | --key-stdin] [--local true|false]
 openmono config backends remove <name>
 openmono config backends set-default <name>   # make it the default for new sessions
-openmono config backends set-key <name> <key>     # pass an empty <key> to clear
+openmono config backends set-key <name> --key-file <path>   # or --key-stdin; set-key <name> "" clears
 ```
 
 With `--model` omitted, `add` probes `<endpoint>/v1/models`: a **single** advertised model is
@@ -407,9 +427,10 @@ case); a multi-model server or an unreachable endpoint leaves it blank and the M
 the backend until it is reachable. `is_local` is derived from the endpoint host (loopback,
 `localhost`, `host.docker.internal` → local, no key required); `--local false` overrides.
 
-Writes directly to `~/.openmono/backends.json` (0600) — useful for provisioning relays from
+Writes definitions to `~/.openmono/backends.json` (0600) and API keys to
+`~/.openmono/backend-secrets.json` (0600) — useful for provisioning relays from
 setup scripts. The host `~/.openmono` directory is bind-mounted into the sandbox container,
-so host and container commands operate on the same file.
+so host and container commands operate on the same files.
 
 #### Where each door lives, and what it persists
 
@@ -417,19 +438,22 @@ so host and container commands operate on the same file.
 |------|---------|--------------------------|--------------------------------|
 | `openmono config backends …` (launcher) | host (bash + jq) | yes, immediately | the ACP server reloads on its next `/backends` or `/models` read; TUI sees it at next start |
 | `openmono config backends …` (container agent binary) | inside the container | yes, immediately | same file, same reload behavior |
-| TUI `/models add` | inside the running agent | **no** — in-memory only | already active; lost on restart unless also added via CLI/extension |
+| TUI `/models add`, `/models edit` | inside the running agent | yes, on confirm (same writer as `config backends add/set`) | immediately (same process) |
 | VS Code / Cursor extension | host, via the agent's ACP HTTP API | yes (`SaveToFile` on create) | immediately (same process) |
-| `openmono config set llm.endpoint …` | host (launcher) | mirrors into the `default` entry (see below) | next agent start; ACP read handlers reload on demand |
+| `openmono config set llm.endpoint\|model\|context_size\|api_key …` | host (launcher) or container binary | yes: edits the default backend (same writer as `config backends set`) | the ACP server reloads on its next read; TUI at next start |
 
 
-`openmono config set llm.endpoint <url>` / `openmono config set llm.api_key <key>` address a
-different surface: they rewrite `settings.json`, which seeds the `default` backend when
-`backends.json` has no explicit default. When `backends.json` already exists and its default
-still points at `default`, these commands also **mirror the value into the `default` entry**
-of `backends.json` (printed in the command output), so a stale entry can never shadow the new
-setting. If you moved the default to a named backend (`set-default`), mirroring stops — the
-named entry is authoritative. Named backends are never touched by `config set`; use
-`backends add` to add a second endpoint.
+`openmono config set llm.endpoint <url>` / `llm.model` / `llm.context_size` /
+`openmono config set llm.api_key --key-stdin` are the same operation as
+`openmono config backends set <default-backend> …`: they edit the **flagged default backend** in
+`backends.json` (key in `backend-secrets.json`). With no backend yet, the first one creates it
+(`local` for a loopback endpoint, else `relay-<port>`). `settings.json` keeps only a compatibility
+copy of `llm.endpoint` / `llm.model` for older images. Other backends are never touched by
+`config set llm.*`; use `config backends add` / `set` for them.
+
+A backend with `"managed": "local"` is this machine's own inference server; the installers and
+`openmono upgrade` keep its endpoint and key in step (one key per server, never rotated by a
+re-install) without changing which backend is the default.
 
 ### Two-level model selection
 
@@ -455,7 +479,7 @@ the extension can list, create, remove, and switch backends — including by nic
 | Method & path | Purpose | Body / response |
 |---------------|---------|-----------------|
 | `GET /api/v1/backends` | List backends | `{ backends: [{ name, endpoint, nickname, default_model, provider_type, is_local, has_key }] }` — keys are never exposed. |
-| `POST /api/v1/backends` | Create/update a backend | `{ name, endpoint, default_model?, nickname?, provider_type?, is_local?, api_key? }` → `{ ok, name, endpoint, has_key }`. `api_key` is in-memory only. |
+| `POST /api/v1/backends` | Create/update a backend | `{ name, endpoint, default_model?, nickname?, provider_type?, is_local?, api_key? }` → `{ ok, name, endpoint, has_key }`. `api_key` is stored in `backend-secrets.json`, not `backends.json`, and is not returned. |
 | `DELETE /api/v1/backends/{name}` | Remove a backend | 204 / 404. |
 | `PUT /api/v1/backends/{name}/default` | Make a backend the default for new sessions | optional `{ "model": "..." }` → `{ ok, default_backend, default_model }`. 404 unknown backend. |
 | `POST /api/v1/sessions/{id}/backend` | Switch a session's backend | `{ backend, api_key? }` — `backend` is a name **or nickname** → `{ ok, backend, model, has_key }`. 404 unknown session, 400 unknown backend, `ok: false, error: "no_api_key"` when a remote backend has no key. |
@@ -466,15 +490,20 @@ Notes for the extension:
 - `GET /api/v1/sessions/{id}` returns `active_backend`.
 - The menu's **offline** annotation is computed client-side by probing `/v1/models` (5 s
 timeout per backend, in parallel); the extension can do the same to badge dead relays.
-- `has_key` is advisory: a persisted key in `backends.json` loads at startup; a key supplied
-via `POST` lives in memory until process exit.
+- `has_key` is advisory: a key in `backend-secrets.json` loads at startup. A legacy
+  `api_key` in `backends.json` is moved into that file on load. A key supplied via
+  `POST /api/v1/backends` is persisted to the secrets file.
+- Every ACP request needs `Authorization: Bearer` with the container's current token (see [SETUP](SETUP.md#vs-code--cursor-extension)).
+  `POST` / `PUT` / `PATCH` / `DELETE` also need `Content-Type: application/json`.
 
 ### Key handling
 
-- Keys are kept **in memory** while the process runs. A persisted `api_key` in
-  `backends.json` is the only on-disk form, and the file is written 0600.
-- `/models add` and the TUI prompt store the key in memory for the session lifetime;
-  re-entering it after a restart is only needed if it was never persisted.
+- Keys are kept **in memory** while the process runs and persisted to
+  `~/.openmono/backend-secrets.json` (0600). `backends.json` does not contain them.
+- `/models add` and `/models edit` read keys only from a masked prompt and persist them to
+  `backend-secrets.json`; they never appear on a command line, in logs or in the transcript.
+  The key prompt shown by `/models set` for a backend with no stored key keeps that key in
+  memory for the session only.
 - Keys are never logged and never returned by `GET /api/v1/backends` (only `has_key`).
 
 ---

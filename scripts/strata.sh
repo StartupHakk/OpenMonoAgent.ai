@@ -21,6 +21,7 @@ set -euo pipefail
 #   strata.sh check            # hardware preflight (no changes besides Strata's own python venv probe)
 #   strata.sh install [--yes] [--family qwen --model IQ2_XS ...]  # clone + auto-install CUDA 13.x if needed + ./setup.sh --no-start
 #   strata.sh start            # launch run-<model>.sh detached, wait for /health
+#   strata.sh bridge-start|bridge-stop   # the docker-bridge relay that lets the agent container reach Strata
 #   strata.sh stop             # stop the server process
 #   strata.sh status           # /health + /v1/models summary (for `openmono status`)
 #   strata.sh logs [--tail N]  # tail the server log
@@ -38,8 +39,10 @@ set -euo pipefail
 #   INFERENCE_PARALLEL parallel slots (batch)     (default: setup picks, 1)
 #   STRATA_PARALLEL legacy alias for INFERENCE_PARALLEL (read-only migration)
 #   STRATA_DATA_DIR model-file dir               (default <STRATA_DIR>-data next to Strata)
-#   STRATA_HOST    bind address                  (default 0.0.0.0 so the agent container can reach it)
-#   STRATA_API_KEY key Strata requires           (default: LLAMA_API_KEY from docker/.env)
+#   STRATA_HOST    address Strata binds          (default 127.0.0.1; a non-loopback address needs a key)
+#   STRATA_BRIDGE_HOST docker-bridge address the container relay listens on
+#                  (default: auto-detected docker bridge gateway; off = no relay)
+#   STRATA_API_KEY key Strata requires           (default: docker/.llama-api-key, else LLAMA_API_KEY in docker/.env)
 # ──────────────────────────────────────────────────────────────────────────────
 
 STRATA_REPO="https://github.com/Niko1221/Strata.git"
@@ -76,15 +79,23 @@ STRATA_ENV_FILE="$OPENMONO_STATE_DIR/strata.env"
 STRATA_PID_FILE="$OPENMONO_STATE_DIR/strata.pid"
 STRATA_LOG="$OPENMONO_STATE_DIR/strata-server.log"
 
-# Bind address + shared API key — mirror the llama.cpp backend, which starts
-# with `--host 0.0.0.0 --api-key $LLAMA_API_KEY`. Strata defaults to 127.0.0.1,
-# which the agent CONTAINER cannot reach on Linux (its host.docker.internal is
-# the docker bridge, not loopback), so the agent got "Connection refused".
-STRATA_HOST="${STRATA_HOST:-0.0.0.0}"
-STRATA_API_KEY="${STRATA_API_KEY:-}"    # empty: fall back to docker/.env, else no auth
+# Bind address + shared API key. Strata listens on loopback only. On Linux the
+# agent CONTAINER reaches the host as host.docker.internal, which is the docker
+# bridge gateway address, not loopback — so a small relay (scripts/lib/tcp-forward.py)
+# listens on that bridge address and forwards to Strata. The bridge address is
+# not the LAN: nothing outside this machine can reach the model. Serving other
+# machines is an explicit opt-in (STRATA_HOST=<address>) and requires a key.
+STRATA_HOST="${STRATA_HOST:-127.0.0.1}"
+STRATA_BRIDGE_HOST="${STRATA_BRIDGE_HOST:-}"
+STRATA_API_KEY="${STRATA_API_KEY:-}"    # empty: key file, then docker/.env, else no auth
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 DOCKER_ENV_FILE="$REPO_DIR/docker/.env"
+STRATA_KEY_FILE="${OPENMONO_INFERENCE_KEY_FILE:-$REPO_DIR/docker/.llama-api-key}"
+STRATA_BRIDGE_PID_FILE="${OPENMONO_STATE_DIR:-$HOME/.openmono}/strata-bridge.pid"
+STRATA_BRIDGE_LOG="${OPENMONO_STATE_DIR:-$HOME/.openmono}/strata-bridge.log"
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/lib/curl-key.sh"
 
 # Strata's engine is built with CUDA 13.0 and refuses to compile against
 # anything older (setup.py: need_cuda = (13, 0)).
@@ -155,30 +166,127 @@ load_env() {
     INFERENCE_PARALLEL="${INFERENCE_PARALLEL:-${STRATA_PARALLEL:-}}"
 }
 
-strata_base_url() { echo "http://127.0.0.1:${INFERENCE_PORT}"; }
+strata_is_loopback() {
+    case "${1:-}" in 127.*|localhost|::1) return 0 ;; *) return 1 ;; esac
+}
 
-# The API key Strata should require: STRATA_API_KEY, else the LLAMA_API_KEY the
-# llama.cpp backend uses (read from docker/.env) — the same value the agent
-# sends as a bearer token. Empty means Strata accepts any key.
+strata_is_wildcard() {
+    case "${1:-}" in 0.0.0.0|::|"*") return 0 ;; *) return 1 ;; esac
+}
+
+# Address host-side probes use: the bind address, or loopback for a wildcard bind.
+strata_probe_host() {
+    if [[ -z "$STRATA_HOST" ]] || strata_is_wildcard "$STRATA_HOST"; then
+        echo 127.0.0.1
+    else
+        echo "$STRATA_HOST"
+    fi
+}
+
+strata_base_url() { echo "http://$(strata_probe_host):${INFERENCE_PORT}"; }
+
+# The API key Strata should require: STRATA_API_KEY, else the shared server key
+# file (docker/.llama-api-key, 0600), else the LLAMA_API_KEY in docker/.env — the
+# same value the agent sends as a bearer token. Empty means Strata accepts any key.
 strata_api_key() {
+    local key=""
     if [[ -n "$STRATA_API_KEY" ]]; then printf '%s' "$STRATA_API_KEY"; return 0; fi
-    [[ -f "$DOCKER_ENV_FILE" ]] && sed -n 's/^LLAMA_API_KEY=//p' "$DOCKER_ENV_FILE" | head -1 || true
+    if [[ -r "$STRATA_KEY_FILE" ]]; then
+        IFS= read -r key < "$STRATA_KEY_FILE" || true
+        key="${key%$'\r'}"
+    fi
+    if [[ -z "$key" && -f "$DOCKER_ENV_FILE" ]]; then
+        key="$(sed -n 's/^LLAMA_API_KEY=//p' "$DOCKER_ENV_FILE" | head -1 || true)"
+    fi
+    printf '%s' "$key"
+}
+
+# A bind that other machines can reach must be keyed: refuse to start otherwise.
+strata_check_bind() {
+    if ! strata_is_loopback "$STRATA_HOST" && [[ -z "$(strata_api_key)" ]]; then
+        err "STRATA_HOST=$STRATA_HOST is reachable from other machines but no API key is set."
+        err "Create the shared key first (openmono setup), or use the default loopback bind."
+        return 1
+    fi
+}
+
+# Address the container relay listens on: STRATA_BRIDGE_HOST, else the docker
+# bridge gateway. Prints nothing when no relay is wanted (explicit off, a
+# wildcard bind that already covers the bridge) or no bridge exists (no Docker).
+strata_bridge_ip() {
+    local ip=""
+    case "${STRATA_BRIDGE_HOST:-}" in off|none|false|0) return 0 ;; esac
+    strata_is_wildcard "$STRATA_HOST" && return 0
+    if [[ -n "${STRATA_BRIDGE_HOST:-}" ]]; then
+        ip="$STRATA_BRIDGE_HOST"
+    else
+        if command -v docker >/dev/null 2>&1; then
+            ip="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null || true)"
+        fi
+        if [[ ! "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && command -v ip >/dev/null 2>&1; then
+            ip="$(ip -4 -o addr show dev docker0 2>/dev/null | awk '{split($4, a, "/"); print a[1]; exit}' || true)"
+        fi
+    fi
+    [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && printf '%s' "$ip"
+    return 0
+}
+
+bridge_forward_running() {
+    local pid
+    [[ -f "$STRATA_BRIDGE_PID_FILE" ]] || return 1
+    pid="$(cat "$STRATA_BRIDGE_PID_FILE" 2>/dev/null || true)"
+    [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null && ps -p "$pid" -o args= 2>/dev/null | grep -q 'tcp-forward\.py'
+}
+
+bridge_forward_stop() {
+    local pid
+    if bridge_forward_running; then
+        pid="$(cat "$STRATA_BRIDGE_PID_FILE")"
+        kill "$pid" 2>/dev/null || true
+    fi
+    rm -f "$STRATA_BRIDGE_PID_FILE"
+}
+
+# Start (or keep) the container relay: <bridge address>:<port> -> Strata. Safe to
+# call before Strata is up (connections just fail until it is). Never fatal.
+bridge_forward_start() {
+    local ip
+    ip="$(strata_bridge_ip)"
+    if [[ -z "$ip" ]]; then
+        bridge_forward_stop
+        return 0
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        warn "python3 not found — cannot start the container relay; the agent container will not reach Strata."
+        return 0
+    fi
+    if bridge_forward_running && ps -p "$(cat "$STRATA_BRIDGE_PID_FILE")" -o args= | grep -qF -- "$ip $INFERENCE_PORT "; then
+        return 0
+    fi
+    bridge_forward_stop
+    mkdir -p "$OPENMONO_STATE_DIR"
+    nohup python3 "$SCRIPT_DIR/lib/tcp-forward.py" "$ip" "$INFERENCE_PORT" "$(strata_probe_host)" "$INFERENCE_PORT" \
+        >> "$STRATA_BRIDGE_LOG" 2>&1 &
+    echo "$!" > "$STRATA_BRIDGE_PID_FILE"
+    sleep "${STRATA_BRIDGE_SETTLE:-0.3}"
+    if ! bridge_forward_running; then
+        rm -f "$STRATA_BRIDGE_PID_FILE"
+        warn "Could not listen on $ip:$INFERENCE_PORT for the agent container (see $STRATA_BRIDGE_LOG)."
+        warn "If a Strata started before this update still holds the port, restart it: strata.sh restart"
+        return 0
+    fi
+    info "Container relay: $ip:$INFERENCE_PORT -> $(strata_probe_host):$INFERENCE_PORT (docker bridge only, not the LAN)"
 }
 
 # curl against Strata, adding the shared key when one is set. Strata gates
 # /v1/models, /props, /slots and /status behind it (NOT /health).
 strata_curl() {
-    local key; key="$(strata_api_key)"
-    if [[ -n "$key" ]]; then
-        curl -H "Authorization: Bearer $key" "$@"
-    else
-        curl "$@"
-    fi
+    om_bearer_curl "$(strata_api_key)" "$@"
 }
 
-# Point the model's run config at a container-reachable bind + the shared API
-# key (mirrors the llama.cpp backend). Passed to Strata's setup on install; this
-# also repairs installs made before that and any manual edits. Idempotent.
+# Point the model's run config at the loopback bind + the shared API key. Runs on
+# every start, so it also repairs installs made before this (a 0.0.0.0 host, a
+# group-readable config) and manual edits. Idempotent.
 ensure_server_config() {
     local run_script="$1" cfg_path key
     # Strata's run script quotes EVERY token, the flag included — the line reads
@@ -200,28 +308,10 @@ ensure_server_config() {
         warn "python3 not found — skipping the Strata run-config update (host/api-key)."
         return 0
     fi
-    key="$(strata_api_key)"
-    python3 - "$cfg_path" "$STRATA_HOST" "$key" "$INFERENCE_PARALLEL" <<'PY' || true
-import json, sys
-path, host, key, parallel = sys.argv[1], sys.argv[2], (sys.argv[3] if len(sys.argv) > 3 else ""), (sys.argv[4] if len(sys.argv) > 4 else "")
-try:
-    cfg = json.load(open(path))
-except Exception:
-    sys.exit(0)
-changed = []
-if host and cfg.get("host") != host:
-    cfg["host"] = host; changed.append("host=" + host)
-if key and cfg.get("api_key") != key:
-    cfg["api_key"] = key; changed.append("shared api key")
-if parallel and str(cfg.get("parallel")) != str(parallel):
-    try:
-        cfg["parallel"] = int(parallel); changed.append("parallel=" + str(parallel))
-    except ValueError:
-        pass
-if changed:
-    json.dump(cfg, open(path, "w"), indent=1)
-    print("[strata] run config updated (" + ", ".join(changed) + "): " + path)
-PY
+    # The key reaches the helper through its environment, not argv; the helper
+    # replaces the file atomically and leaves it 0600 (it holds the key).
+    OM_STRATA_KEY="$(strata_api_key)" python3 "$SCRIPT_DIR/lib/strata-config.py" "$cfg_path" \
+        --host "$STRATA_HOST" --parallel "$INFERENCE_PARALLEL" --label strata || true
 }
 
 ensure_clone() {
@@ -631,11 +721,10 @@ cmd_install() {
     [[ -n "$INFERENCE_PORT" ]] && setup_args+=(--port "$INFERENCE_PORT")
     [[ -n "$INFERENCE_PARALLEL" ]] && setup_args+=(--parallel "$INFERENCE_PARALLEL")
     [[ -n "$STRATA_DATA_DIR" ]] && setup_args+=(--data-dir "$STRATA_DATA_DIR")
-    # Bind a container-reachable address and share the agent's API key, exactly
-    # like the llama.cpp backend (--host 0.0.0.0 --api-key $LLAMA_API_KEY).
+    # Bind loopback. The key is NOT passed here (it would sit in this process's
+    # argv); ensure_server_config writes it into the 0600 run config before the
+    # first start, and setup runs with --no-start.
     setup_args+=(--host "$STRATA_HOST")
-    local _strata_key; _strata_key="$(strata_api_key)"
-    [[ -n "$_strata_key" ]] && setup_args+=(--api-key "$_strata_key")
     setup_args+=(--no-start)
     info "CUDA toolchain (Strata needs >= ${CUDA_MIN} to compile the engine on Linux):"
     print_cuda_status
@@ -693,13 +782,15 @@ cmd_install() {
 }
 
 server_wait_healthy() {
-    local tries="${1:-36}" url
+    # STRATA_WAIT_STEPS / STRATA_WAIT_SECS override the probe count and interval
+    # (tests run fast); the defaults are unchanged.
+    local tries="${STRATA_WAIT_STEPS:-${1:-36}}" secs="${STRATA_WAIT_SECS:-5}" url
     url="$(strata_base_url)/health"
     for ((i = 1; i <= tries; i++)); do
         if curl -sf "$url" &>/dev/null; then
             return 0
         fi
-        sleep 5
+        sleep "$secs"
         printf "."
     done
     return 1
@@ -707,8 +798,10 @@ server_wait_healthy() {
 
 cmd_start() {
     load_env
+    strata_check_bind || exit 1
     if use_rtx3060_cli; then
-        exec bash "$SCRIPT_DIR/rtx3060-12gb.sh" serve "$@"
+        # rtx3060-12gb.sh serve starts the container relay itself.
+        STRATA_HOST="$STRATA_HOST" exec bash "$SCRIPT_DIR/rtx3060-12gb.sh" serve "$@"
     fi
     if use_qwen4_cli; then
         exec bash "$SCRIPT_DIR/qwen4.sh" serve "$@"
@@ -718,6 +811,7 @@ cmd_start() {
         exit 1
     fi
     if curl -sf "$(strata_base_url)/health" &>/dev/null; then
+        bridge_forward_start
         ok "Strata already serving at $(strata_base_url)"
         return 0
     fi
@@ -730,6 +824,7 @@ cmd_start() {
     # Make sure the run config binds a container-reachable address and carries
     # the shared API key (repairs installs made before setup got --host/--api-key).
     ensure_server_config "$run_script"
+    bridge_forward_start
     info "Starting Strata ($run_script) detached ..."
     mkdir -p "$OPENMONO_STATE_DIR"
     # Strata's run script is foreground-oriented; detach so the shell returns.
@@ -748,6 +843,7 @@ cmd_start() {
 
 cmd_stop() {
     load_env
+    bridge_forward_stop
     if use_rtx3060_cli; then
         exec bash "$SCRIPT_DIR/rtx3060-12gb.sh" stop "$@"
     fi
@@ -849,6 +945,8 @@ case "${1:-help}" in
     check)         shift; cmd_check "$@" ;;
     install)       shift; cmd_install "$@" ;;
     start)         shift; cmd_start "$@" ;;
+    bridge-start)  load_env; bridge_forward_start ;;
+    bridge-stop)   load_env; bridge_forward_stop ;;
     stop)          shift; cmd_stop "$@" ;;
     status)        shift; cmd_status "$@" ;;
     logs)          shift; cmd_logs "$@" ;;

@@ -12,7 +12,7 @@
 # MC_-prefixed to avoid clobbering the host's shell.
 # ──────────────────────────────────────────────────────────────────────────────
 
-MC_SETTINGS_FILE="${OPENMONO_SETTINGS_FILE:-$HOME/.openmono/settings.json}"
+MC_SETTINGS_FILE="${OPENMONO_SETTINGS_FILE:-$(_omc="$HOME/.openmono-config"; [[ -f "$_omc/settings.json" ]] || _omc="$HOME/.openmono"; printf %s "$_omc")/settings.json}"
 MC_REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../" && pwd)"
 MC_ENV_FILE="${OPENMONO_DOCKER_ENV:-$MC_REPO_DIR/docker/.env}"
 

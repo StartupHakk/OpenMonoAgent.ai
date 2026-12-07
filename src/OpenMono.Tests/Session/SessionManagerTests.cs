@@ -45,6 +45,115 @@ public class SessionManagerTests : IDisposable
     }
 
     [Fact]
+    public async Task SaveAndLoad_RoundTripsContextFieldsOnHeaderAndCheckpoints()
+    {
+        var session = SessionManager.CreateSession();
+        session.Model = "m1";
+        session.ActiveBackend = "gpu2";
+        session.EffectiveContext = new EffectiveContext(32768, ContextSizeSource.Server, "http://x/v1", "m1", 1, null, DateTime.UtcNow);
+        for (var i = 0; i < 4; i++)
+            session.AddMessage(new Message { Role = MessageRole.User, Content = $"m{i}" });
+        session.Checkpoints.Add(new CheckpointEntry
+        {
+            Id = "c1", CreatedAt = DateTime.UtcNow, TurnIndex = 1, CutoffMessageIndex = 2, Summary = "s",
+            Model = "m1", Backend = "gpu2", ContextSize = 32768,
+            CutoffAnchor = CheckpointEntry.AnchorFor(session.Messages[2]),
+        });
+        session.CheckpointCutoffIndex = 2;
+
+        await _manager.SaveAsync(session, CancellationToken.None);
+        var loaded = (await _manager.LoadAsync(session.Id, CancellationToken.None))!;
+
+        loaded.Meta.PersistedContextSize.Should().Be(32768);
+        loaded.Meta.PersistedContextSizeSource.Should().Be("server");
+        loaded.Meta.WindowReconcilePending.Should().BeTrue();
+        loaded.EffectiveContext.Should().BeNull("the live window is re-resolved per process");
+        var cp = loaded.Checkpoints.Should().ContainSingle().Subject;
+        cp.Model.Should().Be("m1");
+        cp.Backend.Should().Be("gpu2");
+        cp.ContextSize.Should().Be(32768);
+        loaded.CheckpointCutoffIndex.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task Load_OldFormatFilesWithoutNewFields_LoadUnchanged()
+    {
+        var sessionsDir = Path.Combine(_tempDir, "sessions");
+        const string id = "sess_oldformat01";
+        var ts = new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+        File.WriteAllLines(Path.Combine(sessionsDir, $"2026-01-02_{id}.jsonl"),
+        [
+            $"{{\"session_id\":\"{id}\",\"started_at\":\"2026-01-02T03:04:05Z\",\"working_directory\":\"/w\",\"model\":\"old\",\"turn_count\":2,\"revision\":3}}",
+            $"{{\"role\":\"user\",\"content\":\"a\",\"timestamp\":\"{ts:o}\"}}",
+            $"{{\"role\":\"assistant\",\"content\":\"b\",\"timestamp\":\"{ts.AddSeconds(1):o}\"}}",
+            $"{{\"role\":\"user\",\"content\":\"c\",\"timestamp\":\"{ts.AddSeconds(2):o}\"}}",
+        ]);
+        File.WriteAllText(Path.Combine(sessionsDir, $"2026-01-02_{id}.checkpoints.json"),
+            $"[{{\"id\":\"c\",\"created_at\":\"{ts.AddSeconds(3):o}\",\"turn_index\":1,\"cutoff_message_index\":2,\"summary\":\"sum\",\"messages_compressed\":2}}]");
+
+        var loaded = (await _manager.LoadAsync(id, CancellationToken.None))!;
+
+        loaded.Model.Should().Be("old");
+        loaded.Messages.Should().HaveCount(3);
+        loaded.Meta.PersistedContextSize.Should().BeNull();
+        var cp = loaded.Checkpoints.Should().ContainSingle().Subject;
+        cp.Model.Should().BeNull();
+        cp.CutoffAnchor.Should().BeNull();
+        cp.MergedPrevious.Should().BeNull();
+        loaded.CheckpointCutoffIndex.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task Load_DropsStaleCheckpoints_OutOfRange_AnchorMismatch_OrOlderThanCompaction()
+    {
+        var session = SessionManager.CreateSession();
+        session.AddMessage(new Message { Role = MessageRole.System, Content = "sys", Timestamp = DateTime.UtcNow.AddMinutes(-10) });
+        session.AddMessage(new Message { Role = MessageRole.User, Content = "[Conversation summary — 10 messages compacted, 0 large tool outputs evicted]\n\nS", Timestamp = DateTime.UtcNow.AddMinutes(-5) });
+        session.AddMessage(new Message { Role = MessageRole.Assistant, Content = "Understood.", Timestamp = DateTime.UtcNow.AddMinutes(-5) });
+        session.AddMessage(new Message { Role = MessageRole.User, Content = "q", Timestamp = DateTime.UtcNow.AddMinutes(-4) });
+        session.AddMessage(new Message { Role = MessageRole.Assistant, Content = "a", Timestamp = DateTime.UtcNow.AddMinutes(-3) });
+        session.Checkpoints.AddRange(
+        [
+            // Taken before the compaction summary was written (pre-fix stale file).
+            new CheckpointEntry { Id = "pre", CreatedAt = DateTime.UtcNow.AddMinutes(-8), TurnIndex = 1, CutoffMessageIndex = 3, Summary = "x" },
+            // Cutoff beyond the message list (truncated file).
+            new CheckpointEntry { Id = "range", CreatedAt = DateTime.UtcNow, TurnIndex = 2, CutoffMessageIndex = 50, Summary = "x" },
+            // Anchor no longer matches the message at the cutoff.
+            new CheckpointEntry { Id = "anchor", CreatedAt = DateTime.UtcNow, TurnIndex = 2, CutoffMessageIndex = 3, Summary = "x", CutoffAnchor = "9:1:1" },
+            // Still valid.
+            new CheckpointEntry { Id = "ok", CreatedAt = DateTime.UtcNow, TurnIndex = 3, CutoffMessageIndex = 3, Summary = "x", CutoffAnchor = CheckpointEntry.AnchorFor(session.Messages[3]) },
+        ]);
+
+        await _manager.SaveAsync(session, CancellationToken.None);
+        var loaded = (await _manager.LoadAsync(session.Id, CancellationToken.None))!;
+
+        loaded.Checkpoints.Select(c => c.Id).Should().Equal("ok");
+        loaded.CheckpointCutoffIndex.Should().Be(3);
+    }
+
+    [Fact]
+    public async Task CompactThenSave_RemovesCheckpointFile_AndReloadRestoresNoCheckpoints()
+    {
+        var session = SessionManager.CreateSession();
+        for (var i = 0; i < 4; i++)
+            session.AddMessage(new Message { Role = MessageRole.User, Content = $"m{i}" });
+        session.Checkpoints.Add(new CheckpointEntry { Id = "c", CreatedAt = DateTime.UtcNow, TurnIndex = 1, CutoffMessageIndex = 2, Summary = "s" });
+        session.CheckpointCutoffIndex = 2;
+        await _manager.SaveAsync(session, CancellationToken.None);
+        Directory.GetFiles(Path.Combine(_tempDir, "sessions"), $"*_{session.Id}.checkpoints.json").Should().ContainSingle();
+
+        // What the loop does after a compaction.
+        session.Checkpoints.Clear();
+        session.CheckpointCutoffIndex = 0;
+        await _manager.SaveAsync(session, CancellationToken.None);
+
+        Directory.GetFiles(Path.Combine(_tempDir, "sessions"), $"*_{session.Id}.checkpoints.json").Should().BeEmpty();
+        var loaded = (await _manager.LoadAsync(session.Id, CancellationToken.None))!;
+        loaded.Checkpoints.Should().BeEmpty();
+        loaded.CheckpointCutoffIndex.Should().Be(0);
+    }
+
+    [Fact]
     public async Task LoadNonExistent_ReturnsNull()
     {
         var loaded = await _manager.LoadAsync("nonexistent", CancellationToken.None);
@@ -379,6 +488,33 @@ public class SessionManagerTests : IDisposable
         loaded.Should().NotBeNull();
         loaded!.Meta.Revision.Should().Be(0);
         loaded.Meta.LastWriter.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task SaveAndLoad_LastWindowIsPersisted_ButNeverUsedAsTheLiveSize_AndReconcileIsFlagged()
+    {
+        var session = SessionManager.CreateSession();
+        session.AddMessage(new Message { Role = MessageRole.User, Content = "hi" });
+        session.EffectiveContext = new EffectiveContext(65536, ContextSizeSource.Server, "http://test", null, null, null, DateTime.UtcNow);
+        await _manager.SaveAsync(session, CancellationToken.None);
+
+        var loaded = await _manager.LoadAsync(session.Id, CancellationToken.None);
+        loaded!.Meta.PersistedContextSize.Should().Be(65536);
+        loaded.EffectiveContext.Should().BeNull("the window is re-measured per process, never read back as live");
+        loaded.ContextSizeOr(1234).Should().Be(1234);
+        loaded.Meta.WindowReconcilePending.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task SaveAndLoad_NoResolvedWindow_PersistsNoSize()
+    {
+        var session = SessionManager.CreateSession();
+        session.AddMessage(new Message { Role = MessageRole.User, Content = "hi" });
+        await _manager.SaveAsync(session, CancellationToken.None);
+
+        var loaded = await _manager.LoadAsync(session.Id, CancellationToken.None);
+        loaded!.Meta.PersistedContextSize.Should().BeNull();
+        loaded.EffectiveContext.Should().BeNull();
     }
 
     public void Dispose()

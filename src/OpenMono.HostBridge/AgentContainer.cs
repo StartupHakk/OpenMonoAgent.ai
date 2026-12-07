@@ -31,9 +31,8 @@ public sealed class AgentContainer
 
     public static LlmSettings ReadSettings()
     {
-        var path = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            ".openmono", "settings.json");
+        var path = OpenMono.Config.ConfigPaths.Settings(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".openmono"));
         if (!File.Exists(path))
             return new LlmSettings("", "", "", "", "", "");
         try
@@ -56,6 +55,39 @@ public sealed class AgentContainer
         }
     }
 
+    /// <summary>
+    /// Environment flags derived from settings.json. The API key is deliberately NOT among them:
+    /// anything passed with <c>-e</c> (value or name) is stored in the container config and is
+    /// readable with <c>docker inspect</c>. The agent reads its keys from <c>backend-secrets.json</c>
+    /// in the bind-mounted data directory instead.
+    /// </summary>
+    internal static string BuildSettingsEnvArgs(LlmSettings settings, string endpoint, string gateway)
+    {
+        var args = new StringBuilder();
+        args.Append($"-e OPENMONO_ENDPOINT={endpoint} ");
+        if (!string.IsNullOrWhiteSpace(gateway))
+            args.Append($"-e OPENMONO_WEB_GATEWAY={gateway} ");
+        if (!string.IsNullOrWhiteSpace(settings.Search))
+            args.Append($"-e OPENMONO_WEB_SEARCH={settings.Search} ");
+        if (!string.IsNullOrWhiteSpace(settings.Scrape))
+            args.Append($"-e OPENMONO_WEB_SCRAPE={settings.Scrape} ");
+        if (!string.IsNullOrWhiteSpace(settings.WikipediaAnchor))
+            args.Append($"-e OPENMONO_WEB_WIKI_ANCHOR={settings.WikipediaAnchor} ");
+        return args.ToString();
+    }
+
+    /// <summary>
+    /// This container's own ACP token directory: a fresh owner-only host directory keyed
+    /// by the published ACP port, mounted only into this container. The agent writes a new
+    /// token there on every start; only the directory path is passed in the environment.
+    /// </summary>
+    internal static string BuildAcpTokenMountArgs(int hostPort)
+    {
+        var dir = OpenMono.Acp.AcpAuthToken.PrepareHostDirForPort(hostPort);
+        return $"-v \"{dir}:{OpenMono.Acp.AcpAuthToken.ContainerMountPath}\" " +
+               $"-e {OpenMono.Acp.AcpAuthToken.DirEnvVar}={OpenMono.Acp.AcpAuthToken.ContainerMountPath} ";
+    }
+
     public async Task<string> EnsureAsync(int hostPort, bool fresh, CancellationToken ct)
     {
         RequireDocker();
@@ -75,38 +107,36 @@ public sealed class AgentContainer
             throw new InvalidOperationException(
                 "No LLM endpoint configured in ~/.openmono/settings.json. " +
                 "Run: openmono config set llm.endpoint http://<relay-host>:<port> " +
-                "(and llm.api_key), then retry.");
+                "(and openmono config set llm.api_key <key>), then retry.");
 
         var endpoint = MapEndpoint(settings.Endpoint);
         var gateway = MapGateway(settings.Gateway);
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        // Host side: settings, trust and backends live in ~/.openmono-config/, which the
+        // compose service mounts read-only as one directory. Move them there first.
+        var layout = OpenMono.Config.ConfigLayout.Migrate(Path.Combine(home, ".openmono"),
+            msg => _log.WriteLine("[bridge] " + msg));
+        if (layout.Outcome is OpenMono.Config.ConfigLayout.Outcome.Failed or OpenMono.Config.ConfigLayout.Outcome.Refused)
+            throw new InvalidOperationException(
+                "Could not prepare ~/.openmono-config (read-only configuration for the agent): " + layout.Message);
+        if (layout.Outcome is not OpenMono.Config.ConfigLayout.Outcome.NothingToDo)
+            _log.WriteLine("[bridge] " + layout.Message);
+        SeedReadOnlyShadowFiles(Path.Combine(home, ".openmono"));
+        // Host side: move git profiles / context thresholds out of settings.json before
+        // the container starts with settings.json read-only (backup kept, idempotent).
+        OpenMono.Config.UserPreferences.MigrateFromSettings(Path.Combine(home, ".openmono"),
+            msg => _log.WriteLine("[bridge] " + msg));
         var args = new StringBuilder();
         args.Append($"compose -f \"{_composeFile}\" run -d --name {ContainerName} ");
         args.Append($"--user {Uid()}:{Gid()} ");
         args.Append($"-p 127.0.0.1:{hostPort}:{ContainerAcpPort} ");
         args.Append($"-v \"{_workDir}:/workspace\" ");
         args.Append($"-v \"{home}/.openmono:/home/agent/.openmono\" ");
+        args.Append(BuildAcpTokenMountArgs(hostPort));
         AppendGitMounts(args, home);
         args.Append("-e HOME=/home/agent ");
         args.Append($"-e WORKSPACE=\"{_workDir}\" ");
-        args.Append($"-e OPENMONO_ENDPOINT={endpoint} ");
-        string? apiKeyValue = null;
-        if (!string.IsNullOrWhiteSpace(settings.ApiKey))
-        {
-            // Pass the key via the child process environment (-e NAME with the
-            // value in process env), never on the docker command line where
-            // it would be visible in ps output.
-            args.Append("-e OPENMONO_API_KEY ");
-            apiKeyValue = settings.ApiKey;
-        }
-        if (!string.IsNullOrWhiteSpace(gateway))
-            args.Append($"-e OPENMONO_WEB_GATEWAY={gateway} ");
-        if (!string.IsNullOrWhiteSpace(settings.Search))
-            args.Append($"-e OPENMONO_WEB_SEARCH={settings.Search} ");
-        if (!string.IsNullOrWhiteSpace(settings.Scrape))
-            args.Append($"-e OPENMONO_WEB_SCRAPE={settings.Scrape} ");
-        if (!string.IsNullOrWhiteSpace(settings.WikipediaAnchor))
-            args.Append($"-e OPENMONO_WEB_WIKI_ANCHOR={settings.WikipediaAnchor} ");
+        args.Append(BuildSettingsEnvArgs(settings, endpoint, gateway));
         args.Append($"-e HOST_ACP_PORT={hostPort} ");
         args.Append($"-e OPENMONO_HOST_OS={(OperatingSystem.IsMacOS() ? "Darwin" : "Linux")} ");
         args.Append("-e GIT_TERMINAL_PROMPT=0 ");
@@ -121,7 +151,7 @@ public sealed class AgentContainer
         args.Append("agent --acp-only --acp-port 7475");
 
         _log.WriteLine("[bridge] starting ACP agent container...");
-        var rc = await RunDockerAsync(args.ToString(), ct, apiKeyValue);
+        var rc = await RunDockerAsync(args.ToString(), ct);
         if (rc != 0)
             throw new InvalidOperationException("docker compose run failed — is the Docker daemon running?");
         return $"http://127.0.0.1:{hostPort}";
@@ -189,7 +219,7 @@ public sealed class AgentContainer
         }
     }
 
-    private async Task<int> RunDockerAsync(string args, CancellationToken ct, string? apiKeyValue = null)
+    private async Task<int> RunDockerAsync(string args, CancellationToken ct)
     {
         var psi = new ProcessStartInfo("docker", args)
         {
@@ -199,8 +229,6 @@ public sealed class AgentContainer
             CreateNoWindow = true,
             WorkingDirectory = _workDir,
         };
-        if (!string.IsNullOrEmpty(apiKeyValue))
-            psi.Environment["OPENMONO_API_KEY"] = apiKeyValue;
         using var process = Process.Start(psi)
             ?? throw new InvalidOperationException("failed to start docker");
         var stdout = await process.StandardOutput.ReadToEndAsync(ct);
@@ -263,11 +291,13 @@ public sealed class AgentContainer
 
     private static string? ReadGitDefault()
     {
+        var dataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".openmono");
+        // preferences.json wins for git.default; settings.json is the fallback.
+        if (OpenMono.Config.UserPreferences.Read(dataDir) is { GitDefault: { } fromPrefs })
+            return fromPrefs;
         try
         {
-            var path = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                ".openmono", "settings.json");
+            var path = OpenMono.Config.ConfigPaths.Settings(dataDir);
             if (!File.Exists(path))
                 return null;
             using var doc = JsonDocument.Parse(File.ReadAllText(path));
@@ -382,6 +412,40 @@ public sealed class AgentContainer
         catch (Exception)
         {
             return "0";
+        }
+    }
+
+    /// <summary>
+    /// Makes sure settings.json and trusted-workspaces.json exist (0600) where the agent reads
+    /// them: in ~/.openmono-config/ once <see cref="OpenMono.Config.ConfigLayout.Migrate"/> ran
+    /// (the compose file mounts that directory read-only), else in the data directory.
+    /// </summary>
+    internal static void SeedReadOnlyShadowFiles(string dataDir)
+    {
+        try
+        {
+            Directory.CreateDirectory(dataDir);
+            Seed(OpenMono.Config.ConfigPaths.Settings(dataDir), "{}\n");
+            Seed(OpenMono.Config.ConfigPaths.Trust(dataDir), "{\n  \"version\": 1,\n  \"workspaces\": {}\n}\n");
+            // Writable preferences (git profiles, context thresholds): created 0600, reached
+            // through the read-write data-dir mount, never bind-mounted on its own.
+            OpenMono.Config.UserPreferences.Seed(dataDir);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+
+        static void Seed(string path, string content)
+        {
+            if (File.Exists(path) || Directory.Exists(path)) return;
+            var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
+            if (!OperatingSystem.IsWindows())
+                options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            try
+            {
+                using var fs = new FileStream(path, options);
+                using var w = new StreamWriter(fs);
+                w.Write(content);
+            }
+            catch (IOException) { /* created concurrently */ }
         }
     }
 }

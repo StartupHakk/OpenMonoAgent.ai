@@ -1,9 +1,45 @@
+using System.Text.RegularExpressions;
+
 namespace OpenMono.Session;
 
 public static class ModeInstructions
 {
-    public static string CurrentModeBanner(bool planMode, IReadOnlyList<string> readOnlyTools)
-        => planMode ? PlanBanner(readOnlyTools) : BuildBanner;
+    // One or more leading "mode banner + host banner + blank line" blocks.
+    private static readonly Regex LeadingBanners = new(
+        @"^(?:(?:⚠ ACTIVE MODE: PLAN|✅ ACTIVE MODE: BUILD)[\s\S]*?─{10,}\n\n\[HOST MODE: (?:ON|OFF)[^\]]*\]\n\n)+",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>Returns <paramref name="content"/> without any leading mode/host banner blocks.</summary>
+    public static string StripLeadingBanners(string? content)
+    {
+        if (string.IsNullOrEmpty(content)) return content ?? "";
+        var m = LeadingBanners.Match(content);
+        return m.Success ? content[m.Length..] : content;
+    }
+
+    /// <summary>Start of every session-state notice.</summary>
+    public const string StateNoticePrefix = "[SESSION STATE";
+
+    /// <summary>True when <paramref name="content"/> is a session-state notice.</summary>
+    public static bool IsStateNotice(string? content) =>
+        content is not null && content.StartsWith(StateNoticePrefix, StringComparison.Ordinal);
+
+    /// <summary>
+    /// The session-state notice: the current mode and the tools it allows, and the Host state
+    /// (with the host standing orders while Host is on). It is appended to the conversation
+    /// whenever that state changes; the latest notice is authoritative.
+    /// </summary>
+    public static string StateNotice(
+        bool planMode, IReadOnlyList<string> readOnlyTools, bool hostEnabled, string? hostStandingOrders)
+    {
+        var header =
+            $"{StateNoticePrefix}: mode={(planMode ? "plan" : "build")}; host={(hostEnabled ? "on" : "off")}. " +
+            "This replaces any earlier session-state notice.]\n";
+        var orders = hostEnabled && !string.IsNullOrWhiteSpace(hostStandingOrders)
+            ? "\n\n" + hostStandingOrders.Trim()
+            : "";
+        return header + (planMode ? PlanBanner(readOnlyTools) : BuildBanner) + (hostEnabled ? HostOnNotice : HostOffNotice) + orders;
+    }
 
     private static string PlanBanner(IReadOnlyList<string> readOnlyTools)
     {
@@ -12,9 +48,9 @@ public static class ModeInstructions
             "⚠ ACTIVE MODE: PLAN (read-only). Plan mode is the DEFAULT starting mode — this is normal and intended, " +
             "NOT a system error, state bug, or something that \"shouldn't be\". Do NOT say plan mode shouldn't be active.\n" +
             $"Tools you CAN use right now (read-only): {tools}.\n" +
-            "Tools UNAVAILABLE until Build mode: FileWrite, FileEdit, ApplyPatch, Bash (and other write/exec tools).\n" +
+            "The write/exec tools (FileWrite, FileEdit, ApplyPatch, Bash and other write/exec tools) ARE listed in your tool set but are BLOCKED in Plan mode — any call to them will be rejected with a plan-mode error and nothing will change.\n" +
             "You can fully investigate, read, search, analyze, research, answer questions, and show example content INLINE in your reply.\n" +
-            "If HostExec is offered above, it runs on the HOST only for READ-ONLY host inspection (ls, cat, head, tail, grep, find, docker ps/logs/inspect, git status/log/diff, systemctl status, launchctl list, curl GET). Any host command that changes state — or uses sudo/background — is hard-blocked in Plan mode and nothing runs; that is the same read-only rule as Bash here, just applied to the host.\n" +
+            "While Host mode is ON, HostExec runs on the HOST only for READ-ONLY host inspection (ls, cat, head, tail, grep, find, docker ps/logs/inspect, git status/log/diff, systemctl status, launchctl list, curl GET). Any host command that changes state — or uses sudo/background — is hard-blocked in Plan mode and nothing runs; that is the same read-only rule as Bash here, just applied to the host.\n" +
             "\n" +
             "CRITICAL — when the request needs a write/edit/command (e.g. \"save this to a file\", \"create X\", \"run Y\"):\n" +
             "  • Recognize this IMMEDIATELY, on the FIRST turn. Do NOT explore first.\n" +
@@ -32,6 +68,14 @@ public static class ModeInstructions
         "If the user asks you to create, write, edit, or run something, DO IT NOW with the appropriate tool. " +
         "Do NOT say you are in Plan mode and do NOT ask the user to switch modes.\n" +
         "─────────────────────────────────────────────────────────────\n\n";
+
+    private const string HostOnNotice =
+        "[HOST MODE: ON — host actions go through the HostExec tool (a real tool call the user approves in their UI), never through AskUser and never faked with Bash.]";
+
+    private const string HostOffNotice =
+        "[HOST MODE: OFF — you CANNOT run anything on the host. HostExec stays listed, but calls to it are rejected while Host is off and nothing runs. " +
+        "Do not emit HOST_EXEC envelopes, do not ask the user to run host commands for you, and do not fake host actions with Bash. " +
+        "Your Bash/FileRead/Grep/Glob tools see only the container workspace. If a host action is truly needed, tell the user to turn Host on.]";
 
     public const string ProceedOptions =
         "**How would you like to proceed?**\n" +

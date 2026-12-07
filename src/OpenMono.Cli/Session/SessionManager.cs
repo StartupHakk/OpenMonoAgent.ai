@@ -23,6 +23,14 @@ public sealed class SessionManager
         var fileName = $"{session.StartedAt:yyyy-MM-dd}_{session.Id}.jsonl";
         var filePath = Path.Combine(_sessionDir, fileName);
 
+        // Messages a compaction removed go to the append-only archive first; if that write
+        // fails, the session file is not rewritten either, so nothing is lost.
+        if (session.PendingArchive.Count > 0)
+        {
+            await SessionArchive.AppendAsync(ArchivePath(session), session.PendingArchive.ToList(), ct);
+            session.PendingArchive.Clear();
+        }
+
         var header = BuildHeader(session);
 
         var sb = new StringBuilder();
@@ -32,14 +40,32 @@ public sealed class SessionManager
 
         await WriteAllTextAtomicAsync(filePath, sb.ToString(), ct);
 
+        var cpPath = Path.Combine(_sessionDir, $"{session.StartedAt:yyyy-MM-dd}_{session.Id}.checkpoints.json");
         if (session.Checkpoints.Count > 0)
         {
-            var cpPath = Path.Combine(_sessionDir, $"{session.StartedAt:yyyy-MM-dd}_{session.Id}.checkpoints.json");
             await WriteAllTextAtomicAsync(cpPath,
                 JsonSerializer.Serialize(session.Checkpoints, JsonOptions.Indented), ct);
         }
+        else if (File.Exists(cpPath))
+        {
+            // No checkpoints (e.g. after a compaction): a leftover file would resurrect stale
+            // checkpoints that point into the discarded message list on the next load.
+            File.Delete(cpPath);
+        }
 
         await UpdateIndexAsync(session, ct);
+    }
+
+    /// <summary>The session's compaction archive (see <see cref="SessionArchive"/>), next to its session file.</summary>
+    public string ArchivePath(SessionState session) => Path.Combine(_sessionDir, SessionArchive.FileName(session));
+
+    /// <summary>Archived compactions of a session, oldest first (empty when it was never compacted).</summary>
+    public async Task<List<SessionArchive.Compaction>> LoadArchiveAsync(string sessionId, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || sessionId.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            return [];
+        var files = Directory.GetFiles(_sessionDir, $"*_{sessionId}{SessionArchive.FileSuffix}");
+        return files.Length == 0 ? [] : await SessionArchive.ReadAsync(files[0], ct);
     }
 
     public async Task AppendMessageAsync(SessionState session, Message message, CancellationToken ct)
@@ -90,6 +116,8 @@ public sealed class SessionManager
             session.Meta.AutoApproveWrites = header.AutoApproveWrites;
             session.Meta.Revision = header.Revision;
             session.Meta.LastWriter = header.LastWriter;
+            session.Meta.PersistedContextSize = header.ContextSize;
+            session.Meta.PersistedContextSizeSource = header.ContextSizeSource;
             if (header.Todos.Count > 0) session.Todos.AddRange(header.Todos);
             if (header.Plans.Count > 0)
             {
@@ -128,7 +156,14 @@ public sealed class SessionManager
             try
             {
                 var msg = JsonSerializer.Deserialize<Message>(line, JsonOptions.Default);
-                if (msg is not null) session.AddMessage(msg);
+                if (msg is not null)
+                {
+                    // Mode, Host state and host standing orders are carried by session-state
+                    // notices in the conversation; system messages are kept without them.
+                    if (msg.Role == MessageRole.System && msg.Content is not null)
+                        msg = msg with { Content = HostStandingOrders.StripFrom(ModeInstructions.StripLeadingBanners(msg.Content)) };
+                    session.AddMessage(msg);
+                }
             }
             catch (JsonException ex)
             {
@@ -143,7 +178,7 @@ public sealed class SessionManager
             {
                 var cpJson = await File.ReadAllTextAsync(cpPath, ct);
                 var checkpoints = JsonSerializer.Deserialize<List<CheckpointEntry>>(cpJson, JsonOptions.Default) ?? [];
-                foreach (var cp in checkpoints)
+                foreach (var cp in ValidCheckpoints(checkpoints, session.Messages, session.Id))
                     session.Checkpoints.Add(cp);
 
                 if (session.Checkpoints.Count > 0)
@@ -155,7 +190,41 @@ public sealed class SessionManager
             }
         }
 
+        session.Meta.WindowReconcilePending = true;
         return session;
+    }
+
+    /// <summary>Prefix of the summary message a compaction writes (see <see cref="Compactor"/>).</summary>
+    private const string CompactionSummaryPrefix = "[Conversation summary";
+
+    /// <summary>
+    /// Keeps only checkpoints that still describe <paramref name="messages"/>: cutoff in range,
+    /// recorded anchor still matching, and not older than the latest compaction summary
+    /// (older files kept checkpoints across a compaction and would splice a stale summary).
+    /// </summary>
+    internal static List<CheckpointEntry> ValidCheckpoints(
+        IReadOnlyList<CheckpointEntry> checkpoints, IReadOnlyList<Message> messages, string sessionId)
+    {
+        var lastCompaction = messages
+            .Where(m => m.Role == MessageRole.User && m.Content?.StartsWith(CompactionSummaryPrefix, StringComparison.Ordinal) == true)
+            .Select(m => (DateTime?)m.Timestamp)
+            .LastOrDefault();
+
+        var valid = new List<CheckpointEntry>(checkpoints.Count);
+        foreach (var cp in checkpoints)
+        {
+            string? reason = null;
+            if (!cp.LinesUpWith(messages))
+                reason = $"cutoff {cp.CutoffMessageIndex} does not line up with {messages.Count} messages";
+            else if (lastCompaction is { } t && cp.CreatedAt < t)
+                reason = "taken before the latest compaction";
+
+            if (reason is null)
+                valid.Add(cp);
+            else
+                OpenMono.Utils.Log.Warn($"Session {sessionId}: dropped stale checkpoint {cp.Id} ({reason}).");
+        }
+        return valid;
     }
 
     public async Task DeleteAsync(string sessionId, CancellationToken ct)
@@ -168,6 +237,10 @@ public sealed class SessionManager
             File.Delete(f);
         foreach (var f in Directory.GetFiles(_sessionDir, $"*_{sessionId}.checkpoints.json"))
             File.Delete(f);
+        foreach (var f in Directory.GetFiles(_sessionDir, $"*_{sessionId}{SessionArchive.FileSuffix}"))
+            File.Delete(f);
+
+        ContentCache.DeleteForSession(Path.GetDirectoryName(_sessionDir)!, sessionId);
 
         var indexPath = Path.Combine(_sessionDir, "index.json");
         if (!File.Exists(indexPath)) return;
@@ -271,6 +344,10 @@ public sealed class SessionManager
             AutoApproveWrites = session.Meta.AutoApproveWrites,
             Revision = session.Meta.Revision,
             LastWriter = session.Meta.LastWriter,
+            ContextSize = session.EffectiveContext?.Size ?? session.Meta.PersistedContextSize,
+            ContextSizeSource = session.EffectiveContext is { } eff
+                ? eff.Source.ToString().ToLowerInvariant()
+                : session.Meta.PersistedContextSizeSource,
         };
     }
 
@@ -338,4 +415,10 @@ public sealed record SessionHeader
 
     /// <summary>Which writer last bumped <see cref="Revision"> ("tui" or "acp"). Informational.</summary>
     public string? LastWriter { get; init; }
+
+    /// <summary>Context window the session last ran with (null in older files).</summary>
+    public int? ContextSize { get; init; }
+
+    /// <summary>Where <see cref="ContextSize"/> came from: "server" | "configured" | "unknown".</summary>
+    public string? ContextSizeSource { get; init; }
 }

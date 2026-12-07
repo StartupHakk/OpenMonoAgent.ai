@@ -9,8 +9,23 @@ public static class TokenEstimate
 {
     public static int Estimate(string json) => json.Length / 4;
 
+    /// <summary>
+    /// Tokens charged per image part (images are serialized as a stub, so chars/4 would count
+    /// them as ~nothing). Set from <c>context.image_tokens</c>; default matches --image-max-tokens.
+    /// </summary>
+    public static int ImageTokens { get; set; } = ContextConfig.DefaultImageTokens;
+
     public static int EstimatePayload(IReadOnlyList<Message> messages, JsonElement? tools = null, string model = "default")
-        => Estimate(SerializePayload(messages, tools, model));
+        => Estimate(SerializePayload(messages, tools, model)) + ImageTokens * CountImages(messages);
+
+    public static int CountImages(IReadOnlyList<Message> messages)
+    {
+        var n = 0;
+        foreach (var m in messages)
+            if (m.ContentParts is { Count: > 0 } parts)
+                n += parts.Count(p => p is ImagePart);
+        return n;
+    }
 
     public static string SerializePayload(IReadOnlyList<Message> messages, JsonElement? tools = null, string model = "default")
     {

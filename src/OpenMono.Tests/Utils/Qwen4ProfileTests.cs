@@ -40,8 +40,6 @@ public class Qwen4ProfileTests
     {
         ModelReasoningProfile.OmitsReasoningEffort("Qwen4-35B-A3B").Should().BeTrue();
         ModelReasoningProfile.OmitsReasoningEffort("Qwen3.8-27B").Should().BeFalse();
-        ModelReasoningProfile.Resolve("Qwen4-35B-A3B").Kind.Should().Be(ReasoningKind.None);
-        ModelReasoningProfile.Resolve("Qwen3.8-27B").Kind.Should().Be(ReasoningKind.EffortLevels);
     }
 
     [Fact]

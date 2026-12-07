@@ -66,5 +66,8 @@ public sealed class PromptCommand : ICommand
         }
 
         renderer.WriteInfo("Edit that file, then start a new session to pick it up.");
+        if (!global)
+            renderer.WriteInfo("A project override applies only in a trusted workspace: the next start lists it and asks " +
+                               "Trust / Run without (or run `openmono config trust grant` here on the host). Any edit asks again.");
     }
 }

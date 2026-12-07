@@ -22,6 +22,7 @@ public sealed class SettingsReloader : IDisposable
     private readonly object _lock = new();
     private bool _scheduled;
     private bool _disposed;
+    private (bool Exists, DateTime Mtime, long Size) _stamp;
 
     /// <param name="settingsPath">The settings.json to watch (e.g. <c>~/.openmono/settings.json</c>).</param>
     /// <param name="reload">Runs (debounced) when the file changes. Must never throw.</param>
@@ -32,6 +33,7 @@ public sealed class SettingsReloader : IDisposable
         _reload = reload;
         _warn = warn;
         _debounce = new Timer(_ => DebounceElapsed(), null, Timeout.Infinite, Timeout.Infinite);
+        _stamp = Stamp();
         StartWatcher();
     }
 
@@ -70,6 +72,38 @@ public sealed class SettingsReloader : IDisposable
 
     private void OnChanged(object sender, FileSystemEventArgs e) => Schedule();
 
+    private (bool Exists, DateTime Mtime, long Size) Stamp()
+    {
+        try
+        {
+            var fi = new FileInfo(_settingsPath);
+            return fi.Exists ? (true, fi.LastWriteTimeUtc, fi.Length) : (false, default, -1);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return (false, default, -1); }
+    }
+
+    /// <summary>
+    /// Safe-point check (turn start): schedules the reload when the file's mtime or size
+    /// changed since the last reload. Works where change notifications do not arrive,
+    /// e.g. a host-side edit seen through a read-only directory mount. True when scheduled.
+    /// </summary>
+    public bool Poll()
+    {
+        var now = Stamp();
+        bool changed;
+        lock (_lock)
+        {
+            if (_disposed) return false;
+            changed = now != _stamp;
+            _stamp = now;
+        }
+        if (changed) Schedule();
+        return changed;
+    }
+
+    /// <summary>Schedules the reload unconditionally (debounced).</summary>
+    public void Trigger() => Schedule();
+
     private void Schedule()
     {
         // _debounce.Change must be inside the lock: Dispose() disposes the timer
@@ -92,6 +126,8 @@ public sealed class SettingsReloader : IDisposable
             _scheduled = false;
         }
         if (!fire) return;
+        var stamp = Stamp();
+        lock (_lock) _stamp = stamp;
 
         try
         {

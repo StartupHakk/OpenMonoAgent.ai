@@ -94,4 +94,37 @@ public class SessionMetaMergerTests
 
         live.Todos.Should().ContainSingle().Which.Content.Should().Be("live todo");
     }
+
+    [Fact]
+    public void Merge_PendingContextShrink_FollowsHigherRevision()
+    {
+        var live = new SessionState();
+        live.Meta.PendingContextShrink = true;
+        live.Meta.Revision = 1;
+
+        var incoming = new SessionState();
+        incoming.Meta.PendingContextShrink = null;
+        incoming.Meta.Revision = 4;
+
+        var changed = SessionMetaMerger.Merge(live, incoming);
+
+        live.Meta.PendingContextShrink.Should().BeNull();
+        changed.Should().BeTrue();
+    }
+
+    [Fact]
+    public void Merge_PendingContextShrink_IncomingTrueWins()
+    {
+        var live = new SessionState();
+        live.Meta.PendingContextShrink = null;
+        live.Meta.Revision = 2;
+
+        var incoming = new SessionState();
+        incoming.Meta.PendingContextShrink = true;
+        incoming.Meta.Revision = 3;
+
+        SessionMetaMerger.Merge(live, incoming);
+
+        live.Meta.PendingContextShrink.Should().BeTrue();
+    }
 }

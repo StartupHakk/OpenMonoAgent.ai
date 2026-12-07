@@ -24,12 +24,10 @@ MAX_DECODE_S="${PERF_DECODE_TIMEOUT:-300}"
 PERF_ENV_FILE="${PERF_ENV_FILE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/docker/.env}"
 PERF_API_KEY="${OPENMONO_API_KEY:-$(grep '^LLAMA_API_KEY=' "$PERF_ENV_FILE" 2>/dev/null | cut -d= -f2- | tr -d '[:space:]' || true)}"
 
+# shellcheck source=scripts/lib/curl-key.sh
+source "$(dirname "${BASH_SOURCE[0]}")/curl-key.sh"
 perf_curl() {
-    if [ -n "$PERF_API_KEY" ]; then
-        curl -H "Authorization: Bearer $PERF_API_KEY" "$@"
-    else
-        curl "$@"
-    fi
+    om_bearer_curl "$PERF_API_KEY" "$@"
 }
 
 # ── ANSI colors ──────────────────────────────────────────────────────────────

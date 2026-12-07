@@ -15,11 +15,20 @@ public sealed record LlmOptions
     public double RepetitionPenalty { get; init; } = 1.0;
     public bool? EnableThinking { get; init; }
     public string? ReasoningEffort { get; init; }
+    public bool ReasoningEffortVerified { get; init; }
     public bool? PreserveThinking { get; init; }
 
     /// <summary>When set, constrains decoding to this JSON Schema (grammar-based on llama.cpp) so the
     /// response is guaranteed-valid JSON — no parsing/retry needed on providers that support it.</summary>
     public JsonElement? ResponseFormatSchema { get; init; }
+
+    /// <summary>Called (image count, learned-from-server-rejection) when images were swapped for a text
+    /// note because the model can't see them, so the surface can tell the user.</summary>
+    public Func<int, bool, Task>? OnImagesDropped { get; init; }
+
+    /// <summary>Called before the client re-sends a request (retry or recovery), e.g. to
+    /// re-measure the context window. Failures are ignored.</summary>
+    public Func<CancellationToken, Task>? BeforeRetry { get; init; }
 }
 
 public sealed record StreamChunk
@@ -35,7 +44,19 @@ public sealed record StreamChunk
     /// stop_reason=max_tokens) and in-flight tool calls were dropped to avoid storing
     /// truncated JSON in history. The caller should tell the model to retry smaller.</summary>
     public bool OutputTruncated { get; init; }
+
+    /// <summary>Set when the stream ended with a named tool call whose accumulated arguments
+    /// were NOT valid JSON (e.g. cut off by max_tokens mid-arguments). Such a call is never
+    /// executed and never stored as a ToolCallDelta — it is surfaced here so the loop/user
+    /// can see which call was truncated instead of it being silently dropped. A tool call
+    /// with well-formed arguments is kept as a normal ToolCallDelta even when the stream
+    /// also hit the output token limit.</summary>
+    public TruncatedToolCallInfo? TruncatedToolCall { get; init; }
 }
+
+/// <summary>Identity of a tool call that was cut off mid-arguments: the tool name the model
+/// started emitting and the length of the (invalid, non-executable) accumulated arguments.</summary>
+public sealed record TruncatedToolCallInfo(string Name, int ArgsLength);
 
 public sealed record UsageInfo
 {

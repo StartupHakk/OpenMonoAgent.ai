@@ -1,6 +1,7 @@
 using System.Text.Json;
 using FluentAssertions;
 using OpenMono.Config;
+using OpenMono.Llm;
 using OpenMono.Permissions;
 using OpenMono.Rendering;
 using OpenMono.Session;
@@ -97,6 +98,40 @@ public class AgentToolTests
     }
 
     [Fact]
+    public void ToolContext_WithAgentDepth_CarriesLlmFactoryAndEffectiveContext()
+    {
+        var client = new RecordingLlmClient();
+        var ctx = new EffectiveContext(32768, ContextSizeSource.Server, "http://x/v1", "m", 1, "llamacpp", DateTime.UtcNow);
+        var original = BuildContext(agentDepth: 0, factory: () => client, effective: ctx);
+
+        var updated = original.WithAgentDepth(1);
+
+        updated.LlmClientFactory.Should().NotBeNull();
+        updated.LlmClientFactory!().Should().BeSameAs(client);
+        updated.EffectiveContext.Should().Be(ctx);
+    }
+
+    [Fact]
+    public async Task SubAgent_UsesSessionRoutedClientAndModel_AndDoesNotDisposeIt()
+    {
+        var client = new RecordingLlmClient();
+        var ctx = new EffectiveContext(32768, ContextSizeSource.Server, "http://x/v1", "session-model", 1, "llamacpp", DateTime.UtcNow);
+        var session = new SessionState { Model = "session-model", ActiveBackend = "gpu2", EffectiveContext = ctx };
+        var context = BuildContext(agentDepth: 0, session: session, factory: () => client, effective: ctx);
+
+        var input = JsonDocument.Parse("""
+            { "description": "child", "prompt": "say hi", "agent_type": "general-purpose" }
+            """).RootElement;
+
+        var result = await new AgentTool().ExecuteAsync(input, context, CancellationToken.None);
+
+        result.IsError.Should().BeFalse(result.Content);
+        client.Models.Should().NotBeEmpty();
+        client.Models.Should().OnlyContain(m => m == "session-model");
+        client.Disposed.Should().BeFalse();
+    }
+
+    [Fact]
     public void ToolContext_DefaultAgentDepth_IsZero()
     {
         var context = BuildContext(agentDepth: 0);
@@ -119,14 +154,20 @@ public class AgentToolTests
         config.Agents.MaxNestingDepth.Should().Be(3);
     }
 
-    private static ToolContext BuildContext(int agentDepth)
+    private static ToolContext BuildContext(
+        int agentDepth,
+        SessionState? session = null,
+        Func<ILlmClient>? factory = null,
+        EffectiveContext? effective = null)
     {
         var config = new AppConfig();
         var renderer = new TerminalRenderer();
         return new ToolContext
         {
             ToolRegistry = new ToolRegistry(),
-            Session = new SessionState(),
+            Session = session ?? new SessionState(),
+            LlmClientFactory = factory,
+            EffectiveContext = effective,
             Permissions = new PermissionEngine(config, renderer, renderer),
             Config = config,
             WorkingDirectory = config.WorkingDirectory,
@@ -134,5 +175,24 @@ public class AgentToolTests
             AskUser = (_, _) => Task.FromResult(""),
             AgentDepth = agentDepth,
         };
+    }
+
+    private sealed class RecordingLlmClient : ILlmClient
+    {
+        public readonly List<string?> Models = [];
+        public bool Disposed { get; private set; }
+
+        public async IAsyncEnumerable<StreamChunk> StreamChatAsync(
+            IReadOnlyList<Message> messages,
+            JsonElement? tools,
+            LlmOptions options,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+        {
+            lock (Models) Models.Add(options.Model);
+            yield return new StreamChunk { TextDelta = "child-done", IsComplete = true };
+            await Task.CompletedTask;
+        }
+
+        public void Dispose() => Disposed = true;
     }
 }

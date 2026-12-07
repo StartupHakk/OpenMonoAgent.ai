@@ -33,4 +33,28 @@ public sealed record BackendDefinition
     /// <summary>Local server (llama.cpp / Strata) that needs no API key.</summary>
     [JsonPropertyName("is_local")]
     public bool IsLocal { get; init; }
+
+    /// <summary>Optional context size for this backend (backends.json <c>context_size</c>).
+    /// Used only when the server reports nothing; a reported size always takes precedence.</summary>
+    [JsonPropertyName("context_size")]
+    public int? ContextSize { get; init; }
+
+    /// <summary>Optional web gateway (search / scrape) used while this backend is active.
+    /// Its key is stored in <c>backend-secrets.json</c> under
+    /// <see cref="BackendSecretsFile.WebGatewayKeyName"/>, never in <c>backends.json</c>.</summary>
+    [JsonPropertyName("web_gateway")]
+    public string? WebGateway { get; init; }
+
+    /// <summary>
+    /// "local" marks the inference server this machine itself runs (installed and kept in
+    /// step by the installer / <c>openmono start</c>): its model, context size and key follow
+    /// the server's run config. Absent for every other backend (relays, third-party APIs).
+    /// </summary>
+    [JsonPropertyName("managed")]
+    public string? Managed { get; init; }
+
+    public const string ManagedLocal = "local";
+
+    [JsonIgnore]
+    public bool IsManagedLocal => string.Equals(Managed, ManagedLocal, StringComparison.OrdinalIgnoreCase);
 }

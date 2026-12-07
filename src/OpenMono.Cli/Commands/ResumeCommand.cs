@@ -62,7 +62,32 @@ public sealed class ResumeCommand : ICommand
             return;
         }
 
+        var previousWindow = context.Session.ContextSizeOr(context.Config.Llm.ContextSize);
         SessionReattach.Apply(context.Session, loaded);
+
+        // Same pipeline as a model switch: re-resolve the window of the backend serving the
+        // resumed session; a smaller window than the session last ran with flags a fold
+        // before the next request.
+        if (context.Session.Settings is { } resumeSettings)
+        {
+            var oldWindow = context.Session.Meta.PersistedContextSize ?? previousWindow;
+            var reconcile = await resumeSettings.ReconcileContextWindowAsync(
+                oldWindow,
+                resolveWindow: async c =>
+                {
+                    var resolver = Utils.ContextResolver.Shared;
+                    return await resolver.ResolveForSessionAsync(
+                        context.Session, context.BackendRegistry ?? resolver.Registry, context.Config, c)
+                        .ConfigureAwait(false);
+                },
+                fallbackContextSize: () => context.Config.Llm.ContextSize,
+                estimateForward: () => Utils.TokenEstimate.EstimatePayload(Checkpointer.BuildWindow(context.Session)),
+                ct).ConfigureAwait(false);
+            if (reconcile.PendingShrink)
+                context.Renderer.WriteInfo(
+                    $"Context window is now {reconcile.NewWindow} tokens (was {oldWindow}); the conversation will be " +
+                    "checkpointed or compacted before the next request.");
+        }
 
         // The server we're now talking to may not advertise the thinking level the
         // session was saved with — clamp it to what's actually available.

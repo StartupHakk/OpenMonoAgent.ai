@@ -96,7 +96,7 @@ public class GitCommandTests
 
 /// <summary>
 /// The /git add wizard: an interactive walk-through that persists a new profile
-/// to the user-level settings.json. Each test relocates HOME to a temp dir so
+/// to the user-level preferences.json. Each test relocates HOME to a temp dir so
 /// the SSH-key listing/validation and settings path are deterministic.
 /// </summary>
 public sealed class GitAddWizardTests : IDisposable
@@ -175,7 +175,7 @@ public sealed class GitAddWizardTests : IDisposable
         session.Meta.GitProfileName.Should().Be("work");
         session.Meta.GitProfileTouched.Should().BeTrue();
 
-        var settings = Path.Combine(dataDir, "settings.json");
+        var settings = Path.Combine(dataDir, "preferences.json");
         File.Exists(settings).Should().BeTrue();
         using var doc = JsonDocument.Parse(File.ReadAllText(settings));
         doc.RootElement.GetProperty("git").GetProperty("profiles")
@@ -209,7 +209,7 @@ public sealed class GitAddWizardTests : IDisposable
         cfg.Git.Profiles["work"].TokenEnv.Should().Be("GITLAB_PAT");
         cfg.Git.Profiles["work"].Token.Should().BeNull();
 
-        using var doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(dataDir, "settings.json")));
+        using var doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(dataDir, "preferences.json")));
         var profile = doc.RootElement.GetProperty("git").GetProperty("profiles").GetProperty("work");
         profile.GetProperty("token_env").GetString().Should().Be("GITLAB_PAT");
         profile.TryGetProperty("token", out _).Should().BeFalse();
@@ -240,7 +240,7 @@ public sealed class GitAddWizardTests : IDisposable
         cfg.Git.Profiles["work"].Host.Should().Be("github.com");
         session.Meta.GitProfileTouched.Should().BeFalse();
 
-        using var doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(dataDir, "settings.json")));
+        using var doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(dataDir, "preferences.json")));
         doc.RootElement.GetProperty("git").GetProperty("profiles")
             .GetProperty("work").GetProperty("token").GetString().Should().Be("ghp_supersecretpat123");
     }
@@ -266,6 +266,7 @@ public sealed class GitAddWizardTests : IDisposable
         renderer.Wrote("must live under ~/.ssh").Should().BeTrue();
         cfg.Git.Profiles.Should().BeEmpty();
         File.Exists(Path.Combine(dataDir, "settings.json")).Should().BeFalse();
+        File.Exists(Path.Combine(dataDir, "preferences.json")).Should().BeFalse();
     }
 
     [Fact]
@@ -282,6 +283,7 @@ public sealed class GitAddWizardTests : IDisposable
         renderer.Wrote("needs an interactive terminal").Should().BeTrue();
         cfg.Git.Profiles.Should().BeEmpty();
         File.Exists(Path.Combine(dataDir, "settings.json")).Should().BeFalse();
+        File.Exists(Path.Combine(dataDir, "preferences.json")).Should().BeFalse();
     }
 
     [Fact]

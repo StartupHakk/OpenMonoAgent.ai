@@ -13,7 +13,7 @@
 
 om_persist_vision() {
     local flag="$1"
-    local settings="${2:-$HOME/.openmono/settings.json}"
+    local settings="${2:-$(_omc="$HOME/.openmono-config"; [[ -f "$_omc/settings.json" ]] || _omc="$HOME/.openmono"; printf %s "$_omc")/settings.json}"
     if ! command -v jq &>/dev/null; then
         # jq missing: the agent falls back to OPENMONO_VISION_ENABLED (written
         # to docker/.env by the installers), so this is best-effort.

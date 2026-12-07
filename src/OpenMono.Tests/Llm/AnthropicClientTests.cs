@@ -63,6 +63,57 @@ public class AnthropicClientTests
         capturedBody.Should().Contain("QUJD");
     }
 
+    [Fact]
+    public async Task StreamChatAsync_400PromptTooLong_ThrowsContextOverflow_NoRetry()
+    {
+        var handler = new StatusHandler(400,
+            """{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}}""");
+        using var http = new HttpClient(handler);
+        using var client = new AnthropicClient(new ProviderConfig { Name = "anthropic", ApiKey = "test" }, http);
+
+        var act = async () =>
+        {
+            await foreach (var _ in client.StreamChatAsync(
+                [new Message { Role = MessageRole.User, Content = "hi" }], null, new LlmOptions { Model = "claude" }, CancellationToken.None)) { }
+        };
+
+        await act.Should().ThrowAsync<ContextOverflowException>();
+        handler.Requests.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task StreamChatAsync_400Validation_IsNotRetried()
+    {
+        var handler = new StatusHandler(400,
+            """{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: field required"}}""");
+        using var http = new HttpClient(handler);
+        using var client = new AnthropicClient(new ProviderConfig { Name = "anthropic", ApiKey = "test" }, http);
+
+        var act = async () =>
+        {
+            await foreach (var _ in client.StreamChatAsync(
+                [new Message { Role = MessageRole.User, Content = "hi" }], null, new LlmOptions { Model = "claude" }, CancellationToken.None)) { }
+        };
+
+        var ex = (await act.Should().ThrowAsync<HttpRequestException>()).Which;
+        ex.Should().NotBeOfType<ContextOverflowException>();
+        handler.Requests.Should().Be(1);
+    }
+
+    private sealed class StatusHandler(int status, string body) : HttpMessageHandler
+    {
+        public int Requests;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Interlocked.Increment(ref Requests);
+            return Task.FromResult(new HttpResponseMessage((HttpStatusCode)status)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json"),
+            });
+        }
+    }
+
     private sealed class StubHandler : HttpMessageHandler
     {
         private readonly string _body;

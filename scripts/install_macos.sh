@@ -18,6 +18,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="$(dirname "$SCRIPT_DIR")"  # repo root (parent of scripts/)
 # shellcheck source=lib/log.sh
 source "$SCRIPT_DIR/lib/log.sh"
+# shellcheck source=lib/llama-key.sh
+source "$SCRIPT_DIR/lib/llama-key.sh"
 # shellcheck source=lib/dotnet.sh
 source "$SCRIPT_DIR/lib/dotnet.sh"
 # shellcheck source=lib/prism.sh
@@ -28,6 +30,8 @@ source "$SCRIPT_DIR/lib/model-catalog.sh"
 source "$SCRIPT_DIR/lib/vision.sh"
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/lib/inference-settings.sh"
+# shellcheck source=lib/secrets.sh
+source "$SCRIPT_DIR/lib/secrets.sh"
 
 # ── Context size presets (tokens) — edit here to change globally ──────────────
 CTX_48G=196608       # >=48 GB Metal  q8_0 KV
@@ -557,7 +561,7 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
 
     # Write the full inference config to ~/.openmono/settings.json.
     # This is the single source of truth for all runtime commands (start/stop/status).
-    SETTINGS_FILE="$HOME/.openmono/settings.json"
+    SETTINGS_FILE="$(_omc="$HOME/.openmono-config"; [[ -f "$_omc/settings.json" ]] || _omc="$HOME/.openmono"; printf %s "$_omc")/settings.json"
     mkdir -p "$(dirname "$SETTINGS_FILE")"
     [ ! -f "$SETTINGS_FILE" ] && echo '{}' > "$SETTINGS_FILE"
 
@@ -570,18 +574,24 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
     INFERENCE_PORT="${INFERENCE_PORT:-7474}"
     export INFERENCE_PORT
 
-    # Generate a new API key for this install (stored in docker/.env — single source of truth)
-    LLAMA_API_KEY="$(openssl rand -hex 24)"
+    # One key per server: reuse the one already in docker/.env (or the managed backend's), and
+    # only generate on a first install. Re-running the installer never rotates it, so clients
+    # already configured with it keep working.
     ENV_FILE="$INSTALL_DIR/docker/.env"
     mkdir -p "$(dirname "$ENV_FILE")"
-    if [ ! -f "$ENV_FILE" ]; then
-        touch "$ENV_FILE"
+    [ -f "$ENV_FILE" ] || ( umask 077; : > "$ENV_FILE" )
+    LLAMA_API_KEY="$(sed -n 's/^LLAMA_API_KEY=//p' "$ENV_FILE" | tail -n 1)"
+    [ -n "$LLAMA_API_KEY" ] || LLAMA_API_KEY="$(om_bk_managed_key "$(dirname "$SETTINGS_FILE")")"
+    [ -n "$LLAMA_API_KEY" ] || LLAMA_API_KEY="$(openssl rand -hex 24)"
+    if [ "$(sed -n 's/^LLAMA_API_KEY=//p' "$ENV_FILE" | tail -n 1)" != "$LLAMA_API_KEY" ]; then
+        _env_tmp="$(umask 077; mktemp "$ENV_FILE.XXXXXX")"
+        { grep -v '^LLAMA_API_KEY=' "$ENV_FILE" 2>/dev/null || true; echo "LLAMA_API_KEY=$LLAMA_API_KEY"; } > "$_env_tmp"
+        mv "$_env_tmp" "$ENV_FILE"
     fi
-    # Remove existing LLAMA_API_KEY if present, then add the new one
-    grep -v '^LLAMA_API_KEY=' "$ENV_FILE" > /tmp/env.tmp 2>/dev/null || true
-    echo "LLAMA_API_KEY=$LLAMA_API_KEY" >> /tmp/env.tmp
-    mv /tmp/env.tmp "$ENV_FILE"
     chmod 0600 "$ENV_FILE"
+    # The 0600 key file llama-server (--api-key-file) and the gateway read.
+    om_llama_key_file_write "$(om_llama_key_file_path "$(dirname "$ENV_FILE")")" "$LLAMA_API_KEY" \
+        || warn "Could not write the inference key file $(om_llama_key_file_path "$(dirname "$ENV_FILE")")"
 
     if [ "$(mc_parallel_slots_default)" = "ask" ]; then
         om_choose_parallel_slots 1
@@ -590,8 +600,8 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
         info "Parallel slots: $OM_PARALLEL_SLOTS (pass --options to change)"
     fi
     PARALLEL_SLOTS="$OM_PARALLEL_SLOTS"
-    # Warn-only: llama.cpp --parallel N reserves N independent full-context KV
-    # buffers, so on unified memory the slot count competes with the weights.
+    # Warn-only: llama.cpp divides --ctx-size across the --parallel N slots
+    # (each slot sees ~ctx/N tokens unless --kv-unified is set).
     om_warn_parallel_slots native-metal "$PARALLEL_SLOTS" "${_CTX_SIZE:-}"
     export PARALLEL_SLOTS
 
@@ -601,16 +611,14 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
         "$MODEL_ALIAS" \
         "$_CTX_SIZE" \
         "$INSTALL_DIR" \
-        "$LLAMA_API_KEY" \
+        "" \
         "${MMPROJ_FILE:-}" \
         "${PRISM_BINARY:-}" \
         "$PARALLEL_SLOTS" <<'PYEOF'
 import json, sys
-path, port, model_name, model_alias, ctx_size, install_dir, api_key, mmproj_path, binary, parallel_slots = sys.argv[1:11]
+path, port, model_name, model_alias, ctx_size, install_dir, _unused, mmproj_path, binary, parallel_slots = sys.argv[1:11]
 with open(path) as f:
     cfg = json.load(f)
-cfg.setdefault("llm", {})["endpoint"] = f"http://127.0.0.1:{port}"
-cfg.setdefault("llm", {})["api_key"] = api_key
 cfg["inference"] = {
     "mode": "native-metal",
     "model_name": model_name,
@@ -625,6 +633,12 @@ cfg["inference"] = {
 with open(path, "w") as f:
     json.dump(cfg, f, indent=2)
 PYEOF
+    # The connection (endpoint, model, key) lives in backends.json / backend-secrets.json as the
+    # managed local backend; the key reaches om_secret_set through its environment, not argv.
+    om_bk_ensure_managed "$(dirname "$SETTINGS_FILE")" local \
+        "http://127.0.0.1:${INFERENCE_PORT:-7474}" "$MODEL_ALIAS" "${_CTX_SIZE:-}" "$LLAMA_API_KEY" auto \
+        || warn "Could not record the local backend in backends.json"
+    om_secret_set "$(dirname "$SETTINGS_FILE")/backend-secrets.json" "@web_gateway" "$LLAMA_API_KEY" || true
     ok "Inference config written to: $SETTINGS_FILE"
     detail "  model     : $MODEL_NAME"
     detail "  binary    : ${PRISM_BINARY:-$(command -v llama-server)}"

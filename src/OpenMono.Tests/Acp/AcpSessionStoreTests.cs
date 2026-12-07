@@ -478,6 +478,73 @@ public sealed class AcpSessionStoreTests : IDisposable
     }
 
     [Fact]
+    public void TryGet_DiskWithMoreCheckpointsButOlderRevision_DoesNotResurrectThem()
+    {
+        using var acp = new AcpSessionStore(_cfg, _settings, startReaper: false);
+        var session = acp.Create(model: "test-model", _cfg);
+        var id = session.Id;
+        for (var i = 0; i < 4; i++)
+            session.State.AddMessage(new Message { Role = MessageRole.User, Content = $"m{i}" });
+        session.State.Checkpoints.Add(new CheckpointEntry
+        {
+            Id = "old", CreatedAt = DateTime.UtcNow, TurnIndex = 1, CutoffMessageIndex = 2, Summary = "old summary",
+        });
+        session.State.CheckpointCutoffIndex = 2;
+        acp.Save(session);
+        var sessionFile = Directory.GetFiles(_sessionsDir, $"*_{id}.jsonl")[0];
+        var cpFile = sessionFile.Replace(".jsonl", ".checkpoints.json");
+        var staleCheckpoints = File.ReadAllText(cpFile);
+
+        // Live process compacts: checkpoints dropped, revision bumped, saved.
+        session.State.Checkpoints.Clear();
+        session.State.CheckpointCutoffIndex = 0;
+        session.State.Meta.BumpRevision("acp");
+        acp.Save(session);
+        File.Exists(cpFile).Should().BeFalse("saving with no checkpoints removes the file");
+
+        // Another writer drops an older copy (lower revision) with the checkpoints back on disk.
+        File.WriteAllText(cpFile, staleCheckpoints);
+        var lines = File.ReadAllLines(sessionFile);
+        lines[0] = lines[0].Replace($"\"revision\":{session.State.Meta.Revision}", "\"revision\":0");
+        File.WriteAllLines(sessionFile, lines);
+        File.SetLastWriteTimeUtc(sessionFile, DateTime.UtcNow.AddSeconds(2));
+
+        var after = acp.TryGet(id)!;
+
+        after.State.Checkpoints.Should().BeEmpty("a lower-revision copy must not resurrect checkpoints dropped by compaction");
+    }
+
+    [Fact]
+    public void TryGet_DiskWithNewerRevision_AdoptsItsCheckpoints()
+    {
+        using var acp = new AcpSessionStore(_cfg, _settings, startReaper: false);
+        var session = acp.Create(model: "test-model", _cfg);
+        var id = session.Id;
+        for (var i = 0; i < 4; i++)
+            session.State.AddMessage(new Message { Role = MessageRole.User, Content = $"m{i}" });
+        acp.Save(session);
+        var sessionFile = Directory.GetFiles(_sessionsDir, $"*_{id}.jsonl")[0];
+
+        using (var other = new AcpSessionStore(_cfg, _settings, startReaper: false))
+        {
+            var reloaded = other.TryGet(id)!;
+            reloaded.State.Checkpoints.Add(new CheckpointEntry
+            {
+                Id = "new", CreatedAt = DateTime.UtcNow, TurnIndex = 1, CutoffMessageIndex = 2, Summary = "s",
+                CutoffAnchor = CheckpointEntry.AnchorFor(reloaded.State.Messages[2]),
+            });
+            reloaded.State.CheckpointCutoffIndex = 2;
+            reloaded.State.Meta.BumpRevision("tui");
+            other.Save(reloaded);
+        }
+        File.SetLastWriteTimeUtc(sessionFile, DateTime.UtcNow.AddSeconds(2));
+
+        var after = acp.TryGet(id)!;
+
+        after.State.Checkpoints.Should().ContainSingle(c => c.Id == "new");
+    }
+
+    [Fact]
     public async Task TryGet_CacheFresherThanDisk_ReturnsCachedUnchanged()
     {
         using var acp = new AcpSessionStore(_cfg, _settings, startReaper: false);
