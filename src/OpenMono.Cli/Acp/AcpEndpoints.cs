@@ -572,6 +572,8 @@ public static class AcpEndpoints
     /// </summary>
     private static IResult GetGitProfiles(AppConfig config)
     {
+        // Safe point: pick up preferences.json edits made by another process.
+        UserPreferences.RefreshIfChanged(config);
         var list = config.Git.Profiles
             .Select(kv =>
             {
@@ -736,7 +738,7 @@ public static class AcpEndpoints
         }
         catch (Exception ex)
         {
-            return Results.Ok(new { ok = false, name = (string?)null, label = (string?)null, error = $"could not save settings.json: {ex.Message}{ConfigStore.WriteFailureHint(ex)}" });
+            return Results.Ok(new { ok = false, name = (string?)null, label = (string?)null, error = $"could not save preferences.json: {ex.Message}{ConfigStore.WriteFailureHint(ex)}" });
         }
 
         // Reflect in the live config so the picker + /git list update without a restart.
@@ -765,7 +767,7 @@ public static class AcpEndpoints
         }
         catch (Exception ex)
         {
-            return Results.Ok(new { ok = false, @default = config.Git.Default, error = $"could not save settings.json: {ex.Message}{ConfigStore.WriteFailureHint(ex)}" });
+            return Results.Ok(new { ok = false, @default = config.Git.Default, error = $"could not save preferences.json: {ex.Message}{ConfigStore.WriteFailureHint(ex)}" });
         }
 
         config.Git.Default = name;
@@ -795,7 +797,7 @@ public static class AcpEndpoints
         }
         catch (Exception ex)
         {
-            return Results.Ok(new { ok = false, error = $"could not save settings.json: {ex.Message}{ConfigStore.WriteFailureHint(ex)}" });
+            return Results.Ok(new { ok = false, error = $"could not save preferences.json: {ex.Message}{ConfigStore.WriteFailureHint(ex)}" });
         }
 
         config.Git.Profiles.TryRemove(name, out _);

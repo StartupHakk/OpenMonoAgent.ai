@@ -172,10 +172,19 @@ store is read-only, so grant and revoke run on the host. Restart the agent to ap
     private static (string Output, int Code) Migrate(string[] args)
     {
         var dataDir = AppConfigDataDirectory();
+        if (args is ["--preferences"])
+        {
+            if (OpenMono.Config.ConfigStore.InAgentContainer())
+                return ("error: run this on the host (settings.json is read-only inside the agent container)", 1);
+            var only = OpenMono.Config.UserPreferences.MigrateFromSettings(dataDir);
+            return (only.Migrated
+                ? $"moved {string.Join(", ", only.Moved)} from settings.json to preferences.json (backup: {Path.GetFileName(only.BackupPath)})"
+                : "nothing to move: settings.json has no git profiles or context thresholds that preferences.json can hold", 0);
+        }
         var dryRun = args.Contains("--dry-run");
         var rollbackIdx = Array.IndexOf(args, "--rollback");
         if (args.Any(a => a is not ("--dry-run" or "--rollback")) && rollbackIdx < 0 || (dryRun && rollbackIdx >= 0))
-            return ("usage: openmono config migrate [--dry-run | --rollback [backup-name]]", 2);
+            return ("usage: openmono config migrate [--dry-run | --rollback [backup-name] | --preferences]", 2);
 
         UnifiedConfigMigration.Result r;
         if (rollbackIdx >= 0)
@@ -187,6 +196,12 @@ store is read-only, so grant and revoke run on the host. Restart the agent to ap
         }
 
         var lines = new List<string>();
+        if (rollbackIdx < 0 && !dryRun)
+        {
+            var pm = OpenMono.Config.UserPreferences.MigrateFromSettings(dataDir);
+            if (pm.Migrated)
+                lines.Add($"moved {string.Join(", ", pm.Moved)} from settings.json to preferences.json (backup: {Path.GetFileName(pm.BackupPath)})");
+        }
         lines.Add(r.Outcome switch
         {
             UnifiedConfigMigration.Outcome.NothingToDo => "nothing to migrate: the configuration already uses the unified layout",
@@ -226,6 +241,16 @@ store is read-only, so grant and revoke run on the host. Restart the agent to ap
         {
             var fromBackend = GetDefaultBackendField(key);
             if (fromBackend is not null) return (fromBackend, 0);
+        }
+        // Allowlisted preferences (git profiles/default, context thresholds): the
+        // preferences.json value wins; settings.json is the read-only fallback.
+        if (OpenMono.Config.UserPreferences.IsAllowedKey(key)
+            && OpenMono.Config.UserPreferences.Read(AppConfigDataDirectory()) is { } prefs
+            && TryResolve(prefs.Clean, key, out var prefNode))
+        {
+            if (IsSecretPath(key)) return ($"{key} = (masked)", 0);
+            if (prefNode is JsonObject or JsonArray) prefNode = RedactedClone(prefNode);
+            return (NodeToText(prefNode), 0);
         }
         if (TryResolve(root, key, out var node))
         {
@@ -319,11 +344,23 @@ store is read-only, so grant and revoke run on the host. Restart the agent to ap
         if (rest.Length < 2)
             return ("usage: openmono config set <key> <value>\nExample: openmono config set llm.endpoint http://localhost:7474", 2);
 
-        var (path, root, err) = LoadSettings();
-        if (err is not null) return (err, 1);
-
         var key = rest[0];
         var value = rest.Length == 2 ? rest[1] : string.Join(' ', rest[1..]);
+
+        // Preferences (git profiles/default, context thresholds) go to preferences.json,
+        // which is writable on the host and inside the agent container.
+        if (OpenMono.Config.UserPreferences.IsAllowedKey(key))
+            return SetPreference(key, value);
+
+        // Everything else is a security setting (endpoints, keys, hooks, MCP servers,
+        // permissions, gateways): host only.
+        if (OpenMono.Config.ConfigStore.InAgentContainer())
+            return ($"error: {key} is a security setting and is read-only inside the agent container. " +
+                    $"Change it on the host: openmono config set {key} <value>\n" +
+                    $"(Only {string.Join(", ", OpenMono.Config.UserPreferences.AllowedKeys)} can be changed here; they live in preferences.json.)", 1);
+
+        var (path, root, err) = LoadSettings();
+        if (err is not null) return (err, 1);
 
         // The global web gateway key never goes into settings.json: it is stored in
         // backend-secrets.json as "@web_gateway" (per-backend gateway keys are set
@@ -370,6 +407,27 @@ store is read-only, so grant and revoke run on the host. Restart the agent to ap
             : NodeToText(target);
         var msg = $"set {key} = {echo}  [{path}]";
         return (msg, 0);
+    }
+
+    private static (string Output, int Code) SetPreference(string key, string value)
+    {
+        var dataDir = AppConfigDataDirectory();
+        var prefsPath = OpenMono.Config.UserPreferences.PathFor(dataDir);
+        try
+        {
+            OpenMono.Config.UserPreferences.MigrateFromSettings(dataDir);
+            OpenMono.Config.UserPreferences.SetValue(dataDir, key, ParseValue(value));
+        }
+        catch (ArgumentException ex)
+        {
+            return ($"error: {ex.Message}", 1);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return ($"error: could not write {prefsPath}: {ex.Message}", 1);
+        }
+        var shown = IsSecretPath(key) ? "(masked)" : value;
+        return ($"set {key} = {shown}  [{prefsPath}]", 0);
     }
 
     /// <summary>Name of the default backend in backends.json (flag, legacy pointer, or only entry);

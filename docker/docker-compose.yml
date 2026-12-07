@@ -203,6 +203,9 @@ services:
       - OPENMONO_ENDPOINT=${OPENMONO_ENDPOINT:-http://llama-server:7474}
       - OPENMONO_WORKSPACE=/workspace
       - OPENMONO_HOST_WORKSPACE=${WORKSPACE:-.}
+      # settings.json and the trust store are read-only here (volumes above); git
+      # profiles and context thresholds go to the writable ~/.openmono/preferences.json.
+      - OPENMONO_SETTINGS_READONLY=1
       # No API key here: anything in `environment` is readable with `docker inspect`.
       # The agent reads its keys from backend-secrets.json in the mounted
       # ~/.openmono (the launcher keeps the local backend's and gateway keys in step with

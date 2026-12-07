@@ -33,6 +33,59 @@ public sealed class AgentReadOnlyMountTests
     }
 
     [Fact]
+    public void Compose_AgentService_MarksSettingsReadOnly_PreferencesComeThroughTheDataDirMount()
+    {
+        var compose = Read("docker", "docker-compose.yml");
+        compose.Should().Contain("- OPENMONO_SETTINGS_READONLY=1");
+        compose.Should().Contain("- ${HOME}/.openmono:/home/agent/.openmono");
+        compose.Should().NotContain("preferences.json:/home/agent");
+    }
+
+    [Fact]
+    public void Wrapper_SeedsPreferences_MigratesOnTheHost_AndMarksSettingsReadOnly()
+    {
+        var wrapper = Read("docker", "openmono-wrapper.sh");
+        wrapper.Should().Contain("""printf '{\n  "version": 1\n}\n' > "${CONFIG_DIR}/preferences.json""");
+        wrapper.Should().Contain("config migrate --preferences");
+        wrapper.Should().Contain("\"OPENMONO_SETTINGS_READONLY=1\"");
+        wrapper.Should().NotContain("preferences.json:/home/agent");
+    }
+
+    [Fact]
+    public void Launcher_SeedsPreferences_AndMigratesBeforeTheSandbox()
+    {
+        var launcher = Read("openmono");
+        launcher.Should().Contain("""printf '{\n  "version": 1\n}\n' > "${HOME}/.openmono/preferences.json""");
+        var sandbox = launcher[launcher.IndexOf("cmd_agent_sandbox() {", StringComparison.Ordinal)..];
+        sandbox[..600].Should().Contain("_migrate_preferences");
+        launcher.Should().Contain("config migrate --preferences");
+    }
+
+    [Fact]
+    public void Launcher_ConfigSetGetUnset_PreferenceKeys_UsePreferencesJson()
+    {
+        if (OperatingSystem.IsWindows() || !HaveJq()) return;
+        var home = Path.Combine(Path.GetTempPath(), $"openmono-launcher-prefs-{Guid.NewGuid():N}");
+        var data = Path.Combine(home, ".openmono");
+        Directory.CreateDirectory(data);
+        File.WriteAllText(Path.Combine(data, "settings.json"), """{ "llm": { "model": "m" }, "git": { "default": "old" } }""");
+        try
+        {
+            Bash(home, home, "config set git.default work").Code.Should().Be(0);
+            Bash(home, home, "config set context.checkpoint_pct 0.7").Code.Should().Be(0);
+            var prefs = File.ReadAllText(Path.Combine(data, "preferences.json"));
+            prefs.Should().Contain("\"work\"").And.Contain("0.7");
+            Bash(home, home, "config get git.default").Output.Trim().Should().Be("work");
+            File.ReadAllText(Path.Combine(data, "settings.json")).Should().Contain("\"old\"");
+
+            Bash(home, home, "config unset git.default").Code.Should().Be(0);
+            File.ReadAllText(Path.Combine(data, "preferences.json")).Should().NotContain("\"work\"");
+            File.ReadAllText(Path.Combine(data, "settings.json")).Should().NotContain("\"old\"");
+        }
+        finally { try { Directory.Delete(home, true); } catch { } }
+    }
+
+    [Fact]
     public void Wrapper_SessionMountsReadOnly_ConfigRunsOutsideSession()
     {
         var wrapper = Read("docker", "openmono-wrapper.sh");
@@ -84,6 +137,9 @@ public sealed class AgentReadOnlyMountTests
         OpenMono.HostBridge.AgentContainer.SeedReadOnlyShadowFiles(dir);
         File.ReadAllText(Path.Combine(dir, "settings.json")).Trim().Should().Be("{}");
         OpenMono.Config.WorkspaceTrust.List(dir).Should().BeEmpty();
+        OpenMono.Config.UserPreferences.Read(dir).Should().NotBeNull();
+        if (!OperatingSystem.IsWindows())
+            File.GetUnixFileMode(Path.Combine(dir, OpenMono.Config.UserPreferences.FileName)).Should().Be(UnixFileMode.UserRead | UnixFileMode.UserWrite);
         if (!OperatingSystem.IsWindows())
             File.GetUnixFileMode(Path.Combine(dir, OpenMono.Config.WorkspaceTrust.FileName)).Should().Be(UnixFileMode.UserRead | UnixFileMode.UserWrite);
 

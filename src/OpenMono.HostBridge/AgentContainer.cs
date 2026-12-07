@@ -114,6 +114,10 @@ public sealed class AgentContainer
         var gateway = MapGateway(settings.Gateway);
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         SeedReadOnlyShadowFiles(Path.Combine(home, ".openmono"));
+        // Host side: move git profiles / context thresholds out of settings.json before
+        // the container starts with settings.json read-only (backup kept, idempotent).
+        OpenMono.Config.UserPreferences.MigrateFromSettings(Path.Combine(home, ".openmono"),
+            msg => _log.WriteLine("[bridge] " + msg));
         var args = new StringBuilder();
         args.Append($"compose -f \"{_composeFile}\" run -d --name {ContainerName} ");
         args.Append($"--user {Uid()}:{Gid()} ");
@@ -279,11 +283,13 @@ public sealed class AgentContainer
 
     private static string? ReadGitDefault()
     {
+        var dataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".openmono");
+        // preferences.json wins for git.default; settings.json is the fallback.
+        if (OpenMono.Config.UserPreferences.Read(dataDir) is { GitDefault: { } fromPrefs })
+            return fromPrefs;
         try
         {
-            var path = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                ".openmono", "settings.json");
+            var path = Path.Combine(dataDir, "settings.json");
             if (!File.Exists(path))
                 return null;
             using var doc = JsonDocument.Parse(File.ReadAllText(path));
@@ -413,6 +419,9 @@ public sealed class AgentContainer
             Directory.CreateDirectory(dataDir);
             Seed(Path.Combine(dataDir, "settings.json"), "{}\n");
             Seed(Path.Combine(dataDir, OpenMono.Config.WorkspaceTrust.FileName), "{\n  \"version\": 1,\n  \"workspaces\": {}\n}\n");
+            // Writable preferences (git profiles, context thresholds): created 0600, reached
+            // through the read-write data-dir mount, never bind-mounted on its own.
+            OpenMono.Config.UserPreferences.Seed(dataDir);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
 

@@ -155,6 +155,13 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
             ? migrationDirEnv
             : new AppConfig().DataDirectory,
         warn: msg => renderer.WriteWarning(msg));
+    // Move git profiles and context thresholds from settings.json to preferences.json
+    // (host only: a no-op inside an agent container, where settings.json is read-only).
+    UserPreferences.MigrateFromSettings(
+        Environment.GetEnvironmentVariable("OPENMONO_DATA_DIR") is { Length: > 0 } prefsDirEnv
+            ? prefsDirEnv
+            : new AppConfig().DataDirectory,
+        msg => renderer.WriteWarning(msg));
     var trustMode = trustWorkspace ? WorkspaceTrustMode.Trusted : WorkspaceTrustMode.Auto;
     if (WorkspaceTrust.EnvTrusts())
     {
@@ -162,6 +169,8 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
         Log.Warn(WorkspaceTrust.EnvWarning);
     }
     var config = ConfigLoader.Load(workdir, configPath, warn: msg => renderer.WriteWarning(msg), trustMode: trustMode);
+    // preferences.json is re-read at safe points when it changes (turn start, git reads).
+    config.PreferencesReload = () => ConfigLoader.Load(workdir, configPath, warn: msg => renderer.WriteWarning(msg), trustMode: trustMode);
     // Workspace trust comes before anything that runs or connects (model probe, MCP init,
     // session-start hooks, warmup). Headless / ACP-only never waits: held fields stay ignored.
     {

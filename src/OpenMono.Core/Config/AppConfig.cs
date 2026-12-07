@@ -86,6 +86,14 @@ public sealed class AppConfig
     public string DataDirectory { get; set; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".openmono");
 
+    /// <summary>preferences.json identity at load time (see <see cref="UserPreferences.RefreshIfChanged"/>).</summary>
+    [JsonIgnore]
+    public UserPreferences.Stamp? PreferencesStamp { get; set; }
+
+    /// <summary>Re-runs the loader with this session's arguments; used to pick up preferences.json changes.</summary>
+    [JsonIgnore]
+    public Func<AppConfig>? PreferencesReload { get; set; }
+
     private ReasoningCapabilityCache? _capabilities;
 
     /// <summary>Shared (endpoint, model) → advertised reasoning capabilities cache.

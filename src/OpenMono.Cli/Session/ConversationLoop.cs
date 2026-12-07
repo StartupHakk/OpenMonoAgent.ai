@@ -208,6 +208,8 @@ public sealed class ConversationLoop : IDisposable
 
     public async Task RunTurnAsync(string userInput, IReadOnlyList<ContentPart>? imageParts, CancellationToken ct)
     {
+        // Safe point: pick up preferences.json edits (git profiles, context thresholds).
+        OpenMono.Config.UserPreferences.RefreshIfChanged(_config);
         _doomLoop.Reset();
         _doomLoopState.Reset();
         _identicalOutput.Reset();

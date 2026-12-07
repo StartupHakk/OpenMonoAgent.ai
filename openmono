@@ -1840,6 +1840,41 @@ _seed_agent_ro_files() {
         || ( umask 077; printf '{}\n' > "${HOME}/.openmono/settings.json" )
     [[ -e "${HOME}/.openmono/trusted-workspaces.json" ]] \
         || ( umask 077; printf '{\n  "version": 1,\n  "workspaces": {}\n}\n' > "${HOME}/.openmono/trusted-workspaces.json" )
+    # Writable preferences (git profiles, context thresholds). Not bind-mounted on its
+    # own: the sandbox reaches it through the read-write ~/.openmono mount.
+    [[ -e "${HOME}/.openmono/preferences.json" || -L "${HOME}/.openmono/preferences.json" ]] \
+        || ( umask 077; printf '{\n  "version": 1\n}\n' > "${HOME}/.openmono/preferences.json" )
+}
+
+# Preference keys (git profiles/default, context thresholds) live in preferences.json.
+_om_pref_key() {
+    [[ "$1" =~ ^git\.(default|profiles(\.[A-Za-z0-9_-]{1,32}(\.(label|type|ssh_key|token|token_env|host|user|email))?)?)$ ]] \
+        || [[ "$1" =~ ^context\.(checkpoint_pct|compact_pct)$ ]]
+}
+
+# settings.json is read-only inside the sandbox, so move git profiles and context
+# thresholds into preferences.json on the host before a session starts. The agent
+# binary does the move (same rules and backup as everywhere else) in a one-shot
+# container with no network; it only runs while settings.json still has such keys.
+_migrate_preferences() {
+    local s="${HOME}/.openmono/settings.json"
+    [[ -f "$s" && ! -L "$s" ]] || return 0
+    if command -v jq &>/dev/null; then
+        jq -e '((.git? // {}) | type == "object" and (has("profiles") or has("default")))
+               or ((.context? // {}) | type == "object" and (has("checkpoint_pct") or has("compact_pct")))' \
+            "$s" >/dev/null 2>&1 || return 0
+    else
+        grep -Eq '"(git|checkpoint_pct|compact_pct)"' "$s" || return 0
+    fi
+    docker image inspect openmono-agent:latest >/dev/null 2>&1 || return 0
+    docker run --rm --network none \
+        --user "$(id -u):$(id -g)" \
+        -v "${HOME}/.openmono:/home/agent/.openmono" \
+        -v "/dev/null:/home/agent/.openmono/host-bridge.json:ro" \
+        -e HOME=/home/agent \
+        -e OPENMONO_DATA_DIR=/home/agent/.openmono \
+        openmono-agent:latest config migrate --preferences >&2 \
+        || warn "could not move git profiles / context thresholds to ~/.openmono/preferences.json (run: openmono config migrate)"
 }
 
 cmd_agent_sandbox() {
@@ -1849,6 +1884,7 @@ cmd_agent_sandbox() {
 
     mkdir -p "${HOME}/.openmono"
     _seed_agent_ro_files
+    _migrate_preferences
     _trust_env_warning
     # Defensive: keep host-bridge.json a file. The main compose shadows it with
     # /dev/null inside the sandbox, but any variant that bind-mounts the file
@@ -3836,6 +3872,13 @@ cmd_config() {
                     if [[ -n "$_gval" ]]; then echo "$_gval"; return 0; fi ;;
             esac
             local key="$2" target file
+            local prefs="$HOME/.openmono/preferences.json"
+            if _om_pref_key "$key" && [[ -f "$prefs" && ! -L "$prefs" ]]; then
+                # preferences.json wins for preference keys; settings.json is the fallback.
+                local _pv
+                _pv="$(jq -r "$(_openmono_redact_filter) redact | $(_openmono_jq_path "$key") // empty" "$prefs" 2>/dev/null)"
+                if [[ -n "$_pv" ]]; then echo "$_pv"; return 0; fi
+            fi
             if target="$(_openmono_host_key_to_jq "$key")"; then
                 file="$bridgecfg"
             else
@@ -3905,7 +3948,13 @@ cmd_config() {
                     return 0 ;;
             esac
             local target file
-            if target="$(_openmono_host_key_to_jq "$path")"; then
+            if _om_pref_key "$path"; then
+                # Git profiles / context thresholds: preferences.json (writable from the
+                # sandbox too); the agent validates it against its allowlist on load.
+                file="$HOME/.openmono/preferences.json"
+                target=""
+                [[ -L "$file" ]] && { err "$file is a symlink; refusing to write through it"; return 1; }
+            elif target="$(_openmono_host_key_to_jq "$path")"; then
                 file="$bridgecfg"
             else
                 file="$settings"
@@ -3982,7 +4031,18 @@ cmd_config() {
                     ok "unset $upath"; return 0 ;;
             esac
             local ufile
-            if _openmono_host_key_to_jq "$upath" >/dev/null; then
+            if _om_pref_key "$upath"; then
+                # Remove it from preferences.json and from the settings.json fallback.
+                local _pf="$HOME/.openmono/preferences.json" _uj
+                _uj="$(_openmono_jq_path "$upath")"
+                local _f
+                for _f in "$_pf" "$settings"; do
+                    [[ -f "$_f" && ! -L "$_f" ]] || continue
+                    ( umask 077; jq "del($_uj)" "$_f" > "$_f.tmp" ) && chmod 0600 "$_f.tmp" && mv "$_f.tmp" "$_f"
+                done
+                ok "unset $upath"
+                return 0
+            elif _openmono_host_key_to_jq "$upath" >/dev/null; then
                 ufile="$bridgecfg"
             else
                 ufile="$settings"

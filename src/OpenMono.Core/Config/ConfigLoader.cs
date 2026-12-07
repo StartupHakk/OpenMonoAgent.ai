@@ -70,6 +70,9 @@ public static class ConfigLoader
             config.DataDirectory = dataDirOverride;
         userConfigPath = Path.Combine(config.DataDirectory, "settings.json");
         MergeFromFile(config, userConfigPath, warn, trustGitSection: true);
+        // preferences.json: allowlisted keys only (git profiles/default, context
+        // thresholds), overriding settings.json; everything below still wins.
+        UserPreferences.Apply(config, warn);
 
         // The default backend in backends.json is the source of truth for endpoint, model,
         // context cap and key; whatever settings.json still carries for them is legacy input

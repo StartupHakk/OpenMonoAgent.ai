@@ -24,6 +24,12 @@ fi
 if [[ ! -e "${CONFIG_DIR}/trusted-workspaces.json" ]]; then
   ( umask 077; printf '{\n  "version": 1,\n  "workspaces": {}\n}\n' > "${CONFIG_DIR}/trusted-workspaces.json" ) 2>/dev/null || true
 fi
+# Writable preferences (git profiles, context thresholds): reached through the
+# read-write data-dir mount, never bind-mounted on its own (a rename-based atomic
+# write cannot replace a single-file bind mount).
+if [[ ! -e "${CONFIG_DIR}/preferences.json" && ! -L "${CONFIG_DIR}/preferences.json" ]]; then
+  ( umask 077; printf '{\n  "version": 1\n}\n' > "${CONFIG_DIR}/preferences.json" ) 2>/dev/null || true
+fi
 
 # `openmono config ...` (settings, backends, workspace trust) is a host-side write:
 # run the agent binary once in a throwaway container with no network, the workspace
@@ -40,6 +46,18 @@ if [[ "${1:-}" == "config" ]]; then
     -e "OPENMONO_DATA_DIR=/home/agent/.openmono" \
     -w /workspace \
     "${IMAGE}" "$@"
+fi
+
+# settings.json is read-only in the session: move git profiles and context thresholds
+# to preferences.json first (host-side one-shot, only while settings.json has them).
+if [[ -f "${CONFIG_DIR}/settings.json" ]] && grep -Eq '"(git|checkpoint_pct|compact_pct)"' "${CONFIG_DIR}/settings.json"; then
+  docker run --rm --network none \
+    --user "$(id -u):$(id -g)" \
+    -v "${CONFIG_DIR}:/home/agent/.openmono" \
+    -v "/dev/null:/home/agent/.openmono/host-bridge.json:ro" \
+    -e "HOME=/home/agent" \
+    -e "OPENMONO_DATA_DIR=/home/agent/.openmono" \
+    "${IMAGE}" config migrate --preferences >&2 || true
 fi
 
 # Base flags always needed.
@@ -63,6 +81,7 @@ DOCKER_ARGS=(
   -e "HOME=/home/agent"
   -e "OPENMONO_DATA_DIR=/home/agent/.openmono"
   -e "OPENMONO_IN_CONTAINER=1"
+  -e "OPENMONO_SETTINGS_READONLY=1"
 )
 
 # The shared ACP token from before per-container tokens (~/.openmono/acp.token) is

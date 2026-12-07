@@ -1571,8 +1571,9 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
 
     // --- POST /api/v1/git/profiles (create a profile from the extension) ---
 
+    // Git profiles are written to preferences.json (settings.json is read-only in containers).
     private string SettingsPath() =>
-        ConfigStore.UserSettingsPath(_app.Services.GetRequiredService<AppConfig>());
+        ConfigStore.PreferencesPath(_app.Services.GetRequiredService<AppConfig>());
 
     /// <summary>Run <paramref name="body"/> against a temp HOME containing an existing
     /// <c>~/.ssh/id_test</c> key so the server-side SSH path check passes.</summary>

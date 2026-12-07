@@ -4,53 +4,56 @@ using System.Text.Json.Nodes;
 namespace OpenMono.Config;
 
 /// <summary>
-/// Write path for the user-level settings file (~/.openmono/settings.json).
-/// The loader is read-only; this is the one place a runtime command (e.g. the
-/// /git add wizard) can persist a setting. It edits the "git" section of the
-/// existing JSON in place, preserving every other section and any comments the
-/// user may have added, and never touches the git.default / session-selection
-/// keys — only git.profiles.
+/// Write paths for user-level config. Git auth profiles (the /git add wizard, the ACP
+/// git routes) are written to preferences.json (<see cref="UserPreferences"/>), which
+/// stays writable inside an agent container. settings.json is written only on the host:
+/// inside an agent container it is mounted read-only and <see cref="WriteAtomicPrivate"/>
+/// refuses it with a message naming the host command.
 /// </summary>
 public static class ConfigStore
 {
+    /// <summary>Raised for a settings.json write attempted inside an agent container.</summary>
+    public sealed class SettingsReadOnlyException(string message) : IOException(message);
+
+    public const string SettingsReadOnlyMessage =
+        "settings.json is read-only inside the agent container; change it on the host with `openmono config set <key> <value>` and restart the agent";
+
     /// <summary>
     /// Extra text for a failed settings write inside an agent container, where the user-level
     /// settings.json is mounted read-only; empty elsewhere.
     /// </summary>
     public static string WriteFailureHint(Exception ex)
-        => ex is IOException or UnauthorizedAccessException && InAgentContainer()
-            ? " (settings.json is read-only inside the agent container: change it on the host with `openmono config set ...` and restart the agent)"
+        => ex is SettingsReadOnlyException ? ""
+            : ex is IOException or UnauthorizedAccessException && InAgentContainer()
+            ? $" ({SettingsReadOnlyMessage})"
             : "";
 
-    private static bool InAgentContainer()
-        => Environment.GetEnvironmentVariable("OPENMONO_IN_CONTAINER") == "1"
-           || !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("OPENMONO_HOST_WORKSPACE"))
-           || File.Exists("/.dockerenv");
+    /// <summary>
+    /// True inside an agent session container, as declared by the launchers:
+    /// OPENMONO_SETTINGS_READONLY=1 (compose, wrapper, host bridge), OPENMONO_IN_CONTAINER=1
+    /// (wrapper) or OPENMONO_HOST_WORKSPACE (compose and the extension). The one-shot
+    /// host-side <c>openmono config</c> containers set none of these for settings writes.
+    /// </summary>
+    public static bool InAgentContainer()
+        => Environment.GetEnvironmentVariable("OPENMONO_SETTINGS_READONLY") == "1"
+           || Environment.GetEnvironmentVariable("OPENMONO_IN_CONTAINER") == "1"
+           || !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("OPENMONO_HOST_WORKSPACE"));
 
     public static string UserSettingsPath(AppConfig config)
         => Path.Combine(config.DataDirectory, "settings.json");
 
+    public static string PreferencesPath(AppConfig config)
+        => UserPreferences.PathFor(config.DataDirectory);
+
     /// <summary>
-    /// Persist a profile under git.profiles in the user-level settings file.
-    /// Existing top-level sections are preserved; an existing profile of the
-    /// same name is replaced.
+    /// Persist a profile under git.profiles in preferences.json (an existing profile of
+    /// the same name is replaced). Older settings.json profiles are moved over first on
+    /// the host. Throws <see cref="ArgumentException"/> when a field fails the
+    /// preferences allowlist (e.g. an ssh_key outside ~/.ssh or the git-profiles dir).
     /// </summary>
     public static void UpsertGitProfile(AppConfig config, string name, GitProfile profile)
     {
-        var path = UserSettingsPath(config);
-        Directory.CreateDirectory(config.DataDirectory);
-
-        var root = LoadRoot(path);
-        var git = root["git"] as JsonObject ?? new JsonObject();
-        var profiles = git["profiles"] as JsonObject ?? new JsonObject();
-
-        // Self-heal any profile rewritten here: drop a legacy stored passphrase
-        // (pre-use-time-passphrase builds wrote one). Replacing the node below
-        // also drops it for THIS profile; this clears it from the other profiles
-        // the user touches without needing a separate migration or read path.
-        if (profiles is JsonObject existingProfiles)
-            foreach (var (_, pEl) in existingProfiles)
-                if (pEl is JsonObject po) po.Remove("passphrase");
+        UserPreferences.MigrateFromSettings(config.DataDirectory);
 
         var node = new JsonObject();
         if (!string.IsNullOrEmpty(profile.Label)) node["label"] = profile.Label;
@@ -64,59 +67,82 @@ public static class ConfigStore
         if (!string.IsNullOrEmpty(profile.User)) node["user"] = profile.User;
         if (!string.IsNullOrEmpty(profile.Email)) node["email"] = profile.Email;
 
-        profiles[name] = node;
-        git["profiles"] = profiles;
-        root["git"] = git;
+        var problems = new List<string>();
+        var probe = UserPreferences.Sanitize(new JsonObject
+        {
+            ["git"] = new JsonObject { ["profiles"] = new JsonObject { [name] = node.DeepClone() } },
+        }, problems.Add);
+        if (problems.Count > 0 || !probe.Profiles.ContainsKey(name))
+            throw new ArgumentException(problems.Count > 0
+                ? problems[0].Replace("WARNING: preferences.json: ", "")
+                : $"invalid git profile '{name}'");
 
-        // The file may gain a PAT through this path — the whole settings file is
-        // written owner-only (0600), atomically via temp+rename so a concurrent
-        // reader never sees a truncated file and the secret never exists under
-        // a wider mode, even transiently.
-        WriteAtomicPrivate(path, root.ToJsonString(JsonOptions.Indented));
+        // The file may gain a PAT through this path: preferences.json is written
+        // owner-only (0600), atomically via temp+rename under a lock.
+        UserPreferences.Update(config.DataDirectory, root =>
+        {
+            var git = root["git"] as JsonObject ?? new JsonObject();
+            var profiles = git["profiles"] as JsonObject ?? new JsonObject();
+            profiles[name] = node;
+            git["profiles"] = profiles;
+            root["git"] = git;
+        });
     }
 
     /// <summary>
-    /// Remove one profile from git.profiles. When <c>git.default</c> points at the
-    /// removed profile the key is dropped too, so the file can never point at a ghost.
-    /// Preserves every other section and key, exactly like <see cref="UpsertGitProfile"/>.
+    /// Remove one profile (and <c>git.default</c> when it names it) from preferences.json.
+    /// A profile that only settings.json still defines is removed there on the host; inside
+    /// an agent container that write is refused with a message naming the host command.
     /// Returns false when no profile of that name existed (nothing changed).
     /// </summary>
     public static bool RemoveGitProfile(AppConfig config, string name)
     {
+        var dataDir = config.DataDirectory;
+        UserPreferences.MigrateFromSettings(dataDir);
+
+        var removed = false;
+        if (File.Exists(UserPreferences.PathFor(dataDir)))
+            UserPreferences.Update(dataDir, root =>
+            {
+                if (root["git"] is not JsonObject git) return;
+                if (git["profiles"] is JsonObject profiles && profiles.Remove(name)) removed = true;
+                if (git["default"] is JsonValue d && d.GetValueKind() == JsonValueKind.String && d.GetValue<string>() == name)
+                    git.Remove("default");
+            });
+
         var path = UserSettingsPath(config);
-        if (!File.Exists(path)) return false;
-
+        if (!File.Exists(path)) return removed;
         var root = LoadRoot(path);
-        if (root["git"] is not JsonObject git) return false;
-        if (git["profiles"] is not JsonObject profiles) return false;
-        if (profiles[name] is null) return false;
+        if (root["git"] is not JsonObject sgit) return removed;
+        var inSettings = sgit["profiles"] is JsonObject sp && sp[name] is not null;
+        var defaultInSettings = sgit["default"] is JsonValue sd && sd.GetValueKind() == JsonValueKind.String && sd.GetValue<string>() == name;
+        if (!inSettings && !defaultInSettings) return removed;
 
-        profiles.Remove(name);
-        if (git.TryGetPropertyValue("default", out var def) &&
-            def?.GetValueKind() == JsonValueKind.String &&
-            def.GetValue<string>() == name)
-            git.Remove("default");
+        if (InAgentContainer())
+            throw new SettingsReadOnlyException(
+                $"git profile '{name}' is still defined in settings.json, which is read-only inside the agent container; " +
+                $"remove it on the host with `openmono config unset git.profiles.{name}`");
 
+        if (inSettings) ((JsonObject)sgit["profiles"]!).Remove(name);
+        if (defaultInSettings) sgit.Remove("default");
         WriteAtomicPrivate(path, root.ToJsonString(JsonOptions.Indented));
-        return true;
+        return removed || inSettings;
     }
 
     /// <summary>
-    /// Set the git.default key in the user-level settings file (the profile selected
-    /// for new sessions/containers). Preserves every other section and key, exactly
-    /// like <see cref="UpsertGitProfile"/>.
+    /// Set git.default (the profile selected for new sessions/containers) in preferences.json.
     /// </summary>
     public static void SetDefaultGitProfile(AppConfig config, string name)
     {
-        var path = UserSettingsPath(config);
-        Directory.CreateDirectory(config.DataDirectory);
-
-        var root = LoadRoot(path);
-        var git = root["git"] as JsonObject ?? new JsonObject();
-        git["default"] = name;
-        root["git"] = git;
-
-        WriteAtomicPrivate(path, root.ToJsonString(JsonOptions.Indented));
+        if (!UserPreferences.IsValidProfileName(name))
+            throw new ArgumentException($"invalid git profile name '{name}'");
+        UserPreferences.MigrateFromSettings(config.DataDirectory);
+        UserPreferences.Update(config.DataDirectory, root =>
+        {
+            var git = root["git"] as JsonObject ?? new JsonObject();
+            git["default"] = name;
+            root["git"] = git;
+        });
     }
 
     /// <summary>
@@ -128,6 +154,10 @@ public static class ConfigStore
     /// </summary>
     public static void WriteAtomicPrivate(string path, string content)
     {
+        // Inside an agent container settings.json is a read-only mount; refuse up front
+        // with a message that names the host command instead of an opaque EBUSY/EROFS.
+        if (InAgentContainer() && string.Equals(Path.GetFileName(path), "settings.json", StringComparison.Ordinal))
+            throw new SettingsReadOnlyException(SettingsReadOnlyMessage);
         var dir = Path.GetDirectoryName(path) ?? ".";
         var tmp = Path.Combine(dir, $".{Path.GetFileName(path)}.tmp-{Guid.NewGuid():N}");
         try
