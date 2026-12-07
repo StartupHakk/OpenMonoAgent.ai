@@ -45,7 +45,8 @@ public sealed class ConversationLoopFactory
         IAcpEventSink sink,
         IAcpUserInteraction interaction,
         PermissionStore store,
-        Func<string?>? popPendingModeAction = null)
+        Func<string?>? popPendingModeAction = null,
+        Func<OpenMono.Utils.ModelReasoningProfile>? reasoningProfile = null)
     {
         var placeholderPermissions = new PermissionEngine(_config, _output, _input, store: store);
         return new ConversationLoop(
@@ -60,6 +61,7 @@ public sealed class ConversationLoopFactory
             sink: sink,
             interaction: interaction,
             popPendingModeAction: popPendingModeAction,
-            store: store);
+            store: store,
+            reasoningProfile: reasoningProfile);
     }
 }

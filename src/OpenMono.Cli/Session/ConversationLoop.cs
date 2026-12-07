@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
@@ -32,6 +33,10 @@ public sealed class ConversationLoop : IDisposable
     private readonly CursorStore _cursorStore;
     private readonly ToolResultCache _cache;
     private readonly ArtifactStore _artifactStore;
+    private readonly ToolResultLog _toolLog;
+
+    /// <summary>Operator tool-result log for this loop's session (never part of the model context).</summary>
+    internal ToolResultLog ToolLog => _toolLog;
     private readonly IAcpEventSink? _sink;
     private readonly IAcpUserInteraction? _interaction;
     private readonly IToolExecutor _executor;
@@ -43,13 +48,17 @@ public sealed class ConversationLoop : IDisposable
     // model runs the REST of this turn under the new mode instead of finishing
     // the old one. Null on the TUI path (its /mode command flips directly).
     private readonly Func<string?>? _popPendingModeAction;
+    private readonly Func<Utils.ModelReasoningProfile>? _reasoningProfile;
 
     private readonly DoomLoopDetector _doomLoop = new();
+    private readonly IdenticalOutputGuard _identicalOutput;
 
     /// <summary>Tiered escalation state for the doom loop (nudge → strong nudge → escalate).</summary>
     private readonly DoomLoopState _doomLoopState = new();
 
-    private const int LargeResultThreshold = 20_000;
+    /// <summary>Explore/read budget + post-success wrap-up guard (nudge → finish per turn).</summary>
+    private readonly ExploreBudgetTracker _exploreBudget;
+    private readonly ArtifactReadGuard _artifactReads = new();
 
     private readonly int _maxIterations;
     private readonly int _agentDepth;
@@ -69,7 +78,19 @@ public sealed class ConversationLoop : IDisposable
     /// process-wide config value. Per-session so one ACP session's backend switch
     /// cannot warp another session's compaction threshold or context gauge.
     /// </summary>
-    private int ContextSize => _session.Meta.ContextWindow ?? _config.Llm.ContextSize;
+
+    /// <summary>
+    /// True when the tokens consumed by the request so far (prompt + completion)
+    /// fill the context window, leaving no room for further generation. A
+    /// truncated response under these conditions is a context overflow, not an
+    /// output-token limit hit.
+    /// </summary>
+    internal static bool IsContextExhausted(int promptTokens, int completionTokens, int contextSize, int margin = 16)
+    {
+        if (contextSize <= 0 || promptTokens <= 0)
+            return false;
+        return promptTokens + completionTokens >= contextSize - margin;
+    }
 
     public ConversationLoop(
         ILlmClient llm,
@@ -96,9 +117,11 @@ public sealed class ConversationLoop : IDisposable
         Func<string?>? dequeuePendingUserInput = null,
         Action<string>? onPendingUserInputInjected = null,
         Func<string?>? popPendingModeAction = null,
-        PermissionStore? store = null)
+        PermissionStore? store = null,
+        Func<Utils.ModelReasoningProfile>? reasoningProfile = null)
     {
         _llm = llm;
+        _reasoningProfile = reasoningProfile;
         _tools = tools;
         _output = output;
         if (interaction is null)
@@ -120,17 +143,23 @@ public sealed class ConversationLoop : IDisposable
             _input = adapter;
             _permissions = new PermissionEngine(config, output, adapter, store: store);
         }
+        _exploreBudget = new ExploreBudgetTracker(config);
         _liveFeedback = liveFeedback;
         _config = config;
+        _identicalOutput = new IdenticalOutputGuard(
+            config.IdenticalOutput.WarnAfterOrDefault,
+            config.IdenticalOutput.BlockAfterOrDefault);
         _session = session;
-        _compactor = compactor ?? new Compactor(llm, ContextSize);
-        _checkpointer = checkpointer ?? new Checkpointer(llm, ContextSize);
+        _compactor = compactor ?? new Compactor(llm, () => session.ContextSizeOr(config.Llm.ContextSize)) { Config = config };
+        _checkpointer = checkpointer ?? new Checkpointer(llm, () => session.ContextSizeOr(config.Llm.ContextSize)) { Config = config };
+        TokenEstimate.ImageTokens = config.Context.ImageTokensValue;
         _memoryStore = memoryStore;
         _hookRunner = hookRunner ?? new HookRunner(config, msg => _output.WriteWarning(msg));
         _journal = journal ?? TurnJournal.ForSession(session, config);
         _cursorStore = new CursorStore();
         _cache = cache ?? new ToolResultCache();
         _artifactStore = artifactStore ?? ArtifactStore.ForSession(session, config.DataDirectory);
+        _toolLog = new ToolResultLog(config.Logging.ToolResults, _artifactStore.ArtifactDirectory);
         _sink = sink;
         _interaction = interaction;
 
@@ -161,12 +190,48 @@ public sealed class ConversationLoop : IDisposable
         _artifactStore.Dispose();
     }
 
+    // Appends a session-state notice when the latest one in the context window does not match
+    // the current mode and Host state. Earlier messages are never edited, so the prompt prefix
+    // stays the same across mode and Host switches.
+    private void AppendStateNoticeIfChanged(IReadOnlyList<string> planModeToolNames)
+    {
+        var hostOrders = _session.Meta.HostEnabled
+            ? HostGatewayRegistry.Get(_session.Id)?.BuildStandingOrders()
+            : null;
+        var notice = ModeInstructions.StateNotice(
+            _session.Meta.PlanMode, planModeToolNames, _session.Meta.HostEnabled, hostOrders);
+        var latest = _checkpointer.BuildContextWindow(_session)
+            .LastOrDefault(m => m.Role == MessageRole.User && ModeInstructions.IsStateNotice(m.Content));
+        if (latest?.Content == notice) return;
+        _session.AddMessage(InternalNotices.Note(notice));
+        Log.Info($"[OMA_MODE] session-state notice appended: PlanMode={_session.Meta.PlanMode}; HostEnabled={_session.Meta.HostEnabled}");
+    }
+
     public async Task RunTurnAsync(string userInput, IReadOnlyList<ContentPart>? imageParts, CancellationToken ct)
     {
+        // Safe point: pick up preferences.json edits (git profiles, context thresholds).
+        OpenMono.Config.UserPreferences.RefreshIfChanged(_config);
+        // Safe point: pick up host-side backends.json / backend-secrets.json / settings.json edits.
+        try { _config.BackendsReload?.Invoke(); }
+        catch (Exception ex) { Log.Warn($"backends reload failed: {ex.Message}"); }
         _doomLoop.Reset();
         _doomLoopState.Reset();
+        _identicalOutput.Reset();
+        _exploreBudget.Reset();
+        _artifactReads.Reset();
         // A fresh user message acknowledges any pending escalation barrier.
         _session.Meta.AwaitingEscalationAck = false;
+        // Vision gate: an image can only be sent when the model can see it. When it
+        // can't, keep the turn going with a text note in place of each image (and
+        // tell the user) instead of dropping the turn or sending a request that fails.
+        if (imageParts is { Count: > 0 } && !_config.VisionEnabled)
+        {
+            var dropped = imageParts.Count(p => p is ImagePart);
+            imageParts = [.. ModelVision.ReplaceImages(imageParts)];
+            _lastImageNoticeCount = Math.Max(_lastImageNoticeCount, dropped);
+            _output.WriteWarning("Image attached but vision is not enabled — it was not sent; the model only got a note that an image was attached. Enable it with: openmono config set inference.vision_enabled true (the inference server must serve a vision-capable model, i.e. llama-server needs --mmproj).");
+            Log.Info($"[OMA_VISION] {dropped} image(s) attached but vision disabled — replaced by a text note.");
+        }
         _session.AddMessage(new Message {
             Role = MessageRole.User,
             Content = imageParts is { Count: > 0 }
@@ -176,11 +241,6 @@ public sealed class ConversationLoop : IDisposable
                 ? [new TextPart(userInput), .. imageParts]
                 : null
         });
-        if (imageParts is { Count: > 0 } && !_config.VisionEnabled)
-        {
-            _output.WriteWarning("Image attached but vision is not enabled — enable it with: openmono config set inference.vision_enabled true (the inference server must serve a vision-capable model). Re-run 'openmono setup' on the inference box to install the projector.");
-            return;
-        }
         _session.TurnCount++;
         await RunTurnInternalAsync(ct);
     }
@@ -191,6 +251,31 @@ public sealed class ConversationLoop : IDisposable
 
 
     public Task ContinueTurnAsync(CancellationToken ct) => RunTurnInternalAsync(ct);
+
+    // ACP builds a fresh loop per turn, so the "images dropped" watermark lives with the session.
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<SessionState, StrongBox<int>> ImageNoticeMarks = new();
+    private StrongBox<int> ImageNoticeMark => ImageNoticeMarks.GetValue(_session, _ => new StrongBox<int>(0));
+    private int _lastImageNoticeCount
+    {
+        get => ImageNoticeMark.Value;
+        set => ImageNoticeMark.Value = value;
+    }
+
+    /// <summary>
+    /// The client replaced <paramref name="count"/> image(s) with a text note because the
+    /// model can't see them. Tell the user once per new batch of images (history keeps
+    /// the images, so every later request drops them again — not worth a notice each time).
+    /// </summary>
+    private async Task NotifyImagesDroppedAsync(int count, bool learnedFromRejection)
+    {
+        if (count < _lastImageNoticeCount) _lastImageNoticeCount = count;
+        if (count <= _lastImageNoticeCount && !learnedFromRejection) return;
+        _lastImageNoticeCount = count;
+        var notice = ModelVision.NoticeForUser(count);
+        _output.WriteWarning(notice);
+        if (_sink is not null)
+            await _sink.OnTextDeltaAsync("⚠ " + notice + "\n\n");
+    }
 
     /// <summary>
     /// Resume after a permission pause by actually executing (or, if denied, refusing)
@@ -240,16 +325,16 @@ public sealed class ConversationLoop : IDisposable
                 // Permission was granted; the caller seeded the decision so this does
                 // not re-prompt. Execute for real and capture the actual result.
                 var tool = _tools.Resolve(call.Name);
-                result = await _executor.ExecuteAsync(call, tool, context, ct);
+                result = await ExecuteGuardedAsync(call, tool, context, ct);
             }
 
+            // Non-local executors can produce unbounded output; persist it as an
+            // artifact so history keeps the ArtifactStore head+tail preview
+            // instead of a head-only cut that loses the tail (where errors live).
+            if (result.ModelPreview.Length > _artifactStore.LargeOutputThreshold)
+                result = _artifactStore.PersistAndReplace(result, call.Name);
+
             var content = result.ContentForModel;
-            if (content.Length > LargeResultThreshold)
-            {
-                var refPath = await StoreContentReplacementAsync(call.Name, content, ct);
-                content = $"[Result truncated — {content.Length} chars. Full output stored at: {refPath}]\n" +
-                          content[..Math.Min(2000, content.Length)] + "\n... (truncated)";
-            }
 
             _session.AddMessage(new Message
             {
@@ -270,7 +355,8 @@ public sealed class ConversationLoop : IDisposable
                     // model-directed "do not retry / tell the user…" text that lives in ModelPreview.
                     await _sink.OnToolResultPreviewAsync(call.Id, "Permission denied by user.", null);
                     await _sink.OnToolStatusAsync(call.Id, "failed");
-                    await _sink.OnToolEndAsync(call.Id, call.Name, ok: false, durationMs: 0.0);
+                    await _sink.OnToolEndAsync(call.Id, call.Name, ok: false, durationMs: 0.0,
+                        reason: "Permission denied by user.", errorCode: ToolEndCodes.PermissionDenied);
                 }
                 else
                 {
@@ -304,7 +390,7 @@ public sealed class ConversationLoop : IDisposable
         Tools.ToolResult result;
         try
         {
-            result = await _executor.ExecuteAsync(call, tool, context, ct);
+            result = await ExecuteGuardedAsync(call, tool, context, ct);
         }
         catch (OperationCanceledException)
         {
@@ -345,7 +431,7 @@ public sealed class ConversationLoop : IDisposable
             $"[System: Playbook '{playbookName}' was aborted ({(result.ErrorCode ?? "aborted")}). " +
             "Stop: do NOT re-run it, do NOT resume it, and do NOT re-implement its steps manually " +
             "with other tools. Briefly report what was already completed and wait for the user's direction.]";
-        _session.AddMessage(new Message { Role = MessageRole.User, Content = barrier });
+        _session.AddMessage(InternalNotices.Note(barrier));
         _session.Meta.AwaitingEscalationAck = true;
         _journal.FinishTurn($"playbook_aborted:{result.ErrorCode ?? "aborted"}");
         if (_sink is not null)
@@ -355,9 +441,150 @@ public sealed class ConversationLoop : IDisposable
         }
     }
 
+    /// <summary>
+    /// When startup resolution left the context size unknown, re-probe the server once before
+    /// the turn (it may not have been up at startup). If it is still unknown, end the turn with
+    /// guidance instead of sending a request whose size budget we cannot know. (Unresolved —
+    /// resolution has not run, e.g. a host driving the loop directly — is not blocked.)
+    /// </summary>
+    private async Task<bool> EnsureContextSizeKnownAsync(CancellationToken ct)
+    {
+        // A session loaded from disk (ACP load, resume) goes through the switch pipeline's
+        // window step once: re-resolve for the backend serving it and flag a fold when the
+        // window is smaller than the one it last ran with.
+        if (_session.Meta.WindowReconcilePending && _session.Settings is { } settings)
+        {
+            try
+            {
+                var oldWindow = _session.Meta.PersistedContextSize ?? 0;
+                await settings.ReconcileContextWindowAsync(
+                    oldWindow,
+                    resolveWindow: async c =>
+                    {
+                        // Seeds from startup detection on the default backend (no probe);
+                        // probes a non-default backend with that backend's key.
+                        await ContextResolver.Shared.EnsureSessionContextAsync(_session, _config, c);
+                        return _session.EffectiveContext;
+                    },
+                    fallbackContextSize: () => _config.Llm.ContextSize,
+                    estimateForward: () => TokenEstimate.EstimatePayload(_checkpointer.BuildContextWindow(_session)),
+                    ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _session.Meta.WindowReconcilePending = false;
+                Log.Debug($"Context window reconcile after load failed ({ex.GetType().Name})");
+            }
+        }
+
+        // Per-session: the window belongs to the backend serving this session, not to the
+        // process. Seeds from the startup detection on the default backend, otherwise probes
+        // the session backend with that backend's key.
+        if (_session.EffectiveContext is { Size: > 0 })
+            return true;
+        try
+        {
+            var size = await ContextResolver.Shared.EnsureSessionContextAsync(_session, _config, ct);
+            if (size > 0)
+            {
+                if (_session.EffectiveContext is { Source: ContextSizeSource.Server } eff
+                    && _config.Llm.ContextSizeSource == ContextSizeSource.Unknown)
+                    _output.WriteInfo($"Context size detected: {size} ({eff.Endpoint}).");
+                return true;
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            Log.Debug($"Context-size re-detection failed ({ex.GetType().Name})");
+        }
+
+        // A host driving the loop directly with a known global size is not blocked.
+        if (_session.EffectiveContext is null && _config.Llm.ContextSizeSource != ContextSizeSource.Unknown)
+            return true;
+
+        _output.WriteError(ContextSizeResolver.UnknownContextGuidance);
+        return false;
+    }
+
+    /// <summary>The context window of the backend serving this session (falls back to the startup value).</summary>
+    private int EffectiveContextSize => _session.ContextSizeOr(_config.Llm.ContextSize);
+
+    /// <summary>Server-reported prompt size of the last request and the history it covered.</summary>
+    private PromptSnapshot? _promptSnapshot;
+
+    /// <summary>
+    /// Forward estimate for the trigger checks: chars/4 over the window + all tool definitions,
+    /// replaced by the server's prompt_tokens (+ estimate of messages added since) when that
+    /// measurement still describes a prefix of the current history.
+    /// </summary>
+    private (int Forward, int ToolDefTokens) EstimateForward()
+    {
+        var toolDefs = _tools.BuildToolDefinitionsFor(_tools.All.Select(t => t.Name));
+        var toolDefTokens = ContextBudget.ToolDefTokens(toolDefs);
+        // chars/4 under-counts dense content; scale it by the prompt_tokens/estimate ratio the
+        // server last reported (1-4x) until a fresh server measurement replaces it below.
+        var charEstimate = CalibrateEstimate(
+            TokenEstimate.EstimatePayload(_checkpointer.BuildContextWindow(_session), toolDefs, ActiveModel), _serverTokenRatio);
+        _session.Meta.ToolDefTokens = toolDefTokens;
+        return (ContextBudget.PreferReported(charEstimate, _promptSnapshot, _session), toolDefTokens);
+    }
+
+    /// <summary>Live window probe used at turn start and before retries (null = /props probe).</summary>
+    public ContextWindowProbe.Probe? LiveContextProbe { get; set; }
+
+    /// <summary>
+    /// Re-measures the session's window (see <see cref="ContextWindowProbe"/>). Never throws
+    /// except on cancellation; a failed probe keeps the last known value. When the window shrank
+    /// and no settings pipeline is attached, the pre-turn fold is requested directly.
+    /// </summary>
+    private async Task<ContextWindowProbe.Refresh> RefreshLiveContextAsync(string reason, CancellationToken ct)
+    {
+        try
+        {
+            var r = await ContextWindowProbe.RefreshAsync(_session, _config, ContextResolver.Shared.Registry, LiveContextProbe, ct);
+            if (r.Changed)
+            {
+                _output.WriteDebug($"[OMA_CTX] {reason}: window {r.OldSize} -> {r.NewSize}");
+                if (r.Shrank && _session.Settings is null)
+                {
+                    _session.Meta.WindowReconcilePending = false;
+                    _session.Meta.PendingContextShrink = true;
+                }
+            }
+            return r;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            Log.Debug($"[OMA_CTX] {reason}: live window refresh failed ({ex.GetType().Name})");
+            return default;
+        }
+    }
+
     private async Task RunTurnInternalAsync(CancellationToken ct)
     {
+        if (!await EnsureContextSizeKnownAsync(ct))
+            return;
+        // Measure the window live at the start of every turn: the server can be restarted with
+        // a different n_ctx at any time. A shrink is reconciled (and folded) before sending.
+        await RefreshLiveContextAsync("turn start", ct);
+        if (_session.Meta.WindowReconcilePending && !await EnsureContextSizeKnownAsync(ct))
+            return;
+
         _doomLoop.Reset();
+        _exploreBudget.Reset();
+        _artifactReads.Reset();
         _liveFeedback?.BeginTurn();
         // TokenTracker is the single source of truth for cumulative token totals; mirror them
         // into the session-level counter so persistence, /status and exporters stay in sync.
@@ -374,51 +601,68 @@ public sealed class ConversationLoop : IDisposable
 
         _output.WriteDebug($"[Turn] #{_session.TurnCount} — {_session.Messages.Count} messages, ~{_session.TotalTokensUsed} tokens used");
 
-        var preForwardEstimate = TokenEstimate.EstimatePayload(_checkpointer.BuildContextWindow(_session), _tools.BuildToolDefinitionsFor(_tools.All.Select(t => t.Name)), ActiveModel);
-        _output.WriteDebug($"[OMA_TRIGGER] pre-turn forward={preForwardEstimate} contextSize={ContextSize}");
+        // Too-large user input is moved to a file (pointer left in place) before anything is
+        // estimated or sent, so it never reaches the server whole.
+        await SpillOversizedUserMessagesAsync(ct);
 
-        if (_checkpointer.NeedsCheckpoint(_session, preForwardEstimate))
+        // Safe point: pick up a threshold change made while the agent runs (never inside a summary).
+        ContextThresholdsLive.For(_config).Refresh();
+        var (preForwardEstimate, preToolDefTokens) = EstimateForward();
+        _output.WriteDebug($"[OMA_TRIGGER] pre-turn forward={preForwardEstimate} contextSize={EffectiveContextSize} ratio={_serverTokenRatio:0.00} " +
+                           $"checkpointAt={_checkpointer.CheckpointThreshold(preToolDefTokens)} compactAt={_compactor.CompactionThreshold(preToolDefTokens)}");
+
+        // A summary that fails (checkpoint or compaction) leaves the history as it was; the turn
+        // carries on when the window still fits, and the failed fold is not retried this turn.
+        var checkpointFailedThisTurn = false;
+        var compactionFailedThisTurn = false;
+        if (_checkpointer.NeedsCheckpoint(_session, preForwardEstimate, preToolDefTokens))
         {
-            _output.WriteDebug($"[Checkpoint] Triggered pre-turn — messages={_session.Messages.Count} forward={preForwardEstimate}");
-            _session.Meta.IsCheckpointing = true;
-            _output.ShowWaitingIndicator("Checkpointing");
-            if (_sink is not null)
-                await _sink.OnCheckpointStartedAsync("pre-turn", preForwardEstimate);
-            var cpSw = Stopwatch.StartNew();
-            try
-            {
-                var entry = await _checkpointer.CreateCheckpointAsync(_session, ct);
-                cpSw.Stop();
-                await RenderCheckpoint(entry, cpSw.Elapsed, "pre-turn");
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                cpSw.Stop();
-                _output.WriteDebug($"[Checkpoint] Failed pre-turn — {ex.GetType().Name}");
-                if (_sink is not null)
-                    await _sink.OnSubAgentLogAsync($"Checkpoint failed: {ex.Message}");
-                throw;
-            }
-            finally
-            {
-                _session.Meta.IsCheckpointing = false;
-                _output.ClearWaitingIndicator();
-            }
-            _output.WriteDebug($"[Checkpoint] Done — effective window={_checkpointer.BuildContextWindow(_session).Count} messages");
+            if (await TryCheckpointAsync("pre-turn", preForwardEstimate, preToolDefTokens, ct) == FoldResult.Failed)
+                checkpointFailedThisTurn = true;
+            // A checkpoint keeps recent turns verbatim and can free too little: re-measure and
+            // compact when the window is still over the compaction threshold, instead of
+            // leaving it to the overflow ladder (which can drop the user's message).
+            // Safe point again (the summary is done): a threshold change made meanwhile applies
+            // to the compaction check below.
+            ContextThresholdsLive.For(_config).Refresh();
+            (preForwardEstimate, preToolDefTokens) = EstimateForward();
         }
 
-        else if (_compactor.NeedsCompaction(_checkpointer.BuildContextWindow(_session), preForwardEstimate))
+        if (_compactor.NeedsCompaction(_checkpointer.BuildContextWindow(_session), preForwardEstimate, preToolDefTokens))
         {
-            await RunCompactionAsync(preForwardEstimate, customInstructions: null, ct, reason: "auto");
+            if (await TryAutoCompactAsync(preForwardEstimate, "pre-turn", ct) == FoldResult.Failed)
+                compactionFailedThisTurn = true;
             if (TryAbortIfStillOverflows())
                 return;
         }
 
+        // A backend/model switch in this or another process marked the session as
+        // possibly over the NEW window (SessionSettings.ApplyBackendModelAsync).
+        // The effective window was re-resolved at turn start above and the
+        // checkpoint/compaction triggers just ran against it — consume the marker
+        // either way so the check happens exactly once per switch.
+        if (_session.Meta.PendingContextShrink is not null)
+        {
+            _output.WriteDebug($"[OMA_TRIGGER] pending_context_shrink consumed — window={EffectiveContextSize}");
+            _session.Meta.PendingContextShrink = null;
+        }
+
         var thinking = _session.Meta.ThinkingEnabled;
         var thinkingLevel = _session.Meta.ThinkingLevel ?? "off";
-        var profile = Utils.ModelReasoningProfile.Resolve(ActiveModel, _config.Llm.ServerReasoning);
-        var requestEffort = Utils.ModelReasoningProfile.SelectRequestEffort(
-            _config.Llm.ReasoningEffort, thinkingLevel, thinking, profile.Kind);
+        // One resolver for every surface (capability cache keyed by the endpoint this session
+        // actually resolves to; the startup probe only for the default endpoint). Levels come
+        // from the server probe only — no probe means no reasoning params are sent.
+        var profile = _reasoningProfile?.Invoke() ?? Llm.ReasoningResolver.Profile(
+            _config, _session.EffectiveContext?.Endpoint ?? _config.Llm.Endpoint, ActiveModel);
+
+        // Optional per-mode sampling overrides (llm.sampling_overrides). Null
+        // fields keep today's values, so with no overrides configured every
+        // request is byte-identical to before this feature existed.
+        var samplingOverride = thinking
+            ? _config.Llm.SamplingOverrides?.Thinking
+            : _config.Llm.SamplingOverrides?.NonThinking;
+        var effort = Utils.ModelReasoningProfile.SelectRequestEffort(profile, _config.Llm.ReasoningEffort, thinkingLevel, thinking);
+        var requestEffort = effort.Effort;
         // llm.reasoning_effort is sent even when the session thinking flag is off,
         // so the 3060 profile can force "low" without the effort proxy. Sampler
         // overrides stay tied to the session flag.
@@ -428,20 +672,37 @@ public sealed class ConversationLoop : IDisposable
         {
             Model = ActiveModel,
             MaxTokens = _config.Llm.MaxOutputTokens,
-            TopP = thinking && profile.ThinkingTopP is { } ttp ? ttp : _config.Llm.TopP,
-            TopK = _config.Llm.TopK,
-            MinP = _config.Llm.MinP,
-            RepetitionPenalty = _config.Llm.RepetitionPenalty,
+            TopP = samplingOverride?.TopP
+                ?? (thinking && profile.ThinkingTopP is { } ttp ? ttp : _config.Llm.TopP),
+            TopK = samplingOverride?.TopK ?? _config.Llm.TopK,
+            MinP = samplingOverride?.MinP ?? _config.Llm.MinP,
+            RepetitionPenalty = samplingOverride?.RepetitionPenalty ?? _config.Llm.RepetitionPenalty,
 
-            Temperature = thinking && profile.ThinkingTemperature is { } tt ? tt : _config.Llm.Temperature,
-            PresencePenalty = thinking ? 0.0 : _config.Llm.PresencePenalty,
-            EnableThinking = enableThinking,
+            Temperature = samplingOverride?.Temperature
+                ?? (thinking && profile.ThinkingTemperature is { } tt ? tt : _config.Llm.Temperature),
+            PresencePenalty = samplingOverride?.PresencePenalty
+                ?? (thinking ? 0.0 : _config.Llm.PresencePenalty),
+            EnableThinking = profile.Kind == Utils.ReasoningKind.None && requestEffort is null ? null : enableThinking,
             ReasoningEffort = requestEffort,
+            ReasoningEffortVerified = effort.Verified,
             PreserveThinking = profile.PreserveThinking && thinking,
+            OnImagesDropped = NotifyImagesDroppedAsync,
         };
 
         var maxIterations = _maxIterations;
+        // Mid-turn folds restart the iteration counter (i = -1), so a pathological payload
+        // could fold forever. Cap the folds per turn.
+        const int MaxMidTurnFolds = 32;
+        var midTurnFolds = 0;
         var overflowRecoveredThisTurn = false;
+        // Thinking-only stall recovery (see the outputTruncated branch below): how many
+        // recovery retries this turn has already spent, and the downgraded options used
+        // for the single retry round that follows a stall.
+        var stallRecoveries = 0;
+        var stallRecoveryCap = _config.Llm.StallRecoveryRetries;
+        LlmOptions? degradedOptions = null;
+        var streamResetRecoveredThisTurn = false;
+        var overflowAttempts = 0;
         // Truncation retries are bounded per turn: a model stuck on a payload
         // larger than max_tokens must not burn the whole iteration budget
         // re-emitting the same discarded call forever.
@@ -462,6 +723,8 @@ public sealed class ConversationLoop : IDisposable
                         _onPendingUserInputInjected?.Invoke(pendingInput);
                     }
                 }
+
+                await SpillOversizedUserMessagesAsync(ct);
 
                 // Tool-call seam: a Plan↔Build toggle the user parked mid-turn is
                 // applied HERE — after the previous iteration's tools landed, before
@@ -495,42 +758,55 @@ public sealed class ConversationLoop : IDisposable
                     }
                 }
 
-                var iterForwardEstimate = TokenEstimate.EstimatePayload(_checkpointer.BuildContextWindow(_session), _tools.BuildToolDefinitionsFor(_tools.All.Select(t => t.Name)), ActiveModel);
-                _output.WriteDebug($"[OMA_TRIGGER] mid-turn forward={iterForwardEstimate} contextSize={ContextSize}");
-                if (_checkpointer.NeedsCheckpoint(_session, iterForwardEstimate))
+                ContextThresholdsLive.For(_config).Refresh();
+                var (iterForwardEstimate, iterToolDefTokens) = EstimateForward();
+                _output.WriteDebug($"[OMA_TRIGGER] mid-turn forward={iterForwardEstimate} contextSize={EffectiveContextSize} ratio={_serverTokenRatio:0.00}");
+                var foldedThisIteration = false;
+                var foldAttempted = false;
+                if (midTurnFolds < MaxMidTurnFolds && !checkpointFailedThisTurn
+                    && _checkpointer.NeedsCheckpoint(_session, iterForwardEstimate, iterToolDefTokens))
                 {
-                    _output.WriteDebug($"[Checkpoint] Triggered mid-turn — messages={_session.Messages.Count} forward={iterForwardEstimate}");
-                    _session.Meta.IsCheckpointing = true;
-                    _output.ShowWaitingIndicator("Checkpointing");
-                    if (_sink is not null)
-                        await _sink.OnCheckpointStartedAsync("mid-turn", iterForwardEstimate);
-                    var cpSw = Stopwatch.StartNew();
-                    try
-                    {
-                        var entry = await _checkpointer.CreateCheckpointAsync(_session, ct);
-                        cpSw.Stop();
-                        await RenderCheckpoint(entry, cpSw.Elapsed, "mid-turn");
-                    }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
-                    {
-                        cpSw.Stop();
-                        _output.WriteDebug($"[Checkpoint] Failed mid-turn — {ex.GetType().Name}");
-                        if (_sink is not null)
-                            await _sink.OnSubAgentLogAsync($"Checkpoint failed: {ex.Message}");
-                        throw;
-                    }
-                    finally
-                    {
-                        _session.Meta.IsCheckpointing = false;
-                        _output.ClearWaitingIndicator();
-                    }
-                    _output.WriteDebug($"[Checkpoint] Done — effective window={_checkpointer.BuildContextWindow(_session).Count} messages");
-                    _doomLoop.Reset();
-                    i = -1; continue;
+                    midTurnFolds++;
+                    foldAttempted = true;
+                    if (await TryCheckpointAsync("mid-turn", iterForwardEstimate, iterToolDefTokens, ct) == FoldResult.Failed)
+                        checkpointFailedThisTurn = true;
+                    else
+                        foldedThisIteration = true;
+                    ContextThresholdsLive.For(_config).Refresh();
+                    (iterForwardEstimate, iterToolDefTokens) = EstimateForward();
                 }
-                else if (_compactor.NeedsCompaction(_checkpointer.BuildContextWindow(_session), iterForwardEstimate))
+
+                if (midTurnFolds < MaxMidTurnFolds && !compactionFailedThisTurn
+                    && _compactor.NeedsCompaction(_checkpointer.BuildContextWindow(_session), iterForwardEstimate, iterToolDefTokens))
                 {
-                    await RunCompactionAsync(iterForwardEstimate, customInstructions: null, ct, reason: "auto");
+                    midTurnFolds++;
+                    foldAttempted = true;
+                    var compacted = await TryAutoCompactAsync(iterForwardEstimate, "mid-turn", ct);
+                    if (compacted == FoldResult.Failed)
+                        compactionFailedThisTurn = true;
+                    else if (compacted == FoldResult.Folded)
+                        foldedThisIteration = true;
+                }
+                else if (midTurnFolds >= MaxMidTurnFolds &&
+                         (_checkpointer.NeedsCheckpoint(_session, iterForwardEstimate) ||
+                          _compactor.NeedsCompaction(_checkpointer.BuildContextWindow(_session), iterForwardEstimate)))
+                {
+                    Log.Warn($"[OMA_TRIGGER] mid-turn folding capped at {MaxMidTurnFolds} per turn — not folding further (forward={iterForwardEstimate})");
+                }
+
+                // Same rule as the pre-turn and manual paths: when folding could not bring the
+                // window under the context size, end the turn with a clear error instead of
+                // sending a request that cannot fit (the overflow ladder would then drop the
+                // user's message). The history stays valid; the next turn folds this one away.
+                if (foldAttempted && TryAbortIfStillOverflows())
+                {
+                    _journal.FinishTurn("context_overflow");
+                    await EmitTurnUsageAsync();
+                    return;
+                }
+
+                if (foldedThisIteration)
+                {
                     _doomLoop.Reset();
                     i = -1; continue;
                 }
@@ -539,61 +815,25 @@ public sealed class ConversationLoop : IDisposable
             if (i > 0)
                 _output.WriteDebug($"[Turn] Iteration {i + 1}/{maxIterations}");
 
-            var contextWindow = _checkpointer.BuildContextWindow(_session);
-
-            // Recompute the tool set EACH iteration so a mid-turn mode flip (e.g. ImplementPlan
-            // switching Plan→Build) immediately changes which tools the model is offered — the
-            // banner below and these defs always reflect the same, current mode.
-            // HostExec is only offered while the session is paired with a host daemon
-            // (HostEnabled); when Host is off the tool is not in the model's tool set at all,
-            // so it cannot be called (enforced again by a hard gate in LocalToolExecutor).
-            var allowedToolNames = (_toolSubset?.Select(t => t.Name) ?? _tools.All.Select(t => t.Name))
-                .Where(n => _session.Meta.HostEnabled || !string.Equals(n, "HostExec", StringComparison.OrdinalIgnoreCase))
-                .ToArray();
-            // Plan mode = read-only tools, PLUS HostExec when paired: planning requires
-            // inspecting host state (the container cannot see host paths), but the
-            // executor gate (PlanModePolicy.HostCommandAllowedInPlanMode) only lets
-            // read-only inspection commands through while planning.
+            // One constant, sorted tool list in every mode and Host state, so the tool block at the
+            // head of the prompt does not change. Plan mode and Host off are enforced when a call
+            // runs (LocalToolExecutor); the session-state notice tells the model what is allowed.
+            var allowedToolNames = (_toolSubset?.Select(t => t.Name) ?? _tools.All.Select(t => t.Name)).ToArray();
+            // Plan mode allows read-only tools, plus HostExec while Host is on: the executor gate
+            // (PlanModePolicy.HostCommandAllowedInPlanMode) lets only read-only host inspection through.
             var planModeToolNames = allowedToolNames
                 .Where(n => _tools.Resolve(n)?.IsReadOnly == true ||
                             (_session.Meta.HostEnabled && string.Equals(n, "HostExec", StringComparison.OrdinalIgnoreCase)))
+                .OrderBy(n => n, StringComparer.Ordinal)
                 .ToArray();
-            var toolDefs = _session.Meta.PlanMode
-                ? _tools.BuildToolDefinitionsFor(planModeToolNames)
-                : _tools.BuildToolDefinitionsFor(allowedToolNames);
+            var toolDefs = _tools.BuildToolDefinitionsFor(allowedToolNames);
 
-            // PREPEND the authoritative current-mode banner to the system message every turn
-            // (ephemeral, not persisted) so it is the first thing the model reads. This is the
-            // SINGLE source of mode-state truth in the prompt — the static system prompt says
-            // nothing about the current mode. Both Plan and Build get a banner so the model
-            // never infers its mode or parrots a stale "I'm in plan mode" from history.
-            {
-                var sysIdx = contextWindow.FindIndex(m => m.Role == MessageRole.System);
-                if (sysIdx >= 0)
-                {
-                    var banner = ModeInstructions.CurrentModeBanner(_session.Meta.PlanMode, planModeToolNames);
-                    // Authoritative host-state banner: tells the model, fresh every
-                    // turn, whether Host mode is on and that host actions go through
-                    // the HostExec tool (never AskUser, never faked with Bash). When
-                    // Host is off it states the tool is unavailable so the model does
-                    // not smuggle a HOST_EXEC envelope or beg the user to run commands.
-                    // Host banner is MODE-AGNOSTIC: host mode only gates host ACCESS.
-                    // Whether a host command may actually run (read-only vs state-changing)
-                    // is the plan/build command-type gate's job — stated in the mode banner
-                    // and enforced in the executor — and it applies on the host exactly as
-                    // it does in the container. Keep these two banners independent.
-                    var hostBanner = _session.Meta.HostEnabled
-                        ? "[HOST MODE: ON — host actions go through the HostExec tool (a real tool call the user approves in their UI), never through AskUser and never faked with Bash.]"
-                        : "[HOST MODE: OFF — you have NO HostExec tool and CANNOT run anything on the host. Do not emit HOST_EXEC envelopes, do not ask the user to run host commands for you, and do not fake host actions with Bash. Your Bash/FileRead/Grep/Glob tools see only the container workspace. If a host action is truly needed, tell the user to turn Host on.]";
-                    contextWindow[sysIdx] = contextWindow[sysIdx] with
-                    {
-                        Content = banner + hostBanner + "\n\n" + (contextWindow[sysIdx].Content ?? ""),
-                    };
-                }
-                Log.Info($"[OMA_MODE] turn {_session.TurnCount}: PlanMode={_session.Meta.PlanMode}; " +
-                         $"tools offered={(_session.Meta.PlanMode ? planModeToolNames.Length : allowedToolNames.Length)} " +
-                         $"({(_session.Meta.PlanMode ? "read-only" : "all")})");
-            }
+            AppendStateNoticeIfChanged(planModeToolNames);
+
+            // A copy: BuildContextWindow can return session.Messages itself.
+            var contextWindow = new List<Message>(_checkpointer.BuildContextWindow(_session));
+            Log.Info($"[OMA_MODE] turn {_session.TurnCount}: PlanMode={_session.Meta.PlanMode}; " +
+                     $"HostEnabled={_session.Meta.HostEnabled}; tools offered={allowedToolNames.Length}");
 
             // Log context window composition for debugging
             var systemMsgs = contextWindow.Count(m => m.Role == MessageRole.System);
@@ -602,14 +842,14 @@ public sealed class ConversationLoop : IDisposable
             var toolMsgs = contextWindow.Count(m => m.Role == MessageRole.Tool);
             Log.Info($"[OMA_CONTEXTWINDOW] Sending to LLM: system={systemMsgs} user={userMsgs} assistant={assistantMsgs} tool={toolMsgs} total={contextWindow.Count}");
 
+            var requestPromptEstimate = TokenEstimate.EstimatePayload(contextWindow, toolDefs, ActiveModel);
             {
-                var estTools = _tools.BuildToolDefinitionsFor(allowedToolNames);
-                var estTokens = TokenEstimate.EstimatePayload(contextWindow, estTools, ActiveModel);
-                var ctxSize = ContextSize;
-                var pct = ctxSize > 0 ? (double)estTokens / ctxSize : 0;
-                Log.Info($"[OMA_TOKENEST] forward={estTokens} contextSize={ctxSize} pct={pct:P0} " +
-                         $"threshold80={(int)(ctxSize * 0.80)} threshold65={(int)(ctxSize * 0.65)}");
-                _output.WriteDebug($"[OMA_TOKENEST] forward={estTokens} tokens (~{pct:P0} of {ctxSize} window)");
+                var reqToolDefTokens = ContextBudget.ToolDefTokens(toolDefs);
+                var ctxSize = EffectiveContextSize;
+                var pct = ctxSize > 0 ? (double)requestPromptEstimate / ctxSize : 0;
+                Log.Info($"[OMA_TOKENEST] forward={requestPromptEstimate} contextSize={ctxSize} pct={pct:P0} " +
+                         $"compactAt={_compactor.CompactionThreshold(reqToolDefTokens)} checkpointAt={_checkpointer.CheckpointThreshold(reqToolDefTokens)}");
+                _output.WriteDebug($"[OMA_TOKENEST] forward={requestPromptEstimate} tokens (~{pct:P0} of {ctxSize} window)");
             }
 
             if (systemMsgs > 0)
@@ -632,6 +872,14 @@ public sealed class ConversationLoop : IDisposable
             var ttft = TimeSpan.Zero;
             var hasUsage = false;
             var outputTruncated = false;
+            // For the thinking-only stall case below: reasoning chars produced before the
+            // budget cut in, and whether any ToolCallDelta arrived before the cut (in which
+            // case this is a plain mid-tool-call truncation, not a thinking-only stall).
+            var thinkingDeltaChars = 0;
+            var sawToolCallDelta = false;
+            // Named tool calls the client reported as cut off mid-arguments (never executed,
+            // never stored as executable arguments) — surfaced to the user below.
+            var reportedTruncatedCalls = new List<TruncatedToolCallInfo>();
             var accumPromptTokens = 0;
             var accumCompletionTokens = 0;
             var accumPredictedTokens = 0;
@@ -647,9 +895,34 @@ public sealed class ConversationLoop : IDisposable
                 if (!t.IsCanceled) { _output.ShowWaitingIndicator(); indicatorShown = true; }
             }, TaskScheduler.Default);
 
+            var roundOptions = (degradedOptions ?? options) with
+            {
+                // Client-level retries (transient errors, image/reasoning recoveries) re-measure too.
+                BeforeRetry = async c => { await RefreshLiveContextAsync("client retry", c); },
+            };
+            degradedOptions = null;
+            // Never ask for more output than the window has left after this prompt
+            // (prompt + max_tokens must fit ctx), but always allow a usable minimum.
+            var clampedMaxTokens = ContextBudget.ClampMaxTokens(EffectiveContextSize, requestPromptEstimate, roundOptions.MaxTokens);
+            if (clampedMaxTokens != roundOptions.MaxTokens)
+            {
+                Log.Info($"[OMA_TOKENEST] max_tokens clamped {roundOptions.MaxTokens} -> {clampedMaxTokens} (prompt ~{requestPromptEstimate} of {EffectiveContextSize})");
+                roundOptions = roundOptions with { MaxTokens = clampedMaxTokens };
+            }
+            var sentMessageCount = _session.Messages.Count;
+            var sentLastMessage = sentMessageCount > 0 ? _session.Messages[^1] : null;
+            var sentCheckpointCount = _session.Checkpoints.Count;
+
+            var preSendEstimate = TokenEstimate.EstimatePayload(contextWindow, toolDefs, ActiveModel);
+
             try
             {
-            await foreach (var chunk in _llm.StreamChatAsync(contextWindow, toolDefs, options, ct))
+            // A request that cannot fit is handled like a server overflow without being sent.
+            if (EffectiveContextSize > 0 && preSendEstimate > EffectiveContextSize)
+                throw new ContextOverflowException(
+                    $"estimated request (~{preSendEstimate} tokens) exceeds the context window ({EffectiveContextSize} tokens)");
+
+            await foreach (var chunk in _llm.StreamChatAsync(contextWindow, toolDefs, roundOptions, ct))
             {
                 if (!indicatorCts.IsCancellationRequested)
                 {
@@ -663,6 +936,7 @@ public sealed class ConversationLoop : IDisposable
                     thinkingBuffer.Append(chunk.ThinkingDelta);
                     thinkingStarted = true;
                     thinkingChars += chunk.ThinkingDelta.Length;
+                    thinkingDeltaChars += chunk.ThinkingDelta.Length;
                     if (_sink is not null) await _sink.OnThinkingDeltaAsync(chunk.ThinkingDelta);
                     continue;
                 }
@@ -672,6 +946,19 @@ public sealed class ConversationLoop : IDisposable
                     _output.ShowToolProgress(chunk.ToolCallProgress == "CreatePlan"
                         ? "Writing plan"
                         : $"Preparing {chunk.ToolCallProgress}");
+                    continue;
+                }
+
+                // A named tool call whose arguments were cut off by the output limit. The client
+                // refused to execute it (invalid JSON) instead of silently dropping it; surface
+                // it here so the user sees which call was truncated and why it did not run.
+                if (chunk.TruncatedToolCall is { } partialCall)
+                {
+                    outputTruncated = true;
+                    reportedTruncatedCalls.Add(partialCall);
+                    _output.WriteWarning($"⚠ Tool call {partialCall.Name} was cut off mid-arguments by the output token limit ({partialCall.ArgsLength} chars of partial arguments) — it was NOT executed.");
+                    Log.Warn($"[OMA_TOOLCALL] Surfacing truncated tool call: {partialCall.Name} args_len={partialCall.ArgsLength}");
+                    if (_sink is not null) await _sink.OnOutputTruncatedAsync(partialCall.Name);
                     continue;
                 }
 
@@ -700,6 +987,7 @@ public sealed class ConversationLoop : IDisposable
                 if (chunk.ToolCallDelta is not null)
                 {
                     _output.ClearToolProgress();
+                    sawToolCallDelta = true;
                     var call = chunk.ToolCallDelta;
 
                     // Defense in depth: even if a client failed to flag truncation, never store
@@ -721,7 +1009,7 @@ public sealed class ConversationLoop : IDisposable
 
 
                         inFlightTasks[call.Id] = Task.Run(
-                            () => _executor.ExecuteAsync(call, tool, context, siblingAbortCts.Token),
+                            () => ExecuteGuardedAsync(call, tool, context, siblingAbortCts.Token),
                             siblingAbortCts.Token);
                     }
                 }
@@ -745,15 +1033,55 @@ public sealed class ConversationLoop : IDisposable
                     break;
             }
             }
-            catch (ContextOverflowException overflow) when (!overflowRecoveredThisTurn)
+            catch (ContextOverflowException overflow)
             {
+                overflowAttempts++;
                 overflowRecoveredThisTurn = true;
-                Log.Warn($"[OMA_OVERFLOW] context overflow detected — compacting and retrying once: {overflow.Message}");
-                _output.WriteWarning("Context overflow — compacting and retrying…");
-                var preRetryEstimate = TokenEstimate.EstimatePayload(contextWindow, toolDefs, ActiveModel);
-                await RunCompactionAsync(preRetryEstimate, customInstructions: null, ct, reason: "auto");
+                Log.Warn($"[OMA_OVERFLOW] context overflow (attempt {overflowAttempts}): {overflow.Message}");
+                if (overflowAttempts == 1)
+                {
+                    // The server can count more tokens than the local estimate, so the
+                    // single-message cap is scaled by the ratio it reported, then the
+                    // conversation is compacted and retried.
+                    _output.WriteWarning("Context overflow — making room and retrying…");
+                    // Always re-measure before compacting: the server may now serve a smaller window.
+                    await RefreshLiveContextAsync("overflow", ct);
+                    await SpillOversizedUserMessagesAsync(ct, maxTokensOverride: InputBudget.CalibratedCap(EffectiveContextSize, preSendEstimate, InputBudget.ServerPromptTokens(overflow.Message)));
+                    await TryCompactForOverflowAsync(TokenEstimate.EstimatePayload(contextWindow, toolDefs, ActiveModel), ct);
+                    _doomLoop.Reset();
+                    i = -1;
+                    continue;
+                }
+                if (overflowAttempts >= 2)
+                    await RefreshLiveContextAsync("overflow", ct);
+                if (overflowAttempts == 2 && await RollBackToLatestUserMessageAsync(spill: true, ct))
+                {
+                    _output.WriteWarning("Context overflow — moved your message to a file and retrying…");
+                    _doomLoop.Reset();
+                    i = -1;
+                    continue;
+                }
+                await RollBackToLatestUserMessageAsync(spill: false, ct);
+                var msg = $"This message could not fit in the model's context window ({EffectiveContextSize:N0} tokens) even after compacting the conversation, so it was removed from the conversation. The session is still usable: send a shorter message, or put the content in a file and ask me to read it.";
+                _output.WriteError(msg);
+                if (_sink is not null) await _sink.OnTextDeltaAsync("⚠ " + msg);
+                _journal.FinishTurn("context_overflow");
+                await EmitTurnUsageAsync();
+                return;
+            }
+            catch (LlmStreamResetException reset) when (!streamResetRecoveredThisTurn)
+            {
+                // Mid-stream connection reset after partial output (see OpenAiCompatClient).
+                // Partial text was never committed to history and no tool calls ran from this
+                // iteration, so one clean retry from the last completed tool batch is safe.
+                streamResetRecoveredThisTurn = true;
+                Log.Warn($"[OMA_STREAM_RESET] generation stream reset — continuing the turn once: {reset.Message}");
+                _output.WriteWarning("⚠ Generation stream reset — continuing from the last completed tool batch...");
+                var resetNotice = "[System: The generation stream reset (connection dropped mid-response). The partial assistant message was discarded and no tool calls from it executed. Continue from the last completed tool batch — do NOT invent tool calls or results. Re-issue the next single intended tool call, or answer in text.]";
+                _session.AddMessage(InternalNotices.Note(resetNotice));
+                if (_sink is not null) _ = _sink.OnSubAgentLogAsync(resetNotice);
+                await RefreshLiveContextAsync("stream reset retry", ct);
                 _doomLoop.Reset();
-                i = -1;
                 continue;
             }
             finally
@@ -767,7 +1095,11 @@ public sealed class ConversationLoop : IDisposable
 
             if (hasUsage)
             {
+                if (accumPromptTokens > 0)
+                    _serverTokenRatio = Math.Clamp((double)accumPromptTokens / Math.Max(1, preSendEstimate), 1.0, 4.0);
                 _session.Meta.TokenTracker?.RecordUsage(accumPromptTokens, accumCompletionTokens);
+                if (accumPromptTokens > 0)
+                    _promptSnapshot = new PromptSnapshot(accumPromptTokens, sentMessageCount, sentLastMessage, sentCheckpointCount);
                 _session.Meta.TokenTracker?.RecordTimings(accumPredictedTokens, accumPredictedMs, accumPredictedPerSecond);
             }
 
@@ -792,13 +1124,89 @@ public sealed class ConversationLoop : IDisposable
                 ToolCalls = toolCalls.Count > 0 ? toolCalls : null,
             };
 
+            if (outputTruncated && hasUsage && !overflowRecoveredThisTurn
+                && IsContextExhausted(accumPromptTokens, accumCompletionTokens, EffectiveContextSize))
+            {
+                // The context filled up mid-generation: treat it as a context
+                // overflow and compact rather than retrying with smaller output.
+                overflowRecoveredThisTurn = true;
+                Log.Warn("[OMA_OVERFLOW] context filled during generation — compacting and retrying once");
+                _output.WriteWarning("Context overflow — compacting and retrying...");
+                await RefreshLiveContextAsync("overflow", ct);
+                await TryAutoCompactAsync(accumPromptTokens, "overflow", ct);
+                _doomLoop.Reset();
+                i = -1;
+                continue;
+            }
+
             if (outputTruncated)
             {
+                var thinkingOnlyStall = toolCalls.Count == 0 && !sawToolCallDelta && reportedTruncatedCalls.Count == 0;
+
+                if (thinkingOnlyStall && stallRecoveries >= stallRecoveryCap)
+                {
+                    // Recovery budget spent. Stop the iteration loop instead of nudging again —
+                    // the model kept burning the output budget on reasoning without ever
+                    // emitting a tool call. End the turn with a distinct journal reason.
+                    _output.WriteWarning($"⚠ Stall recovery exhausted after {stallRecoveryCap} attempt(s) — the model produced only reasoning, no tool call. Ending the turn.");
+                    Log.Warn($"[OMA_STALL] Stall recovery exhausted: {stallRecoveries} recovery attempt(s) used, cap={stallRecoveryCap} (thinking_chars={thinkingChars})");
+                    _journal.FinishTurn("stall_recovery_exhausted");
+                    await EmitTurnUsageAsync();
+                    return;
+                }
+
+                if (thinkingOnlyStall)
+                {
+                    // Thinking-only stall: the output budget ran out while the model was
+                    // still reasoning — no tool call ever reached the parser. Surface it
+                    // loudly and separately from the generic "incomplete tool calls were
+                    // dropped" case below, which implies a call WAS started.
+                    _output.WriteWarning($"⚠ Response hit the output token limit — no parsed tool call was produced (thinking-only stall, {thinkingChars} reasoning chars). Retrying with a smaller response.");
+                    Log.Warn($"[OMA_STALL] Thinking-only truncation: output token budget exhausted with no parsed tool call (thinking_chars={thinkingChars})");
+                    if (_sink is not null) await _sink.OnOutputTruncatedAsync("unknown", "thinking_only", thinkingChars);
+
+                    stallRecoveries++;
+
+                    // Recovery for a thinking-only stall: a targeted nudge (stop reasoning,
+                    // emit the tool call) plus a one-round downgrade of the reasoning budget —
+                    // thinking off / effort none where the provider path supports it, and a
+                    // smaller output ceiling so the model cannot burn the whole budget again.
+                    degradedOptions = roundOptions with
+                    {
+                        EnableThinking = false,
+                        ReasoningEffort = "none",
+                        PreserveThinking = false,
+                        MaxTokens = Math.Max(1024, roundOptions.MaxTokens / 2),
+                    };
+                    Log.Warn($"[OMA_STALL] Stall recovery {stallRecoveries}/{stallRecoveryCap}: thinking off, effort=none, max_tokens={degradedOptions.MaxTokens}");
+                    await RefreshLiveContextAsync("stall retry", ct);
+
+                    var stallAssistantContent = assistantMsg.Content ?? "[Response was truncated by the output token limit before any text could be produced.]";
+                    _session.AddMessage(new Message
+                    {
+                        Role = MessageRole.User,
+                        IsInternal = true,
+                        Content = "[System: Your previous response hit the output token limit while you were still reasoning — it produced no tool call at all. Stop reasoning and emit the tool call now: keep any thinking extremely short and output the tool call immediately.]",
+                    });
+                    _session.AddMessage(new Message
+                    {
+                        Role = MessageRole.Assistant,
+                        Content = stallAssistantContent,
+                        ThinkingContent = thinkingBuffer.Length > 0 ? thinkingBuffer.ToString() : null,
+                    });
+                    continue;
+                }
+
                 // Tell the model its output was cut off so it retries with smaller content —
                 // e.g. split a large FileWrite into chunks instead of one huge call.
-                _output.WriteWarning("⚠ Response hit the output token limit — incomplete tool calls were dropped. Retrying with smaller content.");
-                Log.Warn($"[OMA_LLM] Output truncated: {toolCalls.Count} tool call(s) survived");
-                if (_sink is not null) await _sink.OnOutputTruncatedAsync(toolCalls.Count == 0 ? "unknown" : toolCalls[^1].Name);
+                var droppedNames = reportedTruncatedCalls.Count > 0
+                    ? " " + string.Join(", ", reportedTruncatedCalls.Select(t => $"{t.Name} ({t.ArgsLength} chars)")) + " did not run at all."
+                    : "";
+                _output.WriteWarning($"⚠ Response hit the output token limit — incomplete tool calls were dropped.{droppedNames} Retrying with smaller content.");
+                Log.Warn($"[OMA_LLM] Output truncated: {toolCalls.Count} tool call(s) survived, {reportedTruncatedCalls.Count} reported as truncated");
+                if (_sink is not null) await _sink.OnOutputTruncatedAsync(reportedTruncatedCalls.Count > 0
+                    ? reportedTruncatedCalls[^1].Name
+                    : toolCalls.Count == 0 ? "unknown" : toolCalls[^1].Name);
 
                 var assistantContent = assistantMsg.Content ?? "";
                 if (string.IsNullOrEmpty(assistantContent))
@@ -806,6 +1214,7 @@ public sealed class ConversationLoop : IDisposable
                 _session.AddMessage(new Message
                 {
                     Role = MessageRole.User,
+                    IsInternal = true,
                     Content = "[System: Your previous response was cut off by the output token limit. The incomplete tool call(s) were discarded — do NOT repeat them as-is. Retry with smaller content, e.g. split large file writes/edits into multiple smaller calls.]",
                 });
                 _session.AddMessage(new Message
@@ -890,7 +1299,7 @@ public sealed class ConversationLoop : IDisposable
                 var nudgeMsg = $"⚠ Doom loop detected (hit {_doomLoopState.ConsecutiveHits}/5) — {names} repeating; {nudgeLabel} the agent. Pattern: {pattern}";
                 _output.WriteWarning(nudgeMsg);
                 if (_sink is not null) _ = _sink.OnSubAgentLogAsync(nudgeMsg);
-                _session.AddMessage(new Message { Role = MessageRole.User, Content = DoomLoopPrompts.NudgeWithPattern(names, tier, pattern, _doomLoopState.ConsecutiveHits) });
+                _session.AddMessage(InternalNotices.Note(DoomLoopPrompts.NudgeWithPattern(names, tier, pattern, _doomLoopState.ConsecutiveHits)));
             }
             else if (_doomLoopState.RecordClean())
             {
@@ -919,16 +1328,25 @@ public sealed class ConversationLoop : IDisposable
             }
             Log.Info($"[OMA_MODE_DETECT] ExecuteToolCallsWithInflightAsync returned normally");
 
-            foreach (var (call, result) in toolCalls.Zip(results))
+            if (results.Any(r => r.ContentForModel.Contains(IdenticalOutputGuard.ReflectMessage, StringComparison.Ordinal)))
             {
-
-            var content = result.ContentForModel;
-                if (content.Length > LargeResultThreshold)
+                _session.AddMessage(new Message
                 {
-                    var refPath = await StoreContentReplacementAsync(call.Name, content, ct);
-                    content = $"[Result truncated — {content.Length} chars. Full output stored at: {refPath}]\n" +
-                              content[..Math.Min(2000, content.Length)] + "\n... (truncated)";
-                }
+                    Role = MessageRole.User,
+                    Content = IdenticalOutputGuard.ReflectMessage,
+                });
+            }
+
+            foreach (var (call, rawResult) in toolCalls.Zip(results))
+            {
+                // Same artifact pipeline as LocalToolExecutor: results still over
+                // the artifact threshold here (e.g. from a non-local executor) are
+                // persisted and replaced with the head+tail ArtifactStore preview.
+                var result = rawResult;
+                if (result.ModelPreview.Length > _artifactStore.LargeOutputThreshold)
+                    result = _artifactStore.PersistAndReplace(result, call.Name);
+
+                var content = result.ContentForModel;
 
                 _session.AddMessage(new Message
                 {
@@ -944,6 +1362,70 @@ public sealed class ConversationLoop : IDisposable
                     var artifactId = result.Artifacts.Count > 0 ? result.Artifacts[0].Id : null;
                     await _sink.OnToolResultPreviewAsync(call.Id, result.ModelPreview, artifactId);
                 }
+            }
+
+            // Explore/read budget + post-success wrap-up: after each executed tool batch,
+            // nudge the model when it explores without acting, or when it keeps wandering
+            // after a successful edit + passing targeted test — and finish the turn once
+            // the allowance is exhausted.
+            var budgetAction = _exploreBudget.OnBatch(toolCalls, results);
+            if (budgetAction != ExploreBudgetAction.None)
+            {
+                var budgetMsg = budgetAction switch
+                {
+                    ExploreBudgetAction.Nudge => ExploreBudgetPrompts.Nudge(_exploreBudget.NudgeAfter),
+                    ExploreBudgetAction.Finish => ExploreBudgetPrompts.Finish(_exploreBudget.NudgeAfter + _exploreBudget.FinishAfter),
+                    ExploreBudgetAction.PostSuccessNudge => ExploreBudgetPrompts.PostSuccessNudge(),
+                    ExploreBudgetAction.PostSuccessFinish => ExploreBudgetPrompts.PostSuccessFinish(),
+                    _ => "",
+                };
+                _output.WriteWarning(budgetMsg);
+                // Awaited so the notice lands in order in the extension, before any reply below.
+                if (_sink is not null) await _sink.OnSubAgentLogAsync(budgetMsg);
+
+                if (budgetAction is ExploreBudgetAction.Finish or ExploreBudgetAction.PostSuccessFinish)
+                {
+                    await siblingAbortCts.CancelAsync();
+                    _session.AddMessage(InternalNotices.Note(budgetMsg));
+                    var finishReason = budgetAction == ExploreBudgetAction.Finish
+                        ? "explore_without_act" : "post_success_wander";
+                    // One last tool-less model reply so the turn never ends silently.
+                    await WriteGuardStopReplyAsync(options, finishReason, ct);
+                    _journal.FinishTurn(finishReason);
+                    await EmitTurnUsageAsync();
+                    return;
+                }
+
+                _session.AddMessage(InternalNotices.Note(budgetMsg));
+            }
+
+            // ReadOutput with ids that were never saved: every retry uses a fresh made-up id, so the
+            // tool+args doom-loop detector never fires. Count the failures themselves and steer, then stop.
+            var artifactAction = _artifactReads.OnBatch(toolCalls, results);
+            if (artifactAction != ArtifactReadAction.None)
+            {
+                var failures = _artifactReads.Failures;
+                var artifactMsg = artifactAction switch
+                {
+                    ArtifactReadAction.Nudge => ArtifactReadPrompts.Nudge(failures),
+                    ArtifactReadAction.StrongNudge => ArtifactReadPrompts.StrongNudge(failures),
+                    _ => ArtifactReadPrompts.Finish(failures),
+                };
+                Log.Warn($"[ARTIFACT_READ] {artifactAction} after {failures} failed ReadOutput calls turn={_session.TurnCount}");
+                _output.WriteWarning(artifactMsg);
+                if (_sink is not null) await _sink.OnSubAgentLogAsync(artifactMsg);
+
+                if (artifactAction == ArtifactReadAction.Finish)
+                {
+                    await siblingAbortCts.CancelAsync();
+                    _session.AddMessage(InternalNotices.Note(artifactMsg));
+                    await WriteGuardStopReplyAsync(options, "artifact_read_loop", ct);
+                    _journal.FinishTurn("artifact_read_loop");
+                    await EmitTurnUsageAsync();
+                    return;
+                }
+
+                _session.AddMessage(InternalNotices.Note(artifactMsg));
             }
 
             // Agent-initiated mode change (EnterPlanMode / ExitPlanMode): keep both frontends
@@ -998,6 +1480,7 @@ public sealed class ConversationLoop : IDisposable
                     {
                         Role = MessageRole.User,
                         Content = ModeInstructions.PlanPresented,
+                        IsInternal = true,
                     });
                     _journal.FinishTurn("turn_break");
                 }
@@ -1034,6 +1517,83 @@ public sealed class ConversationLoop : IDisposable
                 await EmitUsageAsync();
             _liveFeedback?.EndTurn();
         }
+    }
+
+    /// <summary>
+    /// After a turn guard stops the turn (the stop notice is already the last User message),
+    /// asks the model once more with no tools offered so it can tell the user what it learned
+    /// and what it needs. The reply streams like any assistant text. If the call fails or
+    /// returns no text, a short fallback reply naming the reason is emitted instead, so the
+    /// frontend always gets a final message.
+    /// </summary>
+    internal async Task WriteGuardStopReplyAsync(LlmOptions options, string reason, CancellationToken ct)
+    {
+        var text = new StringBuilder();
+        string? failure = null;
+        var started = false;
+        try
+        {
+            var window = new List<Message>(_checkpointer.BuildContextWindow(_session));
+            var estimate = TokenEstimate.EstimatePayload(window, null, ActiveModel);
+            if (EffectiveContextSize > 0 && estimate >= EffectiveContextSize)
+                throw new ContextOverflowException(
+                    $"estimated request (~{estimate} tokens) exceeds the context window ({EffectiveContextSize} tokens)");
+
+            var maxTokens = ContextBudget.ClampMaxTokens(EffectiveContextSize, estimate, Math.Min(options.MaxTokens, 1024));
+            var opts = options with { MaxTokens = maxTokens, BeforeRetry = null };
+            await foreach (var chunk in _llm.StreamChatAsync(window, tools: null, opts, ct))
+            {
+                // Tool calls are ignored: none were offered and the turn is over.
+                if (chunk.TextDelta is not { Length: > 0 } delta) continue;
+                if (!started)
+                {
+                    _output.StartAssistantResponse();
+                    started = true;
+                }
+                text.Append(delta);
+                _output.StreamText(delta);
+                if (_sink is not null) await _sink.OnTextDeltaAsync(delta);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            failure = ex.Message;
+            Log.Warn($"[OMA_GUARD] stop reply failed ({reason}): {ex.Message}");
+        }
+
+        if (text.Length == 0)
+        {
+            var fallback = GuardStopFallback(reason, failure);
+            if (!started)
+            {
+                _output.StartAssistantResponse();
+                started = true;
+            }
+            text.Append(fallback);
+            _output.StreamText(fallback);
+            if (_sink is not null) await _sink.OnTextDeltaAsync(fallback);
+        }
+
+        if (started) _output.EndAssistantResponse();
+        _session.AddMessage(new Message { Role = MessageRole.Assistant, Content = text.ToString() });
+    }
+
+    internal static string GuardStopFallback(string reason, string? failure)
+    {
+        var why = reason switch
+        {
+            "explore_without_act" => "too many read/explore tool calls in a row without a change or a plan",
+            "post_success_wander" => "the change already succeeded and the turn kept going past the allowed follow-up calls",
+            "artifact_read_loop" => "ReadOutput kept being called with artifact ids that do not exist",
+            _ => reason,
+        };
+        var detail = string.IsNullOrWhiteSpace(failure) ? "" : $" (a summary could not be generated: {failure})";
+        return $"I stopped this turn ({reason}): {why}{detail}. Tell me how you'd like to continue, " +
+               "or send a follow-up message and I'll pick up from here.";
     }
 
     private async Task ReportIterationCapAsync(int maxIterations, List<ToolCall> lastToolCalls, CancellationToken ct)
@@ -1146,7 +1706,7 @@ public sealed class ConversationLoop : IDisposable
     private async Task<string> StoreContentReplacementAsync(
         string toolName, string content, CancellationToken ct)
     {
-        var dir = Path.Combine(_config.DataDirectory, "content-cache");
+        var dir = ContentCache.SessionDir(_config.DataDirectory, _session.Id);
         Directory.CreateDirectory(dir);
 
         var guid = Guid.NewGuid().ToString("N")[..8];
@@ -1156,11 +1716,197 @@ public sealed class ConversationLoop : IDisposable
         return path;
     }
 
+    /// <summary>
+    /// Replaces user messages that are too large for one request with a pointer
+    /// to the saved file, in place: the turn keeps its position in history, so
+    /// earlier messages and the prompt prefix stay the same. An older stuck
+    /// message is healed the same way on the next turn.
+    /// </summary>
+    private async Task<bool> SpillOversizedUserMessagesAsync(CancellationToken ct, int? maxTokensOverride = null, bool forceLatest = false)
+    {
+        var systemMessages = _session.Messages
+            .Where(m => m.Role == MessageRole.System)
+            .DefaultIfEmpty(new Message { Role = MessageRole.System, Content = "" })
+            .ToList();
+        var baseTokens = TokenEstimate.EstimatePayload(
+            systemMessages,
+            _tools.BuildToolDefinitionsFor(_tools.All.Select(t => t.Name)),
+            ActiveModel);
+
+        var maxTokens = maxTokensOverride ?? InputBudget.MaxSingleMessageTokens(EffectiveContextSize, baseTokens, _config.Llm.MaxOutputTokens);
+
+        var latestUser = -1;
+        for (var idx = _session.Messages.Count - 1; idx >= 0; idx--)
+        {
+            var m = _session.Messages[idx];
+            if (m.Role == MessageRole.User && !ModeInstructions.IsStateNotice(m.Content))
+            {
+                latestUser = idx;
+                break;
+            }
+        }
+
+        var spilled = false;
+        for (var i = 0; i < _session.Messages.Count; i++)
+        {
+            var m = _session.Messages[i];
+            if (m.Role != MessageRole.User || ModeInstructions.IsStateNotice(m.Content) || InputBudget.IsSpilled(m.Content))
+                continue;
+
+            var textPart = m.ContentParts?.OfType<TextPart>().FirstOrDefault();
+            var text = textPart is not null ? textPart.Text : m.Content ?? "";
+            var tokens = TokenEstimator.EstimateForChars(text.Length);
+
+            var shouldSpill = tokens > maxTokens
+                || (forceLatest && i == latestUser && text.Length > 2000);
+            if (!shouldSpill)
+                continue;
+
+            var path = await StoreContentReplacementAsync("user-input", text, ct);
+            var pointer = InputBudget.BuildPointer(text, path, tokens, maxTokens);
+
+            var imageCount = m.ContentParts?.OfType<ImagePart>().Count() ?? 0;
+            var newContent = imageCount > 0 ? $"[{imageCount} image(s)] " + pointer : pointer;
+
+            var newParts = m.ContentParts is null
+                ? null
+                : (IReadOnlyList<ContentPart>)m.ContentParts.Select(p => p is TextPart ? new TextPart(pointer) : p).ToList();
+
+            _session.Messages[i] = m with { Content = newContent, ContentParts = newParts };
+
+            Log.Warn($"[OMA_OVERSIZE] user message {i} spilled: chars={text.Length} est={tokens} max={maxTokens} -> {path}");
+            var notice = InputBudget.NoticeForUser(text.Length, tokens, path);
+            _output.WriteWarning(notice);
+            if (_sink is not null)
+                await _sink.OnTextDeltaAsync(notice + "\n\n");
+
+            spilled = true;
+        }
+
+        return spilled;
+    }
+
     public async Task RunManualCompactionAsync(string? customInstructions, CancellationToken ct)
     {
         var lastPromptTokens = _session.Meta.TokenTracker?.LastPromptTokens ?? 0;
-        await RunCompactionAsync(lastPromptTokens, customInstructions, ct, reason: "manual");
+        try
+        {
+            await RunCompactionAsync(lastPromptTokens, customInstructions, ct, reason: "manual");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Log.Warn($"[Compact] manual compaction failed: {ex.GetType().Name}: {ex.Message}");
+            _output.WriteError($"Compaction failed: {ex.Message} Nothing was removed from the conversation.");
+            return;
+        }
         TryAbortIfStillOverflows();
+    }
+
+    private Task TryCompactForOverflowAsync(int estimate, CancellationToken ct)
+        => TryAutoCompactAsync(estimate, "overflow", ct);
+
+    private enum FoldResult { Folded, Skipped, Failed }
+
+    /// <summary>
+    /// Runs one automatic checkpoint. A failure (no usable summary, the summary request
+    /// itself too large, …) leaves the history untouched and is reported as a non-fatal notice;
+    /// the caller decides whether the turn can go on. Only cancellation propagates.
+    /// </summary>
+    private async Task<FoldResult> TryCheckpointAsync(string trigger, int forwardEstimate, int toolDefTokens, CancellationToken ct)
+    {
+        _output.WriteDebug($"[Checkpoint] Triggered {trigger} — messages={_session.Messages.Count} forward={forwardEstimate}");
+        _session.Meta.IsCheckpointing = true;
+        _output.ShowWaitingIndicator("Checkpointing");
+        var cpSw = Stopwatch.StartNew();
+        CheckpointEntry entry;
+        try
+        {
+            if (_sink is not null)
+                await _sink.OnCheckpointStartedAsync(trigger, forwardEstimate);
+            entry = await _checkpointer.CreateCheckpointAsync(_session, ct, forwardEstimate, toolDefTokens);
+            cpSw.Stop();
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            cpSw.Stop();
+            _output.WriteDebug($"[Checkpoint] Failed {trigger} — {ex.GetType().Name}");
+            await NotifyFoldFailedAsync("Checkpoint", trigger, ex);
+            return FoldResult.Failed;
+        }
+        finally
+        {
+            _session.Meta.IsCheckpointing = false;
+            _output.ClearWaitingIndicator();
+        }
+        await RenderCheckpoint(entry, cpSw.Elapsed, trigger);
+        _output.WriteDebug($"[Checkpoint] Done — effective window={_checkpointer.BuildContextWindow(_session).Count} messages");
+        return FoldResult.Folded;
+    }
+
+    /// <summary>
+    /// Runs one automatic compaction with the same handling on every path (pre-turn, mid-turn,
+    /// overflow recovery): a failure leaves the history untouched and is reported as a notice.
+    /// </summary>
+    private async Task<FoldResult> TryAutoCompactAsync(int estimate, string trigger, CancellationToken ct)
+    {
+        try
+        {
+            return await RunCompactionAsync(estimate, customInstructions: null, ct, reason: "auto")
+                ? FoldResult.Folded
+                : FoldResult.Skipped;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            if (ex is ContextOverflowException)
+                Log.Warn($"[OMA_OVERFLOW] compaction could not run: {ex.Message}");
+            await NotifyFoldFailedAsync("Compaction", trigger, ex, sinkAlreadyTold: true);
+            return FoldResult.Failed;
+        }
+    }
+
+    private async Task NotifyFoldFailedAsync(string kind, string trigger, Exception ex, bool sinkAlreadyTold = false)
+    {
+        Log.Warn($"[OMA_FOLD] {kind} failed ({trigger}): {ex.GetType().Name}: {ex.Message}");
+        var notice = $"{kind} failed: {ex.Message} Nothing was removed from the conversation; continuing with the full history.";
+        _output.WriteWarning("⚠ " + notice);
+        if (_sink is not null && !sinkAlreadyTold)
+            await _sink.OnSubAgentLogAsync(notice);
+    }
+
+    /// <summary>
+    /// Rolls the turn back to its user message so the history stays valid and the next turn can run.
+    /// </summary>
+    private async Task<bool> RollBackToLatestUserMessageAsync(bool spill, CancellationToken ct)
+    {
+        var u = -1;
+        for (var idx = _session.Messages.Count - 1; idx >= 0; idx--)
+        {
+            var m = _session.Messages[idx];
+            if (m.Role == MessageRole.User
+                && !ModeInstructions.IsStateNotice(m.Content)
+                && !(m.Content?.StartsWith("[Conversation summary", StringComparison.Ordinal) ?? false))
+            {
+                u = idx;
+                break;
+            }
+        }
+        if (u < 0)
+            return false;
+
+        // Drop everything after the user message so no assistant tool call is left without its results.
+        while (_session.Messages.Count > u + 1)
+            _session.Messages.RemoveAt(_session.Messages.Count - 1);
+
+        if (spill)
+        {
+            if (InputBudget.IsSpilled(_session.Messages[u].Content))
+                return false;
+            return await SpillOversizedUserMessagesAsync(ct, forceLatest: true);
+        }
+
+        _session.Messages.RemoveAt(u);
+        Log.Warn($"[OMA_OVERFLOW] removed user message {u} that could not fit");
+        return true;
     }
 
     private bool TryAbortIfStillOverflows()
@@ -1170,7 +1916,7 @@ public sealed class ConversationLoop : IDisposable
             _tools.BuildToolDefinitionsFor(_tools.All.Select(t => t.Name)),
             ActiveModel);
 
-        if (estimate <= ContextSize)
+        if (estimate <= EffectiveContextSize)
             return false;
 
         var systemMessages = _session.Messages
@@ -1184,19 +1930,20 @@ public sealed class ConversationLoop : IDisposable
 
         _output.WriteError(
             $"Context still exceeds the window after compaction: ~{estimate} of " +
-            $"{ContextSize} tokens. " +
-            (baseEstimate > ContextSize
+            $"{EffectiveContextSize} tokens. " +
+            (baseEstimate > EffectiveContextSize
                 ? $"The base prompt (system + {_tools.All.Count} tool definitions) alone is ~{baseEstimate} tokens — " +
                   "larger than the configured context_size, so no conversation can fit. " +
                   "Raise context_size, or remove tool definitions to shrink the base prompt."
                 : "The most recent turns are too large to summarise away. " +
                   "Trim the latest messages or raise context_size."));
-        _output.WriteDebug($"[OMA_OVERFLOW] post-compaction still overflows — estimate={estimate} base={baseEstimate} contextSize={ContextSize}");
+        _output.WriteDebug($"[OMA_OVERFLOW] post-compaction still overflows — estimate={estimate} base={baseEstimate} contextSize={EffectiveContextSize}");
         return true;
     }
 
     private async Task RenderCheckpoint(CheckpointEntry entry, TimeSpan elapsed, string trigger)
     {
+        BumpHistoryRevision();
         var contextWindow = _checkpointer.BuildContextWindow(_session);
         var report = new CheckpointReport
         {
@@ -1217,19 +1964,22 @@ public sealed class ConversationLoop : IDisposable
 
         if (_sink is not null)
         {
-            await _sink.OnCheckpointAsync(entry.MessagesCompressed, elapsed.TotalSeconds, report.CheckpointIndex, entry.Summary, trigger, report.MessagesKept, tokensAfter);
+            await _sink.OnCheckpointAsync(entry.MessagesCompressed, elapsed.TotalSeconds, report.CheckpointIndex, entry.Summary, trigger, report.MessagesKept, tokensAfter, entry.MergedPrevious == true);
             await EmitUsageAsync();
         }
     }
 
-    private async Task RunCompactionAsync(int promptTokens, string? customInstructions, CancellationToken ct, string reason)
+    /// <returns>True when the history was replaced by a compacted one.</returns>
+    private async Task<bool> RunCompactionAsync(int promptTokens, string? customInstructions, CancellationToken ct, string reason)
     {
-        if (!Compactor.HasCompactableContent(_session.Messages))
+        // Compaction summarizes the window that is actually sent (latest checkpoint summary +
+        // messages after its cutoff), so judge compactability on that window.
+        if (!Compactor.HasCompactableContent(_checkpointer.BuildContextWindow(_session)))
         {
             _output.WriteDebug($"[Compact] Skipped ({reason}) — messages={_session.Messages.Count} lastPromptTokens={promptTokens}");
             if (reason == "manual")
                 _output.WriteInfo("Nothing to compact — conversation too short or already compact.");
-            return;
+            return false;
         }
 
         _output.WriteDebug($"[Compact] Triggered ({reason}) — messages={_session.Messages.Count} lastPromptTokens={promptTokens}");
@@ -1238,21 +1988,54 @@ public sealed class ConversationLoop : IDisposable
         if (_sink is not null)
             await _sink.OnCompactionStartedAsync(reason, promptTokens);
         CompactionReport report;
+        // Checkpoints the compaction folds away (they are cleared below).
+        var checkpointsFolded = _session.Checkpoints.Count;
+        var replaced = false;
         try
         {
             SessionState compacted;
             (compacted, report) = await _compactor.CompactAsync(_session, customInstructions, ct);
             report = report with { Reason = reason };
 
-            _session.Messages.Clear();
-            foreach (var msg in compacted.Messages)
-                _session.AddMessage(msg);
+            // Nothing was summarized: CompactAsync hands back the same session. Clearing and
+            // re-adding from it would wipe the history.
+            if (!ReferenceEquals(compacted, _session) && report.MessagesCompressed > 0)
+            {
+                // Archive what the compaction removes (every message not carried over, plus the
+                // checkpoints it folds) before replacing the history; the session manager appends
+                // it to the session's archive file before it rewrites the session file.
+                var kept = new HashSet<Message>(compacted.Messages, ReferenceEqualityComparer.Instance);
+                var removed = _session.Messages
+                    .Select((m, idx) => new ArchivedMessage(idx, m))
+                    .Where(a => !kept.Contains(a.Message))
+                    .ToList();
+                _session.PendingArchive.Add(new CompactionArchiveEntry
+                {
+                    ArchivedAt = DateTime.UtcNow,
+                    Reason = reason,
+                    TurnIndex = _session.TurnCount,
+                    MessagesBefore = _session.Messages.Count,
+                    MessagesAfter = compacted.Messages.Count,
+                    Summary = report.SummaryText,
+                    Messages = removed,
+                    Checkpoints = _session.Checkpoints.ToList(),
+                    ArtifactIds = SummarySafety.ArtifactIdsIn(removed.Select(a => a.Message)),
+                });
 
-            // Compaction re-summarises full raw history, so any prior checkpoint (which pointed
-            // at an index into the now-discarded message list) is stale — drop it, or
-            // BuildContextWindow would splice a checkpoint bubble that no longer lines up.
-            _session.Checkpoints.Clear();
-            _session.CheckpointCutoffIndex = 0;
+                _session.Messages.Clear();
+                foreach (var msg in compacted.Messages)
+                    _session.AddMessage(msg);
+
+                // The compacted history already contains everything the latest checkpoint
+                // summary covered; the old checkpoints point at indexes into the discarded
+                // message list — drop them, or BuildContextWindow would splice a stale bubble.
+                _session.Checkpoints.Clear();
+                _session.CheckpointCutoffIndex = 0;
+                // History was rewritten: bump the revision so another process holding an
+                // older copy (with the old checkpoints) does not merge them back.
+                BumpHistoryRevision();
+                replaced = true;
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -1272,13 +2055,28 @@ public sealed class ConversationLoop : IDisposable
         _session.Meta.TokenTracker?.SetEstimatedPromptTokens(report.TokensAfter);
 
         report.RenderTo(_output.WriteInfo, promptTokens);
+        if (replaced)
+            _output.WriteInfo("The original messages are kept in the session archive (/archive to list or export them).");
         _output.WriteDebug($"[Compact] Done — {_session.Messages.Count} messages remaining");
 
         if (_sink is not null)
-            await _sink.OnCompactionAsync(report.MessagesCompressed, report.Duration.TotalSeconds, _session.Checkpoints.Count, report.SummaryText, reason,
-                report.MessagesBefore, report.MessagesAfter, report.TokensBefore, report.TokensAfter);
+            await _sink.OnCompactionAsync(report.MessagesCompressed, report.Duration.TotalSeconds, checkpointsFolded, report.SummaryText, reason,
+                report.MessagesBefore, report.MessagesAfter, report.TokensBefore, report.TokensAfter, report.Chunks);
 
         await EmitUsageAsync();
+        return replaced;
+    }
+
+    /// <summary>
+    /// Marks a history rewrite (checkpoint added, compaction) with a revision bump so a
+    /// cross-process refresh only adopts checkpoints from a strictly newer copy.
+    /// </summary>
+    private void BumpHistoryRevision()
+    {
+        if (_session.Settings is { } settings)
+            settings.Commit();
+        else
+            _session.Meta.BumpRevision(_session.Meta.LastWriter ?? "loop");
     }
 
     private Task EmitUsageAsync()
@@ -1293,7 +2091,7 @@ public sealed class ConversationLoop : IDisposable
             tracker.TotalCompletionTokens,
             tracker.TotalTokens,
             tracker.LastPromptTokens,
-            ContextSize,
+            EffectiveContextSize,
             tracker.LastGenTokensPerSecond,
             tracker.AvgGenTokensPerSecond);
     }
@@ -1304,6 +2102,10 @@ public sealed class ConversationLoop : IDisposable
     /// exit another way (abort, error) — every turn ends with terminal numbers.
     /// </summary>
     private bool _turnUsageReported;
+    private double _serverTokenRatio = 1.0;
+
+    private static int CalibrateEstimate(int localEstimate, double ratio)
+        => (int)Math.Min(int.MaxValue, localEstimate * ratio);
 
     private Task EmitTurnUsageAsync()
     {
@@ -1357,7 +2159,7 @@ public sealed class ConversationLoop : IDisposable
         {
             await Task.WhenAll(parallel.Select(async item =>
             {
-                var result = await _executor.ExecuteAsync(item.Call, item.Tool, context, ct);
+                var result = await ExecuteGuardedAsync(item.Call, item.Tool, context, ct);
                 results[item.Index] = result;
             }));
         }
@@ -1370,7 +2172,7 @@ public sealed class ConversationLoop : IDisposable
                 continue;
             }
 
-            results[item.Index] = await _executor.ExecuteAsync(item.Call, item.Tool, context, ct);
+            results[item.Index] = await ExecuteGuardedAsync(item.Call, item.Tool, context, ct);
         }
 
         return [.. results];
@@ -1420,7 +2222,7 @@ public sealed class ConversationLoop : IDisposable
         foreach (var item in parallelPending)
         {
             inFlightTasks[item.Call.Id] = Task.Run(
-                () => _executor.ExecuteAsync(item.Call, item.Tool, context, siblingAbortCts.Token),
+                () => ExecuteGuardedAsync(item.Call, item.Tool, context, siblingAbortCts.Token),
                 siblingAbortCts.Token);
         }
 
@@ -1472,7 +2274,7 @@ public sealed class ConversationLoop : IDisposable
 
             try
             {
-                results[item.Index] = await _executor.ExecuteAsync(item.Call, item.Tool, context, ct);
+                results[item.Index] = await ExecuteGuardedAsync(item.Call, item.Tool, context, ct);
             }
             catch (PendingUserResponseException)
             {
@@ -1544,5 +2346,58 @@ public sealed class ConversationLoop : IDisposable
         Output = _output,
         Interaction = _interaction,
         AgentDepth = _agentDepth,
+        LlmClientFactory = () => _llm,
+        EffectiveContext = _session.EffectiveContext,
     };
+
+    /// <summary>Runs one tool call with the operator log around it: an [OMA_TOOLCALL] /
+    /// [OMA_TOOLRESULT] pair per call (also for unknown, blocked, crashed and cancelled calls).
+    /// The returned result is exactly what the guarded execution produced.</summary>
+    private async Task<ToolResult> ExecuteGuardedAsync(ToolCall call, ITool? tool, ToolContext context, CancellationToken ct)
+    {
+        _toolLog.LogCall(call);
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        try
+        {
+            var result = await ExecuteGuardedCoreAsync(call, tool, context, ct);
+            _toolLog.LogResult(call, result, System.Diagnostics.Stopwatch.GetElapsedTime(started));
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            _toolLog.LogResult(call, ToolResult.Error("Cancelled before the tool finished."), System.Diagnostics.Stopwatch.GetElapsedTime(started));
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _toolLog.LogResult(call, ToolResult.Crash($"{call.Name} crashed: {ex.Message}", ""), System.Diagnostics.Stopwatch.GetElapsedTime(started));
+            throw;
+        }
+    }
+
+    private async Task<ToolResult> ExecuteGuardedCoreAsync(ToolCall call, ITool? tool, ToolContext context, CancellationToken ct)
+    {
+        if (tool is null)
+            return ToolResult.Error($"Unknown tool: {call.Name}");
+
+        var key = IdenticalOutputGuard.KeyFor(call);
+        var nearKey = IdenticalOutputGuard.NearKeyFor(call);
+        if (_identicalOutput.CheckBefore(key, nearKey) == IdenticalOutputAction.Block)
+        {
+            Log.Warn($"[IDENTICAL_OUTPUT] blocked {call.Name} — exact/near-identical call not executed");
+            return ToolResult.Error($"Blocked: identical output unchanged; {call.Name} not executed. " +
+                                    IdenticalOutputGuard.HintFor(call.Arguments, _config.WorkingDirectory));
+        }
+
+        var result = await _executor.ExecuteAsync(call, tool, context, ct);
+        var action = _identicalOutput.RecordAfter(key, IdenticalOutputGuard.OutputForCompare(result.Content), nearKey);
+        if (action != IdenticalOutputAction.Warn)
+            return result;
+        Log.Warn($"[IDENTICAL_OUTPUT] warn {call.Name} — {_identicalOutput.ConsecutiveIdentical} identical/near-identical results");
+        var hint = IdenticalOutputGuard.HintFor(call.Arguments, _config.WorkingDirectory);
+        return result with
+        {
+            RetryHint = string.IsNullOrEmpty(result.RetryHint) ? hint : result.RetryHint + "\n" + hint,
+        };
+    }
 }

@@ -33,6 +33,14 @@ public static class SessionReattach
 
         SessionMetaMerger.Merge(live, loaded);
 
+        // The resumed session may run on another backend/model than the live one: drop the
+        // live window so it is re-resolved for the resumed backend, and remember the window
+        // the resumed session last ran with so a smaller one triggers a fold.
+        live.EffectiveContext = null;
+        live.Meta.PersistedContextSize = loaded.Meta.PersistedContextSize;
+        live.Meta.PersistedContextSizeSource = loaded.Meta.PersistedContextSizeSource;
+        live.Meta.WindowReconcilePending = true;
+
         SessionConsistency.Repair(live);
     }
 }

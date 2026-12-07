@@ -193,6 +193,14 @@ public sealed class HostDaemon : IAsyncDisposable
         var path = ctx.Request.Url?.AbsolutePath ?? "";
         var method = ctx.Request.HttpMethod;
 
+        if (HostDaemonRequestGuard.Evaluate(method, ctx.Request.Headers["Origin"],
+                ctx.Request.Headers["Sec-Fetch-Site"], ctx.Request.ContentType) is { } rejected)
+        {
+            AuditLog.WriteNote($"daemon refused {method} {path}: {rejected.Error}");
+            WriteJson(ctx, rejected.Status, new StatusResponse(false, rejected.Error));
+            return;
+        }
+
         if (method == "GET" && path == "/ping")
         {
             WriteJson(ctx, 200, new PingResponse(true, true, BridgeOptions.Version));
@@ -320,7 +328,7 @@ public sealed class HostDaemon : IAsyncDisposable
         // Admin surface = the pair secret (host-side CLI only; the sandbox
         // never sees the secret once compose stops mounting it). Everything
         // here is loopback/bridge-bound like the rest of the daemon.
-        if (string.IsNullOrEmpty(_pairSecret) || ctx.Request.Headers["X-Pair-Secret"] != _pairSecret)
+        if (!HostDaemonRequestGuard.SecretEquals(ctx.Request.Headers["X-Pair-Secret"], _pairSecret))
         {
             AuditLog.WriteNote($"admin refused (bad/missing pair secret) path={path}");
             WriteJson(ctx, 403, new StatusResponse(false, "bad_secret"));
@@ -444,7 +452,7 @@ public sealed class HostDaemon : IAsyncDisposable
         // live agent self-heals; a long-dead one re-pairs through the normal
         // credential/approval lanes on its next explicit /host on.
         var autoOnly = req.AutoOnly;
-        var viaSecret = !autoOnly && !string.IsNullOrEmpty(_pairSecret) && req.Secret == _pairSecret;
+        var viaSecret = !autoOnly && HostDaemonRequestGuard.SecretEquals(req.Secret, _pairSecret);
 
         // Path 2: launcher invite (TTL-bounded; valid for every pair from the
         // run that received it, including re-pairs). Preferred over the secret:
@@ -704,7 +712,7 @@ public sealed class HostDaemon : IAsyncDisposable
         {
             // Revoke must match the token (a stranger cannot revoke someone
             // else's session), then drops it.
-            if (_sessions.TryGetValue(req.SessionId, out var s) && s.Token == req.Token)
+            if (_sessions.TryGetValue(req.SessionId, out var s) && HostDaemonRequestGuard.SecretEquals(req.Token, s.Token))
             {
                 _sessions.Remove(req.SessionId);
                 removed = true;
@@ -743,7 +751,7 @@ public sealed class HostDaemon : IAsyncDisposable
     private bool VerifyToken(string sessionId, string token)
     {
         lock (_sessionsLock)
-            return _sessions.TryGetValue(sessionId, out var s) && s.Token == token;
+            return _sessions.TryGetValue(sessionId, out var s) && HostDaemonRequestGuard.SecretEquals(token, s.Token);
     }
 
     /// <summary>
@@ -778,7 +786,7 @@ public sealed class HostDaemon : IAsyncDisposable
     {
         lock (_sessionsLock)
         {
-            if (!_sessions.TryGetValue(sessionId, out var s) || s.Token != token)
+            if (!_sessions.TryGetValue(sessionId, out var s) || !HostDaemonRequestGuard.SecretEquals(token, s.Token))
                 return "stale";
             var maxHours = _config.TokenMaxHours;
             if (maxHours > 0 &&
@@ -801,7 +809,7 @@ public sealed class HostDaemon : IAsyncDisposable
             return false;
         lock (_sessionsLock)
         {
-            if (!_sessions.TryGetValue(sessionId, out var s) || s.Token != token)
+            if (!_sessions.TryGetValue(sessionId, out var s) || !HostDaemonRequestGuard.SecretEquals(token, s.Token))
                 return false;
             // Idle-token expiry: an abandoned pairing dies on its next call
             // (fail closed); any validated call refreshes the clock, so an

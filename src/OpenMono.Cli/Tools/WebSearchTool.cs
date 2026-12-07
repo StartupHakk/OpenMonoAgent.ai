@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using OpenMono.Config;
 using OpenMono.Permissions;
 
 namespace OpenMono.Tools;
@@ -74,18 +75,38 @@ public sealed partial class WebSearchTool : ToolBase
         var query = input.GetProperty("query").GetString()!;
         var maxResults = input.TryGetProperty("max_results", out var mr) ? Math.Min(mr.GetInt32(), 20) : 8;
 
-        if (await GatewayCapabilities.IsEnabledAsync(context.Config, GatewayCapabilities.WebService.Search, ct))
+        // Gateway routes are resolved per call from the session's active backend
+        // (backend web_gateway → global web.gateway → legacy llm.endpoint). Each route
+        // is tried in order; when none answers, the direct providers run as before.
+        var routes = await GatewayCapabilities.EnabledRoutesAsync(context, GatewayCapabilities.WebService.Search, ct);
+        if (routes.Count > 0)
         {
-            var gateway = GatewayCapabilities.ResolveGateway(context.Config)!;
-            try
+            string? lastError = null;
+            foreach (var route in routes)
             {
-                return await SearxngSearchAsync(gateway, context.Config.Llm.ApiKey, query, maxResults, ct);
+                try
+                {
+                    var hits = await SearxngFetchHitsAsync(route.Url, route.ApiKey, query, maxResults, ct);
+                    var weakReason = ClassifySearxngWeakness(hits, query, context.Config.Web);
+                    if (weakReason is null)
+                    {
+                        context.OnDebug?.Invoke($"WebSearch: SearXNG via {route} returned a good answer; fallback not triggered.");
+                        return RenderWithProvenance(query, hits, ["SearXNG"], fallbackRan: false, reason: null);
+                    }
+
+                    context.OnDebug?.Invoke($"WebSearch: SearXNG via {route} answer weak ({weakReason}); running fallback chain.");
+                    return await FallbackMergeFromSearxngAsync(query, maxResults, context, ct, hits, weakReason);
+                }
+                catch (Exception ex)
+                {
+                    if (ct.IsCancellationRequested) throw;
+                    lastError = ex.Message;
+                    context.OnDebug?.Invoke($"WebSearch: SearXNG gateway {route} unavailable ({ex.Message}); trying next route");
+                }
             }
-            catch (Exception ex)
-            {
-                if (ct.IsCancellationRequested) throw;
-                context.OnDebug?.Invoke($"WebSearch: SearXNG gateway unavailable ({ex.Message}); falling back to DuckDuckGo");
-            }
+
+            context.OnDebug?.Invoke($"WebSearch: no gateway route answered ({lastError}); falling back to DuckDuckGo");
+            return await FallbackMergeFromSearxngAsync(query, maxResults, context, ct, [], "gateway error");
         }
 
         return await FallbackWithWikipediaAnchorAsync(query, maxResults, context, ct);
@@ -151,6 +172,237 @@ public sealed partial class WebSearchTool : ToolBase
     }
 
     private static int WikiResultLimit => 3;
+
+    private async Task<ToolResult> FallbackMergeFromSearxngAsync(
+        string query,
+        int maxResults,
+        ToolContext context,
+        CancellationToken ct,
+        List<SearchResult> keptHits,
+        string fallbackReason)
+    {
+        var providers = new List<string>();
+        if (keptHits.Count > 0)
+            providers.Add("SearXNG");
+
+        List<SearchResult> fallbackHits = [];
+        ToolResult? honest = null;
+
+        try
+        {
+            var (ddgResult, ddgHits) = await DuckDuckGoSearchWithHitsAsync(query, maxResults, context.OnDebug, ct);
+            honest = ddgResult;
+            if (ddgHits.Count > 0)
+            {
+                providers.Add("DuckDuckGo");
+                fallbackHits = ddgHits;
+            }
+            else
+            {
+                try
+                {
+                    var braveKey = context.Config.Web.BraveApiKey;
+                    if (!string.IsNullOrWhiteSpace(braveKey))
+                    {
+                        var brave = await BraveSearchAsync(braveKey, query, maxResults, ct);
+                        if (brave.Count > 0)
+                        {
+                            providers.Add("Brave");
+                            fallbackHits = brave;
+                            context.OnDebug?.Invoke("WebSearch: DuckDuckGo chain failed; Brave API returned results.");
+                        }
+                    }
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    context.OnDebug?.Invoke($"WebSearch: Brave fallback failed ({ex.Message})");
+                }
+
+                if (fallbackHits.Count == 0)
+                {
+                    try
+                    {
+                        var mojeek = await MojeekSearchAsync(query, maxResults, ct);
+                        if (mojeek.Count > 0)
+                        {
+                            providers.Add("Mojeek");
+                            fallbackHits = mojeek;
+                            context.OnDebug?.Invoke("WebSearch: DuckDuckGo chain failed; Mojeek returned results.");
+                        }
+                    }
+                    catch (Exception ex) when (!ct.IsCancellationRequested)
+                    {
+                        context.OnDebug?.Invoke($"WebSearch: Mojeek fallback failed ({ex.Message})");
+                    }
+                }
+
+                if (fallbackHits.Count == 0
+                    && context.Config.Web.WikipediaAnchorEnabled
+                    && ddgResult.Class is ResultClass.Empty or ResultClass.InvalidInput)
+                {
+                    try
+                    {
+                        var wiki = await WikipediaSearchAsync(query, WikiResultLimit, ct);
+                        if (wiki.Count > 0)
+                        {
+                            providers.Add("Wikipedia");
+                            fallbackHits = wiki;
+                        }
+                    }
+                    catch
+                    {
+                        context.OnDebug?.Invoke("WebSearch: Wikipedia anchor unavailable");
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            context.OnDebug?.Invoke($"WebSearch: fallback chain failed ({ex.Message})");
+        }
+
+        var merged = MergeByNormalizedUrl(keptHits, fallbackHits, maxResults);
+        context.OnDebug?.Invoke(
+            $"WebSearch: fallback triggered ({fallbackReason}); providers: [{string.Join(", ", providers)}]; results: {merged.Count}.");
+
+        if (merged.Count > 0)
+            return RenderWithProvenance(query, merged, providers, fallbackRan: true, reason: fallbackReason);
+
+        // Nothing usable from SearXNG or fallback. Keep the honest DDG/empty outcome
+        // when we have one, plus provenance; never hide a partial SearXNG list (merged
+        // already covered that case).
+        var provenance = FormatProvenance(providers, fallbackRan: true, reason: fallbackReason);
+        if (honest is { Class: ResultClass.InvalidInput })
+            return ToolResult.Error($"{honest.ModelPreview.TrimEnd()}\n\n{provenance}");
+
+        return ToolResult.Success($"No results found for: {query}\n\n{provenance}");
+    }
+
+    internal static string? ClassifySearxngWeakness(IReadOnlyList<SearchResult> hits, string query, WebConfig web)
+    {
+        if (hits.Count == 0)
+            return "empty";
+
+        if (hits.Count < web.SearchMinResultsOrDefault)
+            return "below minimum result count";
+
+        // A usable answer whose results all sit on one registrable host is weak even
+        // when the hit count is high — guard requires enough hits for the signal to
+        // be meaningful (a focused 3-hit docs answer must not trip this).
+        if (hits.Count >= 4)
+        {
+            var topShare = hits
+                .GroupBy(h => RegistrableDomain(h.Url), StringComparer.Ordinal)
+                .Select(g => (double)g.Count() / hits.Count)
+                .Max();
+            if (topShare + 1e-9 >= web.SearchWeakSameHostRatioOrDefault)
+                return "dominated by a single host";
+        }
+
+        var terms = MeaningfulQueryTerms(query);
+        if (terms.Count == 0)
+            return null;
+
+        var zeroOverlap = hits.Count(h => !HasTermOverlap(h, terms));
+        var fraction = (double)zeroOverlap / hits.Count;
+        if (fraction + 1e-9 >= web.SearchWeakOverlapThresholdOrDefault)
+            return "low term overlap";
+
+        return null;
+    }
+
+    internal static string RegistrableDomain(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+            return url.Trim().ToLowerInvariant();
+
+        var host = uri.Host.ToLowerInvariant();
+        var labels = host.Split('.');
+        return labels.Length <= 2 ? host : string.Join(".", labels[^2..]);
+    }
+
+    internal static HashSet<string> MeaningfulQueryTerms(string query)
+    {
+        var terms = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var raw in System.Text.RegularExpressions.Regex.Split(query.ToLowerInvariant(), @"[^a-z0-9]+"))
+        {
+            if (raw.Length < 3 || QueryStopwords.Contains(raw))
+                continue;
+            terms.Add(raw);
+        }
+        return terms;
+    }
+
+    private static bool HasTermOverlap(SearchResult hit, HashSet<string> terms)
+    {
+        var haystack = $"{hit.Title} {hit.Snippet} {hit.Url}".ToLowerInvariant();
+        foreach (var term in terms)
+        {
+            if (haystack.Contains(term, StringComparison.Ordinal))
+                return true;
+        }
+        return false;
+    }
+
+    private static readonly HashSet<string> QueryStopwords = new(StringComparer.Ordinal)
+    {
+        "a", "an", "the", "and", "or", "but", "if", "then", "else", "when", "at", "by", "for",
+        "in", "of", "on", "to", "up", "via", "as", "is", "it", "its", "be", "from", "with",
+        "without", "this", "that", "these", "those", "into", "over", "after", "before", "about",
+        "between", "through", "during", "under", "again", "further", "once", "here", "there",
+        "all", "any", "both", "each", "few", "more", "most", "other", "some", "such", "no",
+        "nor", "not", "only", "own", "same", "so", "than", "too", "very", "can", "will", "just",
+        "should", "now", "how", "what", "which", "who", "whom", "why", "where", "vs", "using",
+        // Generic words that match huge numbers of off-topic pages (dictionary,
+        // control-panel, marketing, encyclopedia hits). Distinctive identifiers
+        // like JsonDocument, TryGetProperty, cpp or CUDA stay meaningful.
+        "system", "llama", "use", "text", "server", "open", "windows", "guide", "news",
+        "home", "page", "official", "wikipedia",
+    };
+
+    internal static List<SearchResult> MergeByNormalizedUrl(
+        IEnumerable<SearchResult> primary, IEnumerable<SearchResult> secondary, int maxResults)
+    {
+        var merged = new List<SearchResult>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var hit in primary.Concat(secondary))
+        {
+            if (merged.Count >= maxResults) break;
+            var key = NormalizeUrl(hit.Url);
+            if (!seen.Add(key)) continue;
+            merged.Add(hit);
+        }
+        return merged;
+    }
+
+    internal static string NormalizeUrl(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+            return url.Trim().TrimEnd('/').ToLowerInvariant();
+
+        var builder = new UriBuilder(uri) { Fragment = "" };
+        var path = builder.Uri.GetLeftPart(UriPartial.Path).TrimEnd('/');
+        if (!string.IsNullOrEmpty(uri.Query))
+            path += uri.Query;
+        return path.ToLowerInvariant();
+    }
+
+    private static ToolResult RenderWithProvenance(
+        string query, List<SearchResult> results, IReadOnlyList<string> providers, bool fallbackRan, string? reason)
+    {
+        var rendered = RenderResults(query, results).ModelPreview.TrimEnd();
+        return ToolResult.Success($"{rendered}\n\n{FormatProvenance(providers, fallbackRan, reason)}");
+    }
+
+    internal static string FormatProvenance(IReadOnlyList<string> providers, bool fallbackRan, string? reason)
+    {
+        var source = providers.Count == 0 ? "none" : string.Join(", ", providers);
+        if (!fallbackRan)
+            return $"Sources: {source}. Fallback not triggered.";
+        var why = string.IsNullOrEmpty(reason) ? "weak or empty primary answer" : reason;
+        return $"Sources: {source}. Fallback triggered ({why}).";
+    }
+
 
     /// <summary>
     /// Tertiary fallback engines, tried only when the DuckDuckGo chain failed:
@@ -311,7 +563,7 @@ public sealed partial class WebSearchTool : ToolBase
         return results;
     }
 
-    private async Task<ToolResult> SearxngSearchAsync(
+    private async Task<List<SearchResult>> SearxngFetchHitsAsync(
         string gateway, string? apiKey, string query, int maxResults, CancellationToken ct)
     {
         var url = $"{gateway.TrimEnd('/')}/search?q={Uri.EscapeDataString(query)}&format=json";
@@ -326,36 +578,28 @@ public sealed partial class WebSearchTool : ToolBase
         response.EnsureSuccessStatusCode();
 
         var json = await response.Content.ReadAsStringAsync(ct);
-        using var doc = JsonDocument.Parse(json);
+        return ParseSearxngResults(json, maxResults);
+    }
 
+    internal static List<SearchResult> ParseSearxngResults(string json, int maxResults)
+    {
+        var results = new List<SearchResult>();
+        using var doc = JsonDocument.Parse(json);
         if (!doc.RootElement.TryGetProperty("results", out var resultsEl) ||
             resultsEl.ValueKind != JsonValueKind.Array)
-            return ToolResult.Success($"No results found for: {query}");
+            return results;
 
-        var output = new System.Text.StringBuilder();
-        output.AppendLine($"Search results for: {query}\n");
-
-        var count = 0;
         foreach (var r in resultsEl.EnumerateArray())
         {
-            if (count >= maxResults) break;
+            if (results.Count >= maxResults) break;
             var title = r.TryGetProperty("title", out var t) ? t.GetString() : null;
             var resultUrl = r.TryGetProperty("url", out var u) ? u.GetString() : null;
             if (string.IsNullOrEmpty(title) || string.IsNullOrEmpty(resultUrl)) continue;
-
             var snippet = r.TryGetProperty("content", out var c) ? c.GetString() : null;
-
-            count++;
-            output.AppendLine($"{count}. {title}");
-            output.AppendLine($"   {resultUrl}");
-            if (!string.IsNullOrEmpty(snippet))
-                output.AppendLine($"   {snippet}");
-            output.AppendLine();
+            results.Add(new SearchResult { Title = title!, Url = resultUrl!, Snippet = snippet });
         }
 
-        return count == 0
-            ? ToolResult.Success($"No results found for: {query}")
-            : ToolResult.Success(output.ToString().TrimEnd());
+        return results;
     }
 
     /// <summary>
@@ -374,6 +618,13 @@ public sealed partial class WebSearchTool : ToolBase
     private async Task<ToolResult> DuckDuckGoSearchAsync(
         string query, int maxResults, Action<string>? onDebug, CancellationToken ct)
     {
+        var (result, _) = await DuckDuckGoSearchWithHitsAsync(query, maxResults, onDebug, ct);
+        return result;
+    }
+
+    private async Task<(ToolResult Result, List<SearchResult> Hits)> DuckDuckGoSearchWithHitsAsync(
+        string query, int maxResults, Action<string>? onDebug, CancellationToken ct)
+    {
         var failureNotes = new List<string>();
         var blocked = false;
         var hardFailure = false;
@@ -388,7 +639,7 @@ public sealed partial class WebSearchTool : ToolBase
                 if (name != DuckDuckGoEndpoints[0].Name)
                     // The primary endpoint failed and a fallback succeeded — note it for debuggability.
                     onDebug?.Invoke($"WebSearch: primary DDG endpoint unavailable; fell back to '{name}' endpoint.");
-                return RenderResults(query, outcome.Results);
+                return (RenderResults(query, outcome.Results), outcome.Results);
             }
 
             switch (outcome.Failure)
@@ -416,19 +667,19 @@ public sealed partial class WebSearchTool : ToolBase
         }
 
         if (blocked)
-            return ToolResult.Error(
+            return (ToolResult.Error(
                 $"Web search returned no results — {string.Join("; ", failureNotes)}. The DuckDuckGo " +
                 "fallback is rate-limited or blocked from this network (or its markup changed). " +
-                "Try again, or configure a search gateway (SearXNG) via 'openmono setup search' for a reliable result.");
+                "Try again, or configure a search gateway (SearXNG) via 'openmono setup search' for a reliable result."), []);
 
         if (hardFailure)
-            return ToolResult.Error(
+            return (ToolResult.Error(
                 $"Web search returned no results — {string.Join("; ", failureNotes)}. The DuckDuckGo " +
                 "fallback could not be reached or returned an error. Try again, or configure a " +
-                "search gateway (SearXNG) via 'openmono setup search'.");
+                "search gateway (SearXNG) via 'openmono setup search'."), []);
 
         // Every endpoint returned a clean, parseable page with zero results.
-        return ToolResult.Empty($"No results found for: {query}.");
+        return (ToolResult.Empty($"No results found for: {query}."), []);
     }
 
     private async Task<EndpointOutcome> TryEndpointAsync(

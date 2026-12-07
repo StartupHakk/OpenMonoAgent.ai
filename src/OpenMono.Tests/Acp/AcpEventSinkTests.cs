@@ -306,6 +306,93 @@ public sealed class AcpEventSinkTests
         writeTool.Executed.Should().BeTrue("AutoApproveWrites must let writes run without prompting");
     }
 
+    private static List<StreamChunk> OneCall(string id, string name, string args) =>
+    [
+        new() { ToolCallDelta = new ToolCall { Id = id, Name = name, Arguments = args }, IsComplete = false },
+        new() { IsComplete = true },
+    ];
+
+    [Fact]
+    public async Task Plan_mode_refusal_ends_the_row_with_plan_mode_blocked_and_a_reason()
+    {
+        var sink = new RecordingSink();
+        var tools = new ToolRegistry();
+        tools.Register(new BashTool());
+        var session = new SessionState();
+        session.AddMessage(new Message { Role = MessageRole.System, Content = "sys" });
+        session.Meta.PlanMode = true;
+
+        var (loop, _) = BuildLoop(sink, new FakeLlm(OneCall("p1", "Bash", """{"command":"touch x"}""")), session, tools);
+        await loop.RunTurnAsync("go", null, CancellationToken.None);
+
+        var end = sink.ToolEnds.Should().ContainSingle(e => e.callId == "p1").Subject;
+        end.ok.Should().BeFalse();
+        end.errorCode.Should().Be(ToolEndCodes.PlanModeBlocked);
+        end.reason.Should().Contain("Plan mode");
+    }
+
+    [Fact]
+    public async Task Policy_denial_sends_tool_end_with_capability_blocked()
+    {
+        var sink = new RecordingSink();
+        var tools = new ToolRegistry();
+        tools.Register(new BashTool());
+
+        var (loop, _) = BuildLoop(sink, new FakeLlm(OneCall("d1", "Bash", """{"command":"sudo ls"}""")), tools: tools);
+        await loop.RunTurnAsync("go", null, CancellationToken.None);
+
+        // Previously no tool_end was sent here and the row stayed pending.
+        var end = sink.ToolEnds.Should().ContainSingle(e => e.callId == "d1").Subject;
+        end.ok.Should().BeFalse();
+        end.errorCode.Should().Be(ToolEndCodes.CapabilityBlocked);
+        end.reason.Should().Contain("Blocked binary: sudo");
+        sink.ToolStatuses.Should().Contain(("d1", "failed"));
+    }
+
+    [Fact]
+    public async Task Non_zero_exit_sends_exit_nonzero_with_the_exit_code()
+    {
+        var sink = new RecordingSink();
+        var tools = new ToolRegistry();
+        tools.Register(new BashTool());
+        var session = new SessionState();
+        session.AddMessage(new Message { Role = MessageRole.System, Content = "sys" });
+        session.Meta.AutoApproveWrites = true;
+
+        var (loop, _) = BuildLoop(sink, new FakeLlm(OneCall("x1", "Bash", """{"command":"echo hi; exit 3"}""")), session, tools);
+        await loop.RunTurnAsync("go", null, CancellationToken.None);
+
+        var idx = sink.ToolEnds.FindIndex(e => e.callId == "x1");
+        idx.Should().BeGreaterThanOrEqualTo(0);
+        sink.ToolEnds[idx].ok.Should().BeFalse();
+        sink.ToolEnds[idx].errorCode.Should().Be(ToolEndCodes.ExitNonZero);
+        sink.ExitCodes[idx].Should().Be(3);
+        sink.ToolEnds[idx].reason.Should().StartWith("Exit code: 3");
+    }
+
+    [Fact]
+    public async Task User_denied_permission_on_resume_ends_the_row_with_permission_denied()
+    {
+        var sink = new RecordingSink();
+        var tools = new ToolRegistry();
+        tools.Register(new RecordingWriteTool());
+        var session = new SessionState();
+        session.AddMessage(new Message { Role = MessageRole.System, Content = "sys" });
+        session.AddMessage(new Message
+        {
+            Role = MessageRole.Assistant,
+            ToolCalls = new() { new ToolCall { Id = "r1", Name = "RecordingWrite", Arguments = "{}" } },
+        });
+
+        var (loop, _) = BuildLoop(sink, new FakeLlm(new List<StreamChunk> { new() { IsComplete = true } }), session, tools);
+        await loop.ResolvePendingToolCallsAsync(granted: false, CancellationToken.None);
+
+        var end = sink.ToolEnds.Should().ContainSingle(e => e.callId == "r1").Subject;
+        end.ok.Should().BeFalse();
+        end.errorCode.Should().Be(ToolEndCodes.PermissionDenied);
+        end.reason.Should().Be("Permission denied by user.");
+    }
+
     private static (ConversationLoop loop, SessionState session) BuildLoop(
         IAcpEventSink? sink,
         FakeLlm llm,
@@ -369,15 +456,16 @@ public sealed class AcpEventSinkTests
         { ToolStarts.Add((callId, name, summary)); return Task.CompletedTask; }
         public Task OnToolStatusAsync(string callId, string status)
         { ToolStatuses.Add((callId, status)); return Task.CompletedTask; }
-        public Task OnToolEndAsync(string callId, string name, bool ok, double durationMs, string? reason = null, string? errorCode = null)
-        { ToolEnds.Add((callId, name, ok, durationMs, reason, errorCode)); return Task.CompletedTask; }
+        public Task OnToolEndAsync(string callId, string name, bool ok, double durationMs, string? reason = null, string? errorCode = null, int? exitCode = null)
+        { ToolEnds.Add((callId, name, ok, durationMs, reason, errorCode)); ExitCodes.Add(exitCode); return Task.CompletedTask; }
+        public List<int?> ExitCodes { get; } = new();
         public Task OnCompactionStartedAsync(string reason, int promptTokens)
         { CompactionStarted.Add((reason, promptTokens)); return Task.CompletedTask; }
-        public Task OnCompactionAsync(int messagesCompressed, double durationSeconds, int checkpointIndex, string? summaryText = null, string? reason = null, int messagesBefore = 0, int messagesAfter = 0, int tokensBefore = 0, int tokensAfter = 0)
+        public Task OnCompactionAsync(int messagesCompressed, double durationSeconds, int checkpointIndex, string? summaryText = null, string? reason = null, int messagesBefore = 0, int messagesAfter = 0, int tokensBefore = 0, int tokensAfter = 0, int chunks = 1)
         { Compactions.Add((messagesCompressed, durationSeconds, checkpointIndex, reason, messagesBefore, messagesAfter, tokensBefore, tokensAfter)); return Task.CompletedTask; }
         public Task OnCheckpointStartedAsync(string trigger, int promptTokens)
         { CheckpointStarted.Add((trigger, promptTokens)); return Task.CompletedTask; }
-        public Task OnCheckpointAsync(int messagesCompressed, double durationSeconds, int checkpointIndex, string? summaryText = null, string? trigger = null, int messagesKept = 0, int tokensAfter = 0)
+        public Task OnCheckpointAsync(int messagesCompressed, double durationSeconds, int checkpointIndex, string? summaryText = null, string? trigger = null, int messagesKept = 0, int tokensAfter = 0, bool mergedPrevious = false)
         { Checkpoints.Add((messagesCompressed, checkpointIndex, trigger, messagesKept)); return Task.CompletedTask; }
         public Task OnUsageAsync(int i, int o, int t, int ctx, int win, double genTps, double avgTps) { UsageEvents.Add((i, o, t, ctx, win)); return Task.CompletedTask; }
         public Task OnToolResultPreviewAsync(string callId, string preview, string? artifactId)

@@ -170,6 +170,99 @@ prism_binary_available() {
     [[ -x "$(prism_macos_bin)" ]]
 }
 
+# ── Web UI pin ────────────────────────────────────────────────────────────────
+# llama-server embeds a web UI at build time. Without npm the fork's
+# scripts/ui-assets.cmake downloads a prebuilt dist.tar.gz from the HF bucket
+# ggml-org/llama-ui, version "b<git commit count>". That number is wrong for
+# this fork in two ways: our shallow clone counts 1 commit ("b1"), and even a
+# full clone counts the fork's own commits (10772), not the upstream build its
+# UI comes from. Both versions are missing from the bucket, so the script falls
+# back to "latest" — the current upstream UI, whose file layout changed at
+# upstream b12538 and no longer passes the fork's llama-ui-embed checks
+# ("missing bundle[hash].js").
+#
+# The pinned fork ref carries upstream tools/ui unchanged from b10615 (its
+# merge base), so we pin that UI build and its sha256 next to the fork ref,
+# fetch it ourselves and place it in tools/ui/dist, which ui-assets.cmake
+# embeds first (no npm, no HF lookup, no "latest" fallback).
+# Bump PRISM_UI_VERSION_DEFAULT/PRISM_UI_SHA256_DEFAULT together with
+# PRISM_GIT_REF_DEFAULT: the UI build is the upstream b<N> whose tools/ui tree
+# matches the fork's (git rev-parse <tag>:tools/ui).
+PRISM_UI_BUCKET_URL="https://huggingface.co/buckets/ggml-org/llama-ui/resolve"
+PRISM_UI_VERSION_DEFAULT="b10615"
+PRISM_UI_SHA256_DEFAULT="6b50292d19d8c9c8fc6042ee9b9b21db2d7885956a751b9a63f83dead35b3954"
+
+# UI build for the ref being built: OPENMONO_PRISM_UI_VERSION wins; the default
+# pin applies only to the default fork ref (a custom ref needs its own).
+prism_ui_version() {
+    if [[ -n "${OPENMONO_PRISM_UI_VERSION:-}" ]]; then
+        echo "$OPENMONO_PRISM_UI_VERSION"
+    elif [[ "$(prism_git_ref)" == "$PRISM_GIT_REF_DEFAULT" ]]; then
+        echo "$PRISM_UI_VERSION_DEFAULT"
+    fi
+}
+# Expected sha256: OPENMONO_PRISM_UI_SHA256, else the pinned one for the pinned
+# version, else empty (then the bucket's own .sha256 is used).
+prism_ui_sha256() {
+    if [[ -n "${OPENMONO_PRISM_UI_SHA256:-}" ]]; then
+        echo "$OPENMONO_PRISM_UI_SHA256"
+    elif [[ "$(prism_ui_version)" == "$PRISM_UI_VERSION_DEFAULT" ]]; then
+        echo "$PRISM_UI_SHA256_DEFAULT"
+    fi
+}
+
+_prism_sha256() {
+    if command -v shasum &>/dev/null; then shasum -a 256 "$1" | cut -d' ' -f1
+    else sha256sum "$1" | cut -d' ' -f1; fi
+}
+
+# prism_fetch_ui <src> — download the pinned UI build, verify its sha256 and
+# the assets llama-ui-embed requires, and install it as <src>/tools/ui/dist.
+# Returns 1 (leaving no dist behind) when it cannot.
+prism_fetch_ui() {
+    local src="$1" ver sha url tmp got
+    ver="$(prism_ui_version)"
+    [[ -n "$ver" ]] || return 1
+    [[ "$ver" =~ ^[A-Za-z0-9._-]+$ ]] || { err "invalid web UI version: $ver"; return 1; }
+    url="${OPENMONO_PRISM_UI_URL:-$PRISM_UI_BUCKET_URL}/$ver/dist.tar.gz"
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/prism-ui.XXXXXX")" || return 1
+    if ! curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 -o "$tmp/dist.tar.gz" "$url?download=true" 2>>"$OPENMONO_LOG_FILE"; then
+        warn "Could not download the web UI ($ver) from $url"
+        rm -rf "$tmp"; return 1
+    fi
+    sha="$(prism_ui_sha256)"
+    if [[ -z "$sha" ]]; then
+        sha="$(curl -fsSL --retry 3 --max-time 30 "$url.sha256?download=true" 2>/dev/null | grep -oE '^[0-9a-fA-F]{64}' | tr '[:upper:]' '[:lower:]' || true)"
+    fi
+    got="$(_prism_sha256 "$tmp/dist.tar.gz")"
+    if [[ -z "$sha" || "$got" != "$sha" ]]; then
+        warn "Web UI ($ver) checksum mismatch — expected ${sha:-<none>}, got $got"
+        rm -rf "$tmp"; return 1
+    fi
+    mkdir -p "$tmp/dist"
+    if ! tar -xzf "$tmp/dist.tar.gz" -C "$tmp/dist" 2>>"$OPENMONO_LOG_FILE"; then
+        warn "Web UI ($ver) archive could not be extracted"
+        rm -rf "$tmp"; return 1
+    fi
+    # Same required set as the fork's tools/ui/embed.cpp.
+    local f missing=""
+    for f in index.html manifest.webmanifest sw.js build.json version.json; do
+        [[ -n "$(find "$tmp/dist" -name "$f" -type f -print -quit)" ]] || missing="$missing $f"
+    done
+    [[ -n "$(find "$tmp/dist" -name 'bundle*.js'  -type f -print -quit)" ]] || missing="$missing bundle[hash].js"
+    [[ -n "$(find "$tmp/dist" -name 'bundle*.css' -type f -print -quit)" ]] || missing="$missing bundle[hash].css"
+    [[ -n "$(find "$tmp/dist" -name 'workbox*.js' -type f -print -quit)" ]] || missing="$missing workbox[hash].js"
+    if [[ -n "$missing" ]]; then
+        warn "Web UI ($ver) does not match this fork's layout (missing:$missing)"
+        rm -rf "$tmp"; return 1
+    fi
+    rm -rf "$src/tools/ui/dist"
+    mkdir -p "$src/tools/ui"
+    mv "$tmp/dist" "$src/tools/ui/dist"
+    rm -rf "$tmp"
+    return 0
+}
+
 # build_prism_macos — shallow-clone the pinned fork ref and build
 # llama-server + llama-cli with the default (Metal) backend.
 # Idempotent: skips when the binary exists and the checkout matches the
@@ -211,12 +304,27 @@ build_prism_macos() {
 
     info "Building llama-server + llama-cli (Metal default, $(sysctl -n hw.ncpu 2>/dev/null || echo 4) jobs)..."
     info "This takes ~5–10 min on Apple Silicon — same phase as the model download."
-    if ! run cmake -S "$src" -B "$src/build"; then
-        err "cmake configure failed for the Prism fork"
-        show_log_tail 20
-        return 1
+    # Web UI: install the pinned prebuilt UI into tools/ui/dist (see the pin
+    # notes above). Only when it cannot be fetched at all, build API-only.
+    local -a cmake_args=()
+    local ui_ver; ui_ver="$(prism_ui_version)"
+    if [[ -z "$ui_ver" ]]; then
+        warn "No web UI pinned for OPENMONO_PRISM_REF=$ref — building llama-server without its web UI."
+        warn "Set OPENMONO_PRISM_UI_VERSION=b<N> (the upstream build whose tools/ui the fork carries) to embed it."
+        cmake_args=(-DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF)
+    elif prism_fetch_ui "$src"; then
+        ok "Web UI $ui_ver fetched and verified (sha256) — embedding it"
+    else
+        warn "The pinned web UI ($ui_ver) could not be fetched — building llama-server WITHOUT its web UI."
+        warn "OpenMono only needs the API; to add the UI later: OPENMONO_PRISM_FORCE_BUILD=1 openmono setup"
+        cmake_args=(-DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF)
     fi
-    if ! run_progress cmake --build "$src/build" -j --target llama-server llama-cli; then
+    local _built=0
+    if run cmake -S "$src" -B "$src/build" ${cmake_args[@]+"${cmake_args[@]}"} \
+        && run_progress cmake --build "$src/build" -j --target llama-server llama-cli; then
+        _built=1
+    fi
+    if [[ "$_built" != "1" ]]; then
         err "Prism fork build failed"
         show_log_tail 20
         err "Force a clean rebuild: OPENMONO_PRISM_FORCE_BUILD=1 openmono setup"
@@ -242,6 +350,7 @@ build_prism_macos() {
 # anyway. The documented path is a native build of the Prism fork:
 #
 #   git clone https://github.com/PrismML-Eng/llama.cpp && cd llama.cpp
+#   # web UI: put the pinned prebuilt UI in tools/ui/dist first (see prism_fetch_ui)
 #   cmake -B build && cmake --build build -j --target llama-server llama-cli
 #   # NOTE: drop -DGGML_CUDA=ON on macOS — Metal is the default backend.
 #

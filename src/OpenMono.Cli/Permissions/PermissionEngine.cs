@@ -23,6 +23,27 @@ public sealed class PermissionEngine
     internal const string PermissionDeniedSession =
         "User denied all requests of this type for this session. Do not retry.";
 
+    // Reason prefixes produced by policy rules rather than by a user answer.
+    private static readonly string[] PolicyDenialPrefixes =
+    [
+        "Blocked binary:",
+        "Protected path:",
+        "Denied by session rule:",
+        "Denied by permission rule",
+        "Capability type ",
+        "Tool is not permitted",
+    ];
+
+    /// <summary>
+    /// Maps a denial reason from this engine onto the ACP <c>tool_end</c> error code:
+    /// a policy rule refusal is <c>capability_blocked</c>; anything else (the user
+    /// declined, or a sub-agent could not ask) is <c>permission_denied</c>.
+    /// </summary>
+    public static string DenialCode(string? reason) =>
+        reason is not null && PolicyDenialPrefixes.Any(p => reason.StartsWith(p, StringComparison.Ordinal))
+            ? OpenMono.Tools.ToolEndCodes.CapabilityBlocked
+            : OpenMono.Tools.ToolEndCodes.PermissionDenied;
+
     private readonly AppConfig _config;
     private readonly IOutputSink _output;
     private readonly IInputReader _input;

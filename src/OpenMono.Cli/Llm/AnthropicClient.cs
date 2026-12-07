@@ -76,6 +76,25 @@ public sealed class AnthropicClient : ILlmClient, IDisposable
                     new HttpRequestMessage(HttpMethod.Post, $"{_endpoint}/v1/messages") { Content = content },
                     HttpCompletionOption.ResponseHeadersRead, ct);
 
+                if (!response.IsSuccessStatusCode)
+                {
+                    // Same rules as the OpenAI-compatible client: an overflow body (or 413)
+                    // is a ContextOverflowException; 4xx other than 408/429 is not retried.
+                    var status = (int)response.StatusCode;
+                    var body = await response.Content.ReadAsStringAsync(ct);
+                    if (ContextOverflowException.IsOverflowResponse(body, status))
+                    {
+                        Log.Warn($"[Overflow] Anthropic rejected request as context overflow (HTTP {status})");
+                        response.Dispose(); response = null;
+                        throw new ContextOverflowException(body.Length > 300 ? body[..300] : body);
+                    }
+                    if (status is >= 400 and < 500 and not 408 and not 429)
+                    {
+                        response.Dispose(); response = null;
+                        throw new NonRetryableHttpException(status, body);
+                    }
+                    response.Content = new StringContent(body, Encoding.UTF8, "application/json");
+                }
                 if ((int)response.StatusCode is 429 or 500 or 502 or 503 or 529)
                 {
                     pendingRetryAfter = RetryPolicy.ParseRetryAfter(response);
@@ -84,7 +103,7 @@ public sealed class AnthropicClient : ILlmClient, IDisposable
                 response.EnsureSuccessStatusCode();
                 break;
             }
-            catch (HttpRequestException) when (attempt < MaxRetries)
+            catch (HttpRequestException ex) when (attempt < MaxRetries && ex is not NonRetryableHttpException)
             {
                 pendingRetryAfter = null;
                 response?.Dispose(); response = null;
@@ -248,6 +267,8 @@ public sealed class AnthropicClient : ILlmClient, IDisposable
                             var errMsg = root.TryGetProperty("error", out var err)
                                 ? (err.TryGetProperty("message", out var m) ? m.GetString() : "Unknown error")
                                 : "Unknown error";
+                            if (ContextOverflowException.IsOverflowResponse(err.ValueKind == JsonValueKind.Object ? err.GetRawText() : errMsg, 0))
+                                throw new ContextOverflowException(errMsg ?? "context overflow");
                             throw new HttpRequestException($"Anthropic API error: {errMsg}");
                     }
                 }

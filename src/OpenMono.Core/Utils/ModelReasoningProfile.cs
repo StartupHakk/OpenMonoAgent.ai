@@ -9,11 +9,26 @@ public enum ReasoningKind
 
 public sealed record ServerReasoningInfo
 {
+    /// <summary>Bump when the shape of what we parse from /props changes; cached
+    /// entries with an older (or missing) version are re-probed.</summary>
+    public const int CurrentProbeVersion = 3;
+
+    public int ProbeVersion { get; init; } = CurrentProbeVersion;
     public string? ReasoningFormat { get; init; }
     public bool ReasoningInContent { get; init; }
     public bool HasThinkingTemplate { get; init; }
     public string[]? EffortLevels { get; init; }
     public string? EffortDefaultLevel { get; init; }
+
+    /// <summary>Where <see cref="EffortLevels"/> came from: "server_caps"
+    /// (chat_template_caps), "template" (chat-template regex), or null.</summary>
+    public string? EffortSource { get; init; }
+
+    /// <summary>Levels the template raises on (chat_template_caps), when reported.</summary>
+    public string[]? EffortRejected { get; init; }
+
+    /// <summary>chat_template_caps.supports_reasoning_effort, when reported.</summary>
+    public bool? SupportsReasoningEffort { get; init; }
 
     /// <summary>
     /// The server's advertised context window (<c>n_ctx</c> from <c>/props</c>)
@@ -22,6 +37,10 @@ public sealed record ServerReasoningInfo
     /// whatever was loaded at startup. Null when the server doesn't report it.
     /// </summary>
     public int? ContextWindow { get; init; }
+
+    /// <summary><c>modalities.vision</c> from /props: true when the server loaded a
+    /// vision projector (--mmproj). Null when the server doesn't report it (unknown).</summary>
+    public bool? Vision { get; init; }
 
     public static bool TemplateShowsThinking(string? chatTemplate)
     {
@@ -71,6 +90,103 @@ public sealed record ServerReasoningInfo
 
         return (levels.ToArray(), def);
     }
+
+    /// <summary>
+    /// Parse everything we care about out of a <c>/props</c> reply. Effort
+    /// levels come from <c>chat_template_caps</c> when the server reports them;
+    /// otherwise the chat-template regex is the fallback.
+    /// </summary>
+    public static ServerReasoningInfo FromProps(System.Text.Json.JsonElement root)
+    {
+        string? reasoningFormat = null;
+        var reasoningInContent = false;
+        string? chatTemplate = null;
+        if (root.TryGetProperty("default_generation_settings", out var rdgs)
+            && rdgs.TryGetProperty("params", out var rparams)
+            && rparams.ValueKind == System.Text.Json.JsonValueKind.Object)
+        {
+            if (rparams.TryGetProperty("reasoning_format", out var rf)
+                && rf.ValueKind == System.Text.Json.JsonValueKind.String)
+                reasoningFormat = rf.GetString();
+            if (rparams.TryGetProperty("reasoning_in_content", out var ric)
+                && ric.ValueKind is System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False)
+                reasoningInContent = ric.GetBoolean();
+        }
+        if (root.TryGetProperty("chat_template", out var ctEl)
+            && ctEl.ValueKind == System.Text.Json.JsonValueKind.String)
+            chatTemplate = ctEl.GetString();
+
+        var (templateLevels, templateDefault) = ParseEffortLevels(chatTemplate);
+
+        string[]? effortLevels = null;
+        string? effortSource = null;
+        string[]? effortRejected = null;
+        bool? supportsEffort = null;
+        if (root.TryGetProperty("chat_template_caps", out var caps)
+            && caps.ValueKind == System.Text.Json.JsonValueKind.Object
+            && caps.TryGetProperty("reasoning_effort_levels", out var lvlEl)
+            && lvlEl.ValueKind == System.Text.Json.JsonValueKind.Array)
+        {
+            var seen = new List<string>();
+            foreach (var item in lvlEl.EnumerateArray())
+            {
+                if (item.ValueKind != System.Text.Json.JsonValueKind.String) continue;
+                var s = item.GetString();
+                if (string.IsNullOrWhiteSpace(s)) continue;
+                if (!seen.Contains(s, StringComparer.OrdinalIgnoreCase))
+                    seen.Add(s);
+            }
+            if (seen.Count > 0)
+            {
+                effortLevels = seen.ToArray();
+                effortSource = "server_caps";
+            }
+            if (caps.TryGetProperty("reasoning_effort_rejected", out var rejEl)
+                && rejEl.ValueKind == System.Text.Json.JsonValueKind.Array)
+            {
+                var rejected = new List<string>();
+                foreach (var item in rejEl.EnumerateArray())
+                {
+                    if (item.ValueKind != System.Text.Json.JsonValueKind.String) continue;
+                    var s = item.GetString();
+                    if (!string.IsNullOrWhiteSpace(s))
+                        rejected.Add(s);
+                }
+                if (rejected.Count > 0)
+                    effortRejected = rejected.ToArray();
+            }
+            if (caps.TryGetProperty("supports_reasoning_effort", out var supEl)
+                && supEl.ValueKind is System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False)
+                supportsEffort = supEl.GetBoolean();
+        }
+
+        if (effortLevels is null)
+        {
+            effortLevels = templateLevels;
+            if (templateLevels.Length > 0)
+                effortSource = "template";
+        }
+
+        // Same rule as the context-size detector (one place decides what n_ctx means).
+        int? contextWindow = ContextProbeRules.TryReadPropsContext(root, out var propsCtx, out _)
+            ? propsCtx
+            : null;
+
+        return new ServerReasoningInfo
+        {
+            ProbeVersion = CurrentProbeVersion,
+            ReasoningFormat = reasoningFormat,
+            ReasoningInContent = reasoningInContent,
+            HasThinkingTemplate = TemplateShowsThinking(chatTemplate),
+            EffortLevels = effortLevels,
+            EffortDefaultLevel = templateDefault,
+            EffortSource = effortSource,
+            EffortRejected = effortRejected,
+            SupportsReasoningEffort = supportsEffort,
+            ContextWindow = contextWindow,
+            Vision = OpenMono.Config.AppConfig.ParsePropsVision(root),
+        };
+    }
 }
 
 public sealed record ModelReasoningProfile
@@ -83,8 +199,15 @@ public sealed record ModelReasoningProfile
     public double? ThinkingTopP { get; init; }
     public bool PreserveThinking { get; init; }
 
+    /// <summary>True when this profile was built from a non-null
+    /// <see cref="ServerReasoningInfo"/> — i.e. the levels reflect what the
+    /// server actually advertises, not name heuristics.</summary>
+    public bool Probed { get; init; }
+
     private static readonly ModelReasoningProfile _none = new() { Kind = ReasoningKind.None };
 
+    // Named profiles supply SAMPLER settings and a preferred default level
+    // only — they never decide which levels exist (that comes from the probe).
     private static readonly ModelReasoningProfile _qwen3 = new()
     {
         Kind = ReasoningKind.BinaryToggle,
@@ -99,23 +222,20 @@ public sealed record ModelReasoningProfile
         Kind = ReasoningKind.EffortLevels,
         DefaultEnabled = true,
         DefaultLevel = "low",
-        Levels = ["off", "low", "medium", "xhigh"],
         ThinkingTemperature = 1.0,
         ThinkingTopP = 0.95,
         PreserveThinking = true,
     };
 
-    // Inkling 2 Mini (Strata SQ packs). The chat template rejects "high"
-    // (the bench saw that on the same family of templates). 0.2.22 accepts
-    // low / medium / xhigh and defaults to low when the request says nothing.
-    // The RTX 3060 profile also sets llm.reasoning_effort so the request
-    // carries "low" instead of the "high" / "none" values those templates drop.
+    // Inkling 2 Mini (Strata SQ packs). The template family rejects "high"
+    // (the bench saw that on the same family of templates); the profile keeps
+    // low as its preferred default. Which levels exist still comes from the
+    // server probe.
     private static readonly ModelReasoningProfile _inkling = new()
     {
         Kind = ReasoningKind.EffortLevels,
         DefaultEnabled = true,
         DefaultLevel = "low",
-        Levels = ["off", "low", "medium", "xhigh"],
     };
 
     public static ModelReasoningProfile Resolve(string? modelName)
@@ -123,61 +243,92 @@ public sealed record ModelReasoningProfile
 
     public static ModelReasoningProfile Resolve(string? modelName, ServerReasoningInfo? serverInfo)
     {
-        if (serverInfo?.EffortLevels is { Length: > 0 } advertised)
-            return FromAdvertisedLevels(modelName, advertised, serverInfo.EffortDefaultLevel);
+        if (serverInfo is null)
+            return _none;
 
-        if (serverInfo is not null)
+        if (serverInfo.EffortLevels is { Length: > 0 } advertised
+            && advertised.Any(l => !IsOff(l)))
+            return FromAdvertisedLevels(modelName, serverInfo);
+
+        if (serverInfo.HasThinkingTemplate
+            || serverInfo.ReasoningInContent
+            || (serverInfo.ReasoningFormat is string format && !format.Equals("none", StringComparison.OrdinalIgnoreCase)))
         {
-            if (serverInfo.HasThinkingTemplate || serverInfo.ReasoningInContent)
-                return ForKnownOrGeneric(modelName);
-            if (serverInfo.ReasoningFormat is string format && !format.Equals("none", StringComparison.OrdinalIgnoreCase))
-                return ForKnownOrGeneric(modelName);
-            if (serverInfo.ReasoningFormat is not null)
-                return _none;
+            return BuildBinaryToggle(modelName);
         }
 
-        return ForKnownOrGeneric(modelName, unknownMeansNone: true);
+        return new ModelReasoningProfile { Kind = ReasoningKind.None, Probed = true };
     }
 
-    private static readonly Dictionary<string, int> EffortRank = new(StringComparer.OrdinalIgnoreCase)
+    private static bool IsOff(string level)
+        => level.Equals("off", StringComparison.OrdinalIgnoreCase)
+        || level.Equals("none", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Rank of an effort level for ordering/nearest matching:
+    /// none=0, minimal=1, low=2, medium=3, high=4, xhigh=5, max=6, unknown=-1.</summary>
+    public static int EffortRank(string level) => level.ToLowerInvariant() switch
     {
-        ["low"] = 0,
-        ["medium"] = 1,
-        ["high"] = 2,
-        ["xhigh"] = 3,
+        "none" => 0,
+        "minimal" => 1,
+        "low" => 2,
+        "medium" => 3,
+        "high" => 4,
+        "xhigh" => 5,
+        "max" => 6,
+        _ => -1,
     };
 
-    private static ModelReasoningProfile FromAdvertisedLevels(string? modelName, string[] advertised, string? advertisedDefault)
+    private static ModelReasoningProfile FromAdvertisedLevels(string? modelName, ServerReasoningInfo serverInfo)
     {
-        var ordered = advertised
+        var advertised = serverInfo.EffortLevels!;
+        // "server_caps" is authoritative (only real levels); template-derived
+        // lists are regex guesses and still get the legacy Inkling filter.
+        var fromServerCaps = serverInfo.EffortSource == "server_caps";
+        var effort = advertised
             .Distinct(StringComparer.OrdinalIgnoreCase)
-            .Where(l => !IsInkling(modelName) || !l.Equals("high", StringComparison.OrdinalIgnoreCase))
-            .OrderBy(l => EffortRank.TryGetValue(l, out var r) ? r : 99)
+            .Where(l => !IsOff(l))
+            // Legacy Inkling filter — only for Inkling models with a
+            // template-derived level list (the template family rejects "high").
+            .Where(l => fromServerCaps || !IsInkling(modelName) || !l.Equals("high", StringComparison.OrdinalIgnoreCase))
             .ToArray();
+        if (effort.Length == 0)
+            return BuildBinaryToggle(modelName);
+        if (!fromServerCaps)
+            Array.Sort(effort, (a, b) => EffortRank(a).CompareTo(EffortRank(b)));
         var known = MapByName(modelName);
-        // Every advertised level can be filtered out (e.g. a server advertising only
-        // "high" for an Inkling model): fall back to the known profile, which is
-        // self-consistent, instead of building EffortLevels whose DefaultLevel
-        // would be absent from the off-only Levels list.
-        if (ordered.Length == 0)
-            return known ?? _none;
-        // known?.DefaultLevel only wins when the server actually advertises
-        // it — otherwise DefaultLevel lands outside Levels and the UI offers
-        // a default that can never be selected.
-        var fallbackDefault = known?.DefaultLevel is string kd && ordered.Contains(kd, StringComparer.OrdinalIgnoreCase)
+        var offSupported = advertised.Any(IsOff) || fromServerCaps || serverInfo.HasThinkingTemplate;
+        var levels = offSupported ? ["off", .. effort] : effort;
+        var defaultLevel = known?.DefaultLevel is string kd && effort.Contains(kd, StringComparer.OrdinalIgnoreCase)
             ? kd
-            : (advertisedDefault is string d && ordered.Contains(d, StringComparer.OrdinalIgnoreCase)
+            : (serverInfo.EffortDefaultLevel is string d && effort.Contains(d, StringComparer.OrdinalIgnoreCase)
                 ? d
-                : (ordered.Contains("low", StringComparer.OrdinalIgnoreCase) ? "low" : ordered[0]));
+                : (effort.Contains("low", StringComparer.OrdinalIgnoreCase) ? "low" : effort[0]));
         return new ModelReasoningProfile
         {
             Kind = ReasoningKind.EffortLevels,
             DefaultEnabled = true,
-            DefaultLevel = fallbackDefault,
-            Levels = ["off", .. ordered],
+            DefaultLevel = defaultLevel,
+            Levels = levels,
             ThinkingTemperature = known?.ThinkingTemperature,
             ThinkingTopP = known?.ThinkingTopP,
             PreserveThinking = known?.PreserveThinking ?? false,
+            Probed = true,
+        };
+    }
+
+    private static ModelReasoningProfile BuildBinaryToggle(string? modelName)
+    {
+        var known = MapByName(modelName);
+        return new ModelReasoningProfile
+        {
+            Kind = ReasoningKind.BinaryToggle,
+            DefaultEnabled = false,
+            DefaultLevel = "off",
+            Levels = ["off", "on"],
+            ThinkingTemperature = known?.ThinkingTemperature,
+            ThinkingTopP = known?.ThinkingTopP,
+            PreserveThinking = known?.PreserveThinking ?? false,
+            Probed = true,
         };
     }
 
@@ -197,16 +348,6 @@ public sealed record ModelReasoningProfile
 
         return null;
     }
-
-    private static ModelReasoningProfile ForKnownOrGeneric(string? modelName, bool unknownMeansNone = false)
-        => MapByName(modelName) ?? (unknownMeansNone ? _none : BinaryFallback);
-
-    private static readonly ModelReasoningProfile BinaryFallback = new()
-    {
-        Kind = ReasoningKind.BinaryToggle,
-        DefaultEnabled = false,
-        DefaultLevel = "off",
-    };
 
     public static bool IsInkling(string? modelName) =>
         !string.IsNullOrWhiteSpace(modelName)
@@ -247,22 +388,74 @@ public sealed record ModelReasoningProfile
     }
 
     /// <summary>
-    /// Which effort to put on the request. A configured <c>llm.reasoning_effort</c>
-    /// wins over the session or playbook level. When it is absent, the previous
-    /// rule stands: only effort-level models with thinking on send a level.
+    /// Map an arbitrary level string onto one the profile actually offers.
+    /// Exact (case-insensitive) match wins; off-like values map to "off" when
+    /// offered; otherwise the non-off level with the smallest effort-rank
+    /// distance (ties pick the lower one) is used.
     /// </summary>
-    public static string? SelectRequestEffort(string? configured, string? level, bool thinking, ReasoningKind kind)
+    public static string NearestLevel(string? level, string[] levels, string defaultLevel)
     {
+        if (!string.IsNullOrWhiteSpace(level))
+        {
+            var exact = levels.FirstOrDefault(l => l.Equals(level, StringComparison.OrdinalIgnoreCase));
+            if (exact is not null)
+                return exact;
+            var lower = level.Trim().ToLowerInvariant();
+            if (lower is "off" or "none" or "false" or "0")
+                return levels.Contains("off", StringComparer.OrdinalIgnoreCase) ? "off" : defaultLevel;
+            if (lower is "on" or "true")
+                return levels.Contains("on", StringComparer.OrdinalIgnoreCase) ? "on" : defaultLevel;
+            var rank = EffortRank(lower);
+            if (rank >= 0)
+            {
+                string? bestLevel = null;
+                var bestDist = int.MaxValue;
+                foreach (var l in levels)
+                {
+                    if (IsOff(l)) continue;
+                    var lr = EffortRank(l);
+                    if (lr < 0) continue;
+                    var dist = Math.Abs(lr - rank);
+                    if (dist < bestDist)
+                    {
+                        bestDist = dist;
+                        bestLevel = l;
+                    }
+                }
+                return bestLevel ?? defaultLevel;
+            }
+        }
+        return defaultLevel;
+    }
+
+    public sealed record RequestEffort(string? Effort, bool Verified);
+
+    /// <summary>
+    /// Which effort to put on the request. When the profile was probed and
+    /// advertises effort levels, the candidate (configured effort, else the
+    /// session level when thinking is on) is mapped onto the real levels and
+    /// the result is Verified. Otherwise the configured value passes through
+    /// unverified.
+    /// </summary>
+    public static RequestEffort SelectRequestEffort(ModelReasoningProfile profile, string? configured, string? level, bool thinking)
+    {
+        if (profile.Kind == ReasoningKind.EffortLevels && profile.Probed)
+        {
+            var candidate = !string.IsNullOrWhiteSpace(configured) ? configured : (thinking ? level : null);
+            if (string.IsNullOrWhiteSpace(candidate) || IsOff(candidate.Trim()))
+                return new RequestEffort(null, true);
+            var mapped = NearestLevel(candidate, profile.Levels, profile.DefaultLevel);
+            if (mapped.Equals("off", StringComparison.OrdinalIgnoreCase))
+                return new RequestEffort(null, true);
+            return new RequestEffort(mapped, true);
+        }
         if (!string.IsNullOrWhiteSpace(configured))
         {
             var chosen = configured.Trim();
-            if (chosen.Equals("off", StringComparison.OrdinalIgnoreCase))
-                return null;
-            return chosen;
+            if (!IsOff(chosen))
+                return new RequestEffort(chosen, false);
         }
-        if (kind == ReasoningKind.EffortLevels && thinking && IsActiveEffort(level))
-            return level;
-        return null;
+        return new RequestEffort(null, false);
     }
 
     public static (bool Enabled, string Level) SessionThinking(ModelReasoningProfile profile, string? configured)
@@ -270,6 +463,8 @@ public sealed record ModelReasoningProfile
         if (!string.IsNullOrWhiteSpace(configured))
         {
             var level = configured.Trim();
+            if (profile.Kind == ReasoningKind.EffortLevels && profile.Probed)
+                level = NearestLevel(level, profile.Levels, profile.DefaultLevel);
             var enabled = IsActiveEffort(level);
             return (enabled, enabled ? level : "off");
         }

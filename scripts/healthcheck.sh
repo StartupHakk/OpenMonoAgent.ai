@@ -13,7 +13,9 @@ echo "========================"
 # settings.json inference.port is the desired state and wins when present.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_FILE="$SCRIPT_DIR/../docker/.env"
-SETTINGS="$HOME/.openmono/settings.json"
+# shellcheck source=scripts/lib/curl-key.sh
+source "$SCRIPT_DIR/lib/curl-key.sh"
+SETTINGS="$(_omc="$HOME/.openmono-config"; [[ -f "$_omc/settings.json" ]] || _omc="$HOME/.openmono"; printf %s "$_omc")/settings.json"
 SETTINGS_PORT=""
 if command -v jq &>/dev/null && [[ -f "$SETTINGS" ]]; then
     SETTINGS_PORT="$(jq -r '.inference.port // empty' "$SETTINGS" 2>/dev/null || true)"
@@ -39,7 +41,7 @@ fi
 hc_curl() {
     local key
     key="$(grep '^LLAMA_API_KEY=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- | tr -d '[:space:]' || true)"
-    if [[ -n "$key" ]]; then curl -H "Authorization: Bearer $key" "$@"; else curl "$@"; fi
+    om_bearer_curl "$key" "$@"
 }
 
 # Check inference backend

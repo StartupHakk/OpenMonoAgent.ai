@@ -12,7 +12,10 @@ public interface IAcpEventSink
 
     Task OnToolStatusAsync(string callId, string status);
 
-    Task OnToolEndAsync(string callId, string name, bool ok, double durationMs, string? reason = null, string? errorCode = null);
+    // error_code vocabulary: permission_denied, plan_mode_blocked, capability_blocked,
+    // exit_nonzero (with exitCode), artifact_not_found (ReadOutput given an id the session never saved),
+    // or a tool-specific code. Null on success.
+    Task OnToolEndAsync(string callId, string name, bool ok, double durationMs, string? reason = null, string? errorCode = null, int? exitCode = null);
 
     Task OnToolResultPreviewAsync(string callId, string preview, string? artifactId);
 
@@ -29,9 +32,9 @@ public interface IAcpEventSink
 
     Task OnCompactionStartedAsync(string reason, int promptTokens);
 
-    Task OnCompactionAsync(int messagesCompressed, double durationSeconds, int checkpointIndex, string? summaryText = null, string? reason = null, int messagesBefore = 0, int messagesAfter = 0, int tokensBefore = 0, int tokensAfter = 0);
+    Task OnCompactionAsync(int messagesCompressed, double durationSeconds, int checkpointIndex, string? summaryText = null, string? reason = null, int messagesBefore = 0, int messagesAfter = 0, int tokensBefore = 0, int tokensAfter = 0, int chunks = 1);
 
-    Task OnCheckpointAsync(int messagesCompressed, double durationSeconds, int checkpointIndex, string? summaryText = null, string? trigger = null, int messagesKept = 0, int tokensAfter = 0);
+    Task OnCheckpointAsync(int messagesCompressed, double durationSeconds, int checkpointIndex, string? summaryText = null, string? trigger = null, int messagesKept = 0, int tokensAfter = 0, bool mergedPrevious = false);
 
     Task OnCheckpointStartedAsync(string trigger, int promptTokens);
 
@@ -50,6 +53,14 @@ public interface IAcpEventSink
     // were dropped. The toolName identifies which call was truncated (or "unknown" if
     // no call survived). Lets the frontend show a warning banner.
     Task OnOutputTruncatedAsync(string toolName);
+
+    // Richer variant of OnOutputTruncatedAsync. When reason == "thinking_only" no parsed
+    // tool call survived the truncation at all — the model burned its entire output budget
+    // on reasoning and the turn was retried. thinkingChars is how much reasoning the model
+    // produced before the budget ran out. Default forwards to the original method so
+    // existing implementors compile unchanged.
+    Task OnOutputTruncatedAsync(string toolName, string? reason, int thinkingChars)
+        => OnOutputTruncatedAsync(toolName);
 
     // Emitted when a playbook abort / doom-loop escalation ends the turn with a
     // User-role stop barrier. Harness must surface to the user and wait for

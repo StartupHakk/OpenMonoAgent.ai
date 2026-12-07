@@ -1,7 +1,9 @@
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
+using OpenMono.Acp;
 
 namespace OpenMono.HostBridge;
 
@@ -19,10 +21,21 @@ public sealed record AcpEvent(string Type, JsonElement Data);
 public sealed class AcpClient : IDisposable
 {
     private readonly HttpClient _http;
+    private readonly string? _explicitToken;
+    private readonly Lock _authLock = new();
+    private string? _currentToken;
     private bool _disposed;
 
-    public AcpClient()
+    /// <param name="bearerToken">
+    /// Token to send. When omitted, the client reads the token of the agent it talks to
+    /// from that agent's own per-container token file
+    /// (<see cref="AcpAuthToken.TryReadForEndpoint"/>, keyed by the ACP port) and keeps it
+    /// in memory. The file is re-read on every call, so a client created before the agent
+    /// wrote it works, and a restarted agent's new token is picked up.
+    /// </param>
+    public AcpClient(string? bearerToken = null)
     {
+        _explicitToken = string.IsNullOrWhiteSpace(bearerToken) ? null : bearerToken.Trim();
         _http = new HttpClient
         {
             // Turn streams stay open for the whole model loop + tool execution.
@@ -30,8 +43,23 @@ public sealed class AcpClient : IDisposable
         };
     }
 
+    private void EnsureAuth(string baseUrl)
+    {
+        var token = _explicitToken ?? AcpAuthToken.TryReadForEndpoint(baseUrl);
+        if (string.IsNullOrEmpty(token))
+            return;
+        lock (_authLock)
+        {
+            if (string.Equals(token, _currentToken, StringComparison.Ordinal))
+                return;
+            _currentToken = token;
+            _http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        }
+    }
+
     public async Task<JsonElement> GetDiscoveryAsync(string baseUrl, CancellationToken ct)
     {
+        EnsureAuth(baseUrl);
         using var res = await _http.GetAsync($"{baseUrl}/api/v1/discovery", ct);
         res.EnsureSuccessStatusCode();
         var doc = await res.Content.ReadFromJsonAsync<JsonDocument>(cancellationToken: ct);
@@ -40,6 +68,7 @@ public sealed class AcpClient : IDisposable
 
     public async Task<string> CreateSessionAsync(string baseUrl, string? model, CancellationToken ct)
     {
+        EnsureAuth(baseUrl);
         using var res = await _http.PostAsJsonAsync(
             $"{baseUrl}/api/v1/sessions", new { model }, ct);
         res.EnsureSuccessStatusCode();
@@ -51,6 +80,7 @@ public sealed class AcpClient : IDisposable
 
     public async Task EnsureSessionAsync(string baseUrl, string sessionId, CancellationToken ct)
     {
+        EnsureAuth(baseUrl);
         using var res = await _http.GetAsync($"{baseUrl}/api/v1/sessions/{sessionId}", ct);
         if (res.StatusCode == System.Net.HttpStatusCode.NotFound)
             throw new InvalidOperationException($"ACP session not found: {sessionId}");
@@ -65,12 +95,43 @@ public sealed class AcpClient : IDisposable
     /// </summary>
     public async Task<string> SetModeAsync(string baseUrl, string sessionId, string mode, CancellationToken ct)
     {
+        EnsureAuth(baseUrl);
         using var res = await _http.PostAsJsonAsync(
             $"{baseUrl}/api/v1/sessions/{sessionId}/turn", new { mode }, ct);
         res.EnsureSuccessStatusCode();
         var doc = await res.Content.ReadFromJsonAsync<JsonDocument>(cancellationToken: ct)
             ?? throw new InvalidOperationException("empty mode response");
         return doc.RootElement.GetProperty("mode").GetString() ?? mode;
+    }
+
+    /// <summary>
+    /// Turns host mode on/off for a session via <c>POST /api/v1/sessions/{id}/host</c>
+    /// (the same toggle the editor extension uses). Returns whether host mode is now
+    /// enabled and the server's error text when it is not. A request queued behind a
+    /// running turn reports <c>Queued</c>.
+    /// </summary>
+    public async Task<(bool HostEnabled, bool Queued, string? Error)> SetHostAsync(
+        string baseUrl, string sessionId, string action, CancellationToken ct)
+    {
+        EnsureAuth(baseUrl);
+        using var res = await _http.PostAsJsonAsync(
+            $"{baseUrl}/api/v1/sessions/{sessionId}/host", new { action }, ct);
+        var body = await res.Content.ReadAsStringAsync(ct);
+        if (!res.IsSuccessStatusCode)
+            return (false, false, $"HTTP {(int)res.StatusCode}");
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            var enabled = root.TryGetProperty("host_enabled", out var h) && h.ValueKind == JsonValueKind.True;
+            var queued = root.TryGetProperty("queued", out var q) && q.ValueKind == JsonValueKind.True;
+            var error = root.TryGetProperty("error", out var e) && e.ValueKind == JsonValueKind.String ? e.GetString() : null;
+            return (enabled, queued, error);
+        }
+        catch (JsonException)
+        {
+            return (false, false, "unreadable host toggle response");
+        }
     }
 
     /// <summary>
@@ -85,6 +146,7 @@ public sealed class AcpClient : IDisposable
         object payload,
         [EnumeratorCancellation] CancellationToken ct)
     {
+        EnsureAuth(baseUrl);
         var json = JsonSerializer.Serialize(payload, BridgeConfig.WebOptions());
         using var content = new StringContent(json, Encoding.UTF8, "application/json");
         using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/v1/sessions/{sessionId}/turn")

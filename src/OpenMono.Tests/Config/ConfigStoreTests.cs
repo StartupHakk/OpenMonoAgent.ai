@@ -22,6 +22,9 @@ public sealed class ConfigStoreTests : IDisposable
 
     private static AppConfig Cfg(string dataDir) => new() { DataDirectory = dataDir };
 
+    // Git profiles live in preferences.json; settings.json keeps everything else.
+    private static string PrefsPath(AppConfig cfg) => ConfigStore.PreferencesPath(cfg);
+
     [Fact]
     public void Upsert_CreatesFileWithGitSection()
     {
@@ -29,8 +32,9 @@ public sealed class ConfigStoreTests : IDisposable
         ConfigStore.UpsertGitProfile(cfg, "work",
             new GitProfile { Type = "ssh", SshKey = "~/.ssh/id_ed25519", User = "Jane", Email = "j@e.com" });
 
-        var path = ConfigStore.UserSettingsPath(cfg);
+        var path = PrefsPath(cfg);
         File.Exists(path).Should().BeTrue();
+        File.Exists(ConfigStore.UserSettingsPath(cfg)).Should().BeFalse();
 
         using var doc = JsonDocument.Parse(File.ReadAllText(path));
         var p = doc.RootElement.GetProperty("git").GetProperty("profiles").GetProperty("work");
@@ -60,7 +64,9 @@ public sealed class ConfigStoreTests : IDisposable
         doc.RootElement.GetProperty("llm").GetProperty("model").GetString().Should().Be("qwen3");
         doc.RootElement.GetProperty("web").GetProperty("gateway").GetString().Should().Be("http://gw");
         doc.RootElement.GetProperty("mcp_servers").GetProperty("github").GetProperty("command").GetString().Should().Be("npx");
-        doc.RootElement.GetProperty("git").GetProperty("profiles").GetProperty("work").GetProperty("token_env").GetString()
+        doc.RootElement.TryGetProperty("git", out _).Should().BeFalse();
+        using var prefs = JsonDocument.Parse(File.ReadAllText(PrefsPath(cfg)));
+        prefs.RootElement.GetProperty("git").GetProperty("profiles").GetProperty("work").GetProperty("token_env").GetString()
             .Should().Be("GITHUB_PAT");
     }
 
@@ -74,7 +80,9 @@ public sealed class ConfigStoreTests : IDisposable
 
         ConfigStore.UpsertGitProfile(cfg, "work", new GitProfile { Type = "https", Host = "github.com" });
 
-        using var doc = JsonDocument.Parse(File.ReadAllText(ConfigStore.UserSettingsPath(cfg)));
+        // The legacy settings.json git section moved to preferences.json (with a backup).
+        Directory.GetFiles(_dir, "settings.json.bak-preferences-*").Should().HaveCount(1);
+        using var doc = JsonDocument.Parse(File.ReadAllText(PrefsPath(cfg)));
         doc.RootElement.GetProperty("git").GetProperty("default").GetString().Should().Be("home");
         doc.RootElement.GetProperty("git").GetProperty("profiles").GetProperty("home")
             .GetProperty("ssh_key").GetString().Should().Be("~/.ssh/id_ed");
@@ -91,7 +99,7 @@ public sealed class ConfigStoreTests : IDisposable
         ConfigStore.UpsertGitProfile(cfg, "work",
             new GitProfile { Type = "https", Host = "gitlab.example.com" });
 
-        using var doc = JsonDocument.Parse(File.ReadAllText(ConfigStore.UserSettingsPath(cfg)));
+        using var doc = JsonDocument.Parse(File.ReadAllText(PrefsPath(cfg)));
         var profiles = doc.RootElement.GetProperty("git").GetProperty("profiles");
         profiles.EnumerateObject().Should().ContainSingle().Which.Name.Should().Be("work");
         profiles.GetProperty("work").GetProperty("type").GetString().Should().Be("https");
@@ -105,7 +113,7 @@ public sealed class ConfigStoreTests : IDisposable
         ConfigStore.UpsertGitProfile(cfg, "work",
             new GitProfile { Type = "https", Host = "github.com", TokenEnv = "GITHUB_PAT" });
 
-        using var doc = JsonDocument.Parse(File.ReadAllText(ConfigStore.UserSettingsPath(cfg)));
+        using var doc = JsonDocument.Parse(File.ReadAllText(PrefsPath(cfg)));
         doc.RootElement.GetProperty("git").GetProperty("profiles").GetProperty("work")
             .TryGetProperty("token", out _).Should().BeFalse();
     }
@@ -133,7 +141,7 @@ public sealed class ConfigStoreTests : IDisposable
         var cfg = Cfg(_dir);
         ConfigStore.UpsertGitProfile(cfg, "work", new GitProfile { Type = "https", Token = "ghp_x" });
 
-        var mode = File.GetUnixFileMode(ConfigStore.UserSettingsPath(cfg));
+        var mode = File.GetUnixFileMode(PrefsPath(cfg));
         mode.HasFlag(UnixFileMode.OtherRead).Should().BeFalse();
         mode.HasFlag(UnixFileMode.GroupRead).Should().BeFalse();
         mode.HasFlag(UnixFileMode.UserRead).Should().BeTrue();
@@ -144,14 +152,14 @@ public sealed class ConfigStoreTests : IDisposable
     {
         if (OperatingSystem.IsWindows()) return;
         var cfg = Cfg(_dir);
-        var path = ConfigStore.UserSettingsPath(cfg);
+        var path = PrefsPath(cfg);
         File.WriteAllText(path, "{}");
         File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite
             | UnixFileMode.GroupRead); // deliberately looser (e.g. a 0644 default)
 
         ConfigStore.UpsertGitProfile(cfg, "work", new GitProfile { Type = "https" });
 
-        // AUDIT #6: settings.json routinely already exists at 0644 and holds a
+        // AUDIT #6: the profile file may already exist at 0644 and holds a
         // PAT — a write via UpsertGitProfile must tighten it to owner-only, not
         // leave a world-readable secret in place.
         var mode = File.GetUnixFileMode(path);

@@ -15,6 +15,13 @@ public sealed class StatusCommand : ICommand
         context.Renderer.WriteInfo($"Messages: {session.Messages.Count}");
         context.Renderer.WriteInfo($"Tokens used: ~{session.TotalTokensUsed:N0}");
         context.Renderer.WriteInfo($"Model: {context.Config.Llm.Model}");
+        var ctxSource = context.Config.Llm.ContextSizeSource switch
+        {
+            Config.ContextSizeSource.Server => "from server",
+            Config.ContextSizeSource.Configured => "configured",
+            _ => "UNKNOWN",
+        };
+        context.Renderer.WriteInfo($"Context size: {(context.Config.Llm.ContextSize > 0 ? $"{context.Config.Llm.ContextSize:N0} tokens ({ctxSource})" : "unknown")}");
         context.Renderer.WriteInfo($"Endpoint: {context.Config.Llm.Endpoint}");
         context.Renderer.WriteInfo($"Working dir: {context.Config.WorkingDirectory}");
 

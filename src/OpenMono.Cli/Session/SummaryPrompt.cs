@@ -124,14 +124,73 @@ internal static class SummaryPrompt
         REMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block. Tool calls will be rejected and you will fail the task.
         """;
 
-    public static string BuildPrompt(string? customInstructions = null)
+    /// <summary>
+    /// Size budget: the summary call's output is capped (<see cref="ContextBudget.SummaryOutputReserve"/>
+    /// tokens) and a cut-off summary is rejected, so the model is told to stay well inside it.
+    /// </summary>
+    internal static readonly string LengthInstruction = $"""
+
+
+        LENGTH LIMIT: your whole response (analysis and summary together) is cut off after about {ContextBudget.SummaryOutputReserve} tokens, and a cut-off summary is discarded. Keep the <analysis> block short, keep the <summary> under about 1,500 words, prefer short bullets over long code, and drop detail that later messages superseded.
+        """;
+
+    /// <summary>Added to the system prompt when the previous attempt was cut off at the output limit.</summary>
+    internal const string ShorterRetryInstruction = """
+
+
+        YOUR PREVIOUS ATTEMPT WAS CUT OFF at the output limit and was discarded. Do not write an <analysis> block this time: write only the <summary> block, under about 1,000 words.
+        """;
+
+    /// <summary>Heading of the previous checkpoint's summary inside a rolling summary request.</summary>
+    public const string EarlierSummaryHeading = "## Earlier summary (covers the conversation before the messages below)";
+
+    /// <summary>Heading of the newly folded messages inside a rolling summary request.</summary>
+    public const string NewMessagesHeading = "## Conversation since the earlier summary";
+
+    private const string MergeInstruction = """
+
+
+        The conversation text starts with an "Earlier summary" that covers everything before the
+        newer messages. Produce ONE merged summary that covers the whole conversation: keep every
+        fact, file, decision, error, user message and pending task from the earlier summary unless a
+        newer message explicitly supersedes it, and add what the newer messages contribute. Do not
+        describe the earlier summary as a separate document.
+        """;
+
+    /// <summary>Prefix for one chunk of a conversation too large to summarize in one request.</summary>
+    public static string ChunkHeading(int index, int count)
+        => $"## Part {index} of {count} of the conversation (earlier parts were summarized separately; summarize only this part)";
+
+    /// <summary>Extra instruction for the final request that merges chunk summaries.</summary>
+    public const string ChunkMergeInstruction = """
+
+
+        The conversation text below consists of partial summaries of consecutive parts of ONE
+        conversation, in order. Produce ONE merged summary of the whole conversation that keeps
+        every fact, file, decision, error, user message and pending task from all parts; where a
+        later part supersedes an earlier one, keep the later state.
+        """;
+
+    private const string InTurnAddendum = """
+        IMPORTANT - this summary is taken in the MIDDLE of a single task that is still running. In section 8 (Current Work) add a 'Completed steps' list that enumerates, cumulatively and with exact identifiers (file paths, commands, ids, counts), EVERYTHING already done in this task - including every step recorded in the prior checkpoint summary - followed by 'Remaining steps' and the single next step. Derive completed steps from the tool calls in the conversation. Never describe progress as uncertain, never suggest restarting or re-doing completed steps. Do not list the [PRIOR CHECKPOINT SUMMARY] or [ACTIVE TASK] framing blocks under 'All user messages'; the active task goes under Primary Request and Intent.
+        """;
+
+    public static string BuildPrompt(string? customInstructions = null, bool mergeWithEarlier = false, bool mergeChunks = false, bool inTurn = false)
     {
         var body = BaseCompactBody.Replace("{ANALYSIS}", DetailedAnalysisInstruction);
         var prompt = NoToolsPreamble + body;
 
+        if (mergeWithEarlier)
+            prompt += MergeInstruction;
+        if (mergeChunks)
+            prompt += ChunkMergeInstruction;
+        if (inTurn)
+            prompt += InTurnAddendum;
+
         if (!string.IsNullOrWhiteSpace(customInstructions))
             prompt += $"\n\nAdditional Instructions:\n{customInstructions}";
 
+        prompt += LengthInstruction;
         prompt += NoToolsTrailer;
         return prompt;
     }

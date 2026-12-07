@@ -48,6 +48,7 @@ desktop.ini
 # --- Docker ---
 docker-compose.override.yml
 docker/.env
+docker/.llama-api-key
 
 # --- User reference projects (keep HelloWorld.cs seed) ---
 ref/*

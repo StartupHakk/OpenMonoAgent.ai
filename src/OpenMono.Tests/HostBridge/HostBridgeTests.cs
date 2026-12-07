@@ -327,6 +327,22 @@ public class OperatorPreambleTests
 public class AgentContainerMappingTests
 {
     [Fact]
+    public void BuildSettingsEnvArgs_NeverCarriesTheApiKey()
+    {
+        const string secret = "sk-test-secret-value-123";
+        var settings = new AgentContainer.LlmSettings(
+            "http://127.0.0.1:7474", secret, "http://127.0.0.1:47480", "true", "false", "wiki");
+
+        var args = AgentContainer.BuildSettingsEnvArgs(settings, "http://host.docker.internal:7474", "http://host.docker.internal:47480");
+
+        args.Should().NotContain(secret, "the key must never be passed to docker");
+        args.Should().NotContain("API_KEY", "not even by name: docker stores it in the container config");
+        args.Should().Contain("-e OPENMONO_ENDPOINT=http://host.docker.internal:7474");
+        args.Should().Contain("-e OPENMONO_WEB_GATEWAY=http://host.docker.internal:47480");
+        args.Should().Contain("-e OPENMONO_WEB_SEARCH=true");
+    }
+
+    [Fact]
     public void MapEndpoint_Loopback_TargetsReachableHost()
     {
         // Linux: compose-network llama-server. macOS: native Metal inference

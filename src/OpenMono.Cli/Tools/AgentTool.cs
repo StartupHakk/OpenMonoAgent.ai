@@ -104,7 +104,14 @@ public sealed class AgentTool : ToolBase
         {
             context.WriteOutput($"[Agent: {description}] Starting...");
 
-            var subSession = new SessionState();
+            // The child runs on the parent's backend and model with the parent's window, so
+            // its requests (and its own compaction thresholds) match the server that serves it.
+            var subSession = new SessionState
+            {
+                ActiveBackend = context.Session.ActiveBackend,
+                Model = context.Session.Model,
+                EffectiveContext = context.EffectiveContext ?? context.Session.EffectiveContext,
+            };
             subSession.Meta.TokenTracker = new TokenTracker();
             var systemPrompt = agentDef.SystemPrompt
                 ?? "You are a helpful coding assistant. Complete the task described below.";
@@ -125,7 +132,10 @@ public sealed class AgentTool : ToolBase
             var sink = new SubAgentOutputSink(description, context.WriteOutput, context.Output);
             var inputReader = new NullInputReader();
             var childPermissions = context.Permissions.CreateChildEngine(sink, inputReader);
-            var llm = new OpenAiCompatClient(context.Config.Llm) { ApiKey = context.Config.Llm.ApiKey };
+            // Session-routed client when the surface provides one (shared, not owned);
+            // otherwise the legacy default-endpoint client (owned, disposed below).
+            var sharedLlm = context.LlmClientFactory?.Invoke();
+            ILlmClient llm = sharedLlm ?? new OpenAiCompatClient(context.Config.Llm) { ApiKey = context.Config.Llm.ApiKey };
 
             try
             {
@@ -145,7 +155,8 @@ public sealed class AgentTool : ToolBase
             }
             finally
             {
-                llm.Dispose();
+                if (sharedLlm is null)
+                    llm.Dispose();
             }
 
             var result = sink.CapturedText.Trim();

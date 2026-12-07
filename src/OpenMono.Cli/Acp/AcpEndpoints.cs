@@ -24,6 +24,12 @@ public static class AcpEndpoints
     public static void Map(WebApplication app)
     {
         app.MapGet("/api/v1/discovery", GetDiscovery);
+        // Workspace trust status: READ-ONLY by design. Code running inside the agent's
+        // container can read its ACP token, so no ACP route may grant, change or revoke
+        // trust. Trust is granted host-side only (the interactive start-up prompt on the host,
+        // `openmono config trust grant`, or an editor's native confirmation that writes the
+        // host's trust store). Do not add POST/PUT/PATCH/DELETE here.
+        app.MapGet("/api/v1/workspace/trust", GetWorkspaceTrust);
         app.MapGet("/api/v1/sessions", GetSessions);
         app.MapPost("/api/v1/sessions", PostSession);
         app.MapGet("/api/v1/sessions/{id}", GetSession);
@@ -58,11 +64,16 @@ public static class AcpEndpoints
         // Plan history for the session (newest first) — extension side drawer /
         // TUI /plans hydrate from here after reload.
         app.MapGet("/api/v1/sessions/{id}/plans", GetPlansAsync);
+
+        // Context checkpoint/compaction thresholds, readable and changeable while the agent runs.
+        AcpContextThresholdEndpoints.Map(app);
     }
 
 
 
-    private static IResult GetDiscovery(AcpLockFileWriter lockfile)
+    private static IResult GetWorkspaceTrust(AppConfig config) => Results.Ok(WorkspaceTrustView.Build(config));
+
+    private static IResult GetDiscovery(AcpLockFileWriter lockfile, AppConfig config)
     {
         var uptime = (int)(DateTime.UtcNow - Process.GetCurrentProcess().StartTime.ToUniversalTime()).TotalSeconds;
         return Results.Ok(new
@@ -73,6 +84,7 @@ public static class AcpEndpoints
             container_workspace = lockfile.ContainerWorkspace,
             status = "ready",
             uptime_seconds = uptime,
+            project_trust = WorkspaceTrustView.Summary(config),
         });
     }
 
@@ -113,18 +125,18 @@ public static class AcpEndpoints
             return Results.BadRequest(new { error = "invalid_json", detail = ex.Message });
         }
 
-        var session = store.Create(body?.Model, config, backendName: body?.Backend);
-
         // A new session with no explicit backend follows the registry default, so
-        // "set default" in the extension actually changes what new sessions use.
-        if (string.IsNullOrWhiteSpace(session.State.ActiveBackend)
+        // "set default" in the extension actually changes what new sessions use. The
+        // backend is fixed BEFORE the session is created and synced, so its model and
+        // window come from that backend (not the process default endpoint) — also when
+        // the backend cannot be probed (e.g. it rejects the key).
+        var backendName = body?.Backend;
+        if (string.IsNullOrWhiteSpace(backendName)
             && !registry.DefaultName.Equals(BackendRegistry.DefaultBackendName, StringComparison.OrdinalIgnoreCase))
-        {
-            session.State.ActiveBackend = registry.DefaultName;
-            if (string.IsNullOrWhiteSpace(session.State.Model))
-                session.State.Model = registry.Get(registry.DefaultName)?.DefaultModel ?? config.Llm.Model;
-            store.Save(session);
-        }
+            backendName = registry.DefaultName;
+
+        var session = store.Create(body?.Model, config, backendName: backendName);
+        await store.EnsureBackendSyncedAsync(session, ctx.RequestAborted);
 
         return Results.Ok(new
         {
@@ -241,20 +253,22 @@ public static class AcpEndpoints
         return Convert.ToHexString(hash.AsSpan(0, 6)).ToLowerInvariant();
     }
 
-    private static IResult GetSession(string id, AcpSessionStore store, AppConfig config)
+    private static async Task<IResult> GetSession(string id, AcpSessionStore store, AppConfig config, CancellationToken ct)
     {
         var session = store.TryGet(id);
         if (session is null) return Results.NotFound();
+        await store.EnsureBackendSyncedAsync(session, ct);
         Log.Info($"[OMA_MODE] GET session={id}: plan_mode={session.PlanMode} (frontend is pulling current mode)");
         var thinkingProfile = store.ResolveReasoning(session.Model, session.State.ActiveBackend);
         var thinkingLevel = session.State.Meta.ThinkingLevel ?? thinkingProfile.DefaultLevel;
         var thinkingEnabled = session.State.Meta.ThinkingLevel is null
             ? thinkingProfile.DefaultEnabled && thinkingProfile.DefaultLevel != "off"
             : session.State.Meta.ThinkingEnabled;
-        // Report the LIVE truth: after an agent restart the persisted flag can
-        // say ON while nothing is paired in this process. The heal (re-pair or
-        // flip off) happens at turn start; a read must never advertise a host
-        // mode the agent cannot execute right now.
+        // Heal the host pairing first (once per session per process) so the
+        // first GET after a restart already reports the true state.
+        await EnsureHostRestoredAsync(session, store, ct);
+        // Report the LIVE truth: a read must never advertise a host mode the
+        // agent cannot execute right now.
         var hostLive = session.State.Meta.HostEnabled
             && HostGatewayRegistry.Get(session.Id) is { IsPaired: true };
         return Results.Ok(new
@@ -262,6 +276,7 @@ public static class AcpEndpoints
             session_id = session.Id,
             model = session.Model,
             active_backend = session.State.ActiveBackend,
+            context_window = session.State.ContextSizeOr(session.State.Meta.PersistedContextSize ?? config.Llm.ContextSize),
             git_profile = GitProfileSelection.Resolve(config.Git, session.State).ProfileName,
             started_at = session.StartedAt.ToString("o"),
             turn_count = session.TurnCount,
@@ -269,8 +284,17 @@ public static class AcpEndpoints
             host_enabled = hostLive,
             thinking_level = thinkingLevel,
             thinking_enabled = thinkingEnabled,
-            thinking_levels = thinkingProfile.Kind == ReasoningKind.EffortLevels ? thinkingProfile.Levels : ["off", "on"],
-            thinking_description = thinkingProfile.Kind == ReasoningKind.EffortLevels ? ThinkingLevels.Describe(thinkingLevel) : "",
+            thinking_levels = thinkingProfile.Levels,
+            thinking_description = thinkingProfile.Kind != ReasoningKind.None ? ThinkingLevels.Describe(thinkingLevel) : "",
+            thinking_source = store.ResolvedServerReasoning(session.Model, session.State.ActiveBackend)?.EffortSource ?? (thinkingProfile.Probed ? "probe" : "unprobed"),
+            // true / false as reported by the server (/props modalities.vision); null = unknown.
+            vision = store.ResolvedVision(session.Model, session.State.ActiveBackend),
+            // Live window when this process resolved one, otherwise the window the session
+            // last ran with (from its header); null when neither is known.
+            context_size = session.State.EffectiveContext?.Size ?? session.State.Meta.PersistedContextSize,
+            context_size_source = session.State.EffectiveContext is { } eff
+                ? OpenMono.Utils.ContextResolver.SourceName(eff.Source)
+                : session.State.Meta.PersistedContextSizeSource,
         });
     }
 
@@ -395,7 +419,6 @@ public static class AcpEndpoints
             }
 
             session.State.Meta.HostEnabled = true;
-            InjectHostStandingOrders(session, gateway);
             store.Save(session);
             return (true, true, gateway.RunAs, gateway.Sudo.ToString(), null);
         }
@@ -409,39 +432,82 @@ public static class AcpEndpoints
             existing.Dispose();
         }
         session.State.Meta.HostEnabled = false;
-        StripHostStandingOrders(session);
         store.Save(session);
         return (true, false, null, null, null);
     }
 
-    private static void InjectHostStandingOrders(AcpSession session, HostGateway gateway)
+    /// <summary>
+    /// Host-state heal across restarts: Meta.HostEnabled persists in the session
+    /// file but the live pairing lives only in this process's registry. A session
+    /// resumed in a fresh agent process claims host ON while nothing is paired,
+    /// so HostExec would be offered yet fail every exec. Re-pair it (only with a
+    /// credential — never enter the interactive approval request mode unattended);
+    /// if that's impossible, flip the flag OFF so the UI never advertises a host
+    /// mode the agent cannot actually execute.
+    /// Runs once per session per process, and again whenever the flag says ON
+    /// but the pairing is gone (daemon restarted). Every flag change is
+    /// broadcast as a host state_changed event, the same notification an
+    /// explicit toggle raises.
+    /// Returns the live host state. The caller must hold the session's TurnLock
+    /// (or pass lockHeld:true); otherwise the lock is taken non-blockingly and a
+    /// turn in flight makes the heal a no-op.
+    /// </summary>
+    internal static async Task<bool> EnsureHostRestoredAsync(
+        AcpSession session,
+        AcpSessionStore store,
+        CancellationToken ct,
+        Func<SessionState, CancellationToken, Task<HostGateway?>>? pair = null,
+        bool lockHeld = false)
     {
-        var orders = gateway.BuildStandingOrders();
-        if (orders is null) return;
-        // Same marker guard as the first-turn path in AcpTurnRunner: when no
-        // system message exists yet, the next turn injects the orders itself.
-        var index = session.Messages.FindIndex(m => m.Role == MessageRole.System);
-        if (index < 0) return;
-        var system = session.Messages[index];
-        if (system.Content is not null && system.Content.Contains(HostStandingOrders.Marker)) return;
-        session.Messages[index] = system with { Content = system.Content + "\n\n" + orders };
-    }
-
-    private static void StripHostStandingOrders(AcpSession session)
-    {
-        // The standing orders are always appended as the last block of the
-        // system message, so cutting at the marker removes exactly them.
-        for (var i = 0; i < session.Messages.Count; i++)
+        bool tookLock = false;
+        if (!lockHeld)
         {
-            var m = session.Messages[i];
-            if (m.Role != MessageRole.System || m.Content is null) continue;
-            var cut = m.Content.IndexOf(HostStandingOrders.Marker, StringComparison.Ordinal);
-            if (cut < 0) continue;
-            session.Messages[i] = m with { Content = m.Content[..cut].TrimEnd() };
+            tookLock = session.TurnLock.Wait(0);
+            if (!tookLock)
+                return session.State.Meta.HostEnabled
+                    && HostGatewayRegistry.Get(session.Id) is { IsPaired: true };
+        }
+        try
+        {
+            var paired = HostGatewayRegistry.Get(session.Id) is { IsPaired: true };
+            if (!session.State.Meta.HostEnabled)
+                return paired;
+            if (paired)
+            {
+                session.HostResumeChecked = true;
+                return true;
+            }
+            if (session.HostResumeChecked)
+                return false;
+            session.HostResumeChecked = true;
+
+            var gateway = await (pair ?? DefaultPairAsync)(session.State, ct);
+            if (gateway is not null)
+            {
+                Log.Info($"[HOSTGATEWAY] resumed session {session.Id}: re-paired host gateway at {gateway.BaseUrl} run_as={gateway.RunAs}");
+                session.State.Meta.HostEnabled = true;
+                store.Save(session);
+                store.RaiseHostStateChanged(session, true);
+                return true;
+            }
+
+            Log.Warn($"[HOSTGATEWAY] resumed session {session.Id}: cannot re-pair host daemon (no credential or daemon down) — host mode turned OFF");
+            session.State.Meta.HostEnabled = false;
+            store.Save(session);
+            store.RaiseHostStateChanged(session, false);
+            return false;
+        }
+        finally
+        {
+            if (tookLock)
+                session.TurnLock.Release();
         }
     }
 
-
+    private static async Task<HostGateway?> DefaultPairAsync(SessionState state, CancellationToken ct) =>
+        HostGatewayBootstrap.HasCredential()
+            ? (await HostGatewayBootstrap.TryPairAsync(state, ct)).Gateway
+            : null;
 
     /// <summary>
     /// Hot-swaps the git auth profile for a sandbox session (<c>{"profile":"&lt;name&gt;" | null}</c>).
@@ -509,6 +575,8 @@ public static class AcpEndpoints
     /// </summary>
     private static IResult GetGitProfiles(AppConfig config)
     {
+        // Safe point: pick up preferences.json edits made by another process.
+        UserPreferences.RefreshIfChanged(config);
         var list = config.Git.Profiles
             .Select(kv =>
             {
@@ -673,7 +741,7 @@ public static class AcpEndpoints
         }
         catch (Exception ex)
         {
-            return Results.Ok(new { ok = false, name = (string?)null, label = (string?)null, error = $"could not save settings.json: {ex.Message}" });
+            return Results.Ok(new { ok = false, name = (string?)null, label = (string?)null, error = $"could not save preferences.json: {ex.Message}{ConfigStore.WriteFailureHint(ex)}" });
         }
 
         // Reflect in the live config so the picker + /git list update without a restart.
@@ -702,7 +770,7 @@ public static class AcpEndpoints
         }
         catch (Exception ex)
         {
-            return Results.Ok(new { ok = false, @default = config.Git.Default, error = $"could not save settings.json: {ex.Message}" });
+            return Results.Ok(new { ok = false, @default = config.Git.Default, error = $"could not save preferences.json: {ex.Message}{ConfigStore.WriteFailureHint(ex)}" });
         }
 
         config.Git.Default = name;
@@ -732,7 +800,7 @@ public static class AcpEndpoints
         }
         catch (Exception ex)
         {
-            return Results.Ok(new { ok = false, error = $"could not save settings.json: {ex.Message}" });
+            return Results.Ok(new { ok = false, error = $"could not save preferences.json: {ex.Message}{ConfigStore.WriteFailureHint(ex)}" });
         }
 
         config.Git.Profiles.TryRemove(name, out _);
@@ -759,6 +827,10 @@ public static class AcpEndpoints
             ctx.Response.StatusCode = StatusCodes.Status404NotFound;
             return;
         }
+
+        // Align context window + model with the backend the session runs on
+        // before the conversation loop is built.
+        await store.EnsureBackendSyncedAsync(session, ctx.RequestAborted);
 
         // Parse the body before taking the turn lock: an abort must cancel the
         // in-flight turn without needing the lock (the lock is held by the turn
@@ -840,32 +912,9 @@ public static class AcpEndpoints
                 session.RegisterTurn(turnCts);
                 var ct = turnCts.Token;
 
-                // Host-state heal across restarts: Meta.HostEnabled persists in the
-                // session file but the live pairing lives only in this process's
-                // registry. A session resumed in a fresh agent process claims host ON
-                // while nothing is paired, so HostExec would be offered yet fail every
-                // exec. Re-pair it now (only with a credential — never enter the
-                // interactive approval request mode unattended); if that's impossible,
-                // flip the flag OFF and strip the standing orders so the UI never
-                // advertises a host mode the agent cannot actually execute.
-                if (session.State.Meta.HostEnabled && HostGatewayRegistry.Get(session.Id) is not { IsPaired: true })
-                {
-                    var healGateway = HostGatewayBootstrap.HasCredential()
-                        ? (await HostGatewayBootstrap.TryPairAsync(session.State, ct)).Gateway
-                        : null;
-                    if (healGateway is not null)
-                    {
-                        Log.Info($"[HOSTGATEWAY] resumed session {session.Id}: re-paired host gateway at {healGateway.BaseUrl} run_as={healGateway.RunAs}");
-                        InjectHostStandingOrders(session, healGateway);
-                    }
-                    else
-                    {
-                        Log.Warn($"[HOSTGATEWAY] resumed session {session.Id}: cannot re-pair host daemon (no credential or daemon down) — host mode turned OFF");
-                        session.State.Meta.HostEnabled = false;
-                        StripHostStandingOrders(session);
-                    }
-                    store.Save(session);
-                }
+                // Host-state heal across restarts (see EnsureHostRestoredAsync).
+                // PostTurn holds TurnLock here, so the heal runs without re-taking it.
+                await EnsureHostRestoredAsync(session, store, ct, lockHeld: true);
 
                 if (root.TryGetProperty("message", out var msgEl))
                 {
@@ -1139,7 +1188,7 @@ public static class AcpEndpoints
     /// extension's Models page reflects the edit the next time it's opened.
     /// </summary>
     private static void TryReloadBackends(BackendRegistry registry, AppConfig config)
-        => registry.ReloadIfChanged(Path.Combine(config.DataDirectory, "backends.json"));
+        => registry.ReloadIfChanged(OpenMono.Config.ConfigPaths.Backends(config.DataDirectory));
 
     /// <summary>
     /// Lists all configured inference backends. Returns names, endpoints, default
@@ -1158,12 +1207,17 @@ public static class AcpEndpoints
                 provider_type = b.ProviderType,
                 is_local = b.IsLocal,
                 has_key = registry.HasKey(b.Name),
+                // Per-backend web gateway: URL only; the key is write-only.
+                web_gateway = b.WebGateway,
+                has_web_gateway_key = registry.HasWebGatewayKey(b.Name),
             })
             .ToList();
 
         return Results.Ok(new
         {
             backends = list,
+            web_gateway = string.IsNullOrWhiteSpace(config.Web.Gateway) ? null : config.Web.Gateway,
+            has_web_gateway_key = registry.HasWebGatewayKey(null),
             default_backend = registry.DefaultName,
             default_model = registry.Get(registry.DefaultName)?.DefaultModel ?? config.Llm.Model,
         });
@@ -1305,8 +1359,8 @@ public static class AcpEndpoints
 
     /// <summary>
     /// Creates or updates a backend. The body may include <c>api_key</c>; if present it is
-    /// stored in-memory only (never persisted to disk). Wire contract: 200 with
-    /// <c>{ ok, name, has_key }</c>; 400 malformed body.
+    /// stored in memory and in <c>backend-secrets.json</c> (never in <c>backends.json</c>).
+    /// Wire contract: 200 with <c>{ ok, name, has_key }</c>; 400 malformed body.
     /// </summary>
     private static async Task<IResult> PostBackend(
         HttpContext ctx,
@@ -1327,11 +1381,32 @@ public static class AcpEndpoints
             var providerType = root.TryGetProperty("provider_type", out var ptEl) ? ptEl.GetString() ?? "openai-compat" : "openai-compat";
             var isLocal = root.TryGetProperty("is_local", out var ilEl) ? ilEl.GetBoolean() : false;
             var nickname = root.TryGetProperty("nickname", out var nkEl) ? nkEl.GetString() : null;
+            int? contextSize = root.TryGetProperty("context_size", out var csEl)
+                && csEl.ValueKind == JsonValueKind.Number && csEl.TryGetInt32(out var cs) && cs > 0
+                ? cs
+                : null;
 
             if (string.IsNullOrWhiteSpace(name))
                 return Results.BadRequest(new { error = "invalid_name", detail = "name is required" });
             if (string.IsNullOrWhiteSpace(endpoint))
                 return Results.BadRequest(new { error = "invalid_endpoint", detail = "endpoint is required" });
+            if (BackendSecretsFile.IsWebGatewayKeyName(name, out _))
+                return Results.BadRequest(new { error = "invalid_name", detail = $"name must not end with '{BackendSecretsFile.WebGatewaySuffix}'" });
+            if (BackendWriteGuard.ReadOnly)
+                return BackendsReadOnly(BackendHostCommands.Add(name, endpoint, defaultModel, withKey: !string.IsNullOrEmpty(apiKey)));
+
+            // web_gateway / web_gateway_key: absent = keep what is stored (older clients
+            // that do not know the fields must not wipe them); "" or null = clear.
+            var existing = registry.Get(name);
+            var webGateway = existing?.WebGateway;
+            if (root.TryGetProperty("web_gateway", out var wgEl))
+            {
+                var raw = wgEl.ValueKind == JsonValueKind.String ? wgEl.GetString() : null;
+                if (!WebGatewayUrl.TryNormalize(raw, out webGateway))
+                    return Results.BadRequest(new { error = "invalid_web_gateway", detail = "web_gateway must be an absolute http(s) URL" });
+            }
+            var gatewayKeyPresent = root.TryGetProperty("web_gateway_key", out var wkEl);
+            var gatewayKey = gatewayKeyPresent && wkEl.ValueKind == JsonValueKind.String ? wkEl.GetString() : null;
 
             registry.Add(new BackendDefinition
             {
@@ -1341,12 +1416,16 @@ public static class AcpEndpoints
                 ProviderType = providerType,
                 IsLocal = isLocal,
                 Nickname = string.IsNullOrEmpty(nickname) ? null : nickname,
+                ContextSize = contextSize,
+                WebGateway = webGateway,
             });
 
             if (!string.IsNullOrEmpty(apiKey))
             {
                 registry.SetKey(name, apiKey);
             }
+            if (gatewayKeyPresent)
+                registry.SetWebGatewayKey(name, gatewayKey);
 
             // Invalidate any cached client so the new config takes effect on the next turn.
             clientPool.Invalidate(name);
@@ -1360,6 +1439,8 @@ public static class AcpEndpoints
                 name = name,
                 endpoint = endpoint,
                 has_key = registry.HasKey(name),
+                web_gateway = webGateway,
+                has_web_gateway_key = registry.HasWebGatewayKey(name),
             });
         }
         catch (JsonException ex)
@@ -1373,6 +1454,7 @@ public static class AcpEndpoints
     /// </summary>
     private static IResult DeleteBackend(string name, BackendRegistry registry, LlmClientPool clientPool, AppConfig config)
     {
+        if (BackendWriteGuard.ReadOnly) return BackendsReadOnly(BackendHostCommands.Remove(name));
         if (!registry.Has(name)) return Results.NotFound();
         registry.Remove(name);
         clientPool.Invalidate(name);
@@ -1414,6 +1496,8 @@ public static class AcpEndpoints
             return Results.BadRequest(new { error = "invalid_json", detail = ex.Message });
         }
 
+        if (BackendWriteGuard.ReadOnly) return BackendsReadOnly(BackendHostCommands.Default(name, model));
+
         BackendDefinition def;
         try { def = registry.SetDefault(name, model); }
         catch (KeyNotFoundException) { return Results.NotFound(new { error = "unknown_backend" }); }
@@ -1431,14 +1515,30 @@ public static class AcpEndpoints
     }
 
     /// <summary>
-    /// Persists the registry to <c>backends.json</c> best-effort — a write failure must not
-    /// fail a live API request, so errors are logged, not thrown.
+    /// Persists the registry best-effort — definitions to <c>backends.json</c>, keys to
+    /// <c>backend-secrets.json</c>. A write failure must not fail a live API request.
     /// </summary>
+    /// <summary>
+    /// 403 for a backend write inside the agent container (backends.json and
+    /// backend-secrets.json are read-only there): names the exact host command.
+    /// </summary>
+    private static IResult BackendsReadOnly(string hostCommand)
+        => Results.Json(new
+        {
+            error = "backends_read_only",
+            detail = BackendWriteGuard.Message(hostCommand),
+            host_command = hostCommand,
+        }, statusCode: StatusCodes.Status403Forbidden);
+
     private static void TrySaveBackends(BackendRegistry registry, AppConfig config)
     {
         try
         {
-            registry.SaveToFile(Path.Combine(config.DataDirectory, "backends.json"));
+            registry.SaveToFile(OpenMono.Config.ConfigPaths.Backends(config.DataDirectory));
+        }
+        catch (BackendSecretsUnreadableException ex)
+        {
+            Log.Error($"BackendRegistry: backends were not saved: {ex.Message}");
         }
         catch (Exception ex)
         {
@@ -1448,7 +1548,8 @@ public static class AcpEndpoints
 
     /// <summary>
     /// Switches a session's active backend. The body may include <c>api_key</c>; if present
-    /// it is stored in-memory only. The backend name must exist (or be "default").
+    /// it is stored in memory (a later registry save writes it to the secrets file, never
+    /// to <c>backends.json</c>). The backend name must exist (or be "default").
     /// Wire contract: 200 with <c>{ ok, backend, has_key }</c>; 404 unknown session;
     /// 400 unknown backend.
     /// </summary>
@@ -1515,48 +1616,87 @@ public static class AcpEndpoints
         // Route backend + model through the settings pipeline: bumps the header
         // revision, write-throughs, and broadcasts state_changed to the live stream.
         var settings = session.Settings ?? AcpSettings(session, store);
-        await settings.SetBackendAsync(name, ct);
 
-        // An explicit model from the request wins (extension model picker); otherwise
-        // adopt the backend's default model only if the session has no explicit model.
+        // With a per-backend key the server is remote: never send the default
+        // backend's key there. (The probe itself has no model context, so the
+        // config key is only ever appropriate for the default backend.)
+        var isDefaultBackend = string.Equals(name, registry.DefaultName, StringComparison.OrdinalIgnoreCase);
+        var apiKey2 = registry.GetKey(name)
+            ?? (isDefaultBackend ? config.Llm.ApiKey : null);
+
+        // An explicit model from the request wins (extension model picker). Staying on
+        // the same backend keeps the session's model. Moving to another backend adopts
+        // what that backend serves (its default_model when served, else the first model
+        // it advertises, else its configured default_model) — never the previous
+        // backend's model, which would be reported and sent to the wrong server.
+        var currentBackend = string.IsNullOrWhiteSpace(session.State.ActiveBackend)
+            ? registry.DefaultName
+            : session.State.ActiveBackend;
+        var sameBackend = string.Equals(currentBackend, name, StringComparison.OrdinalIgnoreCase);
         var newModel = !string.IsNullOrWhiteSpace(requestedModel)
             ? requestedModel
-            : (string.IsNullOrWhiteSpace(session.State.Model) ? def.DefaultModel : session.State.Model);
-        if (!string.IsNullOrWhiteSpace(newModel) &&
-            !string.Equals(newModel, session.State.Model, StringComparison.OrdinalIgnoreCase))
-            await settings.SetModelAsync(newModel, ct);
-        else
-            session.State.Model = newModel;
+            : sameBackend && !string.IsNullOrWhiteSpace(session.State.Model)
+                ? session.State.Model
+                : await SessionBackendSync.PickServedModelAsync(def.Endpoint, apiKey2, def.DefaultModel, ct);
 
-        // Re-probe reasoning capabilities for the new (endpoint, model) and clamp
-        // thinking to what the new server advertises. Best-effort: a dead endpoint
-        // just leaves the heuristic profile in place.
-        var apiKey2 = registry.GetKey(name);
+        // Re-probe reasoning capabilities for the new (endpoint, model) BEFORE the
+        // switch so the pipeline's clamp step sees fresh data. Best-effort: a dead
+        // endpoint just leaves the heuristic profile in place.
         var info = await ReasoningCapabilityCache.ProbeAsync(def.Endpoint, apiKey2, ct);
         if (info is not null)
-            config.Capabilities.Set(def.Endpoint, session.State.Model, info);
+            config.Capabilities.Set(def.Endpoint, newModel, info);
         else
-            config.Capabilities.Invalidate(def.Endpoint, session.State.Model);
-        // Clamp the session's thinking to what the (possibly new) server advertises.
-        await settings.ClampThinkingToCapabilitiesAsync(ct);
+            config.Capabilities.Invalidate(def.Endpoint, newModel);
 
-        // The new endpoint/model has its own n_ctx. Adopt it PER SESSION so the
-        // context-usage gauge denominator follows the active model — writing the
-        // process-wide config would warp every other session's gauge/threshold.
-        // An explicit llm.context_size always wins.
-        if (info?.ContextWindow is > 0 && !config.Llm.ContextSizeExplicit)
-            session.State.Meta.ContextWindow = OpenMono.Utils.ContextSizeResolver.ResolveContextSize(info.ContextWindow, config.Llm.ContextSize);
-        var effectiveCtx = session.State.Meta.ContextWindow ?? config.Llm.ContextSize;
+        // One pipeline call for backend + model (revision bump, write-through,
+        // state_changed broadcast). Because the new backend/model can advertise a
+        // SMALLER context window than the session's current history, the pipeline
+        // re-resolves this session's window against the new backend (with that
+        // backend's key — never the process-global size) and, when the forward
+        // estimate already exceeds the new window, marks the session for a pre-turn
+        // fold (checkpoint, else compaction) on the next request. An explicit
+        // llm.context_size always wins via the fallback.
+        await settings.ApplyBackendModelAsync(
+            name,
+            newModel,
+            resolveWindow: async c =>
+            {
+                var resolver = OpenMono.Utils.ContextResolver.Shared;
+                resolver.Invalidate(def.Endpoint, session.State.Model);
+                return await resolver.ResolveForSessionAsync(session.State, registry, config, c);
+            },
+            fallbackContextSize: () => config.Llm.ContextSize,
+            estimateForward: () => TokenEstimate.EstimatePayload(session.State.Messages),
+            clampThinking: async c => await settings.ClampThinkingToCapabilitiesAsync(c),
+            ct);
+        // The backend switch already aligned the session with its backend; the
+        // create/resume sync must not re-run against it.
+        session.BackendSynced = true;
+
+        var effective = session.State.EffectiveContext;
+        var sessionWindow = session.State.ContextSizeOr(config.Llm.ContextSize);
+        string? notice = session.State.Meta.PendingContextShrink == true
+            ? $"Context window is now {sessionWindow} tokens; the conversation will be " +
+              "checkpointed or compacted before the next request."
+            : null;
+        var pendingShrink = session.State.Meta.PendingContextShrink ?? false;
         // Refresh the live gauge now — otherwise the new window only appears on the
         // next turn's usage event.
         var tracker = session.State.Meta.TokenTracker;
+        var (checkpointAt, compactAt) = OpenMono.Session.ContextBudget.Thresholds(
+            sessionWindow, config, session.State.Meta.ToolDefTokens);
         session.CurrentEventSink?.Invoke("usage", new
         {
             input_tokens = tracker?.TotalPromptTokens ?? 0,
             output_tokens = tracker?.TotalCompletionTokens ?? 0,
             total_tokens = tracker?.TotalTokens ?? 0,
             context_tokens = tracker?.LastPromptTokens ?? 0,
-            context_window = effectiveCtx,
+            context_window = sessionWindow,
+            context_source = OpenMono.Utils.ContextResolver.SourceName(effective?.Source ?? ContextSizeSource.Unknown),
+            checkpoint_at_tokens = checkpointAt,
+            compact_at_tokens = compactAt,
+            pending_context_shrink = pendingShrink,
+            notice = notice,
             gen_tps = tracker?.LastGenTokensPerSecond ?? 0,
             avg_tps = tracker?.AvgGenTokensPerSecond ?? 0,
         });
@@ -1573,7 +1713,12 @@ public static class AcpEndpoints
             backend = name,
             model = session.State.Model,
             has_key = registry.HasKey(name),
-            context_window = effectiveCtx,
+            context_window = sessionWindow,
+            context_source = OpenMono.Utils.ContextResolver.SourceName(effective?.Source ?? ContextSizeSource.Unknown),
+            checkpoint_at_tokens = checkpointAt,
+            compact_at_tokens = compactAt,
+            pending_context_shrink = pendingShrink,
+            notice = notice,
         });
     }
 
@@ -1621,7 +1766,7 @@ public static class AcpEndpoints
                 level = session.State.Meta.ThinkingLevel,
                 enabled = session.State.Meta.ThinkingEnabled,
                 levels = result.Levels,
-                description = profile.Kind == ReasoningKind.EffortLevels
+                description = profile.Kind != ReasoningKind.None
                     ? ThinkingLevels.Describe(session.State.Meta.ThinkingLevel ?? "off")
                     : "",
                 error = result.Error,
@@ -1632,8 +1777,8 @@ public static class AcpEndpoints
             status = "changed",
             level = session.State.Meta.ThinkingLevel,
             enabled = session.State.Meta.ThinkingEnabled,
-            levels = profile.Kind == ReasoningKind.EffortLevels ? profile.Levels : new[] { "off", "on" },
-            description = profile.Kind == ReasoningKind.EffortLevels
+            levels = profile.Levels,
+            description = profile.Kind != ReasoningKind.None
                 ? ThinkingLevels.Describe(session.State.Meta.ThinkingLevel ?? "off")
                 : "",
         });
@@ -1644,7 +1789,7 @@ public static class AcpEndpoints
             level = session.State.Meta.ThinkingLevel,
             enabled = session.State.Meta.ThinkingEnabled,
             levels = result.Levels,
-            description = profile.Kind == ReasoningKind.EffortLevels
+            description = profile.Kind != ReasoningKind.None
                 ? ThinkingLevels.Describe(session.State.Meta.ThinkingLevel ?? "off")
                 : "",
         });
@@ -1691,6 +1836,12 @@ public static class AcpEndpoints
             if (m.Role == MessageRole.User
                 && m.Content is { Length: > 0 }
                 && m.Content.StartsWith(ModeInstructions.PlanPresented, StringComparison.Ordinal))
+                continue;
+            // Harness-injected steering (guard nudges and stop notes, stream-reset notes,
+            // session-state notices) is model context, not chat: skip it on replay. Messages
+            // flagged IsInternal are exact; sessions written before the flag are matched by
+            // their bracketed "[System: ...]" / "[SESSION STATE" text.
+            if (InternalNotices.IsInternal(m))
                 continue;
 
             var role = m.Role switch

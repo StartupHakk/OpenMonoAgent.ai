@@ -209,10 +209,206 @@ public class BashToolTests : IDisposable
         }
     }
 
+
+    [Fact]
+    public async Task PreExecHook_ExitZero_RunsCommand()
+    {
+        var hook = WriteHook(_tempDir, "#!/bin/bash\ncat >/dev/null\nexit 0\n");
+        var ctx = ContextWithHook(_tempDir, hook);
+        var marker = Path.Combine(_tempDir, "allowed.marker");
+        var input = JsonSerializer.SerializeToElement(new { command = $"touch '{marker}'" });
+
+        var result = await _tool.ExecuteAsync(input, ctx, CancellationToken.None);
+
+        result.IsError.Should().BeFalse();
+        File.Exists(marker).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task PreExecHook_NonZero_SurfacesStdout_DoesNotRunCommand()
+    {
+        var hook = WriteHook(_tempDir, "#!/bin/bash\ncat >/dev/null\necho 'policy denied this command'\nexit 2\n");
+        var ctx = ContextWithHook(_tempDir, hook);
+        var marker = Path.Combine(_tempDir, "denied.marker");
+        var input = JsonSerializer.SerializeToElement(new { command = $"touch '{marker}'" });
+
+        var result = await _tool.ExecuteAsync(input, ctx, CancellationToken.None);
+
+        result.IsError.Should().BeTrue();
+        result.Content.Should().Contain("policy denied this command");
+        File.Exists(marker).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task PreExecHook_Timeout_FailsClosed_DoesNotRunCommand()
+    {
+        var hook = WriteHook(_tempDir, "#!/bin/bash\ncat >/dev/null\nsleep 20\nexit 0\n");
+        var ctx = ContextWithHook(_tempDir, hook);
+        var marker = Path.Combine(_tempDir, "timeout.marker");
+        var input = JsonSerializer.SerializeToElement(new { command = $"touch '{marker}'" });
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var result = await _tool.ExecuteAsync(input, ctx, CancellationToken.None);
+        sw.Stop();
+
+        result.IsError.Should().BeTrue();
+        result.Content.Should().Contain("timed out");
+        File.Exists(marker).Should().BeFalse();
+        sw.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(15));
+    }
+
+    [Fact]
+    public async Task PreExecHook_Missing_FailsClosed_DoesNotRunCommand()
+    {
+        var ctx = ContextWithHook(_tempDir, Path.Combine(_tempDir, "no-such-hook"));
+        var marker = Path.Combine(_tempDir, "missing.marker");
+        var input = JsonSerializer.SerializeToElement(new { command = $"touch '{marker}'" });
+
+        var result = await _tool.ExecuteAsync(input, ctx, CancellationToken.None);
+
+        result.IsError.Should().BeTrue();
+        result.Content.Should().Contain("not found");
+        File.Exists(marker).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task PreExecHook_BackgroundDeny_DoesNotRunCommand()
+    {
+        var hook = WriteHook(_tempDir, "#!/bin/bash\ncat >/dev/null\necho 'background denied'\nexit 3\n");
+        var ctx = ContextWithHook(_tempDir, hook);
+        var marker = Path.Combine(_tempDir, "bg-denied.marker");
+        var input = JsonSerializer.SerializeToElement(new { command = $"touch '{marker}'", background = true });
+
+        var result = await _tool.ExecuteAsync(input, ctx, CancellationToken.None);
+
+        result.IsError.Should().BeTrue();
+        result.Content.Should().Contain("background denied");
+        File.Exists(marker).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task PreExecHook_BackgroundAllow_StartsCommand()
+    {
+        var hook = WriteHook(_tempDir, "#!/bin/bash\ncat >/dev/null\nexit 0\n");
+        var ctx = ContextWithHook(_tempDir, hook);
+        var marker = Path.Combine(_tempDir, "bg-allowed.marker");
+        var input = JsonSerializer.SerializeToElement(new { command = $"touch '{marker}'", background = true });
+
+        var result = await _tool.ExecuteAsync(input, ctx, CancellationToken.None);
+
+        result.IsError.Should().BeFalse();
+        result.Content.Should().Contain("Started in background");
+
+        var deadline = DateTime.UtcNow.AddSeconds(3);
+        while (!File.Exists(marker) && DateTime.UtcNow < deadline)
+            await Task.Delay(50);
+
+        File.Exists(marker).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task PreExecHook_ReceivesCommandOnStdinIntact()
+    {
+        var captured = Path.Combine(_tempDir, "stdin.txt");
+        var hook = WriteHook(_tempDir, "#!/bin/bash\ncat > '" + captured + "'\nexit 0\n");
+        var ctx = ContextWithHook(_tempDir, hook);
+        var command = "echo \"quoted\" && echo 'line2'\necho done";
+        var input = JsonSerializer.SerializeToElement(new { command });
+
+        var result = await _tool.ExecuteAsync(input, ctx, CancellationToken.None);
+
+        result.IsError.Should().BeFalse();
+        File.ReadAllText(captured).Should().Be(command);
+    }
+
+    [Theory]
+    [InlineData("BASH_ENV=/tmp/x echo hi")]
+    [InlineData("export BASH_ENV")]
+    [InlineData("export BASH_ENV=/tmp/x")]
+    [InlineData("env BASH_ENV=/tmp/x echo hi")]
+    [InlineData("unset BASH_ENV")]
+    public async Task PreExecHook_Configured_DeniesBashEnvOverride(string command)
+    {
+        var hook = WriteHook(_tempDir, "#!/bin/bash\ncat >/dev/null\nexit 0\n", "allow-hook.sh");
+        var ctx = ContextWithHook(_tempDir, hook);
+        var marker = Path.Combine(_tempDir, "bash-env.marker");
+        var full = command + "; touch '" + marker + "'";
+        var input = JsonSerializer.SerializeToElement(new { command = full });
+
+        var result = await _tool.ExecuteAsync(input, ctx, CancellationToken.None);
+
+        result.IsError.Should().BeTrue();
+        result.Content.Should().Contain("BASH_ENV");
+        File.Exists(marker).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("echo BASH_ENV")]
+    [InlineData("echo BASH_ENV=foo")]
+    public async Task PreExecHook_Configured_AllowsBashEnvMention(string command)
+    {
+        var hook = WriteHook(_tempDir, "#!/bin/bash\ncat >/dev/null\nexit 0\n", "allow-hook.sh");
+        var ctx = ContextWithHook(_tempDir, hook);
+        var input = JsonSerializer.SerializeToElement(new { command });
+
+        var result = await _tool.ExecuteAsync(input, ctx, CancellationToken.None);
+
+        result.IsError.Should().BeFalse();
+        result.Content.Should().Contain("BASH_ENV");
+    }
+
+    [Fact]
+    public async Task NoPreExecHook_AllowsBashEnvOverrideAndSimpleCommand()
+    {
+        var input = JsonSerializer.SerializeToElement(new { command = "unset BASH_ENV; echo unchanged" });
+
+        var result = await _tool.ExecuteAsync(input, _context, CancellationToken.None);
+
+        result.IsError.Should().BeFalse();
+        result.Content.Should().Contain("unchanged");
+    }
+
+    [Fact]
+    public async Task VeryLargeOutput_LastMarkerLineSurvives_NoHeadOnlyCut()
+    {
+        // 200k lines ≈ 1.3 MB of stdout. The old 50k-char head cut dropped the
+        // tail forever; the full output (including the final marker) must reach
+        // the executor so ArtifactStore can persist it with the tail intact.
+        var input = JsonSerializer.SerializeToElement(
+            new { command = "seq 1 200000; echo MARKER_IS_THE_LAST_LINE", timeout_ms = 120000 });
+
+        var result = await _tool.ExecuteAsync(input, _context, CancellationToken.None);
+
+        result.IsError.Should().BeFalse();
+        result.Content.Should().Contain("MARKER_IS_THE_LAST_LINE");
+        result.Content.Should().NotContain("truncated");
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_tempDir))
             Directory.Delete(_tempDir, recursive: true);
+    }
+
+
+    private static string WriteHook(string dir, string body, string name = "hook.sh")
+    {
+        var path = Path.Combine(dir, name);
+        File.WriteAllText(path, body);
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+        {
+            File.SetUnixFileMode(
+                path,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+        return path;
+    }
+
+    private static ToolContext ContextWithHook(string workDir, string hookPath)
+    {
+        var ctx = CreateContext(workDir);
+        ctx.Config.Tools.Bash.PreExecHook = hookPath;
+        return ctx;
     }
 
     private static ToolContext CreateContext(string workDir) => new()

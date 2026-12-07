@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Text.Json;
 using FluentAssertions;
 using NSubstitute;
+using OpenMono.Acp;
 using OpenMono.Config;
 using OpenMono.Llm;
 using OpenMono.Permissions;
@@ -32,12 +33,13 @@ public class ConversationLoopTests
 
         await loop.RunTurnAsync("Hi there", null, CancellationToken.None);
 
-        session.Messages.Should().HaveCount(3);
+        session.Messages.Should().HaveCount(4);
         session.Messages[0].Role.Should().Be(MessageRole.System);
         session.Messages[1].Role.Should().Be(MessageRole.User);
         session.Messages[1].Content.Should().Be("Hi there");
-        session.Messages[2].Role.Should().Be(MessageRole.Assistant);
-        session.Messages[2].Content.Should().Be("Hello!");
+        ModeInstructions.IsStateNotice(session.Messages[2].Content).Should().BeTrue();
+        session.Messages[3].Role.Should().Be(MessageRole.Assistant);
+        session.Messages[3].Content.Should().Be("Hello!");
     }
 
     [Fact]
@@ -142,6 +144,32 @@ public class ConversationLoopTests
     }
 
     [Fact]
+    public async Task Request_MaxTokens_IsClampedToWhatTheWindowLeaves()
+    {
+        var llm = new FakeLlmClient([
+            new StreamChunk { TextDelta = "ok", IsComplete = true },
+        ]);
+        var session = new SessionState
+        {
+            EffectiveContext = new EffectiveContext(8192, ContextSizeSource.Server, "http://x/v1", "m", 1, null, DateTime.UtcNow),
+        };
+        session.AddMessage(new Message { Role = MessageRole.System, Content = "System" });
+        var renderer = new TerminalRenderer();
+        var config = new AppConfig();
+        config.Llm.MaxOutputTokens = 16384;
+        var loop = new ConversationLoop(llm, new ToolRegistry(), new PermissionEngine(config, renderer, renderer),
+            renderer, renderer, renderer, config, session);
+
+        await loop.RunTurnAsync(new string('w', 12_000), null, CancellationToken.None);
+
+        var sent = llm.RoundOptions.First();
+        sent.MaxTokens.Should().BeLessThan(16384);
+        sent.MaxTokens.Should().BeGreaterThanOrEqualTo(ContextBudget.MinMaxTokens);
+        (sent.MaxTokens + OpenMono.Utils.TokenEstimate.EstimatePayload(llm.RoundMessages.First(), null, config.Llm.Model))
+            .Should().BeLessThanOrEqualTo(8192, "prompt + max_tokens must fit the window");
+    }
+
+    [Fact]
     public async Task RunManualCompactionAsync_ResetsStaleCheckpointState()
     {
         var llm = new FakeLlmClient([
@@ -150,7 +178,9 @@ public class ConversationLoopTests
 
         var session = new SessionState();
         session.AddMessage(new Message { Role = MessageRole.System, Content = "System" });
-        for (var i = 0; i < 6; i++)
+        // Enough turns after the checkpoint cutoff that the window (checkpoint summary +
+        // messages after the cutoff) still has compactable content beyond the kept 4 turns.
+        for (var i = 0; i < 10; i++)
         {
             session.AddMessage(new Message { Role = MessageRole.User, Content = $"user {i}" });
             session.AddMessage(new Message { Role = MessageRole.Assistant, Content = $"assistant {i}" });
@@ -172,7 +202,7 @@ public class ConversationLoopTests
         await loop.RunManualCompactionAsync(null, CancellationToken.None);
 
         session.Checkpoints.Should().BeEmpty(
-            "a full compaction re-summarises everything from raw history, so a checkpoint " +
+            "compaction rewrites the message list, so a checkpoint " +
             "pointing into the pre-compaction message list is stale and must be dropped");
         session.CheckpointCutoffIndex.Should().Be(0);
     }
@@ -291,6 +321,290 @@ public class ConversationLoopTests
     }
 
     [Fact]
+    public async Task RunTurn_ThinkingOnlyTruncation_SurfacesStallAndRetries()
+    {
+        // Round 1: thinking-only stream that exhausts the output budget — no tool call ever
+        // reaches the parser. Round 2: a short text-only completion so the turn can finish.
+        var llm = new FakeLlmClient(
+        [
+            new StreamChunk { ThinkingDelta = "thinking hard about this...", IsComplete = false },
+            new StreamChunk { ThinkingDelta = "still thinking...", IsComplete = false },
+            new StreamChunk { IsComplete = true, OutputTruncated = true },
+        ],
+        [
+            new StreamChunk { TextDelta = "Done.", IsComplete = true },
+        ]);
+
+        var sink = Substitute.For<IAcpEventSink>();
+        var output = Substitute.For<IOutputSink>();
+        var session = new SessionState();
+        session.AddMessage(new Message { Role = MessageRole.System, Content = "System" });
+        var config = new AppConfig();
+        var renderer = new TerminalRenderer();
+        var loop = new ConversationLoop(llm, new ToolRegistry(), new PermissionEngine(config, renderer, renderer),
+            output, renderer, null, config, session, sink: sink);
+
+        await loop.RunTurnAsync("think about it", null, CancellationToken.None);
+
+        // The sink is told about output_truncated with tool name "unknown" + the thinking-only reason.
+        await sink.Received(1).OnOutputTruncatedAsync("unknown", "thinking_only", Arg.Is<int>(c => c > 0));
+
+        // A user-visible warning says the budget was exhausted with no parsed tool call
+        // (thinking-only) — not merely that incomplete tool calls were dropped.
+        output.Received(1).WriteWarning(Arg.Is<string>(m =>
+            m.Contains("no parsed tool call", StringComparison.OrdinalIgnoreCase)
+            || m.Contains("thinking-only", StringComparison.OrdinalIgnoreCase)));
+
+        // The retry round finished the turn with the text-only response.
+        session.Messages.Should().Contain(m => m.Role == MessageRole.Assistant && m.Content == "Done.");
+    }
+
+    [Fact]
+    public async Task RunTurn_TruncationWithSurvivingToolCall_IsNotThinkingOnly()
+    {
+        // Control: a truncated stream that still carries a valid parsed tool call is NOT
+        // thinking-only — the tool executes and the event names the tool without the
+        // thinking-only reason.
+        var llm = new FakeLlmClient(
+        [
+            new StreamChunk { ToolCallDelta = new ToolCall { Id = "t1", Name = "TestTool", Arguments = "{}" }, IsComplete = false },
+            new StreamChunk { IsComplete = true, OutputTruncated = true },
+        ],
+        [
+            new StreamChunk { TextDelta = "Done.", IsComplete = true },
+        ]);
+
+        var sink = Substitute.For<IAcpEventSink>();
+        var output = Substitute.For<IOutputSink>();
+        var tools = new ToolRegistry();
+        tools.Register(new TestTool());
+        var session = new SessionState();
+        session.AddMessage(new Message { Role = MessageRole.System, Content = "System" });
+        var config = new AppConfig();
+        var renderer = new TerminalRenderer();
+        var loop = new ConversationLoop(llm, tools, new PermissionEngine(config, renderer, renderer),
+            output, renderer, null, config, session, sink: sink);
+
+        await loop.RunTurnAsync("run test tool", null, CancellationToken.None);
+
+        // The surviving tool call was still executed.
+        session.Messages.Should().Contain(m => m.Role == MessageRole.Tool);
+
+        // Event names the tool, and the thinking-only variant must not fire.
+        await sink.Received(1).OnOutputTruncatedAsync("TestTool");
+        await sink.DidNotReceive().OnOutputTruncatedAsync("unknown", "thinking_only", Arg.Any<int>());
+    }
+
+    [Fact]
+    public async Task RunTurn_ThinkingOnlyTruncation_RetriesWithNudgeAndDisabledReasoning()
+    {
+        // Round 1: thinking-only stall (output budget exhausted, no tool call ever produced).
+        // Round 2: a normal text completion finishes the turn.
+        var llm = new FakeLlmClient(
+        [
+            new StreamChunk { ThinkingDelta = "thinking hard about this...", IsComplete = false },
+            new StreamChunk { ThinkingDelta = "still thinking...", IsComplete = false },
+            new StreamChunk { IsComplete = true, OutputTruncated = true },
+        ],
+        [
+            new StreamChunk { TextDelta = "Done.", IsComplete = true },
+        ]);
+
+        var sink = Substitute.For<IAcpEventSink>();
+        var output = Substitute.For<IOutputSink>();
+        var session = new SessionState();
+        session.AddMessage(new Message { Role = MessageRole.System, Content = "System" });
+        var config = new AppConfig();
+        var renderer = new TerminalRenderer();
+        var loop = new ConversationLoop(llm, new ToolRegistry(), new PermissionEngine(config, renderer, renderer),
+            output, renderer, null, config, session, sink: sink);
+
+        await loop.RunTurnAsync("think about it", null, CancellationToken.None);
+
+        llm.RoundOptions.Should().HaveCount(2);
+
+        // The retry round's history carries a thinking-only nudge telling the model to stop
+        // reasoning and emit the tool call now — NOT the generic dropped-tool-call message.
+        var retryMsgs = llm.RoundMessages[1];
+        retryMsgs.Should().Contain(m => m.Role == MessageRole.User &&
+            m.Content!.Contains("stop reasoning", StringComparison.OrdinalIgnoreCase) &&
+            m.Content!.Contains("tool call", StringComparison.OrdinalIgnoreCase));
+        retryMsgs.Should().NotContain(m => m.Role == MessageRole.User &&
+            m.Content!.Contains("incomplete tool call", StringComparison.OrdinalIgnoreCase));
+
+        // The retry round runs with reasoning budget downgraded: thinking off / effort none,
+        // or (if thinking was already off) a lower MaxTokens than round 1.
+        var first = llm.RoundOptions[0];
+        var retry = llm.RoundOptions[1];
+        var reasoningReduced = retry.EnableThinking == false
+            || (retry.ReasoningEffort is { Length: > 0 } eff && eff.Equals("none", StringComparison.OrdinalIgnoreCase))
+            || retry.MaxTokens < first.MaxTokens;
+        reasoningReduced.Should().BeTrue();
+        retry.MaxTokens.Should().BeLessThan(first.MaxTokens);
+    }
+
+    [Fact]
+    public async Task RunTurn_ThinkingOnlyTruncations_CappedByStallRecoveryRetries()
+    {
+        // Every round is a thinking-only stall. With the default cap (2), exactly two
+        // recoveries may run: rounds = 1 initial + 2 recoveries = 3 calls, no 4th.
+        List<StreamChunk> StallRound() =>
+        [
+            new StreamChunk { ThinkingDelta = "thinking...", IsComplete = false },
+            new StreamChunk { IsComplete = true, OutputTruncated = true },
+        ];
+
+        var llm = new FakeLlmClient(StallRound(), StallRound(), StallRound(), StallRound());
+        var sink = Substitute.For<IAcpEventSink>();
+        var output = Substitute.For<IOutputSink>();
+        var session = new SessionState();
+        session.AddMessage(new Message { Role = MessageRole.System, Content = "System" });
+        var config = new AppConfig();
+        config.Llm.StallRecoveryRetries.Should().Be(2);
+        var renderer = new TerminalRenderer();
+        var loop = new ConversationLoop(llm, new ToolRegistry(), new PermissionEngine(config, renderer, renderer),
+            output, renderer, null, config, session, sink: sink);
+
+        await loop.RunTurnAsync("stall please", null, CancellationToken.None);
+
+        llm.RoundOptions.Should().HaveCount(3);
+
+        // Exactly two thinking-only stall events (recoveries), never a third.
+        await sink.Received(2).OnOutputTruncatedAsync("unknown", "thinking_only", Arg.Any<int>());
+
+        // Exhaustion surfaced as a warning mentioning stall recovery.
+        output.Received(1).WriteWarning(Arg.Is<string>(m =>
+            m.Contains("stall recovery", StringComparison.OrdinalIgnoreCase)));
+    }
+
+    [Fact]
+    public async Task RunTurn_StallRecoveryRetriesOverride_EndsRecoveriesSooner()
+    {
+        List<StreamChunk> StallRound() =>
+        [
+            new StreamChunk { ThinkingDelta = "thinking...", IsComplete = false },
+            new StreamChunk { IsComplete = true, OutputTruncated = true },
+        ];
+
+        var llm = new FakeLlmClient(StallRound(), StallRound(), StallRound(), StallRound());
+        var sink = Substitute.For<IAcpEventSink>();
+        var output = Substitute.For<IOutputSink>();
+        var session = new SessionState();
+        session.AddMessage(new Message { Role = MessageRole.System, Content = "System" });
+        var config = new AppConfig();
+        config.Llm.StallRecoveryRetries = 1;
+        var renderer = new TerminalRenderer();
+        var loop = new ConversationLoop(llm, new ToolRegistry(), new PermissionEngine(config, renderer, renderer),
+            output, renderer, null, config, session, sink: sink);
+
+        await loop.RunTurnAsync("stall please", null, CancellationToken.None);
+
+        // Cap 1: initial round + exactly one recovery, then the turn ends.
+        llm.RoundOptions.Should().HaveCount(2);
+        await sink.Received(1).OnOutputTruncatedAsync("unknown", "thinking_only", Arg.Any<int>());
+        output.Received(1).WriteWarning(Arg.Is<string>(m =>
+            m.Contains("stall recovery", StringComparison.OrdinalIgnoreCase)));
+    }
+
+    private static LlmOptions RunTurnCaptureOptions(AppConfig config, bool thinking)
+    {
+        var llm = new FakeLlmClient([new StreamChunk { TextDelta = "ok", IsComplete = true }]);
+        var tools = new ToolRegistry();
+        var session = new SessionState();
+        session.Meta.ThinkingEnabled = thinking;
+        session.AddMessage(new Message { Role = MessageRole.System, Content = "System" });
+        var renderer = new TerminalRenderer();
+        var permissions = new PermissionEngine(config, renderer, renderer);
+        var loop = new ConversationLoop(llm, tools, permissions, renderer, renderer, renderer, config, session);
+        loop.RunTurnAsync("hi", null, CancellationToken.None).GetAwaiter().GetResult();
+        return llm.RoundOptions.Single();
+    }
+
+    [Fact]
+    public async Task RunTurn_NoSamplingOverrides_OptionsMatchLegacyFormula()
+    {
+        // Byte-identical default: non-thinking uses config values, thinking uses
+        // presence 0.0 / profile values / config fallbacks — exactly as before
+        // sampling_overrides existed.
+        var config = new AppConfig();
+        config.Llm.Temperature = 0.6;
+        config.Llm.TopP = 0.9;
+        config.Llm.TopK = 33;
+        config.Llm.PresencePenalty = 1.1;
+        config.Llm.MinP = 0.05;
+        config.Llm.RepetitionPenalty = 1.07;
+
+        var plain = RunTurnCaptureOptions(config, thinking: false);
+        plain.Temperature.Should().Be(0.6);
+        plain.TopP.Should().Be(0.9);
+        plain.TopK.Should().Be(33);
+        plain.PresencePenalty.Should().Be(1.1);
+        plain.MinP.Should().Be(0.05);
+        plain.RepetitionPenalty.Should().Be(1.07);
+
+        var thinkingOpts = RunTurnCaptureOptions(config, thinking: true);
+        thinkingOpts.PresencePenalty.Should().Be(0.0);
+        thinkingOpts.TopK.Should().Be(33);
+        thinkingOpts.MinP.Should().Be(0.05);
+        thinkingOpts.RepetitionPenalty.Should().Be(1.07);
+        await Task.CompletedTask;
+    }
+
+    [Fact]
+    public void RunTurn_NonThinkingPresenceOverride_AppliedOnTopOfConfig()
+    {
+        var config = new AppConfig();
+        config.Llm.PresencePenalty = 1.5;
+        config.Llm.SamplingOverrides = new SamplingOverridesConfig
+        {
+            NonThinking = new SamplingConfig { PresencePenalty = 0 },
+        };
+
+        var plain = RunTurnCaptureOptions(config, thinking: false);
+        plain.PresencePenalty.Should().Be(0);
+
+        // Thinking turns ignore the non_thinking override: still hard 0.0.
+        var thinkingOpts = RunTurnCaptureOptions(config, thinking: true);
+        thinkingOpts.PresencePenalty.Should().Be(0.0);
+    }
+
+    [Fact]
+    public void RunTurn_ThinkingOverrides_AppliedOnTopOfThinkingLogic()
+    {
+        var config = new AppConfig();
+        config.Llm.PresencePenalty = 1.5;
+        config.Llm.Temperature = 0.7;
+        config.Llm.SamplingOverrides = new SamplingOverridesConfig
+        {
+            Thinking = new SamplingConfig { PresencePenalty = 0.4, Temperature = 1.0 },
+        };
+
+        var thinkingOpts = RunTurnCaptureOptions(config, thinking: true);
+        thinkingOpts.PresencePenalty.Should().Be(0.4);
+        thinkingOpts.Temperature.Should().Be(1.0);
+
+        // Non-thinking turns ignore the thinking override.
+        var plain = RunTurnCaptureOptions(config, thinking: false);
+        plain.PresencePenalty.Should().Be(1.5);
+        plain.Temperature.Should().Be(0.7);
+    }
+
+    [Fact]
+    public void RunTurn_PartialOverride_KeepsOtherFieldsFromToday()
+    {
+        var config = new AppConfig();
+        config.Llm.TopK = 20;
+        config.Llm.SamplingOverrides = new SamplingOverridesConfig
+        {
+            NonThinking = new SamplingConfig { TopK = 0 },
+        };
+
+        var plain = RunTurnCaptureOptions(config, thinking: false);
+        plain.TopK.Should().Be(0);
+        plain.PresencePenalty.Should().Be(1.5); // untouched default
+    }
+
+    [Fact]
     public async Task RunTurn_AppliesParkedModeToggleAtToolSeam_NotJustTurnEnd()
     {
         // Round 1 emits a tool call (creating a tool-call seam); round 2 is the
@@ -335,15 +649,57 @@ public class ConversationLoopTests
         pops.Should().Be(1);
     }
 
+    [Fact]
+    public async Task RunTurn_WithProbedProfile_SendsVerifiedSessionEffort()
+    {
+        var llm = new FakeLlmClient([
+            new StreamChunk { TextDelta = "ok", IsComplete = false },
+            new StreamChunk { IsComplete = true },
+        ]);
+
+        var tools = new ToolRegistry();
+        var session = new SessionState();
+        session.Meta.ThinkingEnabled = true;
+        session.Meta.ThinkingLevel = "medium";
+
+        var renderer = new TerminalRenderer();
+        var config = new AppConfig();
+        var permissions = new PermissionEngine(config, renderer, renderer);
+        var profile = OpenMono.Utils.ModelReasoningProfile.Resolve("test-model",
+            new OpenMono.Utils.ServerReasoningInfo
+            {
+                EffortLevels = ["low", "high", "xhigh"],
+                EffortSource = "server_caps",
+                HasThinkingTemplate = true,
+            });
+        var loop = new ConversationLoop(llm, tools, permissions, renderer, renderer, renderer, config, session,
+            reasoningProfile: () => profile);
+
+        await loop.RunTurnAsync("Hi", null, CancellationToken.None);
+
+        llm.LastOptions.Should().NotBeNull();
+        llm.LastOptions!.ReasoningEffort.Should().Be("low");
+        llm.LastOptions.ReasoningEffortVerified.Should().BeTrue();
+        llm.LastOptions.EnableThinking.Should().BeTrue();
+    }
+
     private sealed class FakeLlmClient : ILlmClient
     {
         private readonly List<List<StreamChunk>> _rounds;
         private int _roundIndex;
 
+        // LlmOptions captured for every StreamChatAsync round, plus the exact message list
+        // that was sent — lets tests assert on retry-round options (reasoning budget) and
+        // injected nudge text without exposing loop internals.
+        public List<LlmOptions> RoundOptions { get; } = [];
+        public List<IReadOnlyList<Message>> RoundMessages { get; } = [];
+
         public FakeLlmClient(params List<StreamChunk>[] rounds)
         {
             _rounds = [.. rounds];
         }
+
+        public LlmOptions? LastOptions { get; private set; }
 
         public async IAsyncEnumerable<StreamChunk> StreamChatAsync(
             IReadOnlyList<Message> messages,
@@ -351,6 +707,10 @@ public class ConversationLoopTests
             LlmOptions options,
             [EnumeratorCancellation] CancellationToken ct)
         {
+            RoundOptions.Add(options);
+            RoundMessages.Add(messages);
+
+            LastOptions = options;
             var chunks = _roundIndex < _rounds.Count ? _rounds[_roundIndex] : [new StreamChunk { TextDelta = "", IsComplete = true }];
             _roundIndex++;
 

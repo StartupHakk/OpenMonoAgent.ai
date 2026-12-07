@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
@@ -26,6 +27,8 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
     private string? _origAgentIdEnv;
     private WebApplication _app = null!;
     private HttpClient _client = null!;
+    private readonly List<HttpListener> _extraListeners = [];
+    private string _token = "";
     private int _port;
 
     public async Task InitializeAsync()
@@ -44,11 +47,22 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
         cfg.Llm.Model = "test-model";
         cfg.Git.Profiles["work"] = new GitProfile { Type = "ssh", SshKey = "~/.ssh/id_ed25519" };
         cfg.Git.Profiles["personal"] = new GitProfile { Type = "https", Token = "ghp_test" };
+        cfg.ProjectTrust = new ProjectTrustStatus
+        {
+            WorkspacePath = "/host/repo",
+            SettingsPath = Path.Combine(cfg.WorkingDirectory, ".openmono", "settings.json"),
+            Digest = "sha256:" + new string('f', 64),
+            Summary = ["MCP server 'x' starts: /bin/echo hi"],
+            Items = [new ProjectHeldItem(ProjectHeldKinds.McpServer, "MCP server 'x' starts: /bin/echo hi")],
+            Applied = false,
+        };
         var settings = new AcpServerSettings
         {
             Port = _port,
             SessionTtlHours = 1,
+            AllowedHosts = ["oma-endpoint-test"],
             SessionsDirectory = Path.Combine(_tempDir, "acp-sessions"),
+            TokenDirectory = _tempDir,
         };
 
         var services = new ServiceCollection();
@@ -85,14 +99,32 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
             sp.GetRequiredService<ILiveFeedback>()));
         services.AddSingleton<AcpTurnRunnerFactory>();
 
-        _app = AcpServer.Build(settings, services);
+        // The agent image defaults ASPNETCORE_URLS to a wildcard. The server must
+        // still come up on loopback only.
+        var previousUrls = Environment.GetEnvironmentVariable("ASPNETCORE_URLS");
+        Environment.SetEnvironmentVariable("ASPNETCORE_URLS", $"http://0.0.0.0:{_port}");
+        try
+        {
+            _app = AcpServer.Build(settings, services);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("ASPNETCORE_URLS", previousUrls);
+        }
         await _app.StartAsync(_cts.Token);
 
-        _client = new HttpClient { BaseAddress = new Uri($"http://localhost:{_port}") };
+        _token = File.ReadAllText(Path.Combine(_tempDir, AcpAuthToken.FileName)).Trim();
+        _client = new HttpClient(new JsonPostContentHandler())
+        {
+            BaseAddress = new Uri($"http://localhost:{_port}"),
+        };
+        _client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", _token);
     }
 
     public async Task DisposeAsync()
     {
+        foreach (var l in _extraListeners)
+            try { l.Stop(); } catch { }
         _llm.Release();
         _client.Dispose();
         await _cts.CancelAsync();
@@ -106,6 +138,128 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
     }
 
 
+
+    // ── live context thresholds ─────────────────────────────────────────────
+
+    private async Task<JsonDocument> PutThresholds(object body, HttpStatusCode expected = HttpStatusCode.OK)
+    {
+        var res = await _client.PutAsJsonAsync("/api/v1/context-thresholds", body);
+        res.StatusCode.Should().Be(expected);
+        return JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task ContextThresholds_get_reports_defaults_sources_and_trigger_tokens()
+    {
+        var res = await _client.GetAsync("/api/v1/context-thresholds");
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        var root = doc.RootElement;
+        root.GetProperty("checkpoint").GetProperty("percent").GetDouble().Should().Be(85);
+        root.GetProperty("checkpoint").GetProperty("source").GetString().Should().Be("default");
+        root.GetProperty("checkpoint").GetProperty("min_percent").GetInt32().Should().Be(50);
+        root.GetProperty("checkpoint").GetProperty("max_percent").GetInt32().Should().Be(95);
+        root.GetProperty("compact").GetProperty("percent").ValueKind.Should().Be(JsonValueKind.Null);
+        root.GetProperty("compact").GetProperty("max_percent").GetInt32().Should().Be(99);
+        root.GetProperty("checkpoint_at_tokens").GetInt32().Should().BeGreaterThan(0);
+        root.GetProperty("compact_at_tokens").GetInt32().Should().BeGreaterThan(root.GetProperty("checkpoint_at_tokens").GetInt32());
+    }
+
+    [Fact]
+    public async Task ContextThresholds_put_applies_live_writes_the_file_and_updates_the_triggers()
+    {
+        var cfg = _app.Services.GetRequiredService<AppConfig>();
+        var before = (await (await _client.GetAsync("/api/v1/context-thresholds")).Content.ReadAsStringAsync());
+        using var beforeDoc = JsonDocument.Parse(before);
+        var beforeAt = beforeDoc.RootElement.GetProperty("checkpoint_at_tokens").GetInt32();
+
+        using var doc = await PutThresholds(new { checkpoint_pct = 92 });
+        var root = doc.RootElement;
+        root.GetProperty("ok").GetBoolean().Should().BeTrue();
+        root.GetProperty("checkpoint").GetProperty("percent").GetDouble().Should().Be(92);
+        root.GetProperty("checkpoint").GetProperty("source").GetString().Should().Be("live");
+        root.GetProperty("checkpoint_at_tokens").GetInt32().Should().BeGreaterThan(beforeAt);
+        root.GetProperty("pending_apply").GetBoolean().Should().BeTrue("the loop switches at its next safe point");
+
+        File.ReadAllText(Path.Combine(_tempDir, "preferences.json")).Should().Contain("0.92");
+        root.GetProperty("settings_file").GetString().Should().EndWith("preferences.json");
+
+        // The loop's own numbers move at the safe point, not before.
+        cfg.Context.CheckpointPct.Should().BeNull();
+        OpenMono.Session.ContextThresholdsLive.For(cfg).Refresh().Should().BeTrue();
+        cfg.Context.CheckpointPct.Should().Be(0.92);
+    }
+
+    [Fact]
+    public async Task ContextThresholds_put_accepts_strings_and_fractions_and_resets_with_null()
+    {
+        using (var d1 = await PutThresholds(new { checkpoint_pct = "90%", compact_pct = 0.95 }))
+        {
+            d1.RootElement.GetProperty("checkpoint").GetProperty("percent").GetDouble().Should().Be(90);
+            d1.RootElement.GetProperty("compact").GetProperty("percent").GetDouble().Should().Be(95);
+        }
+        using (var d2 = await PutThresholds(new { compact_pct = (string?)null }))
+        {
+            d2.RootElement.GetProperty("compact").GetProperty("percent").ValueKind.Should().Be(JsonValueKind.Null);
+            d2.RootElement.GetProperty("checkpoint").GetProperty("percent").GetDouble().Should().Be(90);
+        }
+        using var d3 = await PutThresholds(new { reset = true });
+        d3.RootElement.GetProperty("checkpoint").GetProperty("percent").GetDouble().Should().Be(85);
+        d3.RootElement.GetProperty("checkpoint").GetProperty("is_default").GetBoolean().Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData("""{"checkpoint_pct": 96}""")]
+    [InlineData("""{"checkpoint_pct": 49}""")]
+    [InlineData("""{"compact_pct": 100}""")]
+    [InlineData("""{"checkpoint_pct": "lots"}""")]
+    [InlineData("""{"checkpoint_pct": true}""")]
+    [InlineData("""{}""")]
+    [InlineData("""[1]""")]
+    public async Task ContextThresholds_put_rejects_bad_input_and_changes_nothing(string json)
+    {
+        var res = await _client.PutAsync("/api/v1/context-thresholds",
+            new StringContent(json, System.Text.Encoding.UTF8, "application/json"));
+        res.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        File.Exists(Path.Combine(_tempDir, "settings.json")).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task ContextThresholds_put_is_all_or_nothing()
+    {
+        using var _ = await PutThresholds(new { checkpoint_pct = 90, compact_pct = 100 }, HttpStatusCode.BadRequest);
+        File.Exists(Path.Combine(_tempDir, "settings.json")).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task ContextThresholds_put_warns_when_the_checkpoint_is_not_below_the_cap()
+    {
+        using var doc = await PutThresholds(new { checkpoint_pct = 90, compact_pct = 80 });
+        doc.RootElement.GetProperty("warnings").EnumerateArray().Select(w => w.GetString())
+            .Should().Contain(w => w!.Contains("at or above the compaction cap"));
+    }
+
+    [Fact]
+    public async Task ContextThresholds_use_the_selected_sessions_window()
+    {
+        var sid = await CreateSessionAsync();
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var window = store.TryGet(sid)!.State.ContextSizeOr(_app.Services.GetRequiredService<AppConfig>().Llm.ContextSize);
+        var res = await _client.GetAsync($"/api/v1/context-thresholds?session={sid}");
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("context_window").GetInt32().Should().Be(window);
+    }
+
+    [Fact]
+    public async Task ContextThresholds_require_the_token()
+    {
+        using var raw = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_port}") };
+        (await raw.GetAsync("/api/v1/context-thresholds")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        var put = await raw.PutAsync("/api/v1/context-thresholds",
+            new StringContent("""{"checkpoint_pct":90}""", System.Text.Encoding.UTF8, "application/json"));
+        put.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        File.Exists(Path.Combine(_tempDir, "settings.json")).Should().BeFalse();
+    }
 
     [Fact]
     public async Task GetDiscovery_returns_agent_metadata()
@@ -123,6 +277,450 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
         root.GetProperty("container_workspace").GetString().Should().Be("/workspace");
         root.GetProperty("status").GetString().Should().Be("ready");
         root.GetProperty("uptime_seconds").GetInt32().Should().BeGreaterThanOrEqualTo(0);
+    }
+
+    // ── workspace trust status (read-only) ───────────────────────────────────
+
+    [Fact]
+    public async Task Discovery_reports_project_trust_summary()
+    {
+        using var doc = JsonDocument.Parse(await _client.GetStringAsync("/api/v1/discovery"));
+        var pt = doc.RootElement.GetProperty("project_trust");
+        pt.GetProperty("state").GetString().Should().Be("held");
+        pt.GetProperty("held_count").GetInt32().Should().Be(1);
+    }
+
+    [Fact]
+    public async Task GetWorkspaceTrust_returns_held_status()
+    {
+        var res = await _client.GetAsync("/api/v1/workspace/trust");
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        var root = doc.RootElement;
+        root.GetProperty("state").GetString().Should().Be("held");
+        root.GetProperty("applied").GetBoolean().Should().BeFalse();
+        root.GetProperty("workspace_key").GetString().Should().Be("/host/repo");
+        root.GetProperty("digest").GetString().Should().Be("sha256:" + new string('f', 64));
+        root.GetProperty("kinds")[0].GetString().Should().Be("mcp_server");
+        root.GetProperty("items")[0].GetProperty("kind").GetString().Should().Be("mcp_server");
+        root.GetProperty("read_only").GetBoolean().Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task GetWorkspaceTrust_requires_token()
+    {
+        using var raw = new HttpClient { BaseAddress = new Uri($"http://localhost:{_port}") };
+        var res = await raw.GetAsync("/api/v1/workspace/trust");
+        res.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+    }
+
+    [Theory]
+    [InlineData("POST")]
+    [InlineData("PUT")]
+    [InlineData("PATCH")]
+    [InlineData("DELETE")]
+    public async Task WorkspaceTrust_has_no_write_method(string method)
+    {
+        foreach (var path in new[] { "/api/v1/workspace/trust", "/api/v1/workspace/trust/grant", "/api/v1/trust" })
+        {
+            using var req = new HttpRequestMessage(new HttpMethod(method), path)
+            {
+                Content = new StringContent(
+                    "{ \"workspace_key\": \"/host/repo\", \"digest\": \"sha256:" + new string('f', 64) + "\" }",
+                    System.Text.Encoding.UTF8, "application/json"),
+            };
+            var res = await _client.SendAsync(req);
+            ((int)res.StatusCode).Should().BeOneOf([404, 405], $"{method} {path} must not exist");
+        }
+        File.Exists(Path.Combine(_tempDir, WorkspaceTrust.FileName)).Should().BeFalse("nothing may write the trust store over ACP");
+    }
+
+    [Fact]
+    public void No_route_other_than_the_GET_status_mentions_trust()
+    {
+        var sources = _app.Services.GetServices<Microsoft.AspNetCore.Routing.EndpointDataSource>();
+        var trustRoutes = sources.SelectMany(s => s.Endpoints)
+            .OfType<Microsoft.AspNetCore.Routing.RouteEndpoint>()
+            .Where(e => (e.RoutePattern.RawText ?? "").Contains("trust", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        trustRoutes.Should().ContainSingle();
+        trustRoutes[0].RoutePattern.RawText.Should().Be("/api/v1/workspace/trust");
+        trustRoutes[0].Metadata.GetMetadata<Microsoft.AspNetCore.Routing.HttpMethodMetadata>()!.HttpMethods
+            .Should().Equal("GET");
+    }
+
+    [Fact]
+    public async Task MissingToken_is_rejected()
+    {
+        using var raw = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_port}") };
+        var res = await raw.GetAsync("/api/v1/discovery");
+        res.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        var body = await res.Content.ReadAsStringAsync();
+        body.Should().Contain("unauthorized");
+        body.Should().NotContain(_token);
+    }
+
+    [Fact]
+    public async Task WrongToken_is_rejected()
+    {
+        using var raw = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_port}") };
+        raw.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", new string('a', _token.Length));
+        var res = await raw.GetAsync("/api/v1/discovery");
+        res.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await res.Content.ReadAsStringAsync()).Should().NotContain(_token);
+    }
+
+    [Fact]
+    public async Task ForeignHost_is_rejected()
+    {
+        using var raw = new HttpClient();
+        var req = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{_port}/api/v1/discovery");
+        req.Headers.Host = $"evil.example:{_port}";
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+    }
+
+    [Fact]
+    public async Task ConfiguredAllowedHost_is_accepted_case_insensitively()
+    {
+        using var raw = new HttpClient();
+        var req = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{_port}/api/v1/discovery");
+        req.Headers.Host = $"OMA-Endpoint-Test:{_port}";
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+    }
+
+    [Theory]
+    [InlineData("attacker-rebind.example")]
+    [InlineData("oma-endpoint-test.attacker.example")]
+    [InlineData("attacker.oma-endpoint-test")]
+    public async Task RebindingStyleHost_is_rejected_even_with_allowed_hosts(string host)
+    {
+        using var raw = new HttpClient();
+        var req = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{_port}/api/v1/discovery");
+        req.Headers.Host = $"{host}:{_port}";
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+    }
+
+    [Fact]
+    public async Task ConfiguredAllowedHost_on_wrong_port_is_rejected()
+    {
+        using var raw = new HttpClient();
+        var req = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{_port}/api/v1/discovery");
+        req.Headers.Host = "oma-endpoint-test:1";
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+    }
+
+    [Fact]
+    public async Task HostWithoutExpectedPort_is_rejected()
+    {
+        using var raw = new HttpClient();
+        var req = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{_port}/api/v1/discovery");
+        req.Headers.Host = "localhost:1";
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+    }
+
+    [Fact]
+    public async Task ForeignOrigin_is_rejected()
+    {
+        using var raw = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_port}") };
+        var req = new HttpRequestMessage(HttpMethod.Get, "/api/v1/discovery");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        req.Headers.TryAddWithoutValidation("Origin", "https://evil.example");
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+    }
+
+    [Fact]
+    public async Task LocalhostLookalikeOrigin_is_rejected()
+    {
+        using var raw = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_port}") };
+        var req = new HttpRequestMessage(HttpMethod.Get, "/api/v1/discovery");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        req.Headers.TryAddWithoutValidation("Origin", "http://localhost.evil.example");
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+    }
+
+    [Fact]
+    public async Task NonJsonContentType_on_write_is_rejected()
+    {
+        using var raw = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_port}") };
+        var req = new HttpRequestMessage(HttpMethod.Post, "/api/v1/sessions")
+        {
+            Content = new StringContent("{}", System.Text.Encoding.UTF8, "text/plain"),
+        };
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().Be(HttpStatusCode.UnsupportedMediaType);
+    }
+
+    [Fact]
+    public async Task BodylessDelete_needs_no_content_type()
+    {
+        using var raw = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_port}") };
+        var req = new HttpRequestMessage(HttpMethod.Delete, "/api/v1/sessions/sess_missing");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().Be(HttpStatusCode.NoContent, "closing an unknown session is a no-op");
+    }
+
+    [Fact]
+    public async Task DeleteWithNonJsonBody_is_rejected()
+    {
+        using var raw = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_port}") };
+        var req = new HttpRequestMessage(HttpMethod.Delete, "/api/v1/sessions/sess_missing")
+        {
+            Content = new StringContent("x", System.Text.Encoding.UTF8, "text/plain"),
+        };
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().Be(HttpStatusCode.UnsupportedMediaType);
+    }
+
+    [Fact]
+    public async Task BodylessPut_needs_no_content_type()
+    {
+        using var raw = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_port}") };
+        var req = new HttpRequestMessage(HttpMethod.Put, "/api/v1/backends/default/default");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().NotBe(HttpStatusCode.UnsupportedMediaType);
+    }
+
+    [Fact]
+    public async Task PutWithNonJsonBody_is_rejected()
+    {
+        using var raw = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_port}") };
+        var req = new HttpRequestMessage(HttpMethod.Put, "/api/v1/backends/default/default")
+        {
+            Content = new StringContent("{}", System.Text.Encoding.UTF8, "text/plain"),
+        };
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().Be(HttpStatusCode.UnsupportedMediaType);
+    }
+
+    [Fact]
+    public async Task BodylessPost_without_json_content_type_is_rejected()
+    {
+        using var raw = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_port}") };
+        var req = new HttpRequestMessage(HttpMethod.Post, "/api/v1/sessions");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().Be(HttpStatusCode.UnsupportedMediaType);
+    }
+
+    [Fact]
+    public async Task ValidRequest_with_token_localhost_origin_and_json_succeeds()
+    {
+        using var raw = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_port}") };
+        var req = new HttpRequestMessage(HttpMethod.Post, "/api/v1/sessions")
+        {
+            Content = new StringContent("{}", System.Text.Encoding.UTF8, "application/json"),
+        };
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        req.Headers.TryAddWithoutValidation("Origin", $"http://localhost:{_port}");
+        var res = await raw.SendAsync(req);
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        var editor = new HttpRequestMessage(HttpMethod.Get, "/api/v1/discovery");
+        editor.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        editor.Headers.TryAddWithoutValidation("Origin", "vscode-webview://openmono");
+        var editorRes = await raw.SendAsync(editor);
+        editorRes.StatusCode.Should().Be(HttpStatusCode.OK);
+    }
+
+    [Fact]
+    public void Server_binds_loopback_only()
+    {
+        AssertLoopbackListeners(_port);
+        var tokenPath = Path.Combine(_tempDir, AcpAuthToken.FileName);
+        File.Exists(tokenPath).Should().BeTrue();
+        if (!OperatingSystem.IsWindows())
+        {
+            var mode = File.GetUnixFileMode(tokenPath);
+            mode.HasFlag(UnixFileMode.GroupRead).Should().BeFalse();
+            mode.HasFlag(UnixFileMode.OtherRead).Should().BeFalse();
+            mode.HasFlag(UnixFileMode.UserRead).Should().BeTrue();
+        }
+    }
+
+    [Fact]
+    public async Task PostBackend_does_not_write_api_key_into_backends_json()
+    {
+        var res = await _client.PostAsJsonAsync("/api/v1/backends", new
+        {
+            name = "relay-secret",
+            endpoint = "https://example.invalid/v1",
+            api_key = "sk-should-not-be-in-backends",
+            is_local = false,
+        });
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        var backendsPath = Path.Combine(_tempDir, "backends.json");
+        File.Exists(backendsPath).Should().BeTrue();
+        var backends = File.ReadAllText(backendsPath);
+        backends.Should().NotContain("sk-should-not-be-in-backends");
+        backends.Should().NotContain("api_key");
+
+        var secrets = File.ReadAllText(Path.Combine(_tempDir, "backend-secrets.json"));
+        secrets.Should().Contain("sk-should-not-be-in-backends");
+    }
+
+    [Fact]
+    public async Task Backend_write_routes_are_refused_read_only_with_the_host_command_and_listing_stays_key_free()
+    {
+        // Host mode first: a keyed backend saved normally.
+        (await _client.PostAsJsonAsync("/api/v1/backends", new
+        {
+            name = "keyed",
+            endpoint = "https://keyed.example.invalid/v1",
+            api_key = "sk-listing-must-hide",
+        })).StatusCode.Should().Be(HttpStatusCode.OK);
+        var backendsPath = Path.Combine(_tempDir, "backends.json");
+        var before = File.ReadAllText(backendsPath);
+        var secretsBefore = File.ReadAllText(Path.Combine(_tempDir, "backend-secrets.json"));
+
+        var prev = Environment.GetEnvironmentVariable("OPENMONO_SETTINGS_READONLY");
+        Environment.SetEnvironmentVariable("OPENMONO_SETTINGS_READONLY", "1");
+        try
+        {
+            var post = await _client.PostAsJsonAsync("/api/v1/backends", new
+            {
+                name = "ro-box",
+                endpoint = "https://box.example.invalid/v1",
+                api_key = "sk-ro-not-echoed",
+                default_model = "m",
+            });
+            post.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            var postBody = await post.Content.ReadAsStringAsync();
+            postBody.Should().Contain("backends_read_only")
+                .And.Contain("openmono config backend add ro-box --endpoint https://box.example.invalid/v1 --model m --key-stdin")
+                .And.NotContain("sk-ro-not-echoed");
+
+            // Changing a key is the same route: refused, key not echoed.
+            var rekey = await _client.PostAsJsonAsync("/api/v1/backends", new
+            {
+                name = "keyed",
+                endpoint = "https://keyed.example.invalid/v1",
+                api_key = "sk-new-not-echoed",
+            });
+            rekey.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await rekey.Content.ReadAsStringAsync()).Should().NotContain("sk-new-not-echoed").And.Contain("--key-stdin");
+
+            var del = await _client.DeleteAsync("/api/v1/backends/keyed");
+            del.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await del.Content.ReadAsStringAsync()).Should().Contain("openmono config backend remove keyed");
+
+            var put = await _client.PutAsync("/api/v1/backends/keyed/default", null);
+            put.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await put.Content.ReadAsStringAsync()).Should().Contain("openmono config backend default keyed");
+
+            File.ReadAllText(backendsPath).Should().Be(before);
+            File.ReadAllText(Path.Combine(_tempDir, "backend-secrets.json")).Should().Be(secretsBefore);
+
+            var list = await _client.GetAsync("/api/v1/backends");
+            list.StatusCode.Should().Be(HttpStatusCode.OK);
+            var listBody = await list.Content.ReadAsStringAsync();
+            listBody.Should().Contain("\"keyed\"").And.Contain("\"has_key\":true");
+            listBody.Should().NotContain("sk-listing-must-hide").And.NotContain("api_key");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("OPENMONO_SETTINGS_READONLY", prev);
+        }
+    }
+
+    [Fact]
+    public async Task PostBackend_web_gateway_url_is_listed_but_its_key_is_write_only()
+    {
+        var res = await _client.PostAsJsonAsync("/api/v1/backends", new
+        {
+            name = "relay-gw",
+            endpoint = "https://example.invalid/v1",
+            web_gateway = "https://gw.example.invalid/",
+            web_gateway_key = "gw-key-should-stay-secret",
+        });
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        var postBody = await res.Content.ReadAsStringAsync();
+        postBody.Should().NotContain("gw-key-should-stay-secret");
+
+        var list = await _client.GetStringAsync("/api/v1/backends");
+        list.Should().NotContain("gw-key-should-stay-secret");
+        using (var doc = System.Text.Json.JsonDocument.Parse(list))
+        {
+            var entry = doc.RootElement.GetProperty("backends").EnumerateArray()
+                .Single(b => b.GetProperty("name").GetString() == "relay-gw");
+            entry.GetProperty("web_gateway").GetString().Should().Be("https://gw.example.invalid");
+            entry.GetProperty("has_web_gateway_key").GetBoolean().Should().BeTrue();
+        }
+
+        var backends = File.ReadAllText(Path.Combine(_tempDir, "backends.json"));
+        backends.Should().Contain("https://gw.example.invalid").And.NotContain("gw-key-should-stay-secret");
+        File.ReadAllText(Path.Combine(_tempDir, "backend-secrets.json"))
+            .Should().Contain("relay-gw@web_gateway").And.Contain("gw-key-should-stay-secret");
+
+        // An update that omits the fields keeps them; an explicit empty value clears them.
+        (await _client.PostAsJsonAsync("/api/v1/backends", new { name = "relay-gw", endpoint = "https://example.invalid/v2" }))
+            .StatusCode.Should().Be(HttpStatusCode.OK);
+        File.ReadAllText(Path.Combine(_tempDir, "backends.json")).Should().Contain("https://gw.example.invalid");
+        (await _client.PostAsJsonAsync("/api/v1/backends", new { name = "relay-gw", endpoint = "https://example.invalid/v2", web_gateway = "", web_gateway_key = "" }))
+            .StatusCode.Should().Be(HttpStatusCode.OK);
+        File.ReadAllText(Path.Combine(_tempDir, "backends.json")).Should().NotContain("gw.example.invalid");
+        File.ReadAllText(Path.Combine(_tempDir, "backend-secrets.json")).Should().NotContain("relay-gw@web_gateway");
+    }
+
+    [Fact]
+    public async Task PostBackend_rejects_a_non_http_web_gateway()
+    {
+        var res = await _client.PostAsJsonAsync("/api/v1/backends", new
+        {
+            name = "bad-gw",
+            endpoint = "https://example.invalid/v1",
+            web_gateway = "file:///etc/passwd",
+        });
+        res.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+    }
+
+    private static void AssertLoopbackListeners(int port)
+    {
+        var portHex = port.ToString("X4");
+        var saw = false;
+        foreach (var (proc, loopback) in new[]
+        {
+            ("/proc/net/tcp", "0100007F"),
+            ("/proc/net/tcp6", "00000000000000000000000001000000"),
+        })
+        {
+            if (!File.Exists(proc))
+                continue;
+            foreach (var line in File.ReadAllLines(proc).Skip(1))
+            {
+                var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length < 4)
+                    continue;
+                var local = parts[1];
+                if (!local.EndsWith(":" + portHex, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (!parts[3].Equals("0A", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                saw = true;
+                var addr = local.Split(':')[0];
+                addr.Should().Be(loopback, $"ACP port {port} must bind loopback ({line.Trim()})");
+            }
+        }
+
+        if (OperatingSystem.IsLinux())
+            saw.Should().BeTrue($"expected a loopback listener on port {port}");
     }
 
 
@@ -385,6 +983,21 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
     }
 
 
+
+    [Fact]
+    public async Task GetSession_reports_context_size_and_source()
+    {
+        var sid = await CreateSessionAsync();
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        store.TryGet(sid)!.State.EffectiveContext =
+            new EffectiveContext(32768, ContextSizeSource.Server, "http://x/v1", "test-model", 1, null, DateTime.UtcNow);
+
+        var res = await _client.GetAsync($"/api/v1/sessions/{sid}");
+
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("context_size").GetInt32().Should().Be(32768);
+        doc.RootElement.GetProperty("context_size_source").GetString().Should().Be("server");
+    }
 
     [Fact]
     public async Task GetMessages_returns_camelCase_history_with_toolCalls_folded_in()
@@ -864,6 +1477,86 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
         session.State.Model.Should().Be("gpt-4o-turbo");
     }
 
+    /// <summary>Starts a local inference stub advertising <c>n_ctx</c> on /props
+    /// (plus an empty /v1/models) and records nothing else. Returns its port.</summary>
+    private int StartWindowStub(int nCtx)
+    {
+        var port = GetFreePort();
+        var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+        _extraListeners.Add(listener);
+        _ = Task.Run(async () =>
+        {
+            while (listener.IsListening)
+            {
+                HttpListenerContext ctx;
+                try { ctx = await listener.GetContextAsync(); } catch { return; }
+                var path = ctx.Request.Url!.AbsolutePath;
+                var body = path == "/props" ? $"{{\"n_ctx\":{nCtx},\"total_slots\":1}}" : "{\"data\":[]}";
+                var bytes = System.Text.Encoding.UTF8.GetBytes(body);
+                ctx.Response.StatusCode = 200;
+                ctx.Response.ContentType = "application/json";
+                await ctx.Response.OutputStream.WriteAsync(bytes);
+                ctx.Response.Close();
+            }
+        });
+        return port;
+    }
+
+    [Fact]
+    public async Task SetSessionBackend_windowShrink_responseCarriesNotice()
+    {
+        var port = StartWindowStub(nCtx: 2048);
+        var sid = await CreateSessionAsync();
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var session = store.TryGet(sid)!;
+        // ~3000 estimated tokens of history — well over 0.65x the 2048 stub window.
+        session.State.Messages.Add(new Message { Role = MessageRole.User, Content = new string('x', 12000) });
+
+        var registry = _app.Services.GetRequiredService<OpenMono.Llm.BackendRegistry>();
+        registry.Add(new OpenMono.Llm.BackendDefinition
+        {
+            Name = "tinyhub",
+            Endpoint = $"http://127.0.0.1:{port}",
+            DefaultModel = "m-tiny",
+            IsLocal = true,
+        });
+
+        var res = await _client.PostAsJsonAsync($"/api/v1/sessions/{sid}/backend",
+            new { backend = "tinyhub" });
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("context_window").GetInt32().Should().Be(2048);
+        doc.RootElement.GetProperty("pending_context_shrink").GetBoolean().Should().BeTrue();
+        doc.RootElement.GetProperty("notice").GetString().Should()
+            .Be("Context window is now 2048 tokens; the conversation will be checkpointed or compacted before the next request.");
+    }
+
+    [Fact]
+    public async Task SetSessionBackend_noShrink_noticeIsNull()
+    {
+        var sid = await CreateSessionAsync();
+
+        var registry = _app.Services.GetRequiredService<OpenMono.Llm.BackendRegistry>();
+        registry.Add(new OpenMono.Llm.BackendDefinition
+        {
+            Name = "deadhub",
+            Endpoint = "http://127.0.0.1:1", // unreachable: window falls back to the configured size
+            DefaultModel = "m-dead",
+            IsLocal = true,
+        });
+
+        var res = await _client.PostAsJsonAsync($"/api/v1/sessions/{sid}/backend",
+            new { backend = "deadhub" });
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        doc.RootElement.GetProperty("pending_context_shrink").GetBoolean().Should().BeFalse();
+        doc.RootElement.GetProperty("notice").ValueKind.Should().Be(JsonValueKind.Null);
+    }
+
 
 
     [Fact]
@@ -1064,8 +1757,9 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
 
     // --- POST /api/v1/git/profiles (create a profile from the extension) ---
 
+    // Git profiles are written to preferences.json (settings.json is read-only in containers).
     private string SettingsPath() =>
-        ConfigStore.UserSettingsPath(_app.Services.GetRequiredService<AppConfig>());
+        ConfigStore.PreferencesPath(_app.Services.GetRequiredService<AppConfig>());
 
     /// <summary>Run <paramref name="body"/> against a temp HOME containing an existing
     /// <c>~/.ssh/id_test</c> key so the server-side SSH path check passes.</summary>
@@ -1453,6 +2147,33 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
         }
     }
 
+    [Fact]
+    public async Task GetSession_caps_probe_in_cache_reports_levels_and_server_caps_source()
+    {
+        var cfg = _app.Services.GetRequiredService<AppConfig>();
+        var sid = await CreateSessionAsync();
+
+        // The create-time SessionBackendSync probe can't reach a real server, so
+        // the cache is empty; seed it for the session's endpoint+model.
+        var store = _app.Services.GetRequiredService<AcpSessionStore>();
+        var session = store.TryGet(sid)!;
+        var endpoint = cfg.Llm.Endpoint;
+        cfg.Capabilities.Set(endpoint, session.Model, new OpenMono.Utils.ServerReasoningInfo
+        {
+            EffortLevels = ["low", "high", "xhigh"],
+            EffortSource = "server_caps",
+            HasThinkingTemplate = true,
+        });
+
+        var res = await _client.GetAsync($"/api/v1/sessions/{sid}");
+        res.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        var levels = doc.RootElement.GetProperty("thinking_levels").EnumerateArray()
+            .Select(e => e.GetString()).ToArray();
+        levels.Should().Equal("off", "low", "high", "xhigh");
+        doc.RootElement.GetProperty("thinking_source").GetString().Should().Be("server_caps");
+    }
+
     private async Task<string> CreateSessionAsync()
     {
         var res = await _client.PostAsJsonAsync("/api/v1/sessions", new { });
@@ -1473,6 +2194,28 @@ public sealed class AcpEndpointsTests : IAsyncLifetime
 
 
 
+
+    /// <summary>
+    /// The shared fixture client stands in for a compliant client: a POST always
+    /// carries JSON, so bodyless POSTs (undo, redo, cancel) get an empty JSON body.
+    /// Bodyless PUT and DELETE go out unchanged; the server accepts them without a
+    /// content type. Content-type tests use a raw client to assert the rules.
+    /// </summary>
+    private sealed class JsonPostContentHandler : DelegatingHandler
+    {
+        public JsonPostContentHandler() : base(new HttpClientHandler()) { }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.Method == HttpMethod.Post)
+            {
+                request.Content ??= new ByteArrayContent([]);
+                request.Content.Headers.ContentType ??= new MediaTypeHeaderValue("application/json");
+            }
+
+            return base.SendAsync(request, cancellationToken);
+        }
+    }
 
     private sealed class HangingLlm : ILlmClient
     {

@@ -165,6 +165,7 @@ public class PlanModeToolTests
             File.WriteAllText(Path.Combine(projectDir, PromptOverrides.PlanPromptFile), "CUSTOM PLAN INSTRUCTIONS");
 
             var context = CreateContext(workDir);
+            TestTrust.TrustProjectFiles(context.Config);
             var tool = new EnterPlanModeTool();
             var input = JsonDocument.Parse("""{"reason": "test"}""").RootElement;
             var result = await tool.ExecuteAsync(input, context, CancellationToken.None);

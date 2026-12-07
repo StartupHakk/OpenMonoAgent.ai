@@ -11,7 +11,7 @@ namespace OpenMono.Commands;
 ///   <c>/git</c>               — list configured profiles, highlighting the active one
 ///   <c>/git &lt;name&gt;</c>     — switch to that profile
 ///   <c>/git off</c>           — clear the profile (legacy host pass-through)
-///   <c>/git add</c>           — wizard: create a new profile in settings.json
+///   <c>/git add</c>           — wizard: create a new profile in preferences.json
 ///   <c>/git add &lt;name&gt;</c> — same, pre-filled profile name
 /// </summary>
 public sealed class GitCommand : ICommand
@@ -99,7 +99,7 @@ public sealed class GitCommand : ICommand
     /// <summary>
     /// The /git add wizard: walks the user through one profile (name, ssh vs
     /// https, key or token, identity) and persists it to the user-level
-    /// settings.json — the same file ConfigLoader reads, with every other
+    /// preferences.json — the writable user preferences file ConfigLoader reads, with every other
     /// section preserved. Validation mirrors GitAuthApplier so a profile the
     /// wizard writes can never be one the applier would reject.
     /// </summary>
@@ -109,7 +109,7 @@ public sealed class GitCommand : ICommand
         if (!renderer.Interactive)
         {
             renderer.WriteWarning(
-                "The /git add wizard needs an interactive terminal. Hand-edit ~/.openmono/settings.json " +
+                "The /git add wizard needs an interactive terminal. Hand-edit ~/.openmono/preferences.json " +
                 "(a full example is in docs/GIT-AUTH.md), then /git <name> to activate it.");
             return;
         }
@@ -210,8 +210,8 @@ public sealed class GitCommand : ICommand
 
             renderer.WriteInfo("");
             renderer.WriteInfo("1) Name of an environment variable holding the token (recommended — the secret");
-            renderer.WriteInfo("   never touches settings.json; the variable must be set before launch)");
-            renderer.WriteInfo("2) Paste the token now (stored in settings.json, file locked to 0600)");
+            renderer.WriteInfo("   never touches preferences.json; the variable must be set before launch)");
+            renderer.WriteInfo("2) Paste the token now (stored in preferences.json, file locked to 0600)");
             var secretChoice = "1";
             while (true)
             {
@@ -286,7 +286,7 @@ public sealed class GitCommand : ICommand
         }
         catch (Exception ex)
         {
-            renderer.WriteWarning($"Could not save settings.json: {ex.Message}");
+            renderer.WriteWarning($"Could not save preferences.json: {ex.Message}{ConfigStore.WriteFailureHint(ex)}");
             renderer.WriteInfo("You can edit it manually — docs/GIT-AUTH.md has the exact schema.");
             return;
         }

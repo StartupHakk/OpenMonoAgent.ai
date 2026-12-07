@@ -367,4 +367,344 @@ public class WebSearchToolTests
         result.ErrorMessage.Should().Contain("blocked");
         result.ErrorMessage.Should().NotContain("wikipedia");
     }
+
+
+    // --- SearXNG weak/empty fallback ---------------------------------------
+
+    private const string GatewayBase = "http://gateway.test:47480";
+
+    private static ToolContext CreateSearxngContext()
+    {
+        var config = new AppConfig { WorkingDirectory = "/tmp" };
+        config.Web.Search = "true";
+        config.Web.Gateway = GatewayBase;
+        config.Web.WikipediaAnchor = "true";
+        return new ToolContext
+        {
+            ToolRegistry = new ToolRegistry(),
+            Session = new SessionState(),
+            Permissions = new PermissionEngine(config, new TerminalRenderer(), new TerminalRenderer()),
+            Config = config,
+            WorkingDirectory = "/tmp",
+            WriteOutput = _ => { },
+            AskUser = (_, _) => Task.FromResult(""),
+        };
+    }
+
+    private static HttpResponseMessage JsonResponse(int status, string body)
+        => new((HttpStatusCode)status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+
+    private static string SearxngJson(params (string title, string url, string? snippet)[] hits)
+    {
+        var items = string.Join(",", hits.Select(h =>
+        {
+            var content = h.snippet is null ? "" : $",\"content\":{JsonSerializer.Serialize(h.snippet)}";
+            return $"{{\"title\":{JsonSerializer.Serialize(h.title)},\"url\":{JsonSerializer.Serialize(h.url)}{content}}}";
+        }));
+        return $"{{\"results\":[{items}]}}";
+    }
+
+    private static bool IsSearxng(HttpRequestMessage req)
+        => req.RequestUri!.ToString().StartsWith($"{GatewayBase}/search", StringComparison.Ordinal);
+
+    private static bool IsDdg(HttpRequestMessage req)
+        => req.RequestUri!.Host.Contains("duckduckgo", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsBrave(HttpRequestMessage req)
+        => req.RequestUri!.Host.Contains("api.search.brave.com", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsMojeek(HttpRequestMessage req)
+        => req.RequestUri!.Host.Contains("mojeek", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsWiki(HttpRequestMessage req)
+        => req.RequestUri!.Host == "en.wikipedia.org";
+
+    [Fact]
+    public async Task EmptySearxng_FallsBackToDuckDuckGo()
+    {
+        var called = new List<string>();
+        var tool = new WebSearchTool(new FakeHttpHandler(req =>
+        {
+            called.Add(req.RequestUri!.Host);
+            if (IsSearxng(req)) return JsonResponse(200, """{"results":[]}""");
+            if (IsDdg(req)) return Response(200, LiteHtml);
+            return Response(500, "unexpected");
+        }));
+
+        var result = await tool.ExecuteAsync(Input("JsonDocument TryGetProperty"), CreateSearxngContext(), CancellationToken.None);
+
+        result.IsError.Should().BeFalse();
+        result.Content.Should().Contain("Example Page");
+        result.Content.Should().Contain("Fallback triggered (empty)");
+        result.Content.Should().Contain("DuckDuckGo");
+        called.Should().Contain(host => host.Contains("duckduckgo"));
+    }
+
+    [Fact]
+    public async Task WeakFewSearxngHits_FallsBackKeepsSearxngFirstAndDedupes()
+    {
+        // One on-topic SearXNG hit is below the default minimum of 3, so fallback
+        // runs. The same URL also appears in the DDG fixture and must be kept once,
+        // with the SearXNG title first.
+        var tool = new WebSearchTool(new FakeHttpHandler(req =>
+        {
+            if (IsSearxng(req))
+                return JsonResponse(200, SearxngJson(("SearXNG Example", "https://example.com/about", "From SearXNG")));
+            if (IsDdg(req)) return Response(200, LiteHtml);
+            return Response(500, "unexpected");
+        }));
+
+        var result = await tool.ExecuteAsync(Input("JsonDocument TryGetProperty"), CreateSearxngContext(), CancellationToken.None);
+
+        result.IsError.Should().BeFalse();
+        result.Content.Should().Contain("SearXNG Example");
+        result.Content.Should().Contain("Second Result");
+        result.Content.Should().Contain("Fallback triggered (below minimum result count)");
+        result.Content.Should().Contain("Sources: SearXNG, DuckDuckGo");
+        // Dedupe: example.com/about once, SearXNG title kept.
+        var aboutCount = System.Text.RegularExpressions.Regex.Matches(result.Content, "example.com/about").Count;
+        aboutCount.Should().Be(1);
+        var searxIndex = result.Content.IndexOf("SearXNG Example", StringComparison.Ordinal);
+        var ddgTitleIndex = result.Content.IndexOf("Example Page", StringComparison.Ordinal);
+        searxIndex.Should().BeGreaterThan(-1);
+        ddgTitleIndex.Should().Be(-1, "the DDG duplicate of the same URL should have been dropped");
+    }
+
+    [Fact]
+    public async Task WeakNoTermOverlap_FallsBack()
+    {
+        var tool = new WebSearchTool(new FakeHttpHandler(req =>
+        {
+            if (IsSearxng(req))
+                return JsonResponse(200, SearxngJson(
+                    ("Local weather forecast", "https://weather.example/today", "rain and sun"),
+                    ("Stock market recap", "https://markets.example/recap", "indexes closed mixed"),
+                    ("Celebrity news", "https://gossip.example/item", "red carpet photos")));
+            if (IsDdg(req)) return Response(200, LiteHtml);
+            return Response(500, "unexpected");
+        }));
+
+        var result = await tool.ExecuteAsync(Input("JsonDocument TryGetProperty"), CreateSearxngContext(), CancellationToken.None);
+
+        result.IsError.Should().BeFalse();
+        result.Content.Should().Contain("Fallback triggered (low term overlap)");
+        result.Content.Should().Contain("Example Page");
+        result.Content.Should().Contain("Local weather forecast");
+    }
+
+    [Fact]
+    public async Task GoodSearxng_DoesNotCallFallbackProviders()
+    {
+        var called = new List<Uri>();
+        var tool = new WebSearchTool(new FakeHttpHandler(req =>
+        {
+            called.Add(req.RequestUri!);
+            if (IsSearxng(req))
+                return JsonResponse(200, SearxngJson(
+                    ("JsonDocument overview", "https://learn.example/jsondocument", "System.Text.Json JsonDocument"),
+                    ("TryGetProperty method", "https://learn.example/trygetproperty", "reads a JSON property"),
+                    ("System.Text.Json guide", "https://learn.example/text-json", "Utf8JsonReader and JsonDocument")));
+            throw new InvalidOperationException($"fallback should not be called: {req.RequestUri}");
+        }));
+
+        var result = await tool.ExecuteAsync(Input("JsonDocument TryGetProperty"), CreateSearxngContext(), CancellationToken.None);
+
+        result.IsError.Should().BeFalse();
+        result.Content.Should().Contain("JsonDocument overview");
+        result.Content.Should().Contain("TryGetProperty method");
+        result.Content.Should().Contain("Sources: SearXNG. Fallback not triggered.");
+        called.Should().OnlyContain(u => u.ToString().StartsWith($"{GatewayBase}/search", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task FallbackProviderFailures_AreToleratedAndLaterProviderUsed()
+    {
+        var tool = new WebSearchTool(new FakeHttpHandler(req =>
+        {
+            if (IsSearxng(req)) return JsonResponse(200, """{"results":[]}""");
+            if (IsDdg(req)) return Response(202, ChallengeHtml);
+            if (IsBrave(req) || IsMojeek(req)) return Response(500, "boom");
+            if (IsWiki(req))
+                return JsonResponse(200, WikiJson);
+            return Response(500, "unexpected");
+        }));
+
+        var result = await tool.ExecuteAsync(Input("JsonDocument TryGetProperty"), CreateSearxngContext(), CancellationToken.None);
+
+        result.IsError.Should().BeFalse();
+        result.Content.Should().Contain("Coroutine");
+        result.Content.Should().Contain("Fallback triggered (empty)");
+        result.Content.Should().Contain("Wikipedia");
+    }
+
+    [Fact]
+    public async Task GatewayError_FallsBackWithoutDroppingLaterResults()
+    {
+        var tool = new WebSearchTool(new FakeHttpHandler(req =>
+        {
+            if (IsSearxng(req)) return Response(502, "bad gateway");
+            if (IsDdg(req)) return Response(200, LiteHtml);
+            return Response(500, "unexpected");
+        }));
+
+        var result = await tool.ExecuteAsync(Input("JsonDocument TryGetProperty"), CreateSearxngContext(), CancellationToken.None);
+
+        result.IsError.Should().BeFalse();
+        result.Content.Should().Contain("Example Page");
+        result.Content.Should().Contain("Fallback triggered (gateway error)");
+        result.Content.Should().Contain("DuckDuckGo");
+    }
+
+    [Fact]
+    public void ClassifySearxngWeakness_GoodHits_ReturnsNull()
+    {
+        var hits = new List<WebSearchTool.SearchResult>
+        {
+            new() { Title = "JsonDocument overview", Url = "https://a.example/jsondocument", Snippet = "TryGetProperty" },
+            new() { Title = "JsonDocument API", Url = "https://b.example/json", Snippet = "System.Text.Json" },
+            new() { Title = "TryGetProperty docs", Url = "https://c.example/trygetproperty", Snippet = "property lookup" },
+        };
+        WebSearchTool.ClassifySearxngWeakness(hits, "JsonDocument TryGetProperty", new WebConfig()).Should().BeNull();
+    }
+
+    // --- Generic-answer weakness (sanitized fixtures from a 7:04 PM MST live run) ---
+
+    // Generic query "System.Text.Json JsonDocument TryGetProperty": dictionary /
+    // Windows-control-panel / marketing results. Sanitized stand-in URLs, titles
+    // from the run. Must classify weak and trigger fallback.
+    private static readonly (string title, string url, string? snippet)[] GenericSystemRunHits =
+    [
+        ("How to open System Properties in Control Panel in Windows 11", "https://example.test/windows/system-properties", null),
+        ("System - Wikipedia", "https://example.test/wiki/System", null),
+        ("SYSTEM Definition & Meaning - Merriam-Webster", "https://example.test/dictionary/system", null),
+        ("System", "https://example.test/system", null),
+        ("Systeme.io - The only tool you need to launch your online business", "https://example.test/systeme", null),
+    ];
+
+    // Generic query "llama.cpp server CUDA slot context": product / encyclopedia
+    // results for the bare word "Llama". Sanitized stand-in URLs.
+    private static readonly (string title, string url, string? snippet)[] GenericLlamaRunHits =
+    [
+        ("Llama · Your AI, on your computer", "https://example.test/llama-product", null),
+        ("llama4", "https://example.test/llama4", null),
+        ("Llama - Wikipedia", "https://example.test/wiki/Llama", null),
+        ("Llama - Meta", "https://example.test/meta/llama", null),
+        ("Llama (language model) - Wikipedia", "https://example.test/wiki/Llama-model", null),
+    ];
+
+    private static List<WebSearchTool.SearchResult> ToSearchResults(
+        (string title, string url, string? snippet)[] hits) =>
+        [.. hits.Select(h => new WebSearchTool.SearchResult { Title = h.title, Url = h.url, Snippet = h.snippet })];
+
+    [Fact]
+    public void ClassifySearxngWeakness_GenericDictionaryRun_ReturnsWeak()
+    {
+        var hits = ToSearchResults(GenericSystemRunHits);
+        WebSearchTool.ClassifySearxngWeakness(hits, "System.Text.Json JsonDocument TryGetProperty", new WebConfig())
+            .Should().NotBeNull();
+    }
+
+    [Fact]
+    public void ClassifySearxngWeakness_GenericLlamaRun_ReturnsWeak()
+    {
+        var hits = ToSearchResults(GenericLlamaRunHits);
+        WebSearchTool.ClassifySearxngWeakness(hits, "llama.cpp server CUDA slot context", new WebConfig())
+            .Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task GenericSystemSearxngRun_FallsBack()
+    {
+        var called = new List<Uri>();
+        var tool = new WebSearchTool(new FakeHttpHandler(req =>
+        {
+            called.Add(req.RequestUri!);
+            if (IsSearxng(req)) return JsonResponse(200, SearxngJson(GenericSystemRunHits));
+            if (IsDdg(req)) return Response(200, LiteHtml);
+            return Response(500, "unexpected");
+        }));
+
+        var result = await tool.ExecuteAsync(
+            Input("System.Text.Json JsonDocument TryGetProperty"), CreateSearxngContext(), CancellationToken.None);
+
+        result.IsError.Should().BeFalse();
+        result.Content.Should().Contain("Fallback triggered (");
+        result.Content.Should().Contain("Example Page");
+        called.Should().Contain(u => u.Host.Contains("duckduckgo", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task GenericLlamaSearxngRun_FallsBack()
+    {
+        var called = new List<Uri>();
+        var tool = new WebSearchTool(new FakeHttpHandler(req =>
+        {
+            called.Add(req.RequestUri!);
+            if (IsSearxng(req)) return JsonResponse(200, SearxngJson(GenericLlamaRunHits));
+            if (IsDdg(req)) return Response(200, LiteHtml);
+            return Response(500, "unexpected");
+        }));
+
+        var result = await tool.ExecuteAsync(
+            Input("llama.cpp server CUDA slot context"), CreateSearxngContext(), CancellationToken.None);
+
+        result.IsError.Should().BeFalse();
+        result.Content.Should().Contain("Fallback triggered (");
+        result.Content.Should().Contain("Example Page");
+        called.Should().Contain(u => u.Host.Contains("duckduckgo", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task OnTopicSearxngRun_DiverseHosts_DoesNotCallFallbackProviders()
+    {
+        var called = new List<Uri>();
+        var tool = new WebSearchTool(new FakeHttpHandler(req =>
+        {
+            called.Add(req.RequestUri!);
+            if (IsSearxng(req))
+                return JsonResponse(200, SearxngJson(
+                    ("JsonDocument Class", "https://learn.example/reference/jsondocument",
+                        "Represents a JSON document. Call TryGetProperty to read a named property."),
+                    ("TryGetProperty Method", "https://docs.example/api/trygetproperty",
+                        "Attempts to get a property as a JsonElement from the current JsonDocument."),
+                    ("Working with JsonDocument", "https://reference.example.io/json-document",
+                        "JsonDocument.Parse plus TryGetProperty examples for optional properties."),
+                    ("JSON property lookup", "https://api.example.dev/property-lookup",
+                        "Use TryGetProperty on a JsonDocument instead of indexing by name.")));
+            throw new InvalidOperationException($"fallback should not be called: {req.RequestUri}");
+        }));
+
+        var result = await tool.ExecuteAsync(
+            Input("JsonDocument TryGetProperty"), CreateSearxngContext(), CancellationToken.None);
+
+        result.IsError.Should().BeFalse();
+        result.Content.Should().Contain("JsonDocument Class");
+        result.Content.Should().Contain("TryGetProperty Method");
+        result.Content.Should().Contain("Sources: SearXNG. Fallback not triggered.");
+        called.Should().OnlyContain(u => u.ToString().StartsWith($"{GatewayBase}/search", StringComparison.Ordinal));
+        called.Should().NotContain(u => u.Host.Contains("duckduckgo", StringComparison.OrdinalIgnoreCase));
+        called.Should().NotContain(u => u.Host.Contains("brave", StringComparison.OrdinalIgnoreCase));
+        called.Should().NotContain(u => u.Host.Contains("mojeek", StringComparison.OrdinalIgnoreCase));
+        called.Should().NotContain(u => u.Host.Equals("en.wikipedia.org", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void MeaningfulQueryTerms_GenericWords_AreNotMeaningful()
+    {
+        var terms = WebSearchTool.MeaningfulQueryTerms(
+            "system llama use text server open windows guide news home page official wikipedia");
+        terms.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void MeaningfulQueryTerms_DistinctiveIdentifiers_AreMeaningful()
+    {
+        var terms = WebSearchTool.MeaningfulQueryTerms(
+            "System.Text.Json JsonDocument TryGetProperty llama.cpp CUDA");
+        terms.Should().Contain("jsondocument").And.Contain("trygetproperty");
+        terms.Should().Contain("cuda").And.Contain("cpp");
+        terms.Should().Contain("json");
+        terms.Should().NotContain("system").And.NotContain("text").And.NotContain("llama");
+    }
+
 }

@@ -108,8 +108,11 @@ WORKDIR /workspace
 
 # ACP server port (used when --acp-only is active).
 EXPOSE 7475
+# Loopback only. The process also clears ASPNETCORE_URLS before Kestrel
+# starts. Inside a container, a TCP relay on this port forwards to that
+# loopback listener so `docker -p 127.0.0.1:host:7475` still reaches it.
 ENV ACP_PORT=7475 \
-    ASPNETCORE_URLS=http://0.0.0.0:7475
+    ASPNETCORE_URLS=http://127.0.0.1:7475
 
 # Consumers pick their mode via env vars instead of overriding CMD:
 #   - VS Code extension / acp-smoke.sh: set OPENMONO_ACP_ONLY=1 → headless ACP.

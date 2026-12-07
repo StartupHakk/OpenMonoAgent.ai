@@ -14,16 +14,8 @@ public sealed class ThinkCommand : ICommand, ICommandArgumentSource
     public IEnumerable<(string Value, string Detail)> GetArgumentOptions(string query, Config.AppConfig config)
     {
         var profile = Profile(config, session: null);
-        if (profile.Kind == ReasoningKind.EffortLevels)
-        {
-            foreach (var level in profile.Levels)
-                yield return (level, ThinkingLevels.Describe(level));
-        }
-        else
-        {
-            yield return ("on", "Enable step-by-step reasoning");
-            yield return ("off", "Respond directly");
-        }
+        foreach (var level in profile.Levels)
+            yield return (level, ThinkingLevels.Describe(level));
     }
 
     public async Task ExecuteAsync(string[] args, CommandContext context, CancellationToken ct)
@@ -46,8 +38,6 @@ public sealed class ThinkCommand : ICommand, ICommandArgumentSource
         context.Renderer.WriteInfo($"Thinking: {ThinkingLevels.Describe(level ?? "off")}");
         if (level is not null && level != "off")
             context.Renderer.WriteInfo("Note: thinking tokens use extra context. Use /think [level] to change.");
-        if (level == "xhigh")
-            context.Renderer.WriteInfo("Tip: Use /think medium for better speed on routine coding tasks.");
     }
 
     private static SessionSettings Attach(CommandContext context)
@@ -56,7 +46,5 @@ public sealed class ThinkCommand : ICommand, ICommandArgumentSource
 
     /// <summary>Server-advertised capabilities first, name heuristics as fallback.</summary>
     private static ModelReasoningProfile Profile(Config.AppConfig config, SessionState? session)
-        => ModelReasoningProfile.Resolve(
-            session?.Model ?? config.Llm.Model,
-            config.Capabilities.Get(config.Llm.Endpoint, session?.Model) ?? config.Llm.ServerReasoning);
+        => OpenMono.Llm.ReasoningResolver.Profile(config, config.Llm.Endpoint, session?.Model ?? config.Llm.Model);
 }

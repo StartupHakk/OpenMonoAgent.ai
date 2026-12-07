@@ -37,13 +37,27 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
     public Action<string>? OnModelReported { get; set; }
     private string? _reportedModel;
 
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _rejectedEffortModels = new(StringComparer.OrdinalIgnoreCase);
+
     private readonly string _model;
 
     public OpenAiCompatClient(LlmConfig config)
+        : this(config, new HttpClient { Timeout = TimeSpan.FromMinutes(10) })
+    {
+    }
+
+    /// <summary>Test seam: supply the message handler (e.g. a canned-response handler).</summary>
+    internal OpenAiCompatClient(LlmConfig config, HttpMessageHandler handler)
+        : this(config, new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(10) })
+    {
+    }
+
+    /// <summary>Test seam: supply the HttpClient (e.g. with a canned-response handler).</summary>
+    internal OpenAiCompatClient(LlmConfig config, HttpClient http)
     {
         _endpoint = LoopbackAlias.Apply(config.Endpoint);
         _model = config.Model;
-        _http = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+        _http = http;
         EnsureRequestGate(config.MaxConcurrentRequests);
     }
 
@@ -83,10 +97,21 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
         // text-only fallback beats a dead turn.
         IReadOnlyList<Message> requestMessages = messages;
         var visionStripped = false;
+        var reasoningEffortStripped = false;
         var visionStripRequested = false;
+        var reasoningStripRequested = false;
 
+        var sentOnce = false;
         for (var attempt = 0; attempt <= MaxRetries; attempt++)
         {
+            if (sentOnce && options.BeforeRetry is { } beforeRetry)
+            {
+                try { await beforeRetry(ct); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch (Exception ex) { Log.Debug($"[LLM] before-retry hook failed ({ex.GetType().Name})"); }
+            }
+            sentOnce = true;
+
             HttpResponseMessage? response = null;
             var yieldedToCaller = false;
             string? retryableStreamError = null;
@@ -98,14 +123,35 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
                 await Task.Delay(retryDelay, ct);
             }
 
-            var requestBody = BuildRequestBody(requestMessages, tools, options, _model);
+            var resolvedModel = string.IsNullOrEmpty(options.Model) ? _model : options.Model;
+
+            // The server told us (/props modalities.vision) that this model can't take
+            // images: don't send image parts at all — swap each for a short text note.
+            if (ModelVision.Get(_endpoint, resolvedModel) == VisionState.No && ContainsImageParts(requestMessages))
+            {
+                var dropped = ModelVision.CountImages(requestMessages);
+                requestMessages = StripImageParts(requestMessages);
+                Log.Warn($"[OMA_VISION] {_endpoint} reports no vision for {resolvedModel}: {dropped} image(s) replaced by a text note");
+                if (options.OnImagesDropped is { } onDropped) await onDropped(dropped, false);
+            }
+
+            var omitEffort = reasoningEffortStripped;
+            var requestBody = BuildRequestBody(requestMessages, tools, options, _model, omitEffort);
             var requestJson = JsonSerializer.Serialize(requestBody, JsonOptions.Default);
+            if (!omitEffort)
+            {
+                var sentEffort = SentEffort(requestJson);
+                if (_rejectedEffortModels.ContainsKey($"{resolvedModel}|{sentEffort}"))
+                {
+                    requestBody = BuildRequestBody(requestMessages, tools, options, _model, true);
+                    requestJson = JsonSerializer.Serialize(requestBody, JsonOptions.Default);
+                }
+            }
 
             if (attempt == 0)
             {
                 var toolCount = tools?.ValueKind == JsonValueKind.Array ? tools.Value.GetArrayLength() : 0;
                 OnDebug?.Invoke($"[LLM] POST {_endpoint}/v1/chat/completions");
-                var resolvedModel = string.IsNullOrEmpty(options.Model) ? _model : options.Model;
                 OnDebug?.Invoke($"[LLM] Model: {resolvedModel} | Messages: {messages.Count} | Tools: {toolCount} | MaxTokens: {options.MaxTokens}");
                 Log.Debug($"LLM request: model={resolvedModel} messages={messages.Count} tools={toolCount} endpoint={_endpoint}");
 
@@ -131,15 +177,73 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
                 response = await _http.SendAsync(
                     request, HttpCompletionOption.ResponseHeadersRead, ct);
 
+                // Recoveries come first: image input on a server without vision (HTTP 500 from
+                // llama-server without mmproj, 400 elsewhere) and a rejected reasoning_effort
+                // (400) are fixed by changing the request, not by the generic 4xx/overflow
+                // rules below, which would end the request.
+                // llama-server without --mmproj answers image input with HTTP 500
+                // ("image input is not supported ... provide the mmproj"); other
+                // servers use 400. Either way it is permanent, not transient: record it,
+                // swap the images for a text note and retry exactly once.
                 if (response.StatusCode is System.Net.HttpStatusCode.InternalServerError
-                    or System.Net.HttpStatusCode.RequestEntityTooLarge)
+                        or System.Net.HttpStatusCode.BadRequest
+                    && !visionStripped && ContainsImageParts(requestMessages))
                 {
-                    var body = await response.Content.ReadAsStringAsync(ct);
-                    if (ContextOverflowException.IsOverflow(body, (int)response.StatusCode))
+                    var bodyVision = await response.Content.ReadAsStringAsync(ct);
+                    if (IsVisionUnsupportedError(bodyVision))
                     {
-                        Log.Warn($"[Overflow] Provider rejected request as context overflow (HTTP {(int)response.StatusCode}): {Truncate(body, 200)}");
+                        visionStripped = true;
+                        var dropped = ModelVision.CountImages(requestMessages);
+                        ModelVision.MarkUnsupported(_endpoint, resolvedModel);
+                        requestMessages = StripImageParts(requestMessages);
+                        Log.Warn($"[OMA_VISION] Server rejected image input (HTTP {(int)response.StatusCode}): {Truncate(bodyVision, 200)} — images replaced by a text note, retrying once");
+                        OnDebug?.Invoke("[LLM] \u26a0 This model/server has no vision support \u2014 images replaced by a text note, retrying");
+                        if (options.OnImagesDropped is { } onDropped) await onDropped(dropped, true);
+                        response.Dispose();
+                        response = null;
+                        attempt--; // recovery, not a retry — does not burn a retry slot
+                        continue;
+                    }
+                    response.Content = new StringContent(bodyVision, Encoding.UTF8, "application/json");
+                }
+
+                if (response.StatusCode == System.Net.HttpStatusCode.BadRequest && !reasoningEffortStripped
+                    && requestJson.Contains("\"reasoning_effort\"", StringComparison.Ordinal))
+                {
+                    var body400r = await response.Content.ReadAsStringAsync(ct);
+                    if (IsReasoningEffortRejected(body400r))
+                    {
+                        reasoningEffortStripped = true;
+                        _rejectedEffortModels[$"{resolvedModel}|{SentEffort(requestJson)}"] = 0;
+                        Log.Warn($"[OMA_REASONING] Server rejected reasoning_effort (HTTP 400): {Truncate(body400r, 200)} — retrying without it");
+                        OnDebug?.Invoke("[LLM] \u26a0 The server rejected the reasoning level \u2014 retrying without reasoning_effort");
+                        response.Dispose();
+                        response = null;
+                        attempt--; // recovery, not a retry
+                        continue;
+                    }
+                    response.Content = new StringContent(body400r, Encoding.UTF8, "application/json");
+                }
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    var status = (int)response.StatusCode;
+                    var body = await response.Content.ReadAsStringAsync(ct);
+                    if (ContextOverflowException.IsOverflowResponse(body, status))
+                    {
+                        Log.Warn($"[Overflow] Provider rejected request as context overflow (HTTP {status}): {Truncate(body, 200)}");
                         response.Dispose();
                         throw new ContextOverflowException(body.Length > 300 ? body[..300] : body);
+                    }
+
+                    // A 4xx (other than 408 timeout / 429 rate limit) is the request's fault —
+                    // sending the same request again cannot succeed.
+                    if (status is >= 400 and < 500 and not 408 and not 429)
+                    {
+                        Log.Warn($"[LLM] HTTP {status} — not retried: {Truncate(body, 200)}");
+                        response.Dispose();
+                        response = null;
+                        throw new NonRetryableHttpException(status, body);
                     }
                     response.Content = new StringContent(body, Encoding.UTF8, "application/json");
                 }
@@ -155,27 +259,9 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
                     continue;
                 }
 
-                if (response.StatusCode == System.Net.HttpStatusCode.BadRequest &&
-                    !visionStripped && ContainsImageParts(requestMessages))
-                {
-                    var body400 = await response.Content.ReadAsStringAsync(ct);
-                    if (IsVisionUnsupportedError(body400))
-                    {
-                        visionStripped = true;
-                        requestMessages = StripImageParts(requestMessages);
-                        Log.Warn($"[OMA_VISION] Server rejected image input (HTTP 400): {Truncate(body400, 200)} — retrying without images");
-                        OnDebug?.Invoke("[LLM] \u26a0 This model/server has no vision support \u2014 images removed from the request, retrying text-only");
-                        response.Dispose();
-                        response = null;
-                        attempt--; // recovery, not a retry — does not burn a retry slot
-                        continue;
-                    }
-                    response.Content = new StringContent(body400, Encoding.UTF8, "application/json");
-                }
-
                 response.EnsureSuccessStatusCode();
             }
-            catch (HttpRequestException ex) when (attempt < MaxRetries)
+            catch (HttpRequestException ex) when (attempt < MaxRetries && ex is not NonRetryableHttpException)
             {
                 lastException = ex;
                 pendingRetryAfter = null;
@@ -196,10 +282,24 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
 
             var streamStarted = System.Diagnostics.Stopwatch.StartNew();
             var chunkCount = 0;
+            var streamResetRetry = false;
+            var sawDone = false;
 
             using (response)
             {
-            using var stream = await response.Content.ReadAsStreamAsync(ct);
+            Stream stream;
+            try
+            {
+                stream = await response.Content.ReadAsStreamAsync(ct);
+            }
+            catch (Exception ex) when (ex is IOException or HttpRequestException && !ct.IsCancellationRequested)
+            {
+                // Reset before the body was even opened — nothing yielded, safe to retry.
+                Log.Warn($"[OMA_STREAM_RESET] Stream reset before body — retryable: {ex.Message}");
+                lastException = ex;
+                pendingRetryAfter = null;
+                continue;
+            }
             using var reader = new StreamReader(stream);
 
             var toolCalls = new Dictionary<int, ToolCallAccumulator>();
@@ -209,8 +309,37 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
             var outputTruncated = false;
 
             string? line;
-            while ((line = await reader.ReadLineAsync(ct)) is not null)
+            while (true)
             {
+                try
+                {
+                    line = await reader.ReadLineAsync(ct);
+                }
+                catch (Exception ex) when (ex is IOException or HttpRequestException && !ct.IsCancellationRequested)
+                {
+                    // Mid-stream connection reset (IOException / HttpIOException /
+                    // HttpRequestException). Once output has reached the caller, silently
+                    // re-issuing the request could duplicate tool calls already dispatched
+                    // from the partial stream — surface a distinct, non-retried failure.
+                    if (yieldedToCaller)
+                    {
+                        Log.Warn($"[OMA_STREAM_RESET] Stream reset after partial output — NOT retrying (would duplicate tool calls): {ex.Message}");
+                        OnDebug?.Invoke("[LLM] Stream reset after partial output — throwing LlmStreamResetException");
+                        throw new LlmStreamResetException(
+                            $"Connection reset while streaming after partial output: {ex.Message}",
+                            partialOutputReceived: true, inner: ex);
+                    }
+
+                    // Nothing yielded yet — identical to a failed POST: retryable, capped by MaxRetries.
+                    Log.Warn($"[OMA_STREAM_RESET] Stream reset before any output — retryable: {ex.Message}");
+                    OnDebug?.Invoke("[LLM] Stream reset before first chunk — retrying");
+                    lastException = ex;
+                    pendingRetryAfter = null;
+                    streamResetRetry = true;
+                    break;
+                }
+
+                if (line is null) break;
                 ct.ThrowIfCancellationRequested();
 
                 if (string.IsNullOrEmpty(line)) continue;
@@ -219,23 +348,30 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
                 var data = line["data: ".Length..];
                 if (data == "[DONE]")
                 {
+                    sawDone = true;
                     foreach (var tc in toolCalls.Values.Where(t => t.IsComplete))
                     {
-                        var args = tc.Arguments.ToString();
+                        var decision = DecideToolCall(tc.Name, tc.Arguments.ToString(), outputTruncated);
 
-                        // If the model hit max_tokens mid-JSON, the accumulated arguments are
-                        // truncated. Storing broken JSON in history makes the next request 400,
-                        // so drop the call and flag truncation instead.
-                        if (outputTruncated || !MessageSanitizer.IsValidJsonObject(args))
+                        if (decision.Disposition == ToolCallDisposition.Report)
                         {
+                            // Not valid JSON: do NOT execute it and do NOT store it as an
+                            // executable tool call (broken JSON in history 400s the next
+                            // request). Report it explicitly so the loop/user sees which
+                            // named call was truncated mid-arguments.
                             outputTruncated = true;
-                            OnDebug?.Invoke($"[SSE] tool_call DROPPED (truncated/invalid JSON): {tc.Name}");
-                            Log.Warn($"[OMA_TOOLCALL] Dropping truncated tool call: {tc.Name} args_len={args.Length}");
+                            OnDebug?.Invoke($"[SSE] tool_call TRUNCATED (invalid JSON): {tc.Name}");
+                            Log.Warn($"[OMA_TOOLCALL] Truncated tool call (invalid JSON): {tc.Name} args_len={decision.ArgsLength}");
+                            yield return new StreamChunk
+                            {
+                                TruncatedToolCall = new TruncatedToolCallInfo(decision.Name, decision.ArgsLength),
+                            };
                             continue;
                         }
 
+                        var args = decision.Arguments!;
                         OnDebug?.Invoke($"[SSE] tool_call: {tc.Name} {{ {args[..Math.Min(100, args.Length)]} }}");
-                        Log.Info($"[OMA_TOOLCALL] LLM generated tool call: {tc.Name} args={args[..Math.Min(200, args.Length)]}");
+                        Log.Info($"[OMA_TOOLCALL] LLM generated tool call: id={tc.Id} {tc.Name} args={SecretScanner.Redact(args[..Math.Min(200, args.Length)])}");
 
                         yield return new StreamChunk
                         {
@@ -276,7 +412,7 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
                     }
 
                     if (outputTruncated)
-                        Log.Warn("[OMA_LLM] Output truncated at max_tokens — incomplete tool calls dropped");
+                        Log.Warn("[OMA_LLM] Output truncated at max_tokens — tool calls with broken arguments were reported, not executed");
 
                     yield return new StreamChunk { IsComplete = true, OutputTruncated = outputTruncated };
                     yield break;
@@ -305,7 +441,8 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
                         var errorMsg = errorEl.TryGetProperty("message", out var msgEl)
                             ? msgEl.GetString() : "Unknown API error";
 
-                        if (ContextOverflowException.IsOverflow(errorMsg))
+                        if (ContextOverflowException.IsOverflow(errorMsg)
+                            || ContextOverflowException.IsOverflowResponse(errorEl.GetRawText(), 0))
                         {
                             Log.Warn($"[Overflow] Provider reported context overflow mid-stream: {Truncate(errorMsg, 200)}");
                             throw new ContextOverflowException(errorMsg ?? "context overflow");
@@ -316,9 +453,22 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
                         {
                             visionStripped = true;
                             visionStripRequested = true;
+                            var droppedMid = ModelVision.CountImages(requestMessages);
+                            ModelVision.MarkUnsupported(_endpoint, resolvedModel);
                             requestMessages = StripImageParts(requestMessages);
+                            if (options.OnImagesDropped is { } onDroppedMid) await onDroppedMid(droppedMid, true);
                             Log.Warn($"[OMA_VISION] Server rejected image input mid-stream: {Truncate(errorMsg, 200)} — retrying without images");
                             OnDebug?.Invoke("[LLM] \u26a0 This model/server has no vision support \u2014 images removed from the request, retrying text-only");
+                            break;
+                        }
+
+                        if (!yieldedToCaller && !reasoningEffortStripped && IsReasoningEffortRejected(errorMsg))
+                        {
+                            reasoningEffortStripped = true;
+                            reasoningStripRequested = true;
+                            _rejectedEffortModels[$"{resolvedModel}|{SentEffort(requestJson)}"] = 0;
+                            Log.Warn($"[OMA_REASONING] Server rejected reasoning_effort mid-stream: {Truncate(errorMsg, 200)} — retrying without it");
+                            OnDebug?.Invoke("[LLM] \u26a0 The server rejected the reasoning level \u2014 retrying without reasoning_effort");
                             break;
                         }
 
@@ -458,11 +608,43 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
             }
             }
 
+            if (streamResetRetry)
+                continue;
+
             if (visionStripRequested)
             {
                 visionStripRequested = false;
                 attempt--; // recovery, not a retry — does not burn a retry slot
                 continue;
+            }
+
+            if (reasoningStripRequested)
+            {
+                reasoningStripRequested = false;
+                attempt--; // recovery, not a retry — does not burn a retry slot
+                continue;
+            }
+
+            // Truncated SSE: the body ended cleanly (or was RST into EOF) before the [DONE]
+            // sentinel — a mid-stream reset that surfaced as EOF instead of an exception.
+            if (!sawDone)
+            {
+                if (yieldedToCaller)
+                {
+                    Log.Warn("[OMA_STREAM_RESET] SSE ended without [DONE] after partial output — NOT retrying (would duplicate tool calls)");
+                    OnDebug?.Invoke("[LLM] Truncated SSE after partial output — throwing LlmStreamResetException");
+                    throw new LlmStreamResetException(
+                        "The response stream ended prematurely (no [DONE] sentinel) after partial output.",
+                        partialOutputReceived: true);
+                }
+
+                if (attempt < MaxRetries)
+                {
+                    Log.Warn("[OMA_STREAM_RESET] SSE ended without [DONE] before any output — retryable");
+                    lastException = new IOException("Response stream ended prematurely (no [DONE] sentinel) before any output.");
+                    pendingRetryAfter = null;
+                    continue;
+                }
             }
 
             if (retryableStreamError is not null)
@@ -506,24 +688,54 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
                 m.Contains("does not") || m.Contains("without"));
     }
 
+    /// <summary>
+    /// Heuristic: does this provider error text indicate the server rejected the
+    /// reasoning_effort value?
+    /// </summary>
+    internal static bool IsReasoningEffortRejected(string? body)
+    {
+        if (string.IsNullOrWhiteSpace(body)) return false;
+        var m = body.ToLowerInvariant();
+        if (!m.Contains("reasoning_effort") && !m.Contains("reasoning effort")) return false;
+        return m.Contains("not supported") || m.Contains("unsupported") || m.Contains("unexpected") ||
+               m.Contains("supported levels") || m.Contains("supported efforts") || m.Contains("invalid");
+    }
+
     private static bool ContainsImageParts(IReadOnlyList<Message> msgs) =>
         msgs.Any(m => m.ContentParts is { Count: > 0 } parts && parts.Any(p => p is ImagePart));
 
     /// <summary>
-    /// Copy of the message list with every ImagePart removed. Text-only servers
-    /// still see all text context; an image-only message degrades to its text
-    /// content (possibly empty), matching how null-content user messages are sent.
+    /// Copy of the message list with every ImagePart replaced by a short text note
+    /// ("an image was attached but this model can't see it"). The model still sees
+    /// all text context and knows an image existed; session history is untouched.
     /// </summary>
     private static IReadOnlyList<Message> StripImageParts(IReadOnlyList<Message> msgs) =>
-        msgs.Select(m => m.ContentParts is { Count: > 0 } parts && parts.Any(p => p is ImagePart)
-            ? m with { ContentParts = parts.Where(p => p is not ImagePart).ToList() }
-            : m).ToList();
+        ModelVision.ReplaceImages(msgs);
 
-    private static object BuildRequestBody(
+    private static string? SentEffort(string requestJson)
+    {
+        using var doc = JsonDocument.Parse(requestJson);
+        var root = doc.RootElement;
+        if (root.ValueKind == JsonValueKind.Object)
+        {
+            if (root.TryGetProperty("reasoning_effort", out var effort)
+                && effort.ValueKind == JsonValueKind.String)
+                return effort.GetString();
+            if (root.TryGetProperty("chat_template_kwargs", out var kwargs)
+                && kwargs.ValueKind == JsonValueKind.Object
+                && kwargs.TryGetProperty("reasoning_effort", out var kwEffort)
+                && kwEffort.ValueKind == JsonValueKind.String)
+                return kwEffort.GetString();
+        }
+        return null;
+    }
+
+    internal static object BuildRequestBody(
         IReadOnlyList<Message> messages,
         JsonElement? tools,
         LlmOptions options,
-        string configModel)
+        string configModel,
+        bool omitReasoningEffort = false)
     {
         var model = string.IsNullOrEmpty(options.Model) ? configModel : options.Model;
 
@@ -589,8 +801,10 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
             {
                 ["enable_thinking"] = options.EnableThinking.Value,
             };
-            if (options.ReasoningEffort is { Length: > 0 })
-                kwargs["reasoning_effort"] = ModelReasoningProfile.NormalizeTemplateEffort(model, options.ReasoningEffort);
+            if (!omitReasoningEffort && options.ReasoningEffort is { Length: > 0 })
+                kwargs["reasoning_effort"] = options.ReasoningEffortVerified
+                    ? options.ReasoningEffort
+                    : ModelReasoningProfile.NormalizeTemplateEffort(model, options.ReasoningEffort);
             if (options.PreserveThinking.HasValue)
                 kwargs["preserve_thinking"] = options.PreserveThinking.Value;
             body["chat_template_kwargs"] = kwargs;
@@ -599,15 +813,18 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
         // Strata (Qwen3.8-Flash-Next, see docs/STRATA.md) honors a top-level
         // "reasoning_effort" (none|low|medium|high) instead of
         // chat_template_kwargs. llama.cpp ignores unknown top-level fields, so
-        // sending both keeps one client working on either backend.
-        // Inkling templates reject "high"; that clamp is model-specific and
-        // does not change the Qwen xhigh→high rule.
-        if (options.EnableThinking.HasValue || options.ReasoningEffort is { Length: > 0 })
+        // sending both keeps one client working on either backend. Never guess a
+        // value: only send what the user chose (normalized when unverified), or
+        // "none" when thinking is explicitly off.
+        if (!omitReasoningEffort)
         {
-            var effort = !string.IsNullOrEmpty(options.ReasoningEffort)
-                ? options.ReasoningEffort
-                : options.EnableThinking == true ? "medium" : "none";
-            body["reasoning_effort"] = ModelReasoningProfile.NormalizeTopLevelEffort(model, effort);
+            string? effort = null;
+            if (!string.IsNullOrEmpty(options.ReasoningEffort))
+                effort = options.ReasoningEffortVerified ? options.ReasoningEffort : ModelReasoningProfile.NormalizeTopLevelEffort(model, options.ReasoningEffort);
+            else if (options.EnableThinking == false)
+                effort = "none";
+            // Thinking on with no chosen level: send nothing and let the template use its own default. Never guess a value.
+            if (effort is not null) body["reasoning_effort"] = effort;
         }
 
         if (tools.HasValue && tools.Value.ValueKind == JsonValueKind.Array &&
@@ -630,6 +847,39 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
     }
 
     public void Dispose() => _http.Dispose();
+
+    /// <summary>What to do with a finished tool-call accumulator whose arguments may or may not
+    /// be complete JSON.</summary>
+    internal enum ToolCallDisposition
+    {
+        /// <summary>Arguments are a valid JSON object — execute/store normally.</summary>
+        Keep,
+        /// <summary>Arguments are not valid JSON — report the partial (name + args length), never execute.</summary>
+        Report,
+    }
+
+    internal readonly record struct ToolCallDecision(
+        ToolCallDisposition Disposition,
+        string Name,
+        string? Arguments,
+        int ArgsLength);
+
+    /// <summary>
+    /// Decides the fate of one accumulated tool call at stream end. A well-formed JSON object
+    /// is kept even when the stream also hit the output token limit — max_tokens alone is not
+    /// a reason to discard a complete call. Anything that is not a valid JSON object is
+    /// reported rather than executed or silently dropped. We deliberately do NOT try to
+    /// "conservatively complete" broken arguments: the truncation point almost always sits
+    /// inside a string payload (e.g. a FileWrite body), so closing the braces would invent
+    /// content.
+    /// </summary>
+    internal static ToolCallDecision DecideToolCall(string name, string args, bool outputTruncated)
+    {
+        if (MessageSanitizer.IsValidJsonObject(args))
+            return new ToolCallDecision(ToolCallDisposition.Keep, name, args, args.Length);
+
+        return new ToolCallDecision(ToolCallDisposition.Report, name, null, args.Length);
+    }
 
     private sealed class ToolCallAccumulator
     {

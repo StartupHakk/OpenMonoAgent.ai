@@ -6,6 +6,27 @@ public sealed class SessionMetadata
 {
     public FileHistory? FileHistory { get; set; }
     public TokenTracker? TokenTracker { get; set; }
+    /// <summary>
+    /// Estimated tokens of the tool definitions sent with the latest request (runtime only).
+    /// Lets usage reporters compute the same checkpoint/compaction thresholds as the loop.
+    /// </summary>
+    public int ToolDefTokens { get; set; }
+
+    /// <summary>
+    /// Context window recorded in the session header the last time it was saved (runtime copy;
+    /// the live window is <see cref="SessionState.EffectiveContext"/>, re-resolved per process).
+    /// </summary>
+    public int? PersistedContextSize { get; set; }
+
+    /// <summary>Source of <see cref="PersistedContextSize"/> ("server" | "configured" | "unknown").</summary>
+    public string? PersistedContextSizeSource { get; set; }
+
+    /// <summary>
+    /// Set when the session was loaded from disk and its window has not been reconciled with
+    /// the backend serving it in this process yet (runtime only). Cleared by
+    /// <see cref="SessionSettings.ReconcileContextWindowAsync"/>.
+    /// </summary>
+    public bool WindowReconcilePending { get; set; }
     public bool PlanMode { get; set; }
     /// <summary>
     /// True when this session can act on the whole host (HOST_EXEC via the
@@ -65,12 +86,13 @@ public sealed class SessionMetadata
     public bool AwaitingEscalationAck { get; set; }
 
     /// <summary>
-    /// Per-session context window (tokens) adopted when the session switches to a
-    /// backend whose server advertises a different n_ctx. Null = follow the global
-    /// settings value. Per-session so one ACP session's backend switch cannot warp
-    /// another session's context gauge or compaction threshold.
+    /// Set by <see cref="SessionSettings.ApplyBackendModelAsync"/> when a backend/model
+    /// switch left the current context estimate above the new window's checkpoint
+    /// threshold. The conversation loop folds history (checkpoint, else compaction)
+    /// before its next LLM request, then clears this back to null. Optional/nullable so
+    /// older session files load unchanged.
     /// </summary>
-    public int? ContextWindow { get; set; }
+    public bool? PendingContextShrink { get; set; }
 
     /// <summary>
     /// Monotonic revision of the mutable session settings (thinking, host mode,

@@ -33,6 +33,14 @@ public sealed record Message
     /// session files simply lack the field and render none.
     /// </summary>
     public string? Model { get; init; }
+    /// <summary>
+    /// True for harness-injected steering text (guard nudges, stop notices, stream-reset
+    /// notes, session-state notices). It is model context only: the transcript projection
+    /// never shows it as a chat message. Omitted from the session file when false; older
+    /// sessions lack it and are recognised by <see cref="InternalNotices"/> instead.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool IsInternal { get; init; }
     public DateTime Timestamp { get; init; } = DateTime.UtcNow;
 }
 

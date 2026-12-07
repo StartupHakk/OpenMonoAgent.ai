@@ -25,6 +25,21 @@ public sealed class PlaybookExecutor : IDisposable
 
     private ContextUsageRecorder? _recorder;
 
+    /// <summary>
+    /// Per-invocation routing: the client, model, server reasoning info and context window
+    /// of the session that invoked the playbook. AsyncLocal so concurrent invocations from
+    /// different sessions never see each other's values; null = constructor defaults.
+    /// </summary>
+    public sealed record PlaybookCallRouting(
+        ILlmClient? Llm, string? Model, ServerReasoningInfo? ServerReasoning, int? ContextSize);
+
+    private static readonly AsyncLocal<PlaybookCallRouting?> _routing = new();
+
+    private ILlmClient Llm => _routing.Value?.Llm ?? _llm;
+    private string StepModel => _routing.Value?.Model is { Length: > 0 } m ? m : _config.Llm.Model;
+    private ServerReasoningInfo? StepServerReasoning => _routing.Value?.ServerReasoning;
+    private int StepContextSize => _routing.Value?.ContextSize is > 0 and var c ? c : _config.Llm.ContextSize;
+
     public PlaybookExecutor(
         ILlmClient llm,
         ToolRegistry tools,
@@ -49,6 +64,9 @@ public sealed class PlaybookExecutor : IDisposable
             renderer,
             config,
             _session);
+        // Agent/Playbook tools invoked from a step follow the step's routed client.
+        if (_dispatcher.LlmClientFactory is null)
+            _dispatcher.LlmClientFactory = () => Llm;
     }
 
     public void Dispose()
@@ -117,11 +135,32 @@ public sealed class PlaybookExecutor : IDisposable
 
     public sealed record PlaybookAbortInfo(string ErrorCode, string StepId, string Detail);
 
+    /// <summary>
+    /// Null when the step's validation script may run. Scripts of global playbooks
+    /// (~/.openmono/playbooks) are the user's own and always run; a workspace playbook comes with
+    /// the repository, so its script runs only when the workspace is trusted and the script has
+    /// the exact content that was trusted (see WorkspaceTrust, ProjectTrustFiles).
+    /// </summary>
+    internal static string? ScriptHeldReason(AppConfig config, PlaybookDefinition playbook, string scriptPath)
+    {
+        if (string.Equals(playbook.Scope, "global", StringComparison.OrdinalIgnoreCase)) return null;
+        var full = Path.GetFullPath(scriptPath);
+        if (WorkspaceTrust.IsProjectFileTrusted(config, full, out var reason)) return null;
+        var key = ProjectHeldFieldsText.Clean(WorkspaceTrust.ProjectFileKey(config.WorkingDirectory, full));
+        return $"validation script {key} was held, not run: {reason}. Scripts from a workspace playbook run only " +
+               "in a trusted workspace, with the content you trusted. Review the script, then trust the workspace " +
+               "(answer [t] at the start-up prompt, or run `openmono config trust grant` in this folder on the host) " +
+               "and start a new session.";
+    }
+
     public static class PlaybookAbortCodes
     {
         public const string DoomLoopEscalated = "doom_loop_escalated";
         public const string GateRefused = "gate_refused";
         public const string ScriptFailed = "script_failed";
+        /// <summary>A workspace playbook's validation script was not run: the workspace is not
+        /// trusted, or the script is new or changed since it was trusted.</summary>
+        public const string ScriptHeld = "script_held";
         public const string DependencyMissing = "dependency_missing";
         public const string ParameterError = "parameter_error";
         public const string StepFailed = "step_failed";
@@ -135,6 +174,30 @@ public sealed class PlaybookExecutor : IDisposable
     /// step-error → abort-code mapping below keys off this (it cannot carry a code directly
     /// because RunStepAsync only returns an error string).</summary>
     public const string ToolLoopExhaustedMarker = "maximum tool loop count";
+
+    /// <summary>
+    /// Runs the playbook with the invoking session's client/model/reasoning/window
+    /// (sub-requests then hit the session backend instead of the process default).
+    /// </summary>
+    public async Task<PlaybookExecResult> ExecuteDetailedAsync(
+        PlaybookDefinition playbook,
+        Dictionary<string, object> parameters,
+        PlaybookState? resumeFrom,
+        string sessionId,
+        PlaybookCallRouting? routing,
+        CancellationToken ct)
+    {
+        var previous = _routing.Value;
+        _routing.Value = routing;
+        try
+        {
+            return await ExecuteDetailedAsync(playbook, parameters, resumeFrom, sessionId, ct);
+        }
+        finally
+        {
+            _routing.Value = previous;
+        }
+    }
 
     public async Task<PlaybookExecResult> ExecuteDetailedAsync(
         PlaybookDefinition playbook,
@@ -264,7 +327,7 @@ public sealed class PlaybookExecutor : IDisposable
             _renderer.WriteInfo($"Playbook: {playbook.Name} v{playbook.Version}{thinkLabel}{retryLabel}");
             if (logPath is not null)
             {
-                log!.WriteLine($"=== Playbook '{playbook.Name}' v{playbook.Version} — run {runId} — started {DateTime.UtcNow:O} ===");
+                WriteLog(log, $"=== Playbook '{playbook.Name}' v{playbook.Version} — run {runId} — started {DateTime.UtcNow:O} ===");
                 _renderer.WriteInfo($"  Logging raw output to {logPath}");
             }
 
@@ -296,7 +359,7 @@ public sealed class PlaybookExecutor : IDisposable
                 _renderer.WriteInfo($"  Step '{step.Id}' — running...");
 
                 var stepContent = await GetStepContentAsync(step, playbook, state, ct);
-                log?.WriteLine($"\n--- [{DateTime.UtcNow:O}] Step '{step.Id}' — prompt ---\n{stepContent}");
+                WriteLog(log, $"\n--- [{DateTime.UtcNow:O}] Step '{step.Id}' — prompt ---\n{stepContent}");
 
                 if (step.Gate != GateType.None && playbook.SkipPermissions)
                 {
@@ -321,10 +384,24 @@ public sealed class PlaybookExecutor : IDisposable
                 }
 
                 _recorder?.BeginStep(step.Id);
-                var (output, stepError) = await RunStepAsync(step, stepContent, playbook, state, progressLabel, ct);
+                string output;
+                string? stepError;
+                try
+                {
+                    (output, stepError) = await RunStepAsync(step, stepContent, playbook, state, progressLabel, ct);
+                }
+                catch (Exception ex)
+                {
+                    // Abort by exception (overflow after the retry, cancellation, crash): the log
+                    // still gets what the step produced, then the error.
+                    WriteStepFailure(log, step.Id, ex is OperationCanceledException
+                        ? "cancelled"
+                        : $"{ex.GetType().Name}: {ex.Message}");
+                    throw;
+                }
                 if (stepError is not null)
                 {
-                    log?.WriteLine($"--- Step '{step.Id}' — ERROR ---\n{stepError}");
+                    WriteStepFailure(log, step.Id, stepError);
                     _renderer.WriteWarning($"  Step '{step.Id}' aborted — {stepError}");
                     _recorder?.CompleteStep(step.Id);
                     var code = stepError.Contains(ToolLoopExhaustedMarker, StringComparison.Ordinal)
@@ -335,13 +412,19 @@ public sealed class PlaybookExecutor : IDisposable
                     return new PlaybookExecResult($"Playbook '{playbook.Name}' aborted at step '{step.Id}'.\n{stepError}",
                         new PlaybookAbortInfo(code, step.Id, stepError));
                 }
-                log?.WriteLine($"--- Step '{step.Id}' — output ---\n{output}");
+                WriteLog(log, $"--- Step '{step.Id}' — output ---\n{output}");
 
                 if (step.Script is not null)
                 {
                     var scriptPath = Path.Combine(playbook.BasePath, step.Script);
                     if (File.Exists(scriptPath))
                     {
+                        if (ScriptHeldReason(_config, playbook, scriptPath) is { } held)
+                        {
+                            _renderer.WriteWarning($"  Step '{step.Id}' aborted — {held}");
+                            return new PlaybookExecResult($"Playbook '{playbook.Name}' aborted at step '{step.Id}'.\n{held}",
+                                new PlaybookAbortInfo(PlaybookAbortCodes.ScriptHeld, step.Id, held));
+                        }
                         var (exit, stdout, stderr) = await Utils.ProcessRunner.RunAsync(
                             $"bash \"{scriptPath}\"", _config.WorkingDirectory, ct: ct);
                         if (exit != 0)
@@ -365,7 +448,7 @@ public sealed class PlaybookExecutor : IDisposable
             }
 
             _renderer.WriteInfo($"Playbook '{playbook.Name}' completed ({state.CompletedSteps.Count} steps)");
-            log?.WriteLine($"=== Playbook '{playbook.Name}' completed {DateTime.UtcNow:O} ({state.CompletedSteps.Count} steps) ===");
+            WriteLog(log, $"=== Playbook '{playbook.Name}' completed {DateTime.UtcNow:O} ({state.CompletedSteps.Count} steps) ===");
             if (_recorder is not null) _recorder.Aborted = false;
             return new PlaybookExecResult(finalOutput.Length > 0 ? finalOutput.ToString() : "Playbook completed.", Abort: null);
         }
@@ -387,6 +470,51 @@ public sealed class PlaybookExecutor : IDisposable
                 _renderer.WriteWarning($"PopPlaybookScope failed — scope stack corrupted: {ex.Message}");
             }
         }
+    }
+
+    /// <summary>Running transcript of the current step (assistant text, tool calls, tool result
+    /// previews), kept so the abort/error path can flush what the step produced before failing.</summary>
+    private StringBuilder _stepTranscript = new();
+
+    /// <summary>Max chars of one tool result kept in the step transcript.</summary>
+    internal const int TranscriptResultPreviewChars = 2048;
+
+    /// <summary>Every playbook-log write goes through the existing secret masking.</summary>
+    private static void WriteLog(StreamWriter? log, string text)
+    {
+        if (log is null) return;
+        try
+        {
+            log.WriteLine(SecretScanner.Redact(text));
+        }
+        catch (Exception ex)
+        {
+            Log.Debug($"playbook log write failed ({ex.GetType().Name})");
+        }
+    }
+
+    /// <summary>Flushes the step transcript and the error, like the success path writes the output.</summary>
+    private void WriteStepFailure(StreamWriter? log, string stepId, string error)
+    {
+        if (log is null) return;
+        WriteLog(log, $"--- Step '{stepId}' — transcript (until failure) ---\n{_stepTranscript}");
+        WriteLog(log, $"--- Step '{stepId}' — ERROR ---\n{error}");
+        try { log.Flush(); } catch { }
+    }
+
+    private void TranscriptToolCalls(IEnumerable<ToolCall> calls)
+    {
+        foreach (var call in calls)
+            _stepTranscript.AppendLine($"\n[Tool call: {call.Name}({LocalToolExecutor.SummarizeToolArgs(call.Arguments)}) id={call.Id}]");
+    }
+
+    private void TranscriptToolResult(ToolCall call, ToolResult toolResult)
+    {
+        var content = toolResult.Content ?? "";
+        var preview = content.Length > TranscriptResultPreviewChars
+            ? content[..TranscriptResultPreviewChars] + $"… [{content.Length - TranscriptResultPreviewChars} more chars]"
+            : content;
+        _stepTranscript.AppendLine($"[Tool result: {call.Name} id={call.Id} class={toolResult.Class}]\n{preview}");
     }
 
     private static string BuildLogPath(string dataDirectory, string playbookName, string runId)
@@ -497,29 +625,37 @@ public sealed class PlaybookExecutor : IDisposable
         // reasoning models so llama.cpp never falls back to the chat template's own default,
         // and the thinking sampler overrides (ThinkingTemperature/TopP) apply exactly when
         // thinking is on — thinking models degenerate at low temperature.
-        var profile = ModelReasoningProfile.Resolve(_config.Llm.Model);
+        var stepModel = StepModel;
+        // A routed step uses what its backend reported; otherwise the shared resolver
+        // (capability cache, then the startup probe for the default endpoint).
+        var profile = ModelReasoningProfile.Resolve(stepModel,
+            StepServerReasoning ?? (_routing.Value is null
+                ? OpenMono.Llm.ReasoningResolver.Info(_config, _config.Llm.Endpoint, stepModel)
+                : null));
         var thinkLevel = playbook.Thinking;
         if (thinkLevel is not null && thinkLevel != "off")
         {
             if (profile.Kind == ReasoningKind.None)
             {
-                _renderer.WriteWarning($"Playbook '{playbook.Name}' declares 'thinking: {thinkLevel}' but model '{_config.Llm.Model}' has no reasoning support — ignored.");
+                _renderer.WriteWarning($"Playbook '{playbook.Name}' declares 'thinking: {thinkLevel}' but model '{stepModel}' has no reasoning support — ignored.");
                 thinkLevel = null;
             }
             else if (profile.Kind == ReasoningKind.EffortLevels
                      && !profile.Levels.Contains(thinkLevel, StringComparer.OrdinalIgnoreCase))
             {
-                _renderer.WriteWarning($"Playbook '{playbook.Name}' declares unknown 'thinking: {thinkLevel}' for model '{_config.Llm.Model}' (expected: {string.Join(", ", profile.Levels)}) — falling back to '{profile.DefaultLevel}'.");
-                thinkLevel = profile.DefaultLevel;
+                var levels = string.Join(", ", profile.Levels);
+                var declared = thinkLevel;
+                thinkLevel = ModelReasoningProfile.NearestLevel(thinkLevel, profile.Levels, profile.DefaultLevel);
+                _renderer.WriteWarning($"Playbook '{playbook.Name}' declares unknown 'thinking: {declared}' for model '{stepModel}' (server reports: {levels}) — using '{thinkLevel}'.");
             }
         }
         var thinkingEnabled = profile.Kind != ReasoningKind.None && thinkLevel is not null && thinkLevel != "off";
-        var requestEffort = ModelReasoningProfile.SelectRequestEffort(
-            _config.Llm.ReasoningEffort, thinkLevel, thinkingEnabled, profile.Kind);
+        var effort = ModelReasoningProfile.SelectRequestEffort(profile, _config.Llm.ReasoningEffort, thinkLevel, thinkingEnabled);
+        var requestEffort = effort.Effort;
         var enableThinking = thinkingEnabled || ModelReasoningProfile.IsActiveEffort(requestEffort);
         var options = new LlmOptions
         {
-            Model = _config.Llm.Model,
+            Model = stepModel,
             Temperature = thinkingEnabled && profile.ThinkingTemperature is { } tt ? tt : (playbook.Temperature ?? _config.Llm.Temperature),
             TopP = thinkingEnabled && profile.ThinkingTopP is { } ttp ? ttp : _config.Llm.TopP,
             MaxTokens = _config.Llm.MaxOutputTokens,
@@ -527,10 +663,12 @@ public sealed class PlaybookExecutor : IDisposable
                 ? null
                 : enableThinking,
             ReasoningEffort = requestEffort,
+            ReasoningEffortVerified = effort.Verified,
             PreserveThinking = profile.PreserveThinking && thinkingEnabled,
         };
 
         var result = new StringBuilder();
+        _stepTranscript = new StringBuilder();
         var lastTurnText = "";
         var maxToolLoops = playbook.MaxToolLoops;
         var toolLoopCount = 0;
@@ -539,8 +677,13 @@ public sealed class PlaybookExecutor : IDisposable
         // streak so the counter starts clean for this step's tool calls.
         _dispatcher.ResetDoomLoop($"playbook '{playbook.Name}' step '{step.Id}' start");
 
+        var overflowRetried = false;
         while (toolLoopCount < maxToolLoops)
         {
+            // Same pre-request budget rule as the main loop: keep the step history under the
+            // compaction threshold of the window that serves this session.
+            TrimStepHistoryToBudget(messages, toolDefs, StepContextSize);
+
             var pendingToolCalls = new List<ToolCall>();
             var textContent = new StringBuilder();
             var receivedFirstChunk = false;
@@ -559,7 +702,9 @@ public sealed class PlaybookExecutor : IDisposable
 
             try
             {
-                await foreach (var chunk in _llm.StreamChatAsync(messages, toolDefs, options, ct))
+            try
+            {
+                await foreach (var chunk in Llm.StreamChatAsync(messages, toolDefs, options, ct))
                 {
                     if (!indicatorCts.IsCancellationRequested)
                     {
@@ -618,6 +763,17 @@ public sealed class PlaybookExecutor : IDisposable
                 await indicatorTask;
                 _renderer.ClearWaitingIndicator();
             }
+            }
+            catch (ContextOverflowException ex) when (!overflowRetried)
+            {
+                // The server rejected the step prompt as too large: trim the oldest tool
+                // results (artifact ids are kept so the model can re-read them) and retry once.
+                overflowRetried = true;
+                var trimmed = TrimOldestToolResults(messages, keepLast: 1);
+                _renderer.WriteWarning(
+                    $"  Step '{step.Id}' exceeded the context window ({ex.Message}); trimmed {trimmed} older tool result(s) and retrying once.");
+                continue;
+            }
 
             if (thinkingStarted && !thinkingCollapsed)
                 _renderer.CollapseThinking(thinkingChars);
@@ -625,6 +781,7 @@ public sealed class PlaybookExecutor : IDisposable
             _renderer.EndAssistantResponse();
             _renderer.ShowToolProgress(progressLabel);
             result.Append(textContent);
+            _stepTranscript.Append(textContent);
             lastTurnText = textContent.ToString();
 
             _recorder?.Record(step.Id, ContextCallSource.Step, usagePrompt, usageCompletion, usageCached,
@@ -663,6 +820,7 @@ public sealed class PlaybookExecutor : IDisposable
 
                 // Execute only the allowed calls
                 var allowedCalls = pendingToolCalls.Where(c => !disallowedCalls.Any(dc => dc.Id == c.Id)).ToList();
+                TranscriptToolCalls(pendingToolCalls);
                 var allowedResults = await _dispatcher.ExecuteToolCallsAsync(allowedCalls, ct);
                 var allowedIdx = 0;
                 foreach (var call in allowedCalls)
@@ -685,10 +843,12 @@ public sealed class PlaybookExecutor : IDisposable
                         ToolCallId = call.Id
                     });
                     result.AppendLine($"\n[Tool: {call.Name}]\n{toolResult.Content}");
+                    TranscriptToolResult(call, toolResult);
                 }
             }
             else
             {
+                TranscriptToolCalls(pendingToolCalls);
                 var toolResults = await _dispatcher.ExecuteToolCallsAsync(pendingToolCalls, ct);
 
                 for (var i = 0; i < pendingToolCalls.Count; i++)
@@ -711,6 +871,7 @@ public sealed class PlaybookExecutor : IDisposable
                     });
 
                     result.AppendLine($"\n[Tool: {call.Name}]\n{toolResult.Content}");
+                    TranscriptToolResult(call, toolResult);
 
                     // Tier-3 doom-loop: the agent is stuck repeating identical calls. Bail out of
                     // the tool loop so the step can be aborted and surfaced to the user instead of
@@ -748,6 +909,54 @@ public sealed class PlaybookExecutor : IDisposable
     /// response_format, so on llama.cpp/OpenAI-compat providers this correction is itself guaranteed
     /// to come back valid (at most one retry ever needed there). Providers that ignore response_format
     /// (e.g. Anthropic) fall back to prompt-based correction for up to 3 attempts.</summary>
+    /// <summary>Placeholder for a tool result removed to fit the window; keeps the artifact id.</summary>
+    internal static string TrimmedToolResultPlaceholder(string original)
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(original, @"artifact\s+([a-z0-9_\-]+)");
+        return m.Success
+            ? $"[Tool result trimmed to fit the context window — was {original.Length} chars; artifact {m.Groups[1].Value}, use ReadOutput]"
+            : $"[Tool result trimmed to fit the context window — was {original.Length} chars]";
+    }
+
+    /// <summary>
+    /// Replaces the oldest tool results with placeholders, leaving the last
+    /// <paramref name="keepLast"/> tool messages intact. Returns how many were trimmed.
+    /// </summary>
+    internal static int TrimOldestToolResults(List<Message> messages, int keepLast, int? maxToTrim = null)
+    {
+        var toolIdx = messages
+            .Select((m, i) => (m, i))
+            .Where(x => x.m.Role == MessageRole.Tool && !(x.m.Content ?? "").StartsWith("[Tool result trimmed", StringComparison.Ordinal))
+            .Select(x => x.i)
+            .ToList();
+        var candidates = toolIdx.Take(Math.Max(0, toolIdx.Count - keepLast)).ToList();
+        if (maxToTrim is { } cap) candidates = candidates.Take(cap).ToList();
+        foreach (var i in candidates)
+        {
+            var m = messages[i];
+            messages[i] = new Message
+            {
+                Role = MessageRole.Tool,
+                ToolCallId = m.ToolCallId,
+                ToolName = m.ToolName,
+                Content = TrimmedToolResultPlaceholder(m.Content ?? ""),
+            };
+        }
+        return candidates.Count;
+    }
+
+    /// <summary>Trims oldest tool results one at a time while the estimate exceeds 80% of the window.</summary>
+    internal static int TrimStepHistoryToBudget(List<Message> messages, JsonElement? toolDefs, int contextSize)
+    {
+        if (contextSize <= 0) return 0;
+        var threshold = (int)(contextSize * 0.80);
+        var trimmed = 0;
+        while (TokenEstimate.EstimatePayload(messages, toolDefs) > threshold
+               && TrimOldestToolResults(messages, keepLast: 1, maxToTrim: 1) == 1)
+            trimmed++;
+        return trimmed;
+    }
+
     private async Task<(string Output, string? Error)> EnforceJsonOutputAsync(
         JsonElement schema,
         List<Message> messages,
@@ -783,7 +992,7 @@ public sealed class PlaybookExecutor : IDisposable
 
             var retryText = new StringBuilder();
             int usagePrompt = 0, usageCompletion = 0, usageCached = 0;
-            await foreach (var chunk in _llm.StreamChatAsync(messages, tools: null, correctionOptions, ct))
+            await foreach (var chunk in Llm.StreamChatAsync(messages, tools: null, correctionOptions, ct))
             {
                 if (chunk.TextDelta is not null)
                 {

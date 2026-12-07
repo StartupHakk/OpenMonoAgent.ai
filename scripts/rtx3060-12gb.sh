@@ -38,6 +38,8 @@ MARKER="$STATE_DIR/rtx3060-12gb.env"
 STRATA_ENV="$STATE_DIR/strata.env"
 SETTINGS="${OPENMONO_SETTINGS_FILE:-$STATE_DIR/settings.json}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/lib/curl-key.sh
+source "$SCRIPT_DIR/lib/curl-key.sh"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 DOCKER_ENV="$REPO_DIR/docker/.env"
 OC_SRC="$SCRIPT_DIR/rtx3060-oc.py"
@@ -216,9 +218,26 @@ read_api_key() {
         key="$(sed -n 's/^LLAMA_API_KEY=//p' "$DOCKER_ENV" | head -1)"
     fi
     if [[ -z "$key" && -f "$SETTINGS" ]] && command -v jq >/dev/null 2>&1; then
-        key="$(jq -r '.llm.api_key // empty' "$SETTINGS" 2>/dev/null || true)"
+        # shellcheck source=lib/secrets.sh
+        declare -F om_bk_managed_key >/dev/null || source "$SCRIPT_DIR/lib/secrets.sh"
+        key="$(om_bk_managed_key "$(dirname "$SETTINGS")")"
+        if [[ -z "$key" ]]; then
+            # Older install: the local server's key was the default backend's — but only when that
+            # default is this machine's own (a relay default's key is not the server key).
+            local _bkd _dn; _bkd="$(dirname "$SETTINGS")"; _dn="$(om_bk_default_name "$_bkd")"
+            if [[ -z "$_dn" ]] || om_bk_is_loopback "$(om_bk_field "$_bkd" "$_dn" endpoint)"; then
+                key="$(om_default_key_get "$SETTINGS")"
+            fi
+        fi
     fi
     printf '%s' "$key"
+}
+
+# Keep the 0600 key file the gateway reads (docker/.llama-api-key) in step.
+_write_key_file() {
+    declare -F om_llama_key_file_write >/dev/null || source "$SCRIPT_DIR/lib/llama-key.sh"
+    om_llama_key_file_write "$(om_llama_key_file_path "$(dirname "$DOCKER_ENV")")" "$1" \
+        || warn "Could not write the inference key file $(om_llama_key_file_path "$(dirname "$DOCKER_ENV")")"
 }
 
 # Read LLAMA_API_KEY like the regular install flow does — and when it is
@@ -232,6 +251,7 @@ ensure_api_key() {
     local key
     key="$(read_api_key)"
     if [[ -n "$key" ]]; then
+        _write_key_file "$key" >&2
         printf '%s' "$key"
         return 0
     fi
@@ -247,6 +267,7 @@ ensure_api_key() {
         chmod 0600 "$tmp" 2>/dev/null || true
         if mv "$tmp" "$DOCKER_ENV" 2>/dev/null; then
             chmod 0600 "$DOCKER_ENV" 2>/dev/null || true
+            _write_key_file "$key" >&2
         else
             rm -f "$tmp"
             return 0
@@ -254,17 +275,13 @@ ensure_api_key() {
     else
         return 0
     fi
-    # Mirror into settings.json only when that file already exists (setup
-    # writes the key itself when it does not — same rule as openmono).
+    # Mirror into the managed local backend's key (backend-secrets.json, 0600 —
+    # never settings.json) only when settings.json already exists (setup writes
+    # the key itself when it does not — same rule as openmono).
     if [[ -f "$SETTINGS" ]] && command -v jq >/dev/null 2>&1; then
-        local stmp="$SETTINGS.tmp"
-        if ( umask 077; jq '.llm = (.llm // {}) | .llm.api_key = '"$(printf '%s' "$key" | jq -Rs .)" \
-                "$SETTINGS" > "$stmp" 2>/dev/null ); then
-            chmod 0600 "$stmp" 2>/dev/null || true
-            mv "$stmp" "$SETTINGS" 2>/dev/null || rm -f "$stmp"
-        else
-            rm -f "$stmp"
-        fi
+        # shellcheck source=lib/secrets.sh
+        source "$SCRIPT_DIR/lib/secrets.sh"
+        om_bk_set_managed_key "$SETTINGS" "$key" || true
     fi
     info "Generated LLAMA_API_KEY (shared gateway bearer)"
     printf '%s' "$key"
@@ -366,13 +383,8 @@ clamp_context() {
 healthy() {
     local port="$1" key code body
     key="$(read_api_key)"
-    if [[ -n "$key" ]]; then
-        code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 -H "Authorization: Bearer $key" "http://127.0.0.1:${port}/health" || true)"
-        body="$(curl -s --max-time 3 -H "Authorization: Bearer $key" "http://127.0.0.1:${port}/v1/models" || true)"
-    else
-        code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:${port}/health" || true)"
-        body="$(curl -s --max-time 3 "http://127.0.0.1:${port}/v1/models" || true)"
-    fi
+    code="$(om_bearer_curl "$key" -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:${port}/health" || true)"
+    body="$(om_bearer_curl "$key" -s --max-time 3 "http://127.0.0.1:${port}/v1/models" || true)"
     [[ "$code" == "200" ]] && return 0
     [[ "$body" == *loaded* || "$body" == *'"id"'* ]]
 }
@@ -408,16 +420,25 @@ cmd_serve() {
         --feed "${STRATA_FEED:-$FEED}"
         --restart --yes --no-tui
     )
+    # The container relay (strata.sh bridge-start) lets the agent container reach a
+    # loopback-bound server, so the default is --access local. Serving other
+    # machines is an explicit opt-in: STRATA_HOST=<address> selects --access lan,
+    # which is only allowed with a key.
     if [[ -n "$key" ]]; then
-        # Regular install flow: LAN-bound with the shared bearer, exactly like
-        # llama.cpp on every other box — the key is generated + persisted when
-        # missing so the server is never left open on the LAN.
+        bash "$SCRIPT_DIR/strata.sh" bridge-start || true
+        # Regular install flow: the key is generated + persisted when missing so
+        # the server is never left without one. It reaches strata through the
+        # environment (--api-key-env), not argv.
         export LLAMA_API_KEY="$key"
-        args+=(--access lan --api-key-env LLAMA_API_KEY)
+        case "${STRATA_HOST:-127.0.0.1}" in
+            127.*|localhost|::1|"") args+=(--access local --api-key-env LLAMA_API_KEY) ;;
+            *)                      args+=(--access lan --api-key-env LLAMA_API_KEY) ;;
+        esac
     else
         # Last-resort fallback (docker/.env not writable AND no key anywhere):
         # never expose an unauthenticated endpoint to the LAN — bind loopback
         # only. The agent container cannot reach it until a key is available.
+        bash "$SCRIPT_DIR/strata.sh" bridge-stop || true
         warn "Could not persist an LLAMA_API_KEY (docker/.env not writable) — binding LOOPBACK only; the agent container cannot reach this server. Fix docker/.env and restart Strata."
         args+=(--access local --no-api-key)
     fi
@@ -435,6 +456,7 @@ cmd_serve() {
 
 cmd_stop() {
     load_marker || true
+    bash "$SCRIPT_DIR/strata.sh" bridge-stop || true
     local bin
     if bin="$(strata_bin)"; then
         "$bin" launch --stop >> "$STATE_DIR/strata-server.log" 2>&1 || true

@@ -28,14 +28,32 @@ internal sealed class AnsiInputReader(
 
     private DateTime _lastCtrlCTime = DateTime.MinValue;
 
+    // >0 while a wizard holds a BeginCancellablePrompts scope: a single Ctrl+C at
+    // any prompt then cancels the prompt (PromptCancelledException) and does NOT
+    // touch _lastCtrlCTime, so the next Ctrl+C at the main input is a fresh first press.
+    private int _cancelScopes;
+    private bool CtrlCCancelsPrompt => Volatile.Read(ref _cancelScopes) > 0;
+
+    public IDisposable BeginCancellablePrompts()
+    {
+        Interlocked.Increment(ref _cancelScopes);
+        return new PromptCancelScope(() => Interlocked.Decrement(ref _cancelScopes));
+    }
+
     // Images stashed by a binary-clipboard paste (Ctrl+V with an image in the
     // clipboard). Drained by the caller after ReadInput() via GetPendingImageParts().
     // The input thread adds; the main thread drains — both sides take the lock.
     private readonly List<ImagePart> _pendingImageParts = [];
     private readonly object _pendingImagePartsLock = new();
 
+    // Set by TryReadEscapeSequence when a left click lands on the status-bar HOST
+    // chip; cleared at the start of every escape read, so only the caller that
+    // parsed the click can act on it (the main input runs it, a busy turn toasts).
+    private string? _clickCommand;
+
     private (int scroll, string? paste, int wordMove, int lineMove) TryReadEscapeSequence()
     {
+        _clickCommand = null;
         var seq = new StringBuilder(32);
         while (seq.Length < 64)
         {
@@ -70,6 +88,13 @@ internal sealed class AnsiInputReader(
                             var dir = cb & 0x3;
                             if (dir == 0) return (+2, null, 0, 0);
                             if (dir == 1) return (-2, null, 0, 0);
+                            return (0, null, 0, 0);
+                        }
+
+                        if (ch == 'M' && (cb & 0x60) == 0 && (cb & 0x03) == 0
+                            && painter.HostChipCommandAt(cx, cy) is { } chipCommand)
+                        {
+                            _clickCommand = chipCommand;
                             return (0, null, 0, 0);
                         }
 
@@ -265,6 +290,11 @@ internal sealed class AnsiInputReader(
                             painter.DrawInputText(ps, ps.Length);
                         }
                         else if (scroll != 0) { ApplyScroll(scroll); }
+                        else if (_clickCommand is not null)
+                        {
+                            _clickCommand = null;
+                            painter.ShowToast("Host can be switched when this response finishes — click HOST again then.");
+                        }
                         continue;
                     }
                     if (sugVis) { suggestions.HideSuggestions(SnapshotBgInput()); sugVis = false; continue; }
@@ -556,6 +586,12 @@ internal sealed class AnsiInputReader(
 
                 if (k.Key == ConsoleKey.C && k.Modifiers.HasFlag(ConsoleModifiers.Control))
                 {
+                    if (CtrlCCancelsPrompt)
+                    {
+                        for (var i = 0; i < buf.Count; i++) buf[i] = '\0';
+                        buf.Clear();
+                        throw new PromptCancelledException();
+                    }
                     var now = DateTime.UtcNow;
                     var isDouble = (now - _lastCtrlCTime).TotalSeconds <= 1.5;
                     if (isDouble)
@@ -749,6 +785,7 @@ internal sealed class AnsiInputReader(
                 }
                 if (k.Key == ConsoleKey.C && k.Modifiers.HasFlag(ConsoleModifiers.Control))
                 {
+                    if (CtrlCCancelsPrompt) throw new PromptCancelledException();
                     ProcessWatchdog.ScheduleHardKill();
                     OnSafeExit();
                     Environment.Exit(0);
@@ -935,6 +972,11 @@ internal sealed class AnsiInputReader(
 
                 if (k.Key == ConsoleKey.C && k.Modifiers.HasFlag(ConsoleModifiers.Control))
                 {
+                    if (interactive && CtrlCCancelsPrompt)
+                    {
+                        suggestions.HideSuggestions(""); sugVis = false;
+                        throw new PromptCancelledException();
+                    }
                     var now = DateTime.UtcNow;
                     var isDouble = (now - _lastCtrlCTime).TotalSeconds <= 1.5;
 
@@ -1001,6 +1043,19 @@ internal sealed class AnsiInputReader(
                         else if (lineMove < 0) { cur = 0;           painter.DrawInputText(buf.ToString(), cur); }
                         else if (lineMove > 0) { cur = buf.Length;  painter.DrawInputText(buf.ToString(), cur); }
                         else if (scroll != 0) { ApplyScroll(scroll); }
+                        else if (_clickCommand is { } clicked)
+                        {
+                            _clickCommand = null;
+                            // Only the idle main input runs a chip click, and only on an
+                            // empty line, so a half-typed message is never lost or sent.
+                            if (!interactive && buf.Length == 0)
+                            {
+                                suggestions.HideSuggestions(""); sugVis = false;
+                                return clicked;
+                            }
+                            if (!interactive)
+                                painter.ShowToast("Clear the input line, then click HOST again.");
+                        }
                         continue;
                     }
                     if (atVis) { suggestions.HideAtSuggestions(buf.ToString()); atVis = false; continue; }
@@ -1243,6 +1298,7 @@ internal sealed class AnsiInputReader(
 
                 if (k.Key == ConsoleKey.C && k.Modifiers.HasFlag(ConsoleModifiers.Control))
                 {
+                    if (CtrlCCancelsPrompt) throw new PromptCancelledException();
                     ProcessWatchdog.ScheduleHardKill();
                     OnSafeExit();
                     Environment.Exit(0);
@@ -1308,6 +1364,7 @@ internal sealed class AnsiInputReader(
 
                 if (k.Key == ConsoleKey.C && k.Modifiers.HasFlag(ConsoleModifiers.Control))
                 {
+                    if (CtrlCCancelsPrompt) throw new PromptCancelledException();
                     ProcessWatchdog.ScheduleHardKill();
                     OnSafeExit();
                     Environment.Exit(0);
@@ -1586,11 +1643,17 @@ internal sealed class AnsiInputReader(
         }
     }
 
+    /// <summary>True when the active model can't see images (server reports no vision,
+    /// or vision is disabled). Used to warn at paste time instead of failing at send time.</summary>
+    public Func<bool>? ImagesUnsupported { get; set; }
+
     private void StashImagePart(string mime, byte[] bytes)
     {
         lock (_pendingImagePartsLock)
             _pendingImageParts.Add(new ImagePart($"data:{mime};base64,{Convert.ToBase64String(bytes)}"));
-        painter.ShowToast($"[image] pasted ({mime}, {bytes.Length / 1024}KB) — send with Enter");
+        painter.ShowToast(ImagesUnsupported?.Invoke() == true
+            ? $"[image] pasted ({mime}, {bytes.Length / 1024}KB) — this model can't see images; only a note will be sent"
+            : $"[image] pasted ({mime}, {bytes.Length / 1024}KB) — send with Enter");
     }
 
     /// <summary>
