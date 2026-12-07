@@ -448,12 +448,18 @@ Loopback endpoints on backends marked `is_local` are therefore rewritten in-memo
 ### ACP HTTP API (for the VS Code / Cursor extension)
 
 The ACP server (the same process the extension talks to) exposes the full backend surface, so
-the extension can list, create, remove, and switch backends — including by nickname:
+the extension can list, create, remove, and switch backends — including by nickname.
+Every `/api/v1` request needs `Authorization: Bearer <token>`. The token is the per-install
+secret in `~/.openmono/acp.token` (0600) and is copied into `.openmono/agent.lock` for the
+extension and the host bridge. The `Host` must be `localhost` or `127.0.0.1` (or `::1`) on
+the ACP port. A browser `Origin` is rejected unless it is listed in
+`OPENMONO_ACP_ALLOWED_ORIGINS`. `POST` requires `Content-Type: application/json`. Binding
+every interface inside Docker does not relax any of those checks.
 
 | Method & path | Purpose | Body / response |
 |---------------|---------|-----------------|
 | `GET /api/v1/backends` | List backends | `{ backends: [{ name, endpoint, nickname, default_model, provider_type, is_local, has_key }] }` — keys are never exposed. |
-| `POST /api/v1/backends` | Create/update a backend | `{ name, endpoint, default_model?, nickname?, provider_type?, is_local?, api_key? }` → `{ ok, name, endpoint, has_key }`. `api_key` is in-memory only. |
+| `POST /api/v1/backends` | Create/update a backend | `{ name, endpoint, default_model?, nickname?, provider_type?, is_local?, api_key? }` → `{ ok, name, endpoint, has_key }`. `api_key` stays in memory and is not written to `backends.json`. |
 | `DELETE /api/v1/backends/{name}` | Remove a backend | 204 / 404. |
 | `PUT /api/v1/backends/{name}/default` | Make a backend the default for new sessions | optional `{ "model": "..." }` → `{ ok, default_backend, default_model }`. 404 unknown backend. |
 | `POST /api/v1/sessions/{id}/backend` | Switch a session's backend | `{ backend, api_key? }` — `backend` is a name **or nickname** → `{ ok, backend, model, has_key }`. 404 unknown session, 400 unknown backend, `ok: false, error: "no_api_key"` when a remote backend has no key. |

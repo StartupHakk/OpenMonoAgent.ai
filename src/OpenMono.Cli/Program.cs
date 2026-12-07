@@ -467,6 +467,16 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
 
         var runningInDocker = File.Exists("/.dockerenv");
         acp.BindAllInterfaces = runningInDocker;
+        // Bind-all (the container) still requires the bearer. The token is
+        // per-install and is also written into agent.lock for local clients.
+        if (string.IsNullOrWhiteSpace(acp.AuthToken))
+            acp.AuthToken = AcpInstallToken.Ensure(config.DataDirectory);
+        var allowedOrigins = Environment.GetEnvironmentVariable("OPENMONO_ACP_ALLOWED_ORIGINS");
+        if (!string.IsNullOrWhiteSpace(allowedOrigins))
+        {
+            acp.AllowedOrigins = allowedOrigins.Split(
+                ',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        }
 
         Environment.SetEnvironmentVariable("HOST_WORKSPACE_PATH",
             hostWorkspaceExternal ?? config.WorkingDirectory);

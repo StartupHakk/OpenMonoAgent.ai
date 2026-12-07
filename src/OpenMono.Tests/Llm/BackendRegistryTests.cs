@@ -228,4 +228,19 @@ public class BackendRegistryTests : IDisposable
         // miss a leftover; "*.tmp*" catches both shapes.
         Directory.GetFiles(_tempDir, "*.tmp*").Should().BeEmpty();
     }
+
+    [Fact]
+    public void SaveToFile_OmitsEphemeralAcpKeys()
+    {
+        var r = new BackendRegistry();
+        r.Add(Def("remote", "https://api.example", local: false));
+        r.SetKey("remote", "secret-from-acp", persist: false);
+        r.SetKey("default", "kept-cli-key", persist: true);
+        r.Add(Def("default"));
+        var path = Path.Combine(_tempDir, "backends.json");
+        r.SaveToFile(path);
+        var text = File.ReadAllText(path);
+        text.Should().NotContain("secret-from-acp");
+        text.Should().Contain("kept-cli-key");
+    }
 }

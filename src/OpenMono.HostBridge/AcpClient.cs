@@ -1,3 +1,4 @@
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -21,13 +22,23 @@ public sealed class AcpClient : IDisposable
     private readonly HttpClient _http;
     private bool _disposed;
 
-    public AcpClient()
+    public AcpClient(string? token = null)
     {
         _http = new HttpClient
         {
             // Turn streams stay open for the whole model loop + tool execution.
             Timeout = Timeout.InfiniteTimeSpan,
         };
+        UseToken(token);
+    }
+
+    /// <summary>Attach the per-install ACP bearer. Null clears it.</summary>
+    public void UseToken(string? token)
+    {
+        if (string.IsNullOrWhiteSpace(token))
+            _http.DefaultRequestHeaders.Authorization = null;
+        else
+            _http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token.Trim());
     }
 
     public async Task<JsonElement> GetDiscoveryAsync(string baseUrl, CancellationToken ct)

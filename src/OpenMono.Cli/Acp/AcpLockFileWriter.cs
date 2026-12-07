@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using OpenMono.Config;
 
 namespace OpenMono.Acp;
 
@@ -49,7 +50,8 @@ public sealed class AcpLockFileWriter
             host_workspace: hostWorkspace,
             port: hostPort,
             container_id: containerId,
-            started_at: DateTime.UtcNow.ToString("o"));
+            started_at: DateTime.UtcNow.ToString("o"),
+            token: string.IsNullOrWhiteSpace(settings.AuthToken) ? null : settings.AuthToken);
     }
 
     public string LockFilePath => _path;
@@ -70,7 +72,8 @@ public sealed class AcpLockFileWriter
     public void Write()
     {
         Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
-        File.WriteAllText(_path, JsonSerializer.Serialize(_payload, LockJsonOpts));
+        // 0600 at creation: the lock carries the ACP bearer.
+        ConfigStore.WriteAtomicPrivate(_path, JsonSerializer.Serialize(_payload, LockJsonOpts));
         _written = true;
     }
 
@@ -96,7 +99,8 @@ public sealed class AcpLockFileWriter
         string host_workspace,
         int port,
         string container_id,
-        string started_at);
+        string started_at,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? token = null);
 
     private static string GenerateAgentId(string hostWorkspace)
         => "agt_" + Convert.ToHexString(
