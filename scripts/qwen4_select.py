@@ -286,16 +286,6 @@ def cuda_arch(rows: list[dict]) -> str:
     return ";".join(archs)
 
 
-def dflash2_allowed(rows: list[dict], backend: str, strata_split: bool = False) -> bool:
-    """DFlash2 drafting needs the Strata backend, one NVIDIA GPU, and compute capability 7.5 or higher (Turing to Blackwell). V100 is 7.0."""
-    if backend != "strata" or strata_split or len(rows) != 1:
-        return False
-    try:
-        return float(str(rows[0].get("compute_cap") or "").strip()) >= 7.5
-    except ValueError:
-        return False
-
-
 def strata_setup_args(table: dict, server: dict, package, toolkit: str, rows: list[dict]) -> list[str]:
     """Arguments for Strata's own ./setup.sh (it downloads nothing we already have,
     prepares the trunk view, the pack, the expert profile and the MTP runtime, and
@@ -368,16 +358,6 @@ def apply_strata_config(cfg: dict, decision: dict, exe: str = "", host: str = ""
     if isinstance(spec, int) and spec > 0 and cfg.get(MTP_SPEC_KEY) != spec:
         cfg[MTP_SPEC_KEY] = spec
         changed.append(f"{MTP_SPEC_KEY} {spec}")
-    # Drafter: "dflash2" turns on Strata's DFlash2 drafter (Control drops --mtp for the run
-    # and falls back to the MTP layer when the DFlash2 pack is not there); anything else
-    # leaves Strata's own choice (MTP).
-    drafting = str((decision.get("server") or {}).get("drafting") or "").lower()
-    if drafting == "dflash2" and cfg.get("drafting") != "dflash2":
-        cfg["drafting"] = "dflash2"
-        changed.append("drafting dflash2")
-    elif drafting == "mtp" and cfg.get("drafting") == "dflash2":
-        cfg["drafting"] = "mtp"
-        changed.append("drafting mtp")
     if exe and cfg.get("exe") != exe:
         cfg["exe"] = exe
         changed.append("exe " + exe)
@@ -597,14 +577,6 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
             f"OpenMonoAgent.ai is using llama.cpp with tensor split across {len(rows)} GPUs ({split})."
         )
 
-    # A profile may ask for the DFlash2 drafter (server.drafting "dflash2"). It is only
-    # for one NVIDIA card with compute capability 7.5 or higher; two cards (the V100
-    # layer split is 7.0) and every other backend stay on MTP.
-    drafting_note = ""
-    if str(server.get("drafting") or "").lower() == "dflash2" and not dflash2_allowed(rows, backend, strata_split):
-        server["drafting"] = "mtp"
-        drafting_note = "DFlash2 is not used here (it needs one NVIDIA GPU with compute capability 7.5 or higher), so the MTP drafter stays."
-
     status = str(chosen.get("status") or "")
     bits = [f"Profile {chosen.get('id')} ({status}).", detected]
     if overridden:
@@ -620,8 +592,6 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
         bits.append(f"Package: {package} ({package_file}).")
     if multi_note:
         bits.append(multi_note)
-    if drafting_note:
-        bits.append(drafting_note)
     if missing and chosen.get("id") != "cpu-no-avx2" and not native_llama:
         bits.append(
             "AVX2 is missing, so the shipped binary is not used. "

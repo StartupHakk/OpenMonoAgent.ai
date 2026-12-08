@@ -72,7 +72,7 @@
     "gguf_quants": ["UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS"]
   },
   "mtp_drafter": {
-    "_comment": "Strata 0.2.29 builds the Qwen4 draft layer itself at the pinned Dec 7 Qwen revision (e45bb9529f2e, q8_0 experts, every tensor checked against pinned hashes), so scripts/qwen4.sh mtp-drafter does nothing for q8_0. It only builds the q4_0-experts drafter (tools/mtp_fetch.py, mtp_pack.py, mtp_rt.py from the Strata checkout) into the folder named by the config key qwen4_mtp when a profile sets server.mtp_experts to q4_0 and the profile uses MTP, not DFlash2. A profile sets server.drafting to dflash2 to use Strata's opt-in DFlash2 drafter (one NVIDIA GPU, compute 7.5 or higher; qwen4.sh dflash2-fetch downloads the pinned pack); two GPUs and V100 (7.0) stay on MTP.",
+    "_comment": "Strata 0.2.29 builds the Qwen4 draft layer itself at the pinned Dec 7 Qwen revision (e45bb9529f2e, q8_0 experts, every tensor checked against pinned hashes), so scripts/qwen4.sh mtp-drafter does nothing for q8_0. It only builds the q4_0-experts drafter (tools/mtp_fetch.py, mtp_pack.py, mtp_rt.py from the Strata checkout) into the folder named by the config key qwen4_mtp when a profile sets server.mtp_experts to q4_0.",
     "repo": "Qwen/Qwen4-35B-A3B",
     "revision": "e45bb9529f2e6c3f4c2c91984926a3e1619f296d",
     "experts": "q8_0"
@@ -389,7 +389,7 @@
     {
       "id": "8gb-ram32",
       "status": "tested",
-      "summary": "One 8 GB-class GPU and 32 GB-class RAM. Tested 4 Dec 2026 on an RTX 3070 with 32 GB RAM: UD-IQ4_XS, context 65536, int8 KV, MTP spec 3 (spec 4 fails to load on 8 GB), prefill 2048, expert cache auto, resident budget 18 GiB, expert arena not locked. Retested 7 Dec 2026 (Strata 0.2.28, Dec 7 MTP drafter): UD-IQ4_XS, spec 3, ple-io direct, mmap experts, vram reserve 512, decode 90 / 67 tok/s short / code, HumanEval 18/20, GSM8K 20/20, tools 49/50. Retested 8 Dec 2026 on Strata 0.2.29 (engine 0.1.77), same box and settings, matched benchmark (HumanEval 20, GSM8K 20, tools 50, 10 minute soak): MTP 0.2.28 / MTP 0.2.29 / DFlash2 0.2.29 decode 85 / 89 / 133 tok/s short, 66 / 68 / 77 code, 67 / 76 / 89 after 4K; prefill 4K 1673 / 1784 / 1783 tok/s; soak 152 / 159 / 187 GSM8K items, 0 errors; HumanEval 20/20, 18/20, 18/20; GSM8K 20/20 on all three; tools 49/50, 49/50, 48/50. DFlash2 (drafting dflash2, pinned RadixArk/Qwen4-35B-A3B-Dflash2, 0.4 GB of VRAM, no MTP layer) is this row's default drafter.",
+      "summary": "One 8 GB-class GPU and 32 GB-class RAM. Tested 4 Dec 2026 on an RTX 3070 with 32 GB RAM: UD-IQ4_XS, context 65536, int8 KV, MTP spec 3 (spec 4 fails to load on 8 GB), prefill 2048, expert cache auto, resident budget 18 GiB, expert arena not locked. Retested 7 Dec 2026 (Strata 0.2.28, Dec 7 MTP drafter): UD-IQ4_XS, spec 3, ple-io direct, mmap experts, vram reserve 512, decode 90 / 67 tok/s short / code, HumanEval 18/20, GSM8K 20/20, tools 49/50. Retested 8 Dec 2026 on Strata 0.2.29 (engine 0.1.77), same box and settings, matched benchmark (HumanEval 20, GSM8K 20, tools 50, 10 minute soak): MTP 0.2.28 / MTP 0.2.29 decode 85 / 89 tok/s short, 66 / 68 code, 67 / 76 after 4K; prefill 4K 1673 / 1784 tok/s; soak 152 / 159 GSM8K items, 0 errors; HumanEval 20/20, 18/20; GSM8K 20/20; tools 49/50 on both.",
       "backend": "strata",
       "match": {"gpu_count": 1, "vram_mib_min": 7000, "vram_mib_max": 11999, "ram_gib_min": 28, "ram_gib_max": 55},
       "server": {
@@ -403,7 +403,6 @@
         "mmap_experts": true,
         "spec": 3,
         "spec_min_p": 0.35,
-        "drafting": "dflash2",
         "parallel_slots": 1,
         "lock_expert_arena": false,
         "stream_experts": true,
@@ -414,7 +413,7 @@
     {
       "id": "12gb-ram16",
       "status": "tested",
-      "summary": "One 12 GB-class GPU and 16 GB-class RAM (the box reports about 14 to 16 GiB). Tested 4 to 5 Dec 2026 on crai2: RTX 3060 12 GB (sm_86), 16 GB RAM, AMD A10-7870K with no AVX2, Strata v0.2.26. UD-IQ4_XS trunk40 pack, server context 32768, client context 24576, max output 6144, int8 KV, ple-io mmap, vram reserve 64 MiB, expert cache auto (the engine chose 4748 slots, about 7.5 GiB; the full 16 GiB arena does not fit, so the arena is not locked), MTP spec 3, spec-min-p 0.35, prefill auto. Retested 7 Dec 2026 on Strata 0.2.28 (engine 0.1.76 source build at the pinned git_commit) with the Dec 7 MTP drafter built with q4_0 experts (547 MiB; the q8_0 drafter takes 931 MiB of the 3060 and cut the expert cache from 4748 to 4047 slots): decode after 4K 17 to 20 tok/s (+17% over q8_0), short about 50, HumanEval 19/20, GSM8K 20/20, tools 49/50. An 8 hour autonomous accountant app build passed 46/46 hidden checks by hour 6, the agent's own tests passed 73/73, decode about 30 tok/s, peak GPU temp 54 C, no crashes. On this box agent tasks are prefill and SSD bound. No AVX2 uses the source build (tag v0.2.26, CUDA 12, -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ISA_FLOOR=avx -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_Q6K_EXPERTS=ON). A 12 GB box with AVX2 uses the shipped binary (cuda12 or cuda13). Retested 8 Dec 2026 on Strata 0.2.29 (engine 0.1.77 source build of the v0.2.29 tag), same box, q4_0 MTP drafter for the MTP runs, matched benchmark (HumanEval 20, GSM8K 20, tools 50, 10 minute soak): MTP 0.2.28 / MTP 0.2.29 / DFlash2 0.2.29 decode 36 / 44 / 40 tok/s short, 16 / 17 / 22 code, 18 / 17 / 18 after 4K; prefill 4K 160 / 176 / 174 tok/s; soak 46 / 44 / 52 GSM8K items, 0 errors; HumanEval 19/20, 20/20, 19/20; GSM8K 20/20 on all three; tools 49/50, 50/50, 48/50. DFlash2 (0.4 GB of VRAM, no MTP layer) is this row's default drafter; the q4_0 MTP drafter is only built when a profile asks for MTP.",
+      "summary": "One 12 GB-class GPU and 16 GB-class RAM (the box reports about 14 to 16 GiB). Tested 4 to 5 Dec 2026 on crai2: RTX 3060 12 GB (sm_86), 16 GB RAM, AMD A10-7870K with no AVX2, Strata v0.2.26. UD-IQ4_XS trunk40 pack, server context 32768, client context 24576, max output 6144, int8 KV, ple-io mmap, vram reserve 64 MiB, expert cache auto (the engine chose 4748 slots, about 7.5 GiB; the full 16 GiB arena does not fit, so the arena is not locked), MTP spec 3, spec-min-p 0.35, prefill auto. Retested 7 Dec 2026 on Strata 0.2.28 (engine 0.1.76 source build at the pinned git_commit) with the Dec 7 MTP drafter built with q4_0 experts (547 MiB; the q8_0 drafter takes 931 MiB of the 3060 and cut the expert cache from 4748 to 4047 slots): decode after 4K 17 to 20 tok/s (+17% over q8_0), short about 50, HumanEval 19/20, GSM8K 20/20, tools 49/50. An 8 hour autonomous accountant app build passed 46/46 hidden checks by hour 6, the agent's own tests passed 73/73, decode about 30 tok/s, peak GPU temp 54 C, no crashes. On this box agent tasks are prefill and SSD bound. No AVX2 uses the source build (tag v0.2.26, CUDA 12, -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ISA_FLOOR=avx -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_Q6K_EXPERTS=ON). A 12 GB box with AVX2 uses the shipped binary (cuda12 or cuda13). Retested 8 Dec 2026 on Strata 0.2.29 (engine 0.1.77 source build of the v0.2.29 tag), same box, q4_0 MTP drafter, matched benchmark (HumanEval 20, GSM8K 20, tools 50, 10 minute soak): MTP 0.2.28 / MTP 0.2.29 decode 36 / 44 tok/s short, 16 / 17 code, 18 / 17 after 4K; prefill 4K 160 / 176 tok/s; soak 46 / 44 GSM8K items, 0 errors; HumanEval 19/20, 20/20; GSM8K 20/20; tools 49/50, 50/50.",
       "backend": "strata",
       "cmake_flags_extra": ["-DSTRATA_NATIVE_EXPERTS=ON", "-DSTRATA_Q6K_EXPERTS=ON"],
       "match": {"gpu_count": 1, "vram_mib_min": 12000, "vram_mib_max": 19999, "ram_gib_min": 12, "ram_gib_max": 27},
@@ -430,7 +429,6 @@
         "mtp_experts": "q4_0",
         "spec": 3,
         "spec_min_p": 0.35,
-        "drafting": "dflash2",
         "parallel_slots": 1,
         "lock_expert_arena": false,
         "stream_experts": true,

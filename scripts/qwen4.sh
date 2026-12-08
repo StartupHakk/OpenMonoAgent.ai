@@ -13,7 +13,6 @@
 #   qwen4.sh prepare               render, weights, and the Strata package
 #   qwen4.sh fetch-weights         download the GGUF shards for the decision (sha256 checked)
 #   qwen4.sh mtp-drafter           q4_0 MTP drafter for the 12 GB row (q8_0 rows: Strata 0.2.29 builds it, no-op)
-#   qwen4.sh dflash2-fetch         download the DFlash2 drafter when the profile asks for it
 #   qwen4.sh serve|stop|status|logs
 #   qwen4.sh self-test             mocked hardware cases
 #
@@ -412,7 +411,6 @@ cmd_prepare() {
     cmd_strata_setup
     cmd_mtp_drafter
     cmd_apply_config
-    cmd_dflash2_fetch
 }
 
 # Non-interactive apt/dpkg inside Strata's setup and our CUDA install: no
@@ -521,10 +519,6 @@ cmd_mtp_drafter() {
         info "MTP drafter: Strata's setup already builds the draft layer at Qwen revision ${rev:0:12} with q8_0 experts. Nothing to rebuild."
         return 0
     fi
-    if [[ "$(jq -r '.server.drafting // empty' "$json")" == "dflash2" ]]; then
-        info "MTP drafter: this profile uses the DFlash2 drafter, so the q4_0 MTP layer is not built. (Set server.drafting to mtp in the profile to use MTP.)"
-        return 0
-    fi
     local base="${HF_ENDPOINT:-https://huggingface.co}"
     local src="${base%/}/$repo/resolve/$rev/"
     local ctl="$STRATA_SRC/terminal" py="$STRATA_SRC/terminal/.venv/bin/python"
@@ -574,36 +568,6 @@ cmd_mtp_drafter() {
     mv "$work/rt" "$rt"
     rm -rf "${rt%/}.old" "$work"
     info "MTP drafter ready: $rt ($experts experts, Qwen revision ${rev:0:12})"
-}
-
-# DFlash2 drafter (opt-in, NVIDIA compute 7.5+): a profile with server.drafting
-# "dflash2" gets the pinned RadixArk/Qwen4-35B-A3B-Dflash2 pack (0.79 GB download,
-# 0.22 GB packed, sha256 checked by Strata's Control) through Control's own
-# `strata drafting fetch`. A start never downloads, and Control falls back to the
-# MTP layer when the pack is missing, so a failed fetch only costs the speedup.
-cmd_dflash2_fetch() {
-    refresh_paths
-    need_jq
-    local json="$STATE_DIR/qwen4-server.json"
-    [[ -f "$json" ]] || die "No $json. Run: bash scripts/qwen4.sh render"
-    [[ "$(jq -r '.backend' "$json")" == "strata" ]] || return 0
-    [[ "$(jq -r '.server.drafting // empty' "$json")" == "dflash2" ]] || return 0
-    if [[ "${QWEN4_MOCK:-0}" == "1" ]]; then
-        printf 'dflash2-fetch RadixArk/Qwen4-35B-A3B-Dflash2 via strata.py drafting fetch --mode dflash2\n'
-        return 0
-    fi
-    [[ -n "$STRATA_CONFIG" && -f "$STRATA_CONFIG" ]] || die "No Strata server config. Run: bash scripts/qwen4.sh prepare"
-    local ctl="$STRATA_SRC/terminal" py="$STRATA_SRC/terminal/.venv/bin/python"
-    [[ -x "$py" ]] || py="python3"
-    local log="$STATE_DIR/logs/qwen4-dflash2.log"
-    mkdir -p "$STATE_DIR/logs"
-    info "Fetching the DFlash2 drafter (log: $log)"
-    if (cd "$ctl" && "$py" strata.py drafting fetch --config "$STRATA_CONFIG" --mode dflash2 </dev/null >"$log" 2>&1); then
-        info "DFlash2 drafter ready."
-    else
-        tail -n 8 "$log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' >&2 || true
-        warn "The DFlash2 drafter could not be fetched. Strata starts with the MTP layer instead."
-    fi
 }
 
 shared_api_key() {
@@ -1062,7 +1026,7 @@ cmd_self_test() {
     export QWEN4_MOCK_RAM_GIB=62
     export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3090 Ti,24576"
     run_case "3090-64-cuda13" 24gb-ram64 tested UD-Q4_K_XL strata \
-        '.package=="cuda13" and .package_file=="strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda13.tar.gz" and .server.drafting==null and .server.expert_cache=="auto" and .server.context==262144 and .server.prefill==8192 and .server.vram_reserve_mib==64 and .server.ple_io=="ram" and .server.spec==4 and .server.spec_min_p==0.35 and .server.lock_expert_arena==false and (.argv|index("--parallel")|not) and (.argv|index("--expert-cache")) and (.argv|index("--ple-io")) and .mtp_drafter.revision=="e45bb9529f2e6c3f4c2c91984926a3e1619f296d" and .mtp_drafter.experts=="q8_0" and (.model_shards|map(.sha256|length==64)|all) and (.model_shards[0].url|test("resolve/252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c/UD-Q4_K_XL/")) and .strata_version=="0.2.29" and .engine_version=="0.1.77"'
+        '.package=="cuda13" and .package_file=="strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda13.tar.gz" and .server.expert_cache=="auto" and .server.context==262144 and .server.prefill==8192 and .server.vram_reserve_mib==64 and .server.ple_io=="ram" and .server.spec==4 and .server.spec_min_p==0.35 and .server.lock_expert_arena==false and (.argv|index("--parallel")|not) and (.argv|index("--expert-cache")) and (.argv|index("--ple-io")) and .mtp_drafter.revision=="e45bb9529f2e6c3f4c2c91984926a3e1619f296d" and .mtp_drafter.experts=="q8_0" and (.model_shards|map(.sha256|length==64)|all) and (.model_shards[0].url|test("resolve/252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c/UD-Q4_K_XL/")) and .strata_version=="0.2.29" and .engine_version=="0.1.77"'
 
     # Same box, driver only speaks CUDA 12.
     export QWEN4_MOCK_CUDA=12.4
@@ -1096,13 +1060,9 @@ cmd_self_test() {
 
     # Tested 8 GB + 32 GB RAM.
     export QWEN4_MOCK_RAM_GIB=30
-    export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3070,8192,8.6"
+    export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3070,8192"
     run_case "3070-32" 8gb-ram32 tested UD-IQ4_XS strata \
-        '.server.context==65536 and .server.prefill==2048 and .server.expert_cache==null and .server.resident_budget_gib==18 and .server.spec==3 and .server.ple_io=="direct" and .server.mmap_experts==true and .server.vram_reserve_mib==512 and .server.lock_expert_arena==false and (.argv|index("--expert-cache")|not) and (.argv|index("--lock-expert-arena")|not) and (.argv|index("--resident-budget-gib")) and (.argv|index("--mmap-experts")) and .mtp_drafter.experts=="q8_0" and .server.drafting=="dflash2"'
-    # A pre-Turing 8 GB card (compute 6.1) keeps MTP: DFlash2 needs 7.5 or higher.
-    export QWEN4_MOCK_GPUS="GTX 1080,8192,6.1"
-    run_case "8gb-pascal-mtp" 8gb-ram32 tested UD-IQ4_XS strata '.server.drafting=="mtp"'
-    export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3070,8192,8.6"
+        '.server.context==65536 and .server.prefill==2048 and .server.expert_cache==null and .server.resident_budget_gib==18 and .server.spec==3 and .server.ple_io=="direct" and .server.mmap_experts==true and .server.vram_reserve_mib==512 and .server.lock_expert_arena==false and (.argv|index("--expert-cache")|not) and (.argv|index("--lock-expert-arena")|not) and (.argv|index("--resident-budget-gib")) and (.argv|index("--mmap-experts")) and .mtp_drafter.experts=="q8_0"'
     export QWEN4_MOCK_RAM_GIB=15
     run_case "3070-16ram" llama fallback "" llama '.use_qwen4==false'
 
@@ -1172,7 +1132,7 @@ cmd_self_test() {
     export QWEN4_MOCK_CPUFLAGS="avx avx2 fma f16c"
     export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3060,12288,8.6"
     run_case "12gb-ram16-avx2" 12gb-ram16 tested UD-IQ4_XS strata \
-        '.package=="cuda12" and .server.context==32768 and .client.context_size==24576 and .client.max_output_tokens==6144 and .server.expert_cache=="auto" and .server.prefill=="auto" and .server.ple_io=="mmap" and .server.mtp_experts=="q4_0" and .server.drafting=="dflash2" and .mtp_drafter.experts=="q4_0" and .server.spec==3 and .server.spec_min_p==0.35 and .server.vram_reserve_mib==64 and .server.lock_expert_arena==false and (.argv|index("--expert-cache")) and (.argv|index("--ple-io")) and (.argv|index("--mtp-q4")|not) and (.argv|index("--vram-reserve-mib")) and (.argv|index("--lock-expert-arena")|not) and (.cmake_flags|length==0)'
+        '.package=="cuda12" and .server.context==32768 and .client.context_size==24576 and .client.max_output_tokens==6144 and .server.expert_cache=="auto" and .server.prefill=="auto" and .server.ple_io=="mmap" and .server.mtp_experts=="q4_0" and .mtp_drafter.experts=="q4_0" and .server.spec==3 and .server.spec_min_p==0.35 and .server.vram_reserve_mib==64 and .server.lock_expert_arena==false and (.argv|index("--expert-cache")) and (.argv|index("--ple-io")) and (.argv|index("--mtp-q4")|not) and (.argv|index("--vram-reserve-mib")) and (.argv|index("--lock-expert-arena")|not) and (.cmake_flags|length==0)'
     export QWEN4_MOCK_CUDA=13.0
     run_case "12gb-ram16-avx2-cuda13" 12gb-ram16 tested UD-IQ4_XS strata '.package=="cuda13"'
     export QWEN4_MOCK_CPUFLAGS="avx fma"
@@ -1349,44 +1309,22 @@ CFG
             and (.args[(.args|index("--expert-cache"))+1]=="3000")
             and (.args[(.args|index("--vram-reserve-mib"))+1]=="512")
             and (.args[(.args|index("--spec"))+1]=="2")
-            and .qwen4_mtp_spec==3 and .drafting=="dflash2"
+            and .qwen4_mtp_spec==3
             and (.args|index("--lock-expert-arena")|not)
             and (.args|index("--parallel")|not) and (.args|index("--mtp-q4")|not)' "$tdir/cfg.json" >/dev/null \
             || die "FAIL apply-config result: $(jq -c '.args' "$tdir/cfg.json")"
         [[ "$(stat -c %a "$tdir/cfg.json")" == "600" ]] || die "FAIL apply-config must leave the config 0600"
-        # DFlash2 is this row's drafter: the q4_0 MTP layer is not built, the DFlash2 pack is fetched.
-        cmd_mtp_drafter > "$tdir/drafter.txt"
-        grep -q "uses the DFlash2 drafter" "$tdir/drafter.txt" \
-            || die "FAIL drafter step must skip the q4_0 layer under DFlash2: $(cat "$tdir/drafter.txt")"
-        cmd_dflash2_fetch > "$tdir/df2.txt"
-        grep -q "dflash2-fetch RadixArk/Qwen4-35B-A3B-Dflash2" "$tdir/df2.txt" \
-            || die "FAIL dflash2 fetch plan: $(cat "$tdir/df2.txt")"
-        # With the profile on MTP, the step plans the Dec 7 revision with q4_0 experts.
-        cp "$STATE_DIR/qwen4-server.json" "$tdir/server.keep"
-        jq '.server.drafting="mtp"' "$tdir/server.keep" > "$STATE_DIR/qwen4-server.json"
+        # The drafter step plans the Dec 7 revision with q4_0 experts on this row.
         cmd_mtp_drafter > "$tdir/drafter.txt"
         grep -q "mtp-drafter e45bb9529f2e6c3f4c2c91984926a3e1619f296d experts=q4_0" "$tdir/drafter.txt" \
             || die "FAIL drafter plan: $(cat "$tdir/drafter.txt")"
-        cmd_dflash2_fetch > "$tdir/df2.txt"
-        [[ ! -s "$tdir/df2.txt" ]] || die "FAIL dflash2 fetch must do nothing on an MTP profile"
+        cp "$STATE_DIR/qwen4-server.json" "$tdir/server.keep"
         # q8_0 experts: Strata 0.2.29's setup already builds the layer, so the step is a no-op.
-        jq '.server.drafting="mtp" | .mtp_drafter.experts="q8_0"' "$tdir/server.keep" > "$STATE_DIR/qwen4-server.json"
+        jq '.mtp_drafter.experts="q8_0"' "$tdir/server.keep" > "$STATE_DIR/qwen4-server.json"
         cmd_mtp_drafter > "$tdir/drafter.txt" 2>&1
         grep -q "Nothing to rebuild" "$tdir/drafter.txt" && ! grep -q "^mtp-drafter " "$tdir/drafter.txt" \
             || die "FAIL q8_0 drafter step must be a no-op: $(cat "$tdir/drafter.txt")"
         cp "$tdir/server.keep" "$STATE_DIR/qwen4-server.json"
-        # An MTP config is left alone, a DFlash2 profile sets the key; V100 (7.0) and two cards never get it.
-        python3 - "$SELECT_PY" <<'PY'
-import importlib.util, sys
-spec = importlib.util.spec_from_file_location("q4sel", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
-one = lambda cap: [{"index": 0, "compute_cap": cap}]
-assert m.dflash2_allowed(one("8.6"), "strata") and m.dflash2_allowed(one("7.5"), "strata")
-assert not m.dflash2_allowed(one("7.0"), "strata"), "V100 must not get DFlash2"
-assert not m.dflash2_allowed(one(""), "strata") and not m.dflash2_allowed(one("8.6"), "llama")
-assert not m.dflash2_allowed(one("8.6") + one("8.6"), "strata") and not m.dflash2_allowed(one("8.6"), "strata", True)
-cfg = {"args": [], "drafting": "mtp"}
-assert m.apply_strata_config(cfg, {"server": {"drafting": "mtp"}}) == [] and cfg["drafting"] == "mtp"
-PY
         # sha256 check: a file with the right size and another hash is refused.
         printf 'abc' > "$tdir/f.bin"
         sha_ok "$tdir/f.bin" "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" || die "FAIL sha_ok on the right hash"
@@ -1436,7 +1374,6 @@ case "${1:-help}" in
     gateway-port)  shift; cmd_gateway_port "$@" ;;
     fetch-weights) shift; cmd_fetch_weights "$@" ;;
     mtp-drafter)   shift; cmd_mtp_drafter "$@" ;;
-    dflash2-fetch) shift; cmd_dflash2_fetch "$@" ;;
     serve|start)   shift; cmd_serve "$@" ;;
     stop)          shift; cmd_stop "$@" ;;
     status)        shift; cmd_status "$@" ;;
