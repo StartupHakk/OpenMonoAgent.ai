@@ -76,7 +76,8 @@ internal sealed class LocalLlamaProvider : IProvider
 }
 
 /// <summary>
-/// Strata backend (Linux): Qwen3.8-Flash-Next served host-native by upstream
+/// Strata backend (Linux): Qwen4-35B-A3B (default, scripts/qwen4.sh) or the opt-in
+/// Qwen3.8-Flash-Next, served host-native by upstream
 /// Strata (https://github.com/Niko1221/Strata, MIT) at :7474/v1. Strata
 /// accepts any API key (unless --api-key was set at its setup) and any model
 /// name. Managed via scripts/strata.sh; see docs/STRATA.md.
@@ -87,13 +88,13 @@ internal sealed class StrataProvider : IProvider
     public const string DefaultEndpoint = "http://localhost:7474";
 
     public string Name => "strata";
-    public string[] SupportedModels => ["Qwen3.8-Flash-Next"];
+    public string[] SupportedModels => ["Qwen4-35B-A3B", "Qwen3.8-Flash-Next"];
 
     public ILlmClient CreateClient(ProviderConfig config) =>
         new OpenAiCompatClient(new LlmConfig
         {
             Endpoint = config.Endpoint ?? DefaultEndpoint,
-            Model = config.Model ?? "Qwen3.8-Flash-Next",
+            Model = config.Model ?? "Qwen4-35B-A3B",
         }) { ApiKey = config.ApiKey };
 
     public bool ValidateConfig(ProviderConfig config, out string? error)

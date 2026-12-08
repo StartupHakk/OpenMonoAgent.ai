@@ -316,8 +316,8 @@ _rtx3060_profile_active() {
 }
 
 # ── Inference backend selection (Linux) ─────────────────────────────────────
-# Strata (Qwen3.8-Flash-Next, host-native :7474/v1) is the default for fresh
-# installs on this branch; pre-existing installs without the marker keep the
+# Strata (Qwen4-35B-A3B on Strata 0.2.29 with MTP, host-native :7474/v1; Flash-Next
+# only with --model=flash-next) is the default for fresh installs on this branch; pre-existing installs without the marker keep the
 # legacy llama.cpp Docker path. macOS Apple Silicon always uses NATIVE_INFERENCE.
 _inference_backend() {
     if _rtx3060_profile_active; then

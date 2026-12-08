@@ -3,7 +3,7 @@
     "OpenMonoAgent.ai Qwen4-35B-A3B hardware profiles for Strata v0.2.29 (Control and engine 0.1.77).",
     "This file is the only profile table. Add a row to profiles[] to cover a new size.",
     "Selection uses VRAM and RAM thresholds, never a GPU product name.",
-    "status tested: measured on OMA v1.9.0 (4 Dec 2026) OMA 1.10.1 qwen4 a722f35 (7 Dec 2026, Strata 0.2.28, Dec 7 MTP drafter), or Strata 0.2.29 (8 Dec 2026, 8gb-ram32 and 12gb-ram16).",
+    "status tested: measured on OMA v1.9.0 (4 Dec 2026), OMA 1.10.1 qwen4 a722f35 (7 Dec 2026, Strata 0.2.28, Dec 7 MTP drafter), or Strata 0.2.29 (8 Dec 2026: every tested Strata row, 24gb-ram64, 2x32gb, 8gb-ram32 and 12gb-ram16).",
     "status untested, estimated: scaled from the tested rows, not yet benched.",
     "status specified: the build flags are required; the runtime shape is not a bench.",
     "First matching row wins. Put the larger threshold above the smaller one.",
@@ -122,7 +122,7 @@
     {
       "id": "2x32gb",
       "status": "tested",
-      "summary": "Two 32 GB-class GPUs (64 GB total), for example 2x V100. Tested 4 Dec 2026 on Strata v0.2.26: UD-IQ4_XS, context 262144, int8 KV, MTP spec 4, spec-min-p 0.35, prefill 512, reasoning budget 256, one slot via --batch, layer split auto. Retested 7 Dec 2026 (Strata 0.2.28, Dec 7 MTP drafter, OMA 1.10.1) on UD-Q4_K_XL, the daily quant: spec 4, ple-io ram, prefill 512, layer split auto, no --batch and no reasoning budget (decode 271 / 190 tok/s short / code, HumanEval 19/20, GSM8K 20/20, tools 48/50, SWE 18/20). V100 (sm_70) uses the cuda12 package.",
+      "summary": "Two 32 GB-class GPUs (64 GB total), for example 2x V100. Tested 4 Dec 2026 on Strata v0.2.26: UD-IQ4_XS, context 262144, int8 KV, MTP spec 4, spec-min-p 0.35, prefill 512, reasoning budget 256, one slot via --batch, layer split auto. Retested 7 Dec 2026 (Strata 0.2.28, Dec 7 MTP drafter, OMA 1.10.1) on UD-Q4_K_XL, the daily quant: spec 4, ple-io ram, prefill 512, layer split auto, no --batch and no reasoning budget (decode 271 / 190 tok/s short / code, HumanEval 19/20, GSM8K 20/20, tools 48/50, SWE 18/20). V100 (sm_70) uses the cuda12 package. Retested 8 Dec 2026 on Strata 0.2.29 (Control and q4-lite engine 0.1.77 cuda12, Dec 7 MTP drafter built with the 0.1.77 tools, OMA qwen4 a722f35), same settings, in a same-session head to head with Qwen3.8-Flash-Next IQ3_S: decode 232 / 190 / 154 tok/s short / code / prose, 185 / 195 / 193 after 4K / 16K / 32K, prefill 2835 / 3257 / 3291 tok/s at 4K / 16K / 32K, MTP acceptance 59%, SWE 51/60 (604 s per round), HumanEval 48/50, GSM8K 78/80, tools 96/100, needles 12/12, OMA tasks 6/6, 15 minute soak: 650 requests, 0 errors. Flash-Next: SWE 54/60 at 1124 s per round, decode 101 tok/s code, 61 GB VRAM. Peak VRAM 30.8 GB.",
       "backend": "strata",
       "match": {"gpu_count": 2, "vram_each_mib_min": 30000, "vram_each_mib_max": 36000},
       "server": {
@@ -278,7 +278,7 @@
     {
       "id": "24gb-ram64",
       "status": "tested",
-      "summary": "One 24 GB-class GPU and 64 GB-class system RAM. Tested 7 Dec 2026 on an RTX 3090 Ti with 64 GB RAM (Strata 0.2.28, Dec 7 MTP drafter, OMA 1.10.1): UD-Q4_K_XL, context 262144, int8 KV, expert cache auto (10240 does not fit beside the drafter), ple-io ram, prefill 8192, vram reserve 64, MTP spec 4, spec-min-p 0.35. Decode 327 / 287 tok/s short / code, HumanEval 20/20, GSM8K 20/20, tools 48/50, SWE 15/20.",
+      "summary": "One 24 GB-class GPU and 64 GB-class system RAM. Tested 7 Dec 2026 on an RTX 3090 Ti with 64 GB RAM (Strata 0.2.28, Dec 7 MTP drafter, OMA 1.10.1): UD-Q4_K_XL, context 262144, int8 KV, expert cache auto (10240 does not fit beside the drafter), ple-io ram, prefill 8192, vram reserve 64, MTP spec 4, spec-min-p 0.35. Decode 327 / 287 tok/s short / code, HumanEval 20/20, GSM8K 20/20, tools 48/50, SWE 15/20. Retested 8 Dec 2026 on Strata 0.2.29 (Control and q4-lite engine 0.1.77, Dec 7 MTP drafter built with the 0.1.77 tools, OMA qwen4 a722f35), same settings, in a same-session head to head with Qwen3.8-Flash-Next IQ3_S: decode 374 / 280 / 215 tok/s short / code / prose, 275 / 265 / 250 after 4K / 16K / 32K, prefill 5197 / 6136 / 6158 tok/s at 4K / 16K / 32K, MTP acceptance 58%, SWE 50/60 (10 tasks x6, 399 s per round), HumanEval 46/50, GSM8K 78/80, tools 96/100, needles 12/12, OMA tasks 6/6, 15 minute soak at concurrency 2: 890 requests, 0 errors. Flash-Next on the same box: SWE 48/60 at 1488 s per round, decode 86 tok/s code. Peak VRAM 24.1 GB, RAM 29 GB.",
       "backend": "strata",
       "match": {"gpu_count": 1, "vram_mib_min": 20000, "vram_mib_max": 43999, "ram_gib_min": 56, "ram_gib_max": 79},
       "server": {

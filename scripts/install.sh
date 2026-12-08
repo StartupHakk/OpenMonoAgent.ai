@@ -29,7 +29,7 @@ set -euo pipefail
 #   OPENMONO_PARALLEL_SLOTS=N  Parallel slots (default 1; asked with --options)
 #   OPENMONO_MODEL        Model engine: auto (default), qwen, qwen4, bonsai-pq2, bonsai-ptq1, flash-next
 #                         auto = analyze hardware, then pick the best model this box
-#                                can run. Qwen4-35B-A3B (Strata 0.2.26) is the
+#                                can run. Qwen4-35B-A3B (Strata 0.2.29) is the
 #                                recommended local model when scripts/qwen4.sh
 #                                matches a profile. Flash-Next remains
 #                                --model=flash-next. Pass --options to choose.
@@ -830,7 +830,7 @@ if [ "$INFERENCE_BACKEND" = "strata" ] && [ "$OPENMONO_ROLE" != "agent" ]; then
             die "RTX 3060 profile install failed — retry: bash scripts/rtx3060-12gb.sh prepare"
         fi
     elif [ "${STRATA_FLAVOR:-}" = "qwen4-0.2.26" ]; then
-        info "Qwen4-35B-A3B profile ${QWEN4_PROFILE:-} (${QWEN4_STATUS:-}) on Strata 0.2.26."
+        info "Qwen4-35B-A3B profile ${QWEN4_PROFILE:-} (${QWEN4_STATUS:-}) on Strata 0.2.29."
         if ! QWEN4_MODEL_DIR="$INSTALL_DIR/models" bash "$SCRIPT_DIR/qwen4.sh" prepare; then
             die "Qwen4 install failed. Retry: bash scripts/qwen4.sh prepare"
         fi
