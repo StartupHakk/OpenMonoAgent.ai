@@ -121,7 +121,7 @@ for (var i = 0; i < args.Length; i++)
             Console.WriteLine("  PgUp / PgDn        Scroll conversation");
             return 0;
         case "--version":
-            Console.WriteLine("OpenMono.ai v1.10.1");
+            Console.WriteLine("OpenMono.ai v1.11.0");
             return 0;
     }
 }

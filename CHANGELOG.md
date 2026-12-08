@@ -2,7 +2,7 @@
 
 All notable changes to OpenMono.ai are documented here.
 
-## [Unreleased]
+## [1.11.0] - 2026-12-08
 
 ### Security
 
