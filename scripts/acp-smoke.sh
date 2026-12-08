@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # acp-smoke.sh — Docker-based end-to-end smoke test for the OpenMono ACP agent.
 #
-# Builds (or assumes) the openmono/agent:latest image, launches a container with the
-# current working tree mounted at /workspace, then asserts:
+# Builds (or assumes) the openmono-agent:latest image (the tag scripts/install.sh
+# produces; openmono/agent:latest is accepted when that is the image on disk),
+# launches a container with the current working tree mounted at /workspace, then asserts:
 #   - GET /api/v1/discovery returns 200 and the host_workspace matches $PWD
 #   - <workspace>/.openmono/agent.lock appears with the right port
 #   - POST /api/v1/sessions returns a session_id
@@ -13,13 +14,15 @@
 #   public/scripts/acp-smoke.sh
 #
 # Env:
-#   OPENMONO_IMAGE   image tag to use (default: openmono/agent:latest)
+#   OPENMONO_IMAGE   image tag to use (default: openmono-agent:latest, or an
+#                    already-built openmono/agent:latest when that is the only one)
 #   ACP_PORT         override the picked host port (default: ephemeral)
 
 set -euo pipefail
 
 WORKSPACE="${PWD}"
-IMAGE="${OPENMONO_IMAGE:-openmono/agent:latest}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "docker is not on PATH" >&2
@@ -29,9 +32,31 @@ if ! docker info >/dev/null 2>&1; then
   echo "docker daemon is not reachable" >&2
   exit 2
 fi
+
+# The installer tags openmono-agent:latest. An older checkout used
+# openmono/agent:latest. Honor OPENMONO_IMAGE, else prefer the installer tag
+# when it is already present, else the legacy tag, else build the installer tag.
+if [[ -n "${OPENMONO_IMAGE:-}" ]]; then
+  IMAGE="$OPENMONO_IMAGE"
+elif docker image inspect openmono-agent:latest >/dev/null 2>&1; then
+  IMAGE="openmono-agent:latest"
+elif docker image inspect openmono/agent:latest >/dev/null 2>&1; then
+  IMAGE="openmono/agent:latest"
+else
+  IMAGE="openmono-agent:latest"
+fi
+
 if [[ -z "${OPENMONO_SKIP_BUILD:-}" ]]; then
-  echo ">> docker build -f public/docker/Dockerfile.agent -t $IMAGE public/"
-  docker build -f public/docker/Dockerfile.agent -t "$IMAGE" public/
+  if [[ -f "$REPO_DIR/docker/Dockerfile.agent" ]]; then
+    echo ">> docker build -f $REPO_DIR/docker/Dockerfile.agent -t $IMAGE $REPO_DIR"
+    docker build -f "$REPO_DIR/docker/Dockerfile.agent" -t "$IMAGE" "$REPO_DIR"
+  elif [[ -f public/docker/Dockerfile.agent ]]; then
+    echo ">> docker build -f public/docker/Dockerfile.agent -t $IMAGE public/"
+    docker build -f public/docker/Dockerfile.agent -t "$IMAGE" public/
+  else
+    echo "no Dockerfile.agent (looked in $REPO_DIR/docker and public/docker)" >&2
+    exit 2
+  fi
 fi
 
 PORT="${ACP_PORT:-$(python3 -c 'import socket; s=socket.socket(); s.bind(("",0)); print(s.getsockname()[1]); s.close()')}"

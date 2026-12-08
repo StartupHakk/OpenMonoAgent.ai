@@ -44,6 +44,10 @@ source "$REPO_DIR/scripts/lib/ports.sh"
 # backend-secrets.json helpers (default backend key, web gateway keys).
 # shellcheck source=scripts/lib/secrets.sh
 source "$REPO_DIR/scripts/lib/secrets.sh"
+# shellcheck source=scripts/lib/acp-token.sh
+source "$REPO_DIR/scripts/lib/acp-token.sh"
+# shellcheck source=scripts/lib/setup-banner.sh
+source "$REPO_DIR/scripts/lib/setup-banner.sh"
 # shellcheck source=scripts/lib/curl-key.sh
 source "$REPO_DIR/scripts/lib/curl-key.sh"
 # shellcheck source=scripts/lib/llama-key.sh
@@ -433,6 +437,7 @@ _start_web_services() {
     gw_port="$(_resolve_gateway_port)" || return 1
     _env_set GATEWAY_PORT "$gw_port"
     _sync_agent_web_config "$gw_port"
+    _retarget_tunnel_to_gateway "$gw_port"
     local profiles=(--profile server) names=(caddy)
     [[ "$search" == true ]] && { profiles+=(--profile search); names+=(searxng); }
     [[ "$scrape" == true ]] && { profiles+=(--profile scraper); names+=(scrapling); }
@@ -449,10 +454,15 @@ _resolve_gateway_port() {
     local saved=""
     saved="$(_env_get GATEWAY_PORT)"
     if [[ -n "${OPENMONO_GATEWAY_PORT:-}" ]]; then
+        # Explicit pin, including OPENMONO_GATEWAY_PORT set to the legacy port.
         OPENMONO_GATEWAY_PORT="$OPENMONO_GATEWAY_PORT" bash "$REPO_DIR/scripts/qwen4.sh" gateway-port
-    elif [[ -n "$saved" ]]; then
+    elif [[ -n "$saved" && "$saved" != "$OM_GATEWAY_PORT_LEGACY" ]]; then
         OPENMONO_GATEWAY_PORT="$saved" bash "$REPO_DIR/scripts/qwen4.sh" gateway-port
+    elif [[ "$saved" == "$OM_GATEWAY_PORT_LEGACY" ]] && om_tcp_port_busy "$OM_GATEWAY_PORT_DEFAULT"; then
+        warn "GATEWAY_PORT stays ${OM_GATEWAY_PORT_LEGACY}: ${OM_GATEWAY_PORT_DEFAULT} is in use. Set OPENMONO_GATEWAY_PORT to choose a port."
+        printf '%s\n' "$saved"
     else
+        # Unset, or the legacy default with the new default free: take the current default.
         env -u OPENMONO_GATEWAY_PORT -u GATEWAY_PORT bash "$REPO_DIR/scripts/qwen4.sh" gateway-port
     fi
 }
@@ -974,7 +984,7 @@ EOF
         full|inference)
             if [[ "${OPENMONO_INFERENCE_BACKEND:-}" == "strata" && "$NATIVE_INFERENCE" != "true" ]]; then
                 echo "  strata endpoint : http://localhost:${INFERENCE_PORT}"
-                echo "  mode            : Strata (Qwen3.8-Flash-Next, host-native)"
+                echo "  mode            : $(om_setup_strata_mode_line "${STRATA_FLAVOR:-}" "${QWEN4_MODEL_NAME:-}")"
             else
                 echo "  llama-server port : ${INFERENCE_PORT}"
                 if [[ "$NATIVE_INFERENCE" == "true" ]]; then
@@ -2223,6 +2233,31 @@ cmd_agent_sandbox() {
     _clipboard_bridge_start
     trap '_clipboard_bridge_stop' EXIT INT TERM
 
+    # --acp-only: publish the ACP port on loopback and mount this port's token
+    # directory so the host extension can read acp.token. The token itself is
+    # never put in the environment. A normal TUI run does not get this mount.
+    local acp_args=() _acp_port=""
+    if ! _acp_port="$(om_acp_only_port "$@")"; then
+        err "Invalid --acp-port (want a TCP port, 1-65535)."
+        _clipboard_bridge_stop
+        trap - EXIT INT TERM
+        return 1
+    fi
+    if [[ -n "$_acp_port" ]]; then
+        local _acp_line _acp_out=""
+        _acp_out="$(om_acp_docker_args "$_acp_port")" || {
+            err "Could not prepare the ACP token directory for port ${_acp_port}."
+            _clipboard_bridge_stop
+            trap - EXIT INT TERM
+            return 1
+        }
+        while IFS= read -r _acp_line; do
+            [[ -n "$_acp_line" ]] && acp_args+=("$_acp_line")
+        done <<< "$_acp_out"
+    fi
+    # A previous migration's settings.json.bak must not keep llm.api_key.
+    om_scrub_key_migration_backups "$settings" || true
+
     local _agent_rc=0
     docker compose run --rm \
         --user "$(id -u):$(id -g)" \
@@ -2231,6 +2266,7 @@ cmd_agent_sandbox() {
         "${git_args[@]+"${git_args[@]}"}" \
         "${docker_sock_args[@]+"${docker_sock_args[@]}"}" \
         "${extra_env[@]+"${extra_env[@]}"}" \
+        "${acp_args[@]+"${acp_args[@]}"}" \
         agent "$@" || _agent_rc=$?
 
     _clipboard_bridge_stop

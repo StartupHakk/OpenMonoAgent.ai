@@ -155,3 +155,117 @@ om_migrate_web_gateway() {
     fi
     return 0
 }
+
+# om_tcp_port_busy <port> -> 0 when something is listening, 1 when it looks free.
+# Tests set OM_MOCK_BUSY_PORTS to a comma-separated list (empty = nothing busy)
+# and skip the live probe. Without `ss`, the port is treated as busy so a
+# migration does not move it on a guess.
+om_tcp_port_busy() {
+    local port="${1:-}"
+    [[ "$port" =~ ^[0-9]+$ ]] || return 0
+    if [[ -n "${OM_MOCK_BUSY_PORTS+x}" ]]; then
+        case ",${OM_MOCK_BUSY_PORTS}," in
+            *,"$port",*) return 0 ;;
+        esac
+        return 1
+    fi
+    if ! command -v ss >/dev/null 2>&1; then
+        return 0
+    fi
+    if ss -ltnH 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${port}$"; then
+        return 0
+    fi
+    return 1
+}
+
+# Move docker/.env GATEWAY_PORT off OM_GATEWAY_PORT_LEGACY onto
+# OM_GATEWAY_PORT_DEFAULT when that port is free. A custom port is left alone.
+# OPENMONO_GATEWAY_PORT set (even to the legacy port) is an explicit pin and is left alone.
+#
+# om_migrate_gateway_port_env <env file> [--check]
+# Prints: migrated:<old> -> <new> | unchanged:<reason> | error:<reason>
+om_migrate_gateway_port_env() {
+    local env_file="${1:-}" mode="${2:-}" cur
+    [[ -n "$env_file" ]] || { echo "error:usage"; return 0; }
+    [[ -f "$env_file" ]] || { echo "unchanged:no-env"; return 0; }
+    cur="$(om_env_gateway_port_raw "$env_file")"
+    [[ "$cur" == "$OM_GATEWAY_PORT_LEGACY" ]] || { echo "unchanged:not-legacy"; return 0; }
+    if [[ -n "${OPENMONO_GATEWAY_PORT:-}" ]]; then
+        echo "unchanged:explicit"
+        return 0
+    fi
+    if om_tcp_port_busy "$OM_GATEWAY_PORT_DEFAULT"; then
+        echo "unchanged:target-busy"
+        return 0
+    fi
+    echo "migrated:${cur} -> ${OM_GATEWAY_PORT_DEFAULT}"
+    [[ "$mode" == "--check" ]] && return 0
+    local tmp
+    tmp="$(mktemp "${env_file}.tmp.XXXXXX")" || { echo "error:tmp"; return 0; }
+    grep -v '^GATEWAY_PORT=' "$env_file" > "$tmp" 2>/dev/null || true
+    printf 'GATEWAY_PORT=%s\n' "$OM_GATEWAY_PORT_DEFAULT" >> "$tmp"
+    mv "$tmp" "$env_file"
+    chmod 0600 "$env_file" 2>/dev/null || true
+    return 0
+}
+
+# Rewrite one URL's port when it is a local gateway still on the legacy port.
+# Prints the new URL, or nothing when the URL should be left alone.
+om_rewrite_legacy_gateway_url() {
+    local url="${1:-}" eff="${2:-}"
+    [[ -n "$url" && -n "$eff" ]] || return 0
+    [[ "$eff" != "$OM_GATEWAY_PORT_LEGACY" ]] || return 0
+    local scheme="" rest="$url" host port="" path=""
+    if [[ "$url" == *"://"* ]]; then
+        scheme="${url%%://*}"; rest="${url#*://}"
+    fi
+    if [[ "$rest" == */* ]]; then path="/${rest#*/}"; rest="${rest%%/*}"; fi
+    if [[ "$rest" == *:* ]]; then host="${rest%:*}"; port="${rest##*:}"; else host="$rest"; fi
+    [[ "$port" == "$OM_GATEWAY_PORT_LEGACY" ]] || return 0
+    case "$host" in
+        localhost|127.0.0.1|host.docker.internal) ;;
+        *) return 0 ;;
+    esac
+    printf '%s' "${scheme:+$scheme://}${host}:${eff}${path:+$path}"
+}
+
+# om_migrate_backends_gateway <backends.json> <effective_port> [--check]
+# Rewrites each backend's web_gateway when it is a local URL on the legacy port.
+# Prints migrated:<count> or unchanged:<reason>.
+om_migrate_backends_gateway() {
+    local file="${1:-}" eff="${2:-}" mode="${3:-}"
+    [[ -n "$file" && -n "$eff" ]] || { echo "error:usage"; return 0; }
+    [[ -f "$file" ]] || { echo "unchanged:no-file"; return 0; }
+    command -v jq >/dev/null 2>&1 || { echo "error:jq-missing"; return 0; }
+    [[ "$eff" != "$OM_GATEWAY_PORT_LEGACY" ]] || { echo "unchanged:already-effective"; return 0; }
+    local name url new n=0
+    local -a names=() urls=()
+    while IFS=$'\t' read -r name url; do
+        [[ -n "$name" && -n "$url" ]] || continue
+        new="$(om_rewrite_legacy_gateway_url "$url" "$eff")"
+        [[ -n "$new" && "$new" != "$url" ]] || continue
+        names+=("$name")
+        urls+=("$new")
+        n=$((n + 1))
+    done < <(jq -r 'to_entries[] | select((.value | type) == "object" and (.value.web_gateway | type) == "string") | [.key, .value.web_gateway] | @tsv' "$file" 2>/dev/null || true)
+    if [[ "$n" -eq 0 ]]; then
+        echo "unchanged:none"
+        return 0
+    fi
+    echo "migrated:${n}"
+    [[ "$mode" == "--check" ]] && return 0
+    local i tmp
+    tmp="$(mktemp "${file}.tmp.XXXXXX")" || { echo "error:tmp"; return 0; }
+    cp "$file" "$tmp" || { rm -f "$tmp"; echo "error:tmp"; return 0; }
+    for ((i = 0; i < n; i++)); do
+        if ! jq --arg n "${names[$i]}" --arg v "${urls[$i]}" '.[$n].web_gateway = $v' "$tmp" > "${tmp}.next"; then
+            rm -f "$tmp" "${tmp}.next"
+            echo "error:jq-failed"
+            return 0
+        fi
+        mv "${tmp}.next" "$tmp"
+    done
+    mv "$tmp" "$file"
+    chmod 0600 "$file" 2>/dev/null || true
+    return 0
+}

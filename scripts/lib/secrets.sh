@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # backend-secrets.json helpers (jq). Keys for inference backends and web gateways live
-# in ~/.openmono/backend-secrets.json (0600), never in settings.json or backends.json:
+# in ~/.openmono/backend-secrets.json (0600), never in settings.json or backends.json.
+# The file is not encrypted: the agent container and these scripts both have to read it,
+# and a key both can decrypt has to sit where both can read it, which is the same
+# boundary as mode 0600. OS keystores are not available the same way on Linux, macOS
+# and inside the container. See docs/SECURITY.md.
 #   "default"        default backend key (formerly settings.json llm.api_key)
 #   "<name>"         a named backend's model key
 #   "<name>@web_gateway" / "@web_gateway"   per-backend / global web gateway key
@@ -99,14 +103,73 @@ _om_settings_del_api_key() {
     fi
 }
 
+# _om_scrub_backup_key <backup> <secrets file>
+# Drop llm.api_key from a backup once that value is already stored in the secrets
+# file (or the field is empty). Other fields stay. Prints nothing.
+_om_scrub_backup_key() {
+    local backup="$1" secrets="$2" action tmp
+    [[ -f "$backup" && -f "$secrets" ]] || return 0
+    action="$(jq -r --slurpfile sec "$secrets" '
+        (.llm.api_key // null) as $k
+        | if $k == null then "absent"
+          elif $k == "" then "scrub"
+          elif ($sec[0] | type == "object")
+               and ([$sec[0][] | select(type == "string")] | index($k)) != null then "scrub"
+          else "keep"
+          end
+    ' "$backup" 2>/dev/null || echo keep)"
+    [[ "$action" == "scrub" ]] || return 0
+    tmp="$(umask 077; mktemp "${backup}.tmp.XXXXXX")" || return 1
+    if ( umask 077; jq 'del(.llm.api_key)' "$backup" > "$tmp" ); then
+        chmod 0600 "$tmp" && mv "$tmp" "$backup" && chmod 0600 "$backup"
+    else
+        rm -f "$tmp"
+        return 1
+    fi
+}
+
+# om_scrub_key_migration_backups <settings.json>
+# After a successful migration the live file has no llm.api_key. Remove that field
+# from the pre-key-migration backup, preference backups, and layout/stray copies,
+# but only when the value is already in backend-secrets.json. No-op while the live
+# file still holds the key (a conflict, or a migration that has not finished).
+om_scrub_key_migration_backups() {
+    local settings="$1" secrets dir base f
+    [[ -f "$settings" ]] || return 0
+    command -v jq >/dev/null 2>&1 || return 0
+    jq -e '.llm | type == "object" and has("api_key")' "$settings" >/dev/null 2>&1 && return 0
+    secrets="$(om_secrets_file_for "$settings")"
+    [[ -f "$secrets" ]] || return 0
+    dir="$(dirname "$settings")"
+    base="$(basename "$settings")"
+    local matches=() nullglob_was=0
+    shopt -q nullglob && nullglob_was=1
+    shopt -s nullglob
+    matches=(
+        "$dir/$base.bak-"*"-pre-key-migration"
+        "$dir/$base.bak-preferences-"*
+        "$dir"/backups/layout-*/"$base"
+        "$dir"/backups/stray-*/"$base"
+    )
+    [[ "$nullglob_was" == 1 ]] || shopt -u nullglob
+    for f in "${matches[@]+"${matches[@]}"}"; do
+        [[ -f "$f" ]] || continue
+        _om_scrub_backup_key "$f" "$secrets" || true
+    done
+}
+
 # om_migrate_default_key <settings.json>
 # Idempotent migration of llm.api_key into backend-secrets.json. Backs settings.json up
 # first (timestamped, 0600). A different "default" key already in the secrets file is a
-# conflict: nothing changes and the function returns 2.
+# conflict: nothing changes and the function returns 2. After a successful migration the
+# backup is kept but llm.api_key is removed from it: the key lives only in the secrets file.
 om_migrate_default_key() {
     local settings="$1" key existing secrets backup
     [[ -f "$settings" ]] || return 0
-    jq -e '.llm | type == "object" and has("api_key")' "$settings" >/dev/null 2>&1 || return 0
+    if ! jq -e '.llm | type == "object" and has("api_key")' "$settings" >/dev/null 2>&1; then
+        om_scrub_key_migration_backups "$settings" || true
+        return 0
+    fi
     key="$(jq -r '.llm.api_key // empty' "$settings" 2>/dev/null || true)"
     secrets="$(om_secrets_file_for "$settings")"
     existing="$(om_secret_get "$secrets" default)"
@@ -119,7 +182,8 @@ om_migrate_default_key() {
     if [[ -n "$key" && -z "$existing" ]]; then
         om_secret_set "$secrets" default "$key" || return 1
     fi
-    _om_settings_del_api_key "$settings"
+    _om_settings_del_api_key "$settings" || return 1
+    om_scrub_key_migration_backups "$settings" || return 1
 }
 
 # Default-backend helpers (om_bk_*, om_default_key_get/set) build on the functions above.

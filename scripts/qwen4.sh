@@ -463,6 +463,18 @@ local_engine() {
     find "$STRATA_SRC/build" -maxdepth 2 -type f -executable -name strata 2>/dev/null | head -1 || true
 }
 
+# Loopback unless the operator opts in with STRATA_HOST (for example 0.0.0.0).
+# A non-loopback bind still requires the shared API key; cmd_serve refuses to
+# start without one. The agent container reaches loopback through the docker
+# bridge relay (scripts/strata.sh bridge-start), the same path as Flash-Next.
+bind_host() {
+    printf '%s' "${STRATA_HOST:-127.0.0.1}"
+}
+
+bind_is_loopback() {
+    case "${1:-}" in 127.*|localhost|::1) return 0 ;; *) return 1 ;; esac
+}
+
 # Profile settings, the locally built engine (source rows), the bind address
 # and the shared key go into Strata's config. The key never reaches argv.
 cmd_apply_config() {
@@ -476,7 +488,7 @@ cmd_apply_config() {
     fi
     QWEN4_SHARED_KEY="$(shared_api_key)" python3 "$SELECT_PY" apply-config \
         --config "$STRATA_CONFIG" --decision "$json" --exe "$exe" \
-        --host "${STRATA_HOST:-0.0.0.0}" --key-env QWEN4_SHARED_KEY | sed 's/^/[qwen4] /'
+        --host "$(bind_host)" --key-env QWEN4_SHARED_KEY | sed 's/^/[qwen4] /'
 }
 
 cmd_fetch_package() {
@@ -774,9 +786,20 @@ cmd_serve() {
     [[ -n "$STRATA_CONFIG" && -f "$STRATA_CONFIG" ]] || die "No Strata server config. Run: bash scripts/qwen4.sh prepare"
     local py="$STRATA_SRC/terminal/.venv/bin/python" server="$STRATA_SRC/terminal/serve/server.py"
     [[ -x "$py" && -f "$server" ]] || die "Strata control server missing in $STRATA_SRC/terminal. Run: bash scripts/qwen4.sh prepare"
+    local host
+    host="$(bind_host)"
+    if ! bind_is_loopback "$host" && [[ -z "$(shared_api_key)" ]]; then
+        die "STRATA_HOST=$host is reachable from other machines but no API key is set. Create the shared key first (openmono setup), or leave STRATA_HOST unset to bind loopback."
+    fi
     # Refresh the shared key and profile settings (the key can be created after prepare).
+    # bind_host() is loopback unless STRATA_HOST is set, so a previous 0.0.0.0
+    # config is repaired on the next start.
     cmd_apply_config
-    info "Starting $(jq -r '.model_name' "$json") profile $(jq -r '.profile_id' "$json") on port $port (one slot) through Strata's server"
+    if [[ "$(uname -s)" == "Linux" && "${QWEN4_MOCK:-0}" != "1" ]]; then
+        STRATA_HOST="$host" INFERENCE_PORT="$port" bash "$SCRIPT_DIR/strata.sh" bridge-start \
+            || warn "Container relay did not start; the agent container may not reach Strata on loopback."
+    fi
+    info "Starting $(jq -r '.model_name' "$json") profile $(jq -r '.profile_id' "$json") on $host:$port (one slot) through Strata's server"
     mkdir -p "$STATE_DIR"
     # setsid: the server and the engine it starts share one process group, so stop ends both.
     (cd "$STRATA_SRC/terminal" && exec setsid nohup "$py" "$server" --engine strata --config "$STRATA_CONFIG" --port "$port" \
@@ -797,6 +820,9 @@ cmd_serve() {
 
 cmd_stop() {
     refresh_paths
+    if [[ "$(uname -s)" == "Linux" && "${QWEN4_MOCK:-0}" != "1" ]]; then
+        bash "$SCRIPT_DIR/strata.sh" bridge-stop || true
+    fi
     if [[ -f "$STATE_DIR/strata.pid" ]]; then
         local pid
         pid="$(cat "$STATE_DIR/strata.pid" 2>/dev/null || true)"
@@ -1114,6 +1140,13 @@ cmd_self_test() {
     grep -q "already in use" /tmp/qwen4-port.err || die "FAIL pinned port message missing"
     info "ok gateway port"
     unset OPENMONO_GATEWAY_PORT QWEN4_MOCK_BUSY_PORTS
+
+    unset STRATA_HOST || true
+    assert_eq "qwen4 bind defaults to loopback" "$(bind_host)" "127.0.0.1"
+    STRATA_HOST=0.0.0.0
+    assert_eq "qwen4 bind opt-in exposes the port" "$(bind_host)" "0.0.0.0"
+    unset STRATA_HOST
+    info "ok strata bind"
 
     # crai2 shape (RTX 3060 12 GB sm_86, 14 GiB RAM, no AVX2, CUDA 13 driver).
     export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3060,12288,8.6"

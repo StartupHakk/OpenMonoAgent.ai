@@ -2,6 +2,22 @@
 
 All notable changes to OpenMono.ai are documented here.
 
+## [Unreleased]
+
+### Security
+
+- **ACP token for `openmono agent --acp-only`** — the launcher publishes the ACP port on loopback and bind-mounts `~/.local/state/openmono/acp/port-<port>/` (0700) at `/run/openmono/acp`, so the host extension can read `acp.token` (0600). The token is not an environment variable.
+- **Host daemon Host check** — requests whose `Host` header is not loopback or a bound bridge address, or whose port is not the daemon's port, are refused.
+- **Key migration backups** — after `llm.api_key` moves into `backend-secrets.json`, that field is removed from the timestamped settings backup. The secrets file stays mode 0600; it is not encrypted because the container and the shell scripts both have to read it.
+
+### Changed
+
+- **Gateway port 7480** — `openmono start` and `openmono upgrade` move an existing `GATEWAY_PORT=7480` to 47480 when 47480 is free, and rewrite local `web.gateway` and backend `web_gateway` URLs. Set `OPENMONO_GATEWAY_PORT=7480` to keep the old port. If 47480 is in use, the legacy port is left in place.
+- **Qwen4 Strata binds loopback** — `scripts/qwen4.sh` defaults `STRATA_HOST` to `127.0.0.1` and starts the docker-bridge relay. `STRATA_HOST=0.0.0.0` exposes the port and still requires the API key.
+- **Setup banner** — a Qwen4 install reports Qwen4-35B-A3B (or the selected model name) instead of Qwen3.8-Flash-Next.
+- **`reasoning_effort`** — Qwen4 never receives the field. Other models still send it and retry without it when the server rejects it.
+- **`acp-smoke.sh`** — uses the installer image `openmono-agent:latest`, and falls back to `openmono/agent:latest` when that is the image on disk.
+
 ## [1.10.1] - 2026-12-05
 
 ### Security

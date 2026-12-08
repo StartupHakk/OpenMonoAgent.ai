@@ -27,10 +27,21 @@ eq "settings file 0600" "600" "$(mode "$S")"
 b=$(ls "$T/a"/settings.json.bak-*-pre-key-migration 2>/dev/null | head -1)
 [[ -n "$b" ]] && ok "backup written" || bad "backup written"
 [[ -n "$b" ]] && eq "backup 0600" "600" "$(mode "$b")"
-[[ -n "$b" ]] && eq "backup holds original key" "k-one" "$(jq -r '.llm.api_key' "$b")"
+[[ -n "$b" ]] && eq "backup does not keep the key" "null" "$(jq -r '.llm.api_key // "null"' "$b")"
+[[ -n "$b" ]] && eq "backup keeps the other settings" "http://g:2" "$(jq -r '.web.gateway' "$b")"
 om_migrate_default_key "$S"; eq "second run exit 0 (idempotent)" 0 "$?"
 eq "still one backup" "1" "$(ls "$T/a"/settings.json.bak-* | wc -l | tr -d ' ')"
 eq "get reads from secrets" "k-one" "$(om_default_key_get "$S")"
+
+# 1b. a leftover backup is scrubbed on the next run; a key that was never stored is kept
+mkdir -p "$T/a/backups/layout-old"
+printf '%s\n' '{"llm":{"api_key":"k-one","model":"m"}}' > "$T/a/settings.json.bak-20200101-000000-pre-key-migration"
+printf '%s\n' '{"llm":{"api_key":"not-stored"}}' > "$T/a/backups/layout-old/settings.json"
+# the successful migration above already removed the key from settings
+om_scrub_key_migration_backups "$S"
+eq "stale backup scrubbed" "null" "$(jq -r '.llm.api_key // "null"' "$T/a/settings.json.bak-20200101-000000-pre-key-migration")"
+eq "stale backup keeps other fields" "m" "$(jq -r '.llm.model' "$T/a/settings.json.bak-20200101-000000-pre-key-migration")"
+eq "unstored layout copy is kept" "not-stored" "$(jq -r '.llm.api_key' "$T/a/backups/layout-old/settings.json")"
 
 # 2. conflict: different key already in secrets -> nothing changes, rc 2
 mkdir -p "$T/b"; S="$T/b/settings.json"

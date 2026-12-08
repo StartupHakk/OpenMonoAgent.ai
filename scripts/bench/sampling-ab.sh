@@ -24,7 +24,7 @@
 #   scripts/bench/sampling-ab.sh                # real run (needs docker + agent image)
 #
 # Env:
-#   OPENMONO_IMAGE      agent image tag (default: openmono/agent:latest)
+#   OPENMONO_IMAGE      agent image tag (default: openmono-agent:latest)
 #   BENCH_NONTHINKING_PRESENCE_PENALTY  override-arm non_thinking presence_penalty (default: 0)
 #   BENCH_THINKING_PRESENCE_PENALTY     override-arm thinking presence_penalty     (default: 0.5)
 #   BENCH_ONLY          comma list of variant names (default: baseline,override)
@@ -39,7 +39,7 @@ set -euo pipefail
 
 DRY_RUN=0
 VARIANTS="baseline,override"
-IMAGE="${OPENMONO_IMAGE:-openmono/agent:latest}"
+IMAGE="${OPENMONO_IMAGE:-openmono-agent:latest}"
 NT_PP="${BENCH_NONTHINKING_PRESENCE_PENALTY:-0}"
 TH_PP="${BENCH_THINKING_PRESENCE_PENALTY:-0.5}"
 TASK_TIMEOUT="${BENCH_TASK_TIMEOUT:-600}"

@@ -364,8 +364,10 @@ public sealed record ModelReasoningProfile
     }
 
     /// <summary>
-    /// Strata v0.2.26 rejects <c>reasoning_effort</c> for Qwen4. Callers omit
-    /// the field instead of sending a level.
+    /// Backends known to reject the <c>reasoning_effort</c> field. Strata
+    /// v0.2.26 rejects it for Qwen4, so the field is never sent for those names.
+    /// Every other model is not on this list: the client sends the field and,
+    /// if the server rejects it, retries once without it.
     /// </summary>
     public static bool OmitsReasoningEffort(string? modelName)
     {
@@ -374,6 +376,16 @@ public sealed record ModelReasoningProfile
         var lower = modelName.ToLowerInvariant();
         return lower.Contains("qwen4") || lower.Contains("qwen-4");
     }
+
+    /// <summary>
+    /// Whether this request must leave <c>reasoning_effort</c> off the wire.
+    /// Known rejectors (<see cref="OmitsReasoningEffort"/>) never receive it.
+    /// <paramref name="rejectedByServer"/> is the fallback for every other
+    /// backend: the caller sets it for the retry after a rejection, and when
+    /// this process has already seen that rejection.
+    /// </summary>
+    public static bool OmitReasoningEffort(string? modelName, bool rejectedByServer)
+        => rejectedByServer || OmitsReasoningEffort(modelName);
 
     public static bool IsInkling(string? modelName) =>
         !string.IsNullOrWhiteSpace(modelName)

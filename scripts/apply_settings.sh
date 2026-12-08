@@ -521,9 +521,22 @@ _check() {
             echo "  drift: GATEWAY_PORT is unset (want $OM_GATEWAY_PORT_DEFAULT)  [$DOCKER_ENV]" >&2
             drift=1
         fi
+        local gport_mig
+        gport_mig="$(om_migrate_gateway_port_env "$DOCKER_ENV" --check)"
+        case "$gport_mig" in
+            migrated:*) echo "  drift: GATEWAY_PORT ${gport_mig#migrated:}" >&2; drift=1 ;;
+        esac
+        if [[ "$gport_mig" == migrated:* ]]; then
+            gw_eff="$OM_GATEWAY_PORT_DEFAULT"
+        fi
         mgw="$(om_migrate_web_gateway "$SETTINGS_FILE" "${gw_eff:-$OM_GATEWAY_PORT_DEFAULT}" --check)"
         case "$mgw" in
             migrated:*) echo "  drift: web.gateway ${mgw#migrated:}" >&2; drift=1 ;;
+        esac
+        local bmg
+        bmg="$(om_migrate_backends_gateway "$(dirname "$SETTINGS_FILE")/backends.json" "${gw_eff:-$OM_GATEWAY_PORT_DEFAULT}" --check)"
+        case "$bmg" in
+            migrated:*) echo "  drift: backend web_gateway (${bmg})" >&2; drift=1 ;;
         esac
     fi
 
@@ -575,6 +588,8 @@ _apply() {
     _need_jq
     mkdir -p "$STATE_DIR"
     [[ -f "$SETTINGS_FILE" ]] || echo '{}' > "$SETTINGS_FILE"
+    # Drop llm.api_key from a pre-migration backup once the live file no longer has it.
+    om_scrub_key_migration_backups "$SETTINGS_FILE" || true
 
     # Every backend serves a bearer-protected API; make a key if the install never did.
     local wanted_key="$key"
@@ -636,11 +651,33 @@ _apply() {
             _env_set GATEWAY_PORT "$OM_GATEWAY_PORT_DEFAULT" "$DOCKER_ENV"
             info "recorded gateway port: GATEWAY_PORT=$OM_GATEWAY_PORT_DEFAULT"
             gw_eff="$OM_GATEWAY_PORT_DEFAULT"
+        elif [[ "$gw_eff" == "$OM_GATEWAY_PORT_LEGACY" ]]; then
+            local gport_mig
+            gport_mig="$(om_migrate_gateway_port_env "$DOCKER_ENV")"
+            case "$gport_mig" in
+                migrated:*)
+                    gw_eff="$OM_GATEWAY_PORT_DEFAULT"
+                    info "migrated GATEWAY_PORT from $OM_GATEWAY_PORT_LEGACY to $gw_eff (recreate the gateway: openmono restart)"
+                    ;;
+                unchanged:target-busy)
+                    warn "GATEWAY_PORT stays $OM_GATEWAY_PORT_LEGACY because $OM_GATEWAY_PORT_DEFAULT is in use. Set OPENMONO_GATEWAY_PORT to choose a port."
+                    ;;
+                unchanged:explicit)
+                    info "keeping GATEWAY_PORT=$OM_GATEWAY_PORT_LEGACY (OPENMONO_GATEWAY_PORT is set)"
+                    ;;
+            esac
         fi
         mgw="$(om_migrate_web_gateway "$SETTINGS_FILE" "$gw_eff")"
         case "$mgw" in
             migrated:*) info "migrated web.gateway from :$OM_GATEWAY_PORT_LEGACY to :$gw_eff" ;;
             error:*)    warn "web.gateway migration skipped (${mgw#error:})" ;;
+        esac
+        local bmg _bk_file
+        _bk_file="$(dirname "$SETTINGS_FILE")/backends.json"
+        bmg="$(om_migrate_backends_gateway "$_bk_file" "$gw_eff")"
+        case "$bmg" in
+            migrated:*) info "migrated ${bmg#migrated:} backend web_gateway URL(s) off port $OM_GATEWAY_PORT_LEGACY" ;;
+            error:*)    warn "backend web_gateway migration skipped (${bmg#error:})" ;;
         esac
     fi
 

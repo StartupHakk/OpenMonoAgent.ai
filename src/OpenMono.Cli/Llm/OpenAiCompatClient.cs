@@ -738,7 +738,11 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
         bool omitReasoningEffort = false)
     {
         var model = string.IsNullOrEmpty(options.Model) ? configModel : options.Model;
-        omitReasoningEffort = omitReasoningEffort || ModelReasoningProfile.OmitsReasoningEffort(model);
+        // One decision: never send the field to a backend known to reject it
+        // (Qwen4 on Strata). omitReasoningEffort is the fallback for unknown
+        // backends — set on the retry after a 400, and when that rejection was
+        // already seen for this model and effort.
+        omitReasoningEffort = ModelReasoningProfile.OmitReasoningEffort(model, omitReasoningEffort);
 
         // Old sessions may hold tool-call arguments truncated mid-JSON (max_tokens cutoff),
         // which providers reject with a 400. Sanitize before serializing.
