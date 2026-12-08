@@ -931,7 +931,7 @@ cmd_update() {
         return 0
     fi
     if use_qwen4_cli; then
-        ok "Qwen4 is pinned to Strata v0.2.28 by scripts/qwen4-profiles.json."
+        ok "Qwen4 is pinned to Strata v0.2.29 by scripts/qwen4-profiles.json."
         return 0
     fi
     ensure_clone

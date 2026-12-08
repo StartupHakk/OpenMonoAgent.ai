@@ -115,7 +115,7 @@ Most coding agents are cloud products wearing an open-source label. Your prompts
 <strong style="color:#A3FF66;">01</strong> · **Bundled inference — zero config, zero cost**  
 llama.cpp ships inside Docker. Installer detects your hardware and picks the right model. After setup, every token is free.
 
-`GPU` Qwen4-35B-A3B on Strata 0.2.28 · ~291 tok/s decode on a 24 GB card  
+`GPU` Qwen4-35B-A3B on Strata 0.2.29 · ~291 tok/s decode on a 24 GB card  
 `iGPU` Qwen3.6-35B-A3B MoE · APU unified memory · ~20 tok/s  
 `Mac` Qwen3.6-35B-A3B MoE · Metal · ~45 to 48 tok/s
 
@@ -277,7 +277,7 @@ Linux context presets, before the vision trim: Bonsai 196,608 on 24 GB, 131,072 
 
 ### Qwen4-35B-A3B
 
-OpenMonoAgent.ai recommends Unsloth Qwen4-35B-A3B (UD-Q4_K_XL on the 24 GB and 2x 32 GB rows, UD-IQ4_XS on the 8 GB and 12 GB rows) served by [Strata](https://github.com/Niko1221/Strata) v0.2.28 (engine strata-q4-lite 0.1.76). Setup detects the GPU, VRAM, GPU count, system RAM, CPU flags (AVX2, FMA, F16C), driver CUDA version, and disk speed, then writes the matching row from `scripts/qwen4-profiles.json`. The client settings from the 4 Dec 2026 bench are `max_output_tokens` 16384, temperature 1.0, top_p 0.95, top_k 20, presence_penalty 0, one slot, and `reasoning_effort` omitted. Pass `--qwen4-profile=ID` to force a row, or `--qwen4-profile=llama` to stay on llama.cpp.
+OpenMonoAgent.ai recommends Unsloth Qwen4-35B-A3B (UD-Q4_K_XL on the 24 GB and 2x 32 GB rows, UD-IQ4_XS on the 8 GB and 12 GB rows) served by [Strata](https://github.com/Niko1221/Strata) v0.2.29 (engine strata-q4-lite 0.1.77). The 8 GB and 12 GB rows use Strata's DFlash2 drafter (faster than MTP and about 0.5 GB lighter on VRAM in the 8 Dec 2026 tests); the other rows use MTP. Setup detects the GPU, VRAM, GPU count, system RAM, CPU flags (AVX2, FMA, F16C), driver CUDA version, and disk speed, then writes the matching row from `scripts/qwen4-profiles.json`. The client settings from the 4 Dec 2026 bench are `max_output_tokens` 16384, temperature 1.0, top_p 0.95, top_k 20, presence_penalty 0, one slot, and `reasoning_effort` omitted. Pass `--qwen4-profile=ID` to force a row, or `--qwen4-profile=llama` to stay on llama.cpp.
 
 Tested on OpenMonoAgent.ai v1.9.0 (commit e4b8eae), local settings only:
 
