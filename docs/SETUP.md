@@ -286,9 +286,30 @@ Intel Macs have no Metal GPU and no unified memory, so native inference is unsup
 
 ---
 
+## Qwen4-35B-A3B
+
+OpenMonoAgent.ai installs Qwen4 when `scripts/qwen4.sh` matches a row in `scripts/qwen4-profiles.json`. The tested rows are one 24 GB-class GPU with 64 GB-class RAM, one 12 GB-class GPU with 16 GB-class RAM (`12gb-ram16`), one 8 GB-class GPU with 32 GB-class RAM, and two 32 GB-class GPUs (`2x32gb`, Strata `--layer-split auto`, cuda12 on V100 sm_70). Larger single-card RAM and VRAM tiers scale the expert cache, resident budget, context, and quant, and are marked `untested, estimated`. Force a row:
+
+```bash
+openmono setup --model=qwen4
+openmono setup --qwen4-profile=12gb-ram16
+openmono setup --qwen4-profile=24gb-ram64
+openmono setup --qwen4-profile=llama
+```
+
+`llama` keeps llama.cpp. A CPU without AVX2 is built from source (`-DSTRATA_ISA_FLOOR=avx`, `-DSTRATA_GEOMETRY=q4_lite`). That path installs or checks the CUDA toolkit (12 or 13, matching the driver) and requires `nvcc` on PATH before cmake. Two 32 GB GPUs use Strata `--layer-split auto`. More than two GPUs, or a driver older than CUDA 12, uses llama.cpp tensor split and the install says why.
+
+Reuse GGUFs you already have, and move the Caddy gateway off 7480 (Strata's control server often uses that port):
+
+```bash
+openmono setup --model=qwen4 --models-dir "$HOME/qwen4/models" --gateway-port 47480
+```
+
+`OPENMONO_MODELS_DIR` and `OPENMONO_GATEWAY_PORT` are the same switches. If 7480 is busy and you do not pin a port, setup picks the next free port and writes `GATEWAY_PORT` in `docker/.env`. The install checks free disk first (CUDA toolkit about 4 GiB when a source build needs it, Strata source and build, the OpenMonoAgent image, the Caddy image, and about 32 GB for UD-IQ4_XS unless those files are already in the models dir) and stops if there is not enough room. See [Qwen4-35B-A3B](../README.md#qwen4-35b-a3b).
+
 ## RTX 3060 12GB
 
-This branch installs the configuration measured on a reference box (Ubuntu, RTX 3060 12GB, 32 GB RAM) when `nvidia-smi` reports that card. A 3060 Ti, a 3060 with 8 GB, and every other GPU keep the stock installer. Pass `--options` or `--model=qwen` to keep the stock model on the 3060 as well.
+This branch installs Inkling 2 Mini on Strata 0.2.22 when `nvidia-smi` reports an RTX 3060 12GB and no Qwen4 row matches (a 32 GB RAM box). A 3060 with 16 GB-class RAM matches Qwen4 `12gb-ram16` instead. Pass `--model=inkling-2-mini` to keep Inkling on that box. A 3060 Ti, a 3060 with 8 GB, and every other GPU keep the stock installer. Pass `--options` or `--model=qwen` to keep the stock model on the 3060 as well.
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/StartupHakk/OpenMonoAgent.ai/refs/heads/3060-12GB/get-openmono.sh) 3060-12GB --full
@@ -656,7 +677,7 @@ openmono agent --acp-only --acp-port 7475
 
 The extension auto-connects at `localhost:7475`. The ACP server binds to loopback only and requires a bearer token on every request.
 
-The token is per container and per start. Every time the agent starts it generates a fresh random token and writes it owner-only (`0600`) to `acp.token` in that container's own token directory: the extension, the host bridge and `scripts/acp-smoke.sh` create `~/.local/state/openmono/acp/port-<ACP port>/` (`$XDG_STATE_HOME` when set; `0700`) on the host and mount it into that one container at `/run/openmono/acp` (`OPENMONO_ACP_TOKEN_DIR` carries the path, never the token). The client reads the file for the port it connects to, keeps the value in memory and sends it as `Authorization: Bearer <token>`. A restart writes a new token, so the old one stops working; another container's token never works here, because its directory is mounted only into that container. Without a mount (a plain `openmono agent --acp-only` run on the host) the agent uses the same per-port path directly; inside a container without one, that path is container-private.
+The token is per container and per start. Every time the agent starts it generates a fresh random token and writes it owner-only (`0600`) to `acp.token` in that container's own token directory. `openmono agent --acp-only` (and the host bridge and `scripts/acp-smoke.sh`) create `~/.local/state/openmono/acp/port-<ACP port>/` (`$XDG_STATE_HOME` when set; `0700`) on the host, publish that port on loopback, and mount the directory into that one container at `/run/openmono/acp` (`OPENMONO_ACP_TOKEN_DIR` carries the path, never the token). The client reads the file for the port it connects to, keeps the value in memory and sends it as `Authorization: Bearer <token>`. A restart writes a new token, so the old one stops working; another container's token never works here, because its directory is mounted only into that container. A container started without that mount writes the token on a path the host cannot read.
 
 The shared `~/.openmono/acp.token` and `OPENMONO_ACP_TOKEN` are retired: the agent neither reads nor writes them. An existing `~/.openmono/acp.token` is left in place (the agent logs once that it is unused), and a set `OPENMONO_ACP_TOKEN` only produces a warning naming the variable (never a value). Do not pass the token on a command line or commit it.
 

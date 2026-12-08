@@ -27,16 +27,15 @@ set -euo pipefail
 #   OPENMONO_VERBOSE=1    Show detailed command output
 #   INFERENCE_PORT=7474   shared inference port for every backend (default 7474)
 #   OPENMONO_PARALLEL_SLOTS=N  Parallel slots (default 1; asked with --options)
-#   OPENMONO_MODEL        Model engine: auto (default), qwen, bonsai-pq2, bonsai-ptq1, flash-next
+#   OPENMONO_MODEL        Model engine: auto (default), qwen, qwen4, bonsai-pq2, bonsai-ptq1, flash-next
 #                         auto = analyze hardware, then pick the best model this box
-#                                can run — the table in docs/MODELS.md. With no
-#                                --options flag setup does NOT ask: ≥24GB VRAM on a
-#                                48GB-class box → Strata (flash-next); 12GB NVIDIA
-#                                VRAM or an AMD iGPU (7940HS/780M, 32GB+ RAM) →
-#                                Bonsai PQ2_0;
-#                                everything else (incl. 16GB and 24GB+ cards that do
-#                                not meet the Strata RAM bar) → Qwen3.8-27B. Pass
-#                                --options to choose.
+#                                can run. Qwen4-35B-A3B (Strata 0.2.29) is the
+#                                recommended local model when scripts/qwen4.sh
+#                                matches a profile. Flash-Next remains
+#                                --model=flash-next. Pass --options to choose.
+#   OPENMONO_QWEN4_PROFILE  Force a row from scripts/qwen4-profiles.json
+#                         (24gb-ram64, 12gb-ram16, 8gb-ram32, 2x32gb, vram48, vram64, vram80plus,
+#                         cpu-no-avx2, llama, ...). Also: --qwen4-profile=ID.
 #   OPENMONO_SETUP_OPTIONS
 #                         1 = setup asks about model, vision and parallel slots
 #                             (what the --options flag sets). Unset = those three
@@ -99,6 +98,35 @@ select_model() {
 # (Bonsai model selection lives in scripts/lib/prism.sh as
 # select_bonsai_model(), shared with the macOS installer.)
 
+# Apply the Qwen4 decision install.sh already exported (CAN_QWEN4, QWEN4_BACKEND,
+# QWEN4_MODEL_FILE, ...). Strata rows use scripts/qwen4.sh. Multi-GPU rows that
+# Strata cannot split stay on llama.cpp and keep the Qwen4 GGUF.
+qwen4_apply_backend() {
+    if [ "${QWEN4_BACKEND:-strata}" = "llama" ]; then
+        INFERENCE_BACKEND=llama
+        IS_BONSAI=0
+        MODEL_NAME="${QWEN4_MODEL_FILE:-}"
+        MODEL_URL="${QWEN4_MODEL_URL:-}"
+        MODEL_ALIAS="${QWEN4_MODEL_NAME:-Qwen4-35B-A3B}"
+        MODEL_MMPROJ=""
+        MODEL_MMPROJ_URL=""
+        MODEL_ACCURACY="qwen4"
+        _MODEL_LABEL="Qwen4-35B-A3B ${QWEN4_QUANT_LABEL:-${QWEN4_QUANT:-}}"
+        QWEN4_LLAMA=1
+        if [ "${QWEN4_LLAMA_NATIVE:-0}" = "1" ]; then
+            info "Profile ${QWEN4_PROFILE:-} is a native llama.cpp row (MTP, 2 slots). Build and serve it with: bash scripts/qwen4-brick.sh fetch && bash scripts/qwen4-brick.sh build && bash scripts/qwen4-brick.sh serve"
+        fi
+        STRATA_FLAVOR=""
+        export QWEN4_LLAMA
+        unset STRATA_FLAVOR
+    else
+        INFERENCE_BACKEND=strata
+        STRATA_FLAVOR=qwen4-0.2.26
+        QWEN4_LLAMA=0
+        export STRATA_FLAVOR QWEN4_LLAMA
+    fi
+}
+
 # Unified model + engine picker. Row 1 / bare Enter / non-TTY all default to
 # the hardware gate's pick (mc_auto_pick) — the exact model a run WITHOUT
 # --options installs — named concretely per tier. Bonsai (Prism CUDA/Vulkan)
@@ -113,6 +141,18 @@ prompt_model_choice() {
     IS_BONSAI=0
     local choice="${OPENMONO_MODEL:-auto}"
     local explicit_backend="${OPENMONO_INFERENCE_BACKEND:-}"
+    local _resolved=""
+    _resolved="$(mc_id_for "$choice" 2>/dev/null || true)"
+
+    # Qwen4 before the generic Strata opt-in, so --model=qwen4 is not Flash-Next.
+    if [ "$choice" = "qwen4" ] || [ "$_resolved" = "qwen4" ]; then
+        if [ "$(mc_flag CAN_QWEN4)" != "1" ]; then
+            die "$(mc_deny qwen4) ${QWEN4_REASON:-}"
+        fi
+        qwen4_apply_backend
+        info "Qwen4 profile ${QWEN4_PROFILE:-} (${QWEN4_STATUS:-}). ${QWEN4_REASON:-}"
+        return 0
+    fi
 
     # Explicit Strata opt-in (by model name or backend) — validated up front so
     # nobody is offered a ~70GB install their box can't run.
@@ -120,6 +160,8 @@ prompt_model_choice() {
         if [ "$(mc_flag "$(mc_requires flash-next)")" != "1" ]; then
             die "$(mc_deny flash-next)"
         fi
+        STRATA_FLAVOR=""
+        unset STRATA_FLAVOR
         INFERENCE_BACKEND=strata
         return 0
     fi
@@ -139,7 +181,13 @@ prompt_model_choice() {
         _ni_id="$(mc_auto_pick)"
         _ni_key="${_GPU_TIER:-0}"; case "$_ni_key" in 24|16|12) ;; *) _ni_key=cpu ;; esac
         case "$_ni_id" in
+            qwen4)
+                qwen4_apply_backend
+                info "Model: $(mc_menu qwen4 line) (hardware auto-pick: $(mc_auto_reason))."
+                ;;
             flash-next)
+                STRATA_FLAVOR=""
+                unset STRATA_FLAVOR
                 INFERENCE_BACKEND=strata
                 info "Model: $(mc_menu flash-next line) (hardware auto-pick: $(mc_auto_reason))."
                 ;;
@@ -153,7 +201,7 @@ prompt_model_choice() {
                 info "Model: $(mc_qwen_menu_line linux "$_ni_key") (hardware auto-pick: $(mc_auto_reason))."
                 ;;
         esac
-        info "For another engine: --model=flash-next (Strata, NVIDIA) | --model=qwen | --model=bonsai-pq2 | --model=bonsai-ptq1."
+        info "For another engine: --model=qwen4 | --model=flash-next | --model=qwen | --model=bonsai-pq2 | --model=bonsai-ptq1."
         return 0
     fi
 
@@ -170,7 +218,7 @@ prompt_model_choice() {
     # Row 1 is always what setup picks WITHOUT --options (the hardware gate,
     # mc_auto_pick) and is named by the concrete model for this tier — so bare
     # Enter here is exactly the same install as running without --options.
-    local _auto_id _auto_line _qwen_key _qwen_n=0 bonsai_pq2=0 bonsai_ptq1=0 strata_n=0 n=1 _ln
+    local _auto_id _auto_line _qwen_key _qwen_n=0 bonsai_pq2=0 bonsai_ptq1=0 strata_n=0 qwen4_n=0 n=1 _ln
     # Qwen tier key for this box — same mapping select_model uses (8GB GPUs land
     # on the cpu row there because no Qwen GGUF targets 8GB).
     _qwen_key="${_GPU_TIER:-0}"
@@ -201,6 +249,13 @@ prompt_model_choice() {
             n=$(( n + 1 ))
         fi
     fi
+    if [ "$_auto_id" != "qwen4" ] && [ "$(mc_flag CAN_QWEN4)" = "1" ]; then
+        _ln="$(mc_menu qwen4 line)"
+        if [ -n "$_ln" ]; then
+            qwen4_n=$(( n + 1 )); printf '  %s) %s\n' "$qwen4_n" "$_ln"
+            n=$(( n + 1 ))
+        fi
+    fi
     if [ "$_auto_id" != "flash-next" ] && [ "$(mc_flag CAN_STRATA)" = "1" ]; then
         _ln="$(mc_menu flash-next line)"
         if [ -n "$_ln" ]; then
@@ -211,7 +266,13 @@ prompt_model_choice() {
     printf "  Enter choice [default: 1]: "
     read -r _mc; echo ""
     _mc="${_mc:-1}"
+    if [ "$qwen4_n" != "0" ] && [ "$_mc" = "$qwen4_n" ]; then
+        qwen4_apply_backend
+        return 0
+    fi
     if [ "$strata_n" != "0" ] && [ "$_mc" = "$strata_n" ]; then
+        STRATA_FLAVOR=""
+        unset STRATA_FLAVOR
         INFERENCE_BACKEND=strata
         return 0
     fi
@@ -229,7 +290,8 @@ prompt_model_choice() {
     # Row 1 or anything else (incl. bare Enter) → exactly what the no-options
     # hardware gate would have picked.
     case "$_auto_id" in
-        flash-next) INFERENCE_BACKEND=strata; return 0 ;;
+        qwen4) qwen4_apply_backend; return 0 ;;
+        flash-next) STRATA_FLAVOR=""; unset STRATA_FLAVOR; INFERENCE_BACKEND=strata; return 0 ;;
         bonsai-pq2) select_bonsai_model pq2;  INFERENCE_BACKEND=llama; return 0 ;;
         bonsai-ptq1) select_bonsai_model ptq1; INFERENCE_BACKEND=llama; return 0 ;;
     esac
@@ -555,11 +617,26 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
             ok "RTX 3060 12GB detected — RAM profile ${RTX3060_RAM_PROFILE}"
         fi
     fi
+    # Probe Qwen4 before the 3060 Inkling shortcut. A 12 GB card with 16 GB-class
+    # RAM matches the tested 12gb-ram16 row and must not be replaced by Inkling.
+    if [ "${OPENMONO_MODEL:-auto}" != "inkling-2-mini" ]; then
+        _qwen4_detect="$(OPENMONO_QWEN4_PROFILE="${OPENMONO_QWEN4_PROFILE:-}" bash "$SCRIPT_DIR/qwen4.sh" detect 2>/dev/null || true)"
+        if [ -n "$_qwen4_detect" ] && printf '%s\n' "$_qwen4_detect" | grep -Eqv '^[A-Z_][A-Z0-9_]*='; then
+            warn "Qwen4 detector returned unexpected output. Keeping the existing model pick."
+            _qwen4_detect=""
+        elif [ -n "$_qwen4_detect" ]; then
+            # shellcheck disable=SC2086
+            eval "$_qwen4_detect"
+            info "Qwen4: ${QWEN4_REASON:-no profile}"
+        fi
+    fi
     if [ "$_RTX3060_PROFILE" = "1" ] \
         && [ "${GPU_MODE:-0}" = "1" ] \
         && [ "${OPENMONO_SETUP_OPTIONS:-0}" != "1" ] \
         && { [ "${OPENMONO_MODEL:-auto}" = "auto" ] || [ "${OPENMONO_MODEL}" = "inkling-2-mini" ]; } \
-        && { [ -z "${OPENMONO_INFERENCE_BACKEND:-}" ] || [ "${OPENMONO_INFERENCE_BACKEND}" = "strata" ]; }; then
+        && { [ -z "${OPENMONO_INFERENCE_BACKEND:-}" ] || [ "${OPENMONO_INFERENCE_BACKEND}" = "strata" ]; } \
+        && [ "${QWEN4_USE:-0}" != "1" ] \
+        && [ -z "${OPENMONO_QWEN4_PROFILE:-}" ]; then
         _RTX3060_SERVING=1
         OPENMONO_MODEL=inkling-2-mini
         export OPENMONO_MODEL
@@ -575,7 +652,7 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
         if [ "$RTX3060_RAM_PROFILE" = "16gb" ]; then
             warn "16 GB RAM profile is an estimate (not measured on the 32 GB bench). Context stays at 32K. A larger window will swap."
         fi
-        info "Pass --options or --model=qwen to keep the stock model on this card. OPENMONO_RTX3060_OC=0 skips the overclock."
+        info "Pass --options or --model=qwen to keep the stock model on this card. A 12 GB card with 16 GB-class RAM uses Qwen4 12gb-ram16 instead. OPENMONO_RTX3060_OC=0 skips the overclock."
     fi
     # Unified picker: only offers what this box can run. Sets INFERENCE_BACKEND.
     # Without --options, hardware decides the model: export the policy pick so the
@@ -640,6 +717,13 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
         info "Parallel slots: $OM_PARALLEL_SLOTS (pass --options to change)"
     fi
     PARALLEL_SLOTS="$OM_PARALLEL_SLOTS"
+    # Strata v0.2.26 rejects --parallel together with --batch. Qwen4 is one slot.
+    if [ "${QWEN4_USE:-0}" = "1" ] && [ "${PARALLEL_SLOTS:-1}" != "1" ]; then
+        warn "Qwen4 uses one request slot. Ignoring parallel slot count ${PARALLEL_SLOTS}."
+        PARALLEL_SLOTS=1
+        OM_PARALLEL_SLOTS=1
+        om_persist_parallel_slots 1
+    fi
     # Warn about what this many slots costs on the backend actually selected.
     # Warn-only by design: Strata silently reduces an over-large count itself and
     # llama.cpp just needs the user to know KV memory scales with the count.
@@ -745,6 +829,11 @@ if [ "$INFERENCE_BACKEND" = "strata" ] && [ "$OPENMONO_ROLE" != "agent" ]; then
         if ! STRATA_FLAVOR=cli-0.2.22 bash "$SCRIPT_DIR/rtx3060-12gb.sh" prepare; then
             die "RTX 3060 profile install failed — retry: bash scripts/rtx3060-12gb.sh prepare"
         fi
+    elif [ "${STRATA_FLAVOR:-}" = "qwen4-0.2.26" ]; then
+        info "Qwen4-35B-A3B profile ${QWEN4_PROFILE:-} (${QWEN4_STATUS:-}) on Strata 0.2.29."
+        if ! QWEN4_MODEL_DIR="$INSTALL_DIR/models" bash "$SCRIPT_DIR/qwen4.sh" prepare; then
+            die "Qwen4 install failed. Retry: bash scripts/qwen4.sh prepare"
+        fi
     else
     info "Strata downloads its own Qwen3.8-Flash-Next weights (~70 GB, resumable)."
     _strata_flags=()
@@ -772,6 +861,13 @@ fi
 
 if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" != "strata" ]; then
     MODEL_DIR="$INSTALL_DIR/models"
+
+    if [ "${QWEN4_LLAMA:-0}" = "1" ]; then
+        info "Qwen4 on llama.cpp (${QWEN4_PROFILE:-}, ${QWEN4_STATUS:-}). ${QWEN4_REASON:-}"
+        if ! QWEN4_MODEL_DIR="$MODEL_DIR" bash "$SCRIPT_DIR/qwen4.sh" prepare; then
+            die "Qwen4 weight download failed. Retry: bash scripts/qwen4.sh prepare"
+        fi
+    fi
 
     next_step "Downloading $_MODEL_LABEL"
 
@@ -1012,6 +1108,21 @@ if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" != "strata" ]; then
             fi
         fi
         [ "$MODEL_ACCURACY" = "lower" ] && info "Lower accuracy model selected — q4 kv cache enabled to fit $(( (_VRAM_MB + 512) / 1024 ))GB VRAM"
+        if [ "${QWEN4_LLAMA:-0}" = "1" ] && [ "${QWEN4_CONTEXT:-0}" -gt 0 ]; then
+            _CTX="$QWEN4_CONTEXT"
+            _KV_K="q8_0"
+            _KV_V="q8_0"
+            info "Qwen4 on llama.cpp: context $_CTX, quant ${QWEN4_QUANT:-}, tensor split ${QWEN4_TENSOR_SPLIT:-none}"
+        fi
+        _QWEN4_SPLIT_LINES=""
+        if [ -n "${QWEN4_TENSOR_SPLIT:-}" ]; then
+            _QWEN4_SPLIT_LINES="      --split-mode layer
+      --tensor-split ${QWEN4_TENSOR_SPLIT}"
+        fi
+        _QWEN4_GPU_COUNT=1
+        if [ "${QWEN4_GPU_COUNT:-1}" -gt 1 ]; then
+            _QWEN4_GPU_COUNT=all
+        fi
         # Append mmproj flag inline with --metrics; empty string when no projector configured.
         MMPROJ_OPT="${MODEL_MMPROJ:+--mmproj /models/${MODEL_MMPROJ} --image-min-tokens 1024 --image-max-tokens 1280}"
         info "Writing GPU override: $OVERRIDE_FILE"
@@ -1025,6 +1136,7 @@ services:
     image: \${LLAMA_IMAGE:-$_LLAMA_IMAGE}
     command: >
 $(om_llama_command_lines cuda "$_CTX" "$_KV_K" "$_KV_V" 14 "$_LLAMA_IMAGE")
+$_QWEN4_SPLIT_LINES
     environment:
 $(om_llama_api_key_env_lines)
       - NVIDIA_VISIBLE_DEVICES=all
@@ -1034,7 +1146,7 @@ $(om_llama_api_key_env_lines)
         reservations:
           devices:
             - driver: nvidia
-              count: 1
+              count: $_QWEN4_GPU_COUNT
               capabilities: [gpu]
 EOF
     ok "GPU override written"
@@ -1595,6 +1707,8 @@ export OPENMONO_INFERENCE_BACKEND="${INFERENCE_BACKEND:-llama}"
 export OPENMONO_HOST_BRIDGE="${OPENMONO_HOST_BRIDGE:-0}"
 export MODEL_NAME="${MODEL_NAME:-}"
 export MODEL_ACCURACY="${MODEL_ACCURACY:-standard}"
+export STRATA_FLAVOR="${STRATA_FLAVOR:-}"
+export QWEN4_MODEL_NAME="${QWEN4_MODEL_NAME:-}"
 ENVEOF
     _log "Wrote install environment to: $OPENMONO_ENV_FILE"
 else

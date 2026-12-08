@@ -43,6 +43,31 @@ public class HostDaemonRequestGuardTests
     public void ContentType(string method, string? contentType, int? status)
         => (HostDaemonRequestGuard.Evaluate(method, null, null, contentType)?.Status).Should().Be(status);
 
+    [Theory]
+    [InlineData("127.0.0.1:7476", 7476, true)]
+    [InlineData("localhost:7476", 7476, true)]
+    [InlineData("[::1]:7476", 7476, true)]
+    [InlineData("172.17.0.1:7476", 7476, true)]
+    [InlineData("evil.example:7476", 7476, false)]
+    [InlineData("127.0.0.1.evil.example:7476", 7476, false)]
+    [InlineData("127.0.0.1:1", 7476, false)]
+    [InlineData("127.0.0.1", 7476, false)]
+    [InlineData(null, 7476, false)]
+    public void Host_AllowsLoopbackAndBoundAddressesOnly(string? host, int port, bool allowed)
+    {
+        IReadOnlyCollection<string> bound = ["127.0.0.1", "172.17.0.1"];
+        HostDaemonRequestGuard.IsAllowedHost(host, port, bound).Should().Be(allowed);
+    }
+
+    [Fact]
+    public void Evaluate_RefusesAForeignHostBeforeOtherChecks()
+    {
+        HostDaemonRequestGuard.Evaluate("GET", null, null, null, "evil.example:7476", 7476, ["127.0.0.1"])!
+            .Value.Status.Should().Be(403);
+        HostDaemonRequestGuard.Evaluate("GET", null, null, null, "127.0.0.1:7476", 7476, ["127.0.0.1"])
+            .Should().BeNull();
+    }
+
     [Fact]
     public void CrossSiteFetch_IsRefused_EvenWithoutAnOrigin()
     {
@@ -118,9 +143,22 @@ public class HostDaemonRequestGuardTests
         ok.Status.Should().Be(HttpStatusCode.OK);
         ok.Body.Should().Contain("invite");
 
-        // The agent's client still pairs (JSON posts, no Origin).
+        // The agent's client still pairs (JSON posts, no Origin, loopback Host).
         var gw = new HostGateway($"http://127.0.0.1:{port}", "guard-session", TempWorkDir(), pairSecret: Secret);
         (await gw.PairAsync()).Should().BeNull("the agent client's request shape is accepted");
+
+        using var http = new HttpClient();
+        using var okPing = await http.GetAsync($"http://127.0.0.1:{port}/ping");
+        okPing.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        // A rebinding page sends its own name in Host. HttpListener often answers 404
+        // when that name matches no prefix, before the handler runs; when the request
+        // is delivered, the guard answers 403. Either way it is not a successful read.
+        using var ping = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/ping");
+        ping.Headers.Host = $"evil.example:{port}";
+        using var resp = await http.SendAsync(ping);
+        resp.StatusCode.Should().BeOneOf(HttpStatusCode.Forbidden, HttpStatusCode.NotFound);
+        resp.IsSuccessStatusCode.Should().BeFalse();
     }
 
     [Fact]

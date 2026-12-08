@@ -28,6 +28,22 @@ public class ModelReasoningProfileTests
     }
 
     [Fact]
+    public void Qwen4_OmitsReasoningEffort()
+    {
+        ModelReasoningProfile.OmitsReasoningEffort("Qwen4-35B-A3B").Should().BeTrue();
+        ModelReasoningProfile.OmitsReasoningEffort("Qwen3.8-Flash-Next").Should().BeFalse();
+    }
+
+    [Fact]
+    public void OmitReasoningEffort_KnownRejectorNeverSends_UnknownKeepsTheFallback()
+    {
+        ModelReasoningProfile.OmitReasoningEffort("Qwen4-35B-A3B", rejectedByServer: false).Should().BeTrue();
+        ModelReasoningProfile.OmitReasoningEffort("Qwen3.8-Flash-Next", rejectedByServer: false).Should().BeFalse();
+        ModelReasoningProfile.OmitReasoningEffort("Qwen3.8-Flash-Next", rejectedByServer: true).Should().BeTrue();
+        ModelReasoningProfile.OmitReasoningEffort("some-other-model", rejectedByServer: false).Should().BeFalse();
+    }
+
+    [Fact]
     public void FromProps_WithChatTemplateCaps_ReadsLevelsAndRejected()
     {
         var info = CapsInfo(["low", "high", "xhigh"], ["minimal", "medium", "max"]);

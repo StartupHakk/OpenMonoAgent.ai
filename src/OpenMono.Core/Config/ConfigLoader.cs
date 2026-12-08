@@ -59,6 +59,21 @@ public static class ConfigLoader
             RepetitionPenalty = 1.0,
         };
 
+        // Tested Qwen4-35B-A3B client settings (4 Dec 2026). Not active unless
+        // settings or OPENMONO_MODEL_PRESET select it. Install writes the same
+        // values onto llm.* for a Qwen4 profile.
+        config.ModelPresets["qwen4"] = new ModelPresetSettings
+        {
+            Temperature = 1.0,
+            TopP = 0.95,
+            TopK = 20,
+            PresencePenalty = 0,
+            MaxOutputTokens = 16384,
+            MaxConcurrentRequests = 1,
+            MinP = 0.0,
+            RepetitionPenalty = 1.0,
+        };
+
         var userConfigPath = ConfigPaths.Settings(config.DataDirectory);
         // OPENMONO_DATA_DIR must be applied BEFORE the merge below, otherwise a
         // relocated (or test-isolated) data directory is ignored for the user
@@ -495,6 +510,9 @@ public static class ConfigLoader
         var active = config.ModelPresets.FirstOrDefault(p => p.Value.Active);
         if (active.Value is null) return;
         config.Llm.MergeFrom(active.Value);
+        // The built-in qwen4 preset's presence_penalty 0 is a tested value, not "unset".
+        if (active.Key == "qwen4")
+            config.Llm.PresencePenalty = active.Value.PresencePenalty;
         // A preset that names a context size configures it explicitly (it caps the server value).
         if (active.Value.ContextSize is > 0)
             config.Llm.ContextSizeExplicit = true;

@@ -3,6 +3,10 @@
 # This script owns all Docker flags — users never need to touch docker run directly.
 set -euo pipefail
 
+_om_wrap_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=../scripts/lib/acp-token.sh
+source "$_om_wrap_root/scripts/lib/acp-token.sh"
+
 IMAGE="${OPENMONO_IMAGE:-openmono-agent:latest}"
 WORKSPACE="${OPENMONO_WORKSPACE:-$(pwd)}"
 CONFIG_DIR="${HOME}/.openmono"
@@ -197,5 +201,23 @@ fi
 while IFS= read -r var; do
   DOCKER_ARGS+=(-e "${var}")
 done < <(env | grep '^OPENMONO_' || true)
+
+# --acp-only: publish the port on loopback and mount this port's token directory
+# so a host client can read acp.token. The token is not an environment variable.
+# Added after the OPENMONO_* forward so this directory wins over a caller value.
+_acp_port=""
+if ! _acp_port="$(om_acp_only_port "$@")"; then
+  echo "openmono: invalid --acp-port (want a TCP port, 1-65535)" >&2
+  exit 1
+fi
+if [[ -n "$_acp_port" ]]; then
+  _acp_out="$(om_acp_docker_args "$_acp_port")" || {
+    echo "openmono: could not prepare the ACP token directory for port ${_acp_port}" >&2
+    exit 1
+  }
+  while IFS= read -r _acp_line; do
+    [[ -n "$_acp_line" ]] && DOCKER_ARGS+=("$_acp_line")
+  done <<< "$_acp_out"
+fi
 
 exec docker run "${DOCKER_ARGS[@]}" "${IMAGE}" "$@"

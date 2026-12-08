@@ -33,6 +33,8 @@ runtime preset-switch command yet.
 
 ### Linux
 
+Qwen4-35B-A3B is chosen first when `scripts/qwen4-profiles.json` matches this machine. The table below is the fallback (Flash-Next, Qwen, Bonsai). A slow disk skips both Qwen4 and Flash-Next and stays on llama.cpp. Details and the 4 Dec 2026 bench numbers: [Qwen4-35B-A3B](../README.md#qwen4-35b-a3b).
+
 | # | VRAM | System RAM | Model | Engine | Context / KV | Vision |
 |---|------|------------|-------|--------|--------------|--------|
 | 1 | NVIDIA **24 GB+** | **44 GB+** (48 GB-class) | Qwen3.8-Flash-Next | Strata (CUDA 13) | sized by Strata | on |
@@ -60,7 +62,7 @@ Rows 1 and 2 are the **same card** split by system RAM: the Flash-Next weights a
 48 GB-class. The gate tests 44 GB rather than 48 because a 48 GB box reports 46–47 GB
 once firmware and kernel reservations are subtracted.
 
-On the `3060-12GB` branch, an **RTX 3060 12GB** (the name, and 12 GB of VRAM — not a 3060 Ti) does not use row 4. Setup installs Inkling 2 Mini SQ-10 on Strata 0.2.22 instead. A 32 GB machine gets 64K context (128K allowed) and KV k8v8. Under 24 GiB of RAM the installer uses an unmeasured 16 GB estimate: 32K context and KV k8v4, and warns that a larger window will swap. Other 12 GB cards stay on row 4. See [SETUP.md](SETUP.md#rtx-3060-12gb).
+A single **12 GB-class** GPU with **16 GB-class RAM** (about 12 to 27 GiB reported) matches the tested Qwen4 row `12gb-ram16` and does not use row 4. Server context is 32768 and the client context is 24576. An RTX 3060 12GB with more RAM still uses Inkling 2 Mini on Strata 0.2.22 unless you pass `--model=qwen4`. See [SETUP.md](SETUP.md#qwen4-35b-a3b) and [SETUP.md](SETUP.md#rtx-3060-12gb).
 
 Row 3 stays on Qwen3.8-27B: IQ3_XXS (~12 GB) fits a 16 GB card with room for the KV
 cache, so there is no reason to fall back to a ternary quant. Row 4 is where Qwen has

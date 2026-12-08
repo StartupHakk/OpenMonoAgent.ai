@@ -70,9 +70,17 @@ chmod +x "$INSTALL_DIR/openmono" "$INSTALL_DIR/scripts/"*.sh
 # ── Hand off to openmono setup (passes all flags through) ────────────────────
 
 # When piped through curl, stdin is the pipe not the terminal — restore it so
-# interactive prompts in `openmono setup` can read user input.
+# interactive prompts in `openmono setup` can read user input. With no
+# terminal at all (ssh without -t, cron, CI) /dev/tty cannot be opened, so run
+# setup non-interactively instead of failing, and keep apt from asking.
 if [[ ! -t 0 ]]; then
-    exec "$INSTALL_DIR/openmono" setup "${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}" </dev/tty
+    if { : </dev/tty; } 2>/dev/null; then
+        exec "$INSTALL_DIR/openmono" setup "${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}" </dev/tty
+    fi
+    export DEBIAN_FRONTEND="${DEBIAN_FRONTEND:-noninteractive}"
+    export NEEDRESTART_SUSPEND="${NEEDRESTART_SUSPEND:-1}"
+    export NEEDRESTART_MODE="${NEEDRESTART_MODE:-l}"
+    exec "$INSTALL_DIR/openmono" setup "${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}" </dev/null
 else
     exec "$INSTALL_DIR/openmono" setup "${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}"
 fi

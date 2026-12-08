@@ -212,7 +212,7 @@ mc_auto_pick_menu_line() {
 mc_flag() {
     local name="${1:-}"
     case "$name" in
-        CAN_BONSAI|CAN_STRATA) printf '%s' "${!name:-0}" ;;
+        CAN_BONSAI|CAN_STRATA|CAN_QWEN4) printf '%s' "${!name:-0}" ;;
         *)                     printf '0' ;;
     esac
 }
@@ -283,7 +283,8 @@ _mc_set_identity() {
 # the system-RAM gate, so the same card can land on two different rows depending
 # on how much RAM is behind it. Supported NVIDIA cards start at 12GB; smaller
 # cards keep yesterday's Qwen default (see docs/MODELS.md).
-#   1. NVIDIA ≥24GB VRAM + ≥48GB RAM (CAN_STRATA) → flash-next
+#   0. CAN_QWEN4 (scripts/qwen4.sh detect, not a slow disk) → qwen4
+#   1. (removed 8 Dec 2026) Qwen3.8-Flash-Next is opt-in only: --model=flash-next
 #   2. NVIDIA 12GB VRAM             (CAN_BONSAI)  → bonsai-pq2
 #   3. AMD iGPU / UMA (7940HS, 780M), 32GB RAM+ (CAN_BONSAI) → bonsai-pq2
 #   4. macOS unified 24-47GB       (CAN_BONSAI)  → bonsai-pq2
@@ -299,9 +300,13 @@ mc_auto_pick() {
     # 44, not 48: a 48GB-class box reports ~46-47 GiB once firmware/kernel
     # reservations are subtracted, and this is the same bar install.sh uses to
     # set CAN_STRATA. Using 48 here would silently drop real 48GB boxes to Qwen.
-    if [ "${CAN_STRATA:-0}" = "1" ] && [ "$vram" -ge 24 ] && [ "$ram" -ge 44 ]; then
-        echo flash-next; return
+    # Qwen4 profiles live in scripts/qwen4-profiles.json. install.sh exports
+    # CAN_QWEN4 only when a row matches. A slow disk skips every Strata pick.
+    if [ "${SLOW_DISK:-0}" != "1" ] && [ "${CAN_QWEN4:-0}" = "1" ]; then
+        echo qwen4; return
     fi
+    # Qwen3.8-Flash-Next is opt-in only (--model=flash-next). Qwen4 tied it on
+    # coding (8 Dec 2026 head to head) at 2 to 4x the speed, so it is never auto-picked.
     if [ "${CAN_BONSAI:-0}" = "1" ]; then
         # NVIDIA 12GB is the only Bonsai band. 16GB and 24GB+ keep Qwen3.8-27B
         # (IQ3_XXS / Q4_K_M) — a 27B Qwen fits, so there is no reason to drop to
@@ -334,6 +339,7 @@ mc_auto_reason() {
     local vram="${_GPU_TIER:-0}" ram="${TOTAL_MEM:-0}" id
     id="$(mc_auto_pick)"
     case "$id" in
+        qwen4) echo "${QWEN4_REASON:-Qwen4-35B-A3B on Strata 0.2.29}" ;;
         flash-next) echo "≥24GB VRAM and ${ram}GB system RAM — Strata runs Qwen3.8-Flash-Next natively" ;;
         bonsai-pq2) if [ "${AMD_IGPU_MODE:-0}" = "1" ]; then
                         echo "AMD iGPU (UMA shares system RAM) — PQ2_0 is the better ternary build"

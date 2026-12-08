@@ -675,6 +675,12 @@ use_rtx3060_cli() {
     [[ "${STRATA_FLAVOR:-}" == "cli-0.2.22" ]]
 }
 
+# Qwen4-35B-A3B is Strata v0.2.26, not the Flash-Next clone. scripts/qwen4.sh
+# owns install, start, stop, status, and logs for that flavor.
+use_qwen4_cli() {
+    [[ "${STRATA_FLAVOR:-}" == "qwen4-0.2.26" ]]
+}
+
 cmd_install() {
     # `--yes` is consumed here (added to setup args); everything else after
     # `install` is forwarded to Strata's setup.sh verbatim,
@@ -684,6 +690,9 @@ cmd_install() {
     load_env
     if use_rtx3060_cli; then
         exec bash "$SCRIPT_DIR/rtx3060-12gb.sh" prepare "$@"
+    fi
+    if use_qwen4_cli; then
+        exec bash "$SCRIPT_DIR/qwen4.sh" prepare "$@"
     fi
     ensure_clone
     # Vision (image input) is a user choice, not a silent default. Prompt unless
@@ -794,6 +803,9 @@ cmd_start() {
         # rtx3060-12gb.sh serve starts the container relay itself.
         STRATA_HOST="$STRATA_HOST" exec bash "$SCRIPT_DIR/rtx3060-12gb.sh" serve "$@"
     fi
+    if use_qwen4_cli; then
+        exec bash "$SCRIPT_DIR/qwen4.sh" serve "$@"
+    fi
     if [[ ! -f "$STRATA_DIR/setup.sh" ]]; then
         err "Strata is not installed at $STRATA_DIR. Run: openmono setup   (or scripts/strata.sh install)"
         exit 1
@@ -835,6 +847,9 @@ cmd_stop() {
     if use_rtx3060_cli; then
         exec bash "$SCRIPT_DIR/rtx3060-12gb.sh" stop "$@"
     fi
+    if use_qwen4_cli; then
+        exec bash "$SCRIPT_DIR/qwen4.sh" stop "$@"
+    fi
     local stopped=0
     if [[ -f "$STRATA_PID_FILE" ]]; then
         local pid
@@ -864,6 +879,9 @@ cmd_status() {
     if use_rtx3060_cli; then
         exec bash "$SCRIPT_DIR/rtx3060-12gb.sh" status "$@"
     fi
+    if use_qwen4_cli; then
+        exec bash "$SCRIPT_DIR/qwen4.sh" status "$@"
+    fi
     local url models
     url="$(strata_base_url)"
     echo -n "strata ($url): "
@@ -887,6 +905,9 @@ cmd_logs() {
     if use_rtx3060_cli; then
         exec bash "$SCRIPT_DIR/rtx3060-12gb.sh" logs "$@"
     fi
+    if use_qwen4_cli; then
+        exec bash "$SCRIPT_DIR/qwen4.sh" logs "$@"
+    fi
     local tail_n=100
     [[ "${1:-}" == "--tail" && -n "${2:-}" ]] && tail_n="$2"
     if [[ -f "$STRATA_LOG" ]]; then
@@ -907,6 +928,10 @@ cmd_update() {
     load_env
     if use_rtx3060_cli; then
         ok "Strata CLI (RTX 3060 profile) is pinned by scripts/rtx3060-12gb.sh — nothing to update."
+        return 0
+    fi
+    if use_qwen4_cli; then
+        ok "Qwen4 is pinned to Strata v0.2.29 by scripts/qwen4-profiles.json."
         return 0
     fi
     ensure_clone

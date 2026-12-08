@@ -194,7 +194,8 @@ public sealed class HostDaemon : IAsyncDisposable
         var method = ctx.Request.HttpMethod;
 
         if (HostDaemonRequestGuard.Evaluate(method, ctx.Request.Headers["Origin"],
-                ctx.Request.Headers["Sec-Fetch-Site"], ctx.Request.ContentType) is { } rejected)
+                ctx.Request.Headers["Sec-Fetch-Site"], ctx.Request.ContentType,
+                ctx.Request.Headers["Host"], Port, BoundAddresses) is { } rejected)
         {
             AuditLog.WriteNote($"daemon refused {method} {path}: {rejected.Error}");
             WriteJson(ctx, rejected.Status, new StatusResponse(false, rejected.Error));

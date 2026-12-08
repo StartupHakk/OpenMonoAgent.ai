@@ -30,7 +30,9 @@ public sealed class DefaultKeyMigrationTests : IDisposable
 
         var backups = Directory.GetFiles(_dir, "settings.json.bak-*-pre-key-migration");
         backups.Should().ContainSingle();
-        File.ReadAllText(backups[0]).Should().Contain("k-one");
+        var backupText = File.ReadAllText(backups[0]);
+        backupText.Should().NotContain("k-one");
+        backupText.Should().Contain("http://x:1").And.Contain("http://g:2");
         if (!OperatingSystem.IsWindows())
         {
             File.GetUnixFileMode(backups[0]).Should().Be(UnixFileMode.UserRead | UnixFileMode.UserWrite);
@@ -81,6 +83,23 @@ public sealed class DefaultKeyMigrationTests : IDisposable
 
         File.ReadAllText(Settings).Should().Contain("\"k\"");
         File.ReadAllText(Secrets).Should().Be("{not json");
+    }
+
+    [Fact]
+    public void Nothing_to_do_still_scrubs_a_backup_whose_key_is_already_stored()
+    {
+        File.WriteAllText(Settings, """{"llm":{"endpoint":"http://x:1","model":"m"}}""");
+        BackendSecretsFile.Set(Secrets, "default", "k-old");
+        var backup = Settings + ".bak-20200101-000000-pre-key-migration";
+        File.WriteAllText(backup, """{"llm":{"endpoint":"http://x:1","api_key":"k-old","model":"m"}}""");
+        var kept = Path.Combine(_dir, "backups", "layout-1");
+        Directory.CreateDirectory(kept);
+        File.WriteAllText(Path.Combine(kept, "settings.json"), """{"llm":{"api_key":"only-in-backup"}}""");
+
+        DefaultKeyMigration.Run(_dir).Should().Be(DefaultKeyMigration.Outcome.NothingToDo);
+
+        File.ReadAllText(backup).Should().NotContain("k-old").And.Contain("\"model\"");
+        File.ReadAllText(Path.Combine(kept, "settings.json")).Should().Contain("only-in-backup");
     }
 
     [Fact]

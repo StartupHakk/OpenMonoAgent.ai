@@ -21,7 +21,7 @@ public class ReasoningRequestTests
 
     private static string BuildJson(LlmOptions options, bool omitReasoningEffort = false)
     {
-        var body = OpenAiCompatClient.BuildRequestBody(Messages(), null, options, "Qwen4-35B", omitReasoningEffort);
+        var body = OpenAiCompatClient.BuildRequestBody(Messages(), null, options, "Qwen3.8-Flash-Next", omitReasoningEffort);
         return JsonSerializer.Serialize(body);
     }
 
@@ -51,7 +51,7 @@ public class ReasoningRequestTests
     {
         var json = BuildJson(new LlmOptions
         {
-            Model = "Qwen4-35B",
+            Model = "Qwen3.8-Flash-Next",
             EnableThinking = true,
             ReasoningEffort = "xhigh",
             ReasoningEffortVerified = true,
@@ -68,7 +68,7 @@ public class ReasoningRequestTests
     {
         var json = BuildJson(new LlmOptions
         {
-            Model = "Qwen4-35B",
+            Model = "Qwen3.8-Flash-Next",
             EnableThinking = true,
             ReasoningEffort = "xhigh",
             ReasoningEffortVerified = false,

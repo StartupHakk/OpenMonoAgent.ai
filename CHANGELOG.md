@@ -2,6 +2,26 @@
 
 All notable changes to OpenMono.ai are documented here.
 
+## [1.11.0] - 2026-12-08
+
+### Security
+
+- **ACP token for `openmono agent --acp-only`** — the launcher publishes the ACP port on loopback and bind-mounts `~/.local/state/openmono/acp/port-<port>/` (0700) at `/run/openmono/acp`, so the host extension can read `acp.token` (0600). The token is not an environment variable.
+- **Host daemon Host check** — requests whose `Host` header is not loopback or a bound bridge address, or whose port is not the daemon's port, are refused.
+- **Key migration backups** — after `llm.api_key` moves into `backend-secrets.json`, that field is removed from the timestamped settings backup. The secrets file stays mode 0600; it is not encrypted because the container and the shell scripts both have to read it.
+
+### Changed
+
+- **Qwen4 is the default on every Strata box; Flash-Next is opt-in only**: an 8 Dec 2026 same-session head to head on Strata 0.2.29 (echo3 RTX 3090 Ti 64 GB and echo-v100 2x V100S) tied on coding (SWE 101 vs 102 of 120, HumanEval 94 vs 97 of 100) while Qwen4 decoded about 3x faster on the 24 GB row and 1.8x on the 2x32gb row. The auto-pick no longer chooses Qwen3.8-Flash-Next for a 24 GB / 48 GB box with no Qwen4 row (use `--model=flash-next`), the Strata provider's default model is Qwen4-35B-A3B, and the `24gb-ram64` and `2x32gb` rows carry the 0.2.29 results. Their server settings were already the tested ones (UD-Q4_K_XL, context 262144, int8 KV, ple-io ram, MTP spec 4, spec-min-p 0.35; prefill 8192 and vram reserve 64 on 24 GB, prefill 512 and layer split auto on 2x32gb).
+- **Strata 0.2.29 for Qwen4**: the table pins Strata v0.2.29 (Control and engine 0.1.77; source builds at the tag commit 3f72fa2, whose source now matches the engine) with the cuda12 and cuda13 package sha256, and the Dec 7 Unsloth files by commit and sha256. Strata's setup builds the Dec 7 MTP draft layer itself, so `qwen4.sh mtp-drafter` is a no-op for q8_0 and only builds the q4_0 drafter for the 12 GB row. Every row uses MTP; 0.2.29 MTP matched or beat 0.2.28 MTP in the 8 Dec 2026 benchmarks on the 8 GB and 12 GB rows.
+- **Qwen4 profiles (Strata 0.2.28 base)**: `24gb-ram64` and the rows below were first set on Strata v0.2.28. `24gb-ram64` and `2x32gb` serve UD-Q4_K_XL with spec 4; `8gb-ram32` and the estimated 8 GB rows use spec 3 with `--mmap-experts` on the tested row; `12gb-ram16` uses spec 3 and a q4_0 MTP drafter. `qwen4.sh prepare` rebuilds the drafter at Qwen revision e45bb9529f2e after Strata's setup (`qwen4.sh mtp-drafter`) and writes `qwen4_mtp_spec` into the Strata config. Weight downloads and existing files are checked against sha256.
+- **7940HS bricks** — new opt-in profile `7940hs-vulkan` and `scripts/qwen4-brick.sh` (native llama.cpp aa16847d7 with Vulkan, UD-Q4_K_XL, MTP depth 1, 2 slots of 32K). It is never auto-selected.
+- **Gateway port 7480** — `openmono start` and `openmono upgrade` move an existing `GATEWAY_PORT=7480` to 47480 when 47480 is free, and rewrite local `web.gateway` and backend `web_gateway` URLs. Set `OPENMONO_GATEWAY_PORT=7480` to keep the old port. If 47480 is in use, the legacy port is left in place.
+- **Qwen4 Strata binds loopback** — `scripts/qwen4.sh` defaults `STRATA_HOST` to `127.0.0.1` and starts the docker-bridge relay. `STRATA_HOST=0.0.0.0` exposes the port and still requires the API key.
+- **Setup banner** — a Qwen4 install reports Qwen4-35B-A3B (or the selected model name) instead of Qwen3.8-Flash-Next.
+- **`reasoning_effort`** — Qwen4 never receives the field. Other models still send it and retry without it when the server rejects it.
+- **`acp-smoke.sh`** — uses the installer image `openmono-agent:latest`, and falls back to `openmono/agent:latest` when that is the image on disk.
+
 ## [1.10.1] - 2026-12-05
 
 ### Security

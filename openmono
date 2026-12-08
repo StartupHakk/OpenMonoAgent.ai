@@ -44,6 +44,10 @@ source "$REPO_DIR/scripts/lib/ports.sh"
 # backend-secrets.json helpers (default backend key, web gateway keys).
 # shellcheck source=scripts/lib/secrets.sh
 source "$REPO_DIR/scripts/lib/secrets.sh"
+# shellcheck source=scripts/lib/acp-token.sh
+source "$REPO_DIR/scripts/lib/acp-token.sh"
+# shellcheck source=scripts/lib/setup-banner.sh
+source "$REPO_DIR/scripts/lib/setup-banner.sh"
 # shellcheck source=scripts/lib/curl-key.sh
 source "$REPO_DIR/scripts/lib/curl-key.sh"
 # shellcheck source=scripts/lib/llama-key.sh
@@ -312,8 +316,8 @@ _rtx3060_profile_active() {
 }
 
 # ── Inference backend selection (Linux) ─────────────────────────────────────
-# Strata (Qwen3.8-Flash-Next, host-native :7474/v1) is the default for fresh
-# installs on this branch; pre-existing installs without the marker keep the
+# Strata (Qwen4-35B-A3B on Strata 0.2.29 with MTP, host-native :7474/v1; Flash-Next
+# only with --model=flash-next) is the default for fresh installs on this branch; pre-existing installs without the marker keep the
 # legacy llama.cpp Docker path. macOS Apple Silicon always uses NATIVE_INFERENCE.
 _inference_backend() {
     if _rtx3060_profile_active; then
@@ -425,12 +429,15 @@ _start_web_services() {
     # override on an already-consistent box is never clobbered at start.
     if [[ "$search" == true || "$scrape" == true ]] && [[ "$gateway" != true ]]; then
         _env_set GATEWAY_ENABLED true; gateway=true
-        local gw_port; gw_port="$(_gateway_port)"
-        _sync_agent_web_config "$gw_port"
     fi
     [[ "$gateway" == true ]] || return 0
 
     _ensure_docker
+    local gw_port
+    gw_port="$(_resolve_gateway_port)" || return 1
+    _env_set GATEWAY_PORT "$gw_port"
+    _sync_agent_web_config "$gw_port"
+    _retarget_tunnel_to_gateway "$gw_port"
     local profiles=(--profile server) names=(caddy)
     [[ "$search" == true ]] && { profiles+=(--profile search); names+=(searxng); }
     [[ "$scrape" == true ]] && { profiles+=(--profile scraper); names+=(scrapling); }
@@ -441,11 +448,33 @@ _start_web_services() {
 
 # Install/refresh the Caddy gateway baseline — the single front door the frpc
 # tunnel routes through, whether or not SearXNG/Scrapling are added.
+# The legacy launcher default is also Strata's control port. qwen4.sh
+# gateway-port moves to the next free port unless OPENMONO_GATEWAY_PORT pins one.
+_resolve_gateway_port() {
+    local saved=""
+    saved="$(_env_get GATEWAY_PORT)"
+    if [[ -n "${OPENMONO_GATEWAY_PORT:-}" ]]; then
+        # Explicit pin, including OPENMONO_GATEWAY_PORT set to the legacy port.
+        OPENMONO_GATEWAY_PORT="$OPENMONO_GATEWAY_PORT" bash "$REPO_DIR/scripts/qwen4.sh" gateway-port
+    elif [[ -n "$saved" && "$saved" != "$OM_GATEWAY_PORT_LEGACY" ]]; then
+        OPENMONO_GATEWAY_PORT="$saved" bash "$REPO_DIR/scripts/qwen4.sh" gateway-port
+    elif [[ "$saved" == "$OM_GATEWAY_PORT_LEGACY" ]] && om_tcp_port_busy "$OM_GATEWAY_PORT_DEFAULT"; then
+        warn "GATEWAY_PORT stays ${OM_GATEWAY_PORT_LEGACY}: ${OM_GATEWAY_PORT_DEFAULT} is in use. Set OPENMONO_GATEWAY_PORT to choose a port."
+        printf '%s\n' "$saved"
+    else
+        # Unset, or the legacy default with the new default free: take the current default.
+        env -u OPENMONO_GATEWAY_PORT -u GATEWAY_PORT bash "$REPO_DIR/scripts/qwen4.sh" gateway-port
+    fi
+}
+
 _setup_gateway() {
     _ensure_docker
     info "Setting up the Caddy gateway..."
     _ensure_llama_key >/dev/null
     _apply_inference_settings
+    local gw_port
+    gw_port="$(_resolve_gateway_port)" || return 1
+    _env_set GATEWAY_PORT "$gw_port"
     _env_set GATEWAY_ENABLED true
     (cd "$DOCKER_DIR" && _compose --profile server up -d caddy) || {
         err "Failed to start the gateway. Check: docker compose ps"; return 1
@@ -578,6 +607,9 @@ cmd_setup_search() {
     _apply_inference_settings
     _env_set WEB_SEARCH_ENABLED true
     _env_set GATEWAY_ENABLED true
+    local gw_port
+    gw_port="$(_resolve_gateway_port)" || return 1
+    _env_set GATEWAY_PORT "$gw_port"
 
     info "Starting SearXNG + gateway..."
     (cd "$DOCKER_DIR" && _compose --profile search up -d searxng caddy) || {
@@ -585,12 +617,10 @@ cmd_setup_search() {
     }
     _apply_llama_key_restart
 
-    # Point a local (full-mode) agent at the gateway; reuse the shared key.
-    local gw_port; gw_port="$(_gateway_port)"
     _retarget_tunnel_to_gateway "$gw_port"
     _sync_agent_web_config "$gw_port"
 
-    ok "SearXNG installed — WebSearch now routes through the gateway"
+    ok "SearXNG installed. WebSearch routes through the gateway on port ${gw_port}"
     _warn_gateway_unreachable "http://host.docker.internal:${gw_port}"
 }
 
@@ -605,17 +635,19 @@ cmd_setup_scraper() {
     (cd "$DOCKER_DIR" && docker compose --profile scraper build scrapling) || {
         err "Failed to build the Scrapling image."; return 1
     }
+    local gw_port
+    gw_port="$(_resolve_gateway_port)" || return 1
+    _env_set GATEWAY_PORT "$gw_port"
     info "Starting Scrapling + gateway..."
     (cd "$DOCKER_DIR" && _compose --profile scraper up -d scrapling caddy) || {
         err "Failed to start Scrapling. Check: docker compose ps"; return 1
     }
     _apply_llama_key_restart
 
-    local gw_port; gw_port="$(_gateway_port)"
     _retarget_tunnel_to_gateway "$gw_port"
     _sync_agent_web_config "$gw_port"
 
-    ok "Scrapling installed — WebFetch now routes through the gateway"
+    ok "Scrapling installed. WebFetch routes through the gateway on port ${gw_port}"
     _warn_gateway_unreachable "http://host.docker.internal:${gw_port}"
 }
 
@@ -760,10 +792,14 @@ cmd_setup() {
             --bonsai-ptq1)  export OPENMONO_MODEL=bonsai-ptq1 ;;
             --qwen)         export OPENMONO_MODEL=qwen ;;
             --flash-next)   export OPENMONO_MODEL=flash-next ;;
+            --qwen4)        export OPENMONO_MODEL=qwen4 ;;
+            --qwen4-profile=*) export OPENMONO_QWEN4_PROFILE="${arg#--qwen4-profile=}" ;;
+            --models-dir=*) export OPENMONO_MODELS_DIR="${arg#--models-dir=}" ;;
+            --gateway-port=*) export OPENMONO_GATEWAY_PORT="${arg#--gateway-port=}" ;;
             --options)      export OPENMONO_SETUP_OPTIONS=1 ;;
             --verbose|-v)   export OPENMONO_VERBOSE=1 ;;
             --help|-h)
-                echo "Usage: openmono setup [--full|--inference|--agent] [--gpu|--cpu] [--model=NAME] [--vision=on|off] [--options] [--verbose]"
+                echo "Usage: openmono setup [--full|--inference|--agent] [--gpu|--cpu] [--model=NAME] [--qwen4-profile=ID] [--vision=on|off] [--options] [--verbose]"
                 echo ""
                 echo "Installs one of three roles. Pick based on what the box will do:"
                 echo ""
@@ -777,7 +813,8 @@ cmd_setup() {
                 echo "                inference server via 'openmono config set llm.endpoint …'."
                 echo ""
                 echo "Model engine — by default setup picks the BEST model your hardware can run and does not ask:"
-                echo "  24GB+ VRAM + 48GB-class RAM → Qwen3.8-Flash-Next (Strata)   24GB+ VRAM, less RAM → Qwen3.8-27B"
+                echo "  Qwen4-35B-A3B (Strata 0.2.29) when a row in scripts/qwen4-profiles.json matches."
+                echo "  Otherwise: 24GB+ VRAM + 48GB-class RAM can still use --model=flash-next."
                 echo "  16GB VRAM → Qwen3.8-27B IQ3_XXS          12GB VRAM / AMD iGPU (32GB+ RAM) → Bonsai PQ2_0"
                 echo "  CPU only → Qwen3.6-35B-A3B              macOS 48GB+ → Qwen3.6-35B-A3B · 24-47GB → PQ2_0 · 16-23GB → PTQ1_0"
                 echo "  (full table: docs/MODELS.md). Pass --options to choose model, vision and parallel slots yourself."
@@ -786,8 +823,12 @@ cmd_setup() {
                 echo "  --model=qwen         Stock Qwen on standard llama.cpp"
                 echo "  --model=bonsai-pq2   Ternary-Bonsai-2-27B PQ2_0 (~7.2GB) [NVIDIA CUDA / AMD iGPU Vulkan / Apple Silicon]"
                 echo "  --model=bonsai-ptq1  Ternary-Bonsai-2-27B PTQ1_0 (~5.9GB, tightest memory)"
+                echo "  --model=qwen4        Qwen4-35B-A3B (Strata 0.2.29, or llama.cpp tensor split on multi-GPU)"
                 echo "  --model=flash-next   Qwen3.8-Flash-Next via Strata (~70GB, Linux + NVIDIA / CUDA 13, 48GB-class RAM+)"
-                echo "  --bonsai / --bonsai-ptq1 / --qwen / --flash-next   shorthands for the above"
+                echo "  --qwen4-profile=ID   Force a row from scripts/qwen4-profiles.json (or llama)"
+                echo "  --models-dir=PATH    Reuse GGUFs already in PATH (also OPENMONO_MODELS_DIR)"
+                echo "  --gateway-port=PORT  Caddy port (default 47480; also OPENMONO_GATEWAY_PORT)"
+                echo "  --bonsai / --bonsai-ptq1 / --qwen / --qwen4 / --flash-next   shorthands for the above"
                 echo ""
                 echo "GPU mode (applies to --full and --inference):"
                 echo "  --gpu         Force GPU mode (requires NVIDIA + nvidia-container-toolkit)"
@@ -943,7 +984,7 @@ EOF
         full|inference)
             if [[ "${OPENMONO_INFERENCE_BACKEND:-}" == "strata" && "$NATIVE_INFERENCE" != "true" ]]; then
                 echo "  strata endpoint : http://localhost:${INFERENCE_PORT}"
-                echo "  mode            : Strata (Qwen3.8-Flash-Next, host-native)"
+                echo "  mode            : $(om_setup_strata_mode_line "${STRATA_FLAVOR:-}" "${QWEN4_MODEL_NAME:-}")"
             else
                 echo "  llama-server port : ${INFERENCE_PORT}"
                 if [[ "$NATIVE_INFERENCE" == "true" ]]; then
@@ -2192,6 +2233,31 @@ cmd_agent_sandbox() {
     _clipboard_bridge_start
     trap '_clipboard_bridge_stop' EXIT INT TERM
 
+    # --acp-only: publish the ACP port on loopback and mount this port's token
+    # directory so the host extension can read acp.token. The token itself is
+    # never put in the environment. A normal TUI run does not get this mount.
+    local acp_args=() _acp_port=""
+    if ! _acp_port="$(om_acp_only_port "$@")"; then
+        err "Invalid --acp-port (want a TCP port, 1-65535)."
+        _clipboard_bridge_stop
+        trap - EXIT INT TERM
+        return 1
+    fi
+    if [[ -n "$_acp_port" ]]; then
+        local _acp_line _acp_out=""
+        _acp_out="$(om_acp_docker_args "$_acp_port")" || {
+            err "Could not prepare the ACP token directory for port ${_acp_port}."
+            _clipboard_bridge_stop
+            trap - EXIT INT TERM
+            return 1
+        }
+        while IFS= read -r _acp_line; do
+            [[ -n "$_acp_line" ]] && acp_args+=("$_acp_line")
+        done <<< "$_acp_out"
+    fi
+    # A previous migration's settings.json.bak must not keep llm.api_key.
+    om_scrub_key_migration_backups "$settings" || true
+
     local _agent_rc=0
     docker compose run --rm \
         --user "$(id -u):$(id -g)" \
@@ -2200,6 +2266,7 @@ cmd_agent_sandbox() {
         "${git_args[@]+"${git_args[@]}"}" \
         "${docker_sock_args[@]+"${docker_sock_args[@]}"}" \
         "${extra_env[@]+"${extra_env[@]}"}" \
+        "${acp_args[@]+"${acp_args[@]}"}" \
         agent "$@" || _agent_rc=$?
 
     _clipboard_bridge_stop

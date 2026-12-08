@@ -172,6 +172,55 @@ check_eq "probe URL keeps a remote host unchanged" \
 check_eq "probe URL preserves a path after the rewrite" \
     "http://127.0.0.1:47480/base" "$(om_host_probe_url 'http://host.docker.internal:47480/base')"
 
+# Legacy GATEWAY_PORT=7480 moves to the current default when that port is free.
+# An explicit OPENMONO_GATEWAY_PORT and a busy target stay put.
+unset OPENMONO_GATEWAY_PORT || true
+export OM_MOCK_BUSY_PORTS=
+printf 'INFERENCE_PORT=7474\nGATEWAY_PORT=%s\n' "$OM_GATEWAY_PORT_LEGACY" > "$T/env_legacy"
+got="$(om_migrate_gateway_port_env "$T/env_legacy" --check)"
+check_eq "--check reports a legacy GATEWAY_PORT migration" \
+    "migrated:${OM_GATEWAY_PORT_LEGACY} -> ${OM_GATEWAY_PORT_DEFAULT}" "$got"
+check_eq "--check leaves GATEWAY_PORT=legacy" \
+    "$OM_GATEWAY_PORT_LEGACY" "$(om_env_gateway_port_raw "$T/env_legacy")"
+got="$(om_migrate_gateway_port_env "$T/env_legacy")"
+check_eq "legacy GATEWAY_PORT migrates when the new default is free" \
+    "migrated:${OM_GATEWAY_PORT_LEGACY} -> ${OM_GATEWAY_PORT_DEFAULT}" "$got"
+check_eq "env file holds the new default" \
+    "$OM_GATEWAY_PORT_DEFAULT" "$(om_env_gateway_port_raw "$T/env_legacy")"
+check_eq "other env keys survive the port migration" \
+    "7474" "$(sed -n 's/^INFERENCE_PORT=//p' "$T/env_legacy")"
+
+printf 'GATEWAY_PORT=9999\n' > "$T/env_custom_keep"
+got="$(om_migrate_gateway_port_env "$T/env_custom_keep")"
+check_eq "a custom GATEWAY_PORT is not migrated" "unchanged:not-legacy" "$got"
+check_eq "custom GATEWAY_PORT stays 9999" "9999" "$(om_env_gateway_port_raw "$T/env_custom_keep")"
+
+printf 'GATEWAY_PORT=%s\n' "$OM_GATEWAY_PORT_LEGACY" > "$T/env_busy"
+OM_MOCK_BUSY_PORTS="$OM_GATEWAY_PORT_DEFAULT"
+got="$(om_migrate_gateway_port_env "$T/env_busy")"
+check_eq "a busy new default leaves the legacy port" "unchanged:target-busy" "$got"
+check_eq "busy target does not rewrite the env file" \
+    "$OM_GATEWAY_PORT_LEGACY" "$(om_env_gateway_port_raw "$T/env_busy")"
+unset OM_MOCK_BUSY_PORTS
+
+printf 'GATEWAY_PORT=%s\n' "$OM_GATEWAY_PORT_LEGACY" > "$T/env_pin"
+OPENMONO_GATEWAY_PORT="$OM_GATEWAY_PORT_LEGACY"
+got="$(om_migrate_gateway_port_env "$T/env_pin")"
+check_eq "OPENMONO_GATEWAY_PORT pins the legacy port" "unchanged:explicit" "$got"
+unset OPENMONO_GATEWAY_PORT
+export OM_MOCK_BUSY_PORTS=
+
+printf '{"local":{"endpoint":"http://127.0.0.1:7474","web_gateway":"http://127.0.0.1:%s"},"relay":{"endpoint":"https://relay.example","web_gateway":"https://gw.example.com:%s"}}\n' \
+    "$OM_GATEWAY_PORT_LEGACY" "$OM_GATEWAY_PORT_LEGACY" > "$T/backends.json"
+got="$(om_migrate_backends_gateway "$T/backends.json" "$OM_GATEWAY_PORT_DEFAULT")"
+check_eq "one local backend web_gateway migrates" "migrated:1" "$got"
+check_eq "local web_gateway uses the new port" \
+    "http://127.0.0.1:${OM_GATEWAY_PORT_DEFAULT}" "$(jq -r '.local.web_gateway' "$T/backends.json")"
+check_eq "remote web_gateway is unchanged" \
+    "https://gw.example.com:${OM_GATEWAY_PORT_LEGACY}" "$(jq -r '.relay.web_gateway' "$T/backends.json")"
+check_eq "backend endpoint is unchanged" \
+    "http://127.0.0.1:7474" "$(jq -r '.local.endpoint' "$T/backends.json")"
+
 echo ""
 echo "pass=$pass fail=$fail"
 [[ "$fail" -eq 0 ]] || exit 1

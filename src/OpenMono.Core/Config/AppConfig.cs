@@ -236,7 +236,10 @@ public class LlmConfig
         if (source.Temperature > 0) Temperature = source.Temperature;
         if (source.TopP > 0) TopP = source.TopP;
         if (source.TopK > 0) TopK = source.TopK;
+        // Settings files apply presence_penalty (including an explicit 0) by key
+        // presence in ConfigLoader.MergeSamplingKeysFromJson; here 0 means unset.
         if (source.PresencePenalty != 0) PresencePenalty = source.PresencePenalty;
+        if (source.MaxConcurrentRequests > 0) MaxConcurrentRequests = source.MaxConcurrentRequests;
         if (source.MinP > 0) MinP = source.MinP;
         if (source.RepetitionPenalty > 0) RepetitionPenalty = source.RepetitionPenalty;
         if (source.SamplingOverrides is not null) SamplingOverrides = source.SamplingOverrides;

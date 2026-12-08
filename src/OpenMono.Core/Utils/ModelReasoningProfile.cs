@@ -217,6 +217,18 @@ public sealed record ModelReasoningProfile
         ThinkingTopP = 0.95,
     };
 
+    // Qwen4 on Strata v0.2.26 rejects reasoning_effort. The tested client
+    // settings already use the thinking-mode sampler (temperature 1.0, top_p 0.95)
+    // and the field is omitted on the wire.
+    private static readonly ModelReasoningProfile _qwen4 = new()
+    {
+        Kind = ReasoningKind.None,
+        DefaultEnabled = false,
+        DefaultLevel = "off",
+        ThinkingTemperature = 1.0,
+        ThinkingTopP = 0.95,
+    };
+
     private static readonly ModelReasoningProfile _qwen38 = new()
     {
         Kind = ReasoningKind.EffortLevels,
@@ -341,6 +353,8 @@ public sealed record ModelReasoningProfile
 
         if (lower.Contains("inkling"))
             return _inkling;
+        if (lower.Contains("qwen4") || lower.Contains("qwen-4"))
+            return _qwen4;
         if (lower.Contains("qwen-3.8") || lower.Contains("qwen3.8") || lower.StartsWith("qwen38-"))
             return _qwen38;
         if (lower.StartsWith("qwen"))
@@ -348,6 +362,30 @@ public sealed record ModelReasoningProfile
 
         return null;
     }
+
+    /// <summary>
+    /// Backends known to reject the <c>reasoning_effort</c> field. Strata
+    /// v0.2.26 rejects it for Qwen4, so the field is never sent for those names.
+    /// Every other model is not on this list: the client sends the field and,
+    /// if the server rejects it, retries once without it.
+    /// </summary>
+    public static bool OmitsReasoningEffort(string? modelName)
+    {
+        if (string.IsNullOrWhiteSpace(modelName))
+            return false;
+        var lower = modelName.ToLowerInvariant();
+        return lower.Contains("qwen4") || lower.Contains("qwen-4");
+    }
+
+    /// <summary>
+    /// Whether this request must leave <c>reasoning_effort</c> off the wire.
+    /// Known rejectors (<see cref="OmitsReasoningEffort"/>) never receive it.
+    /// <paramref name="rejectedByServer"/> is the fallback for every other
+    /// backend: the caller sets it for the retry after a rejection, and when
+    /// this process has already seen that rejection.
+    /// </summary>
+    public static bool OmitReasoningEffort(string? modelName, bool rejectedByServer)
+        => rejectedByServer || OmitsReasoningEffort(modelName);
 
     public static bool IsInkling(string? modelName) =>
         !string.IsNullOrWhiteSpace(modelName)
