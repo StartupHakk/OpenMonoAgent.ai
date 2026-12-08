@@ -12,6 +12,8 @@ All notable changes to OpenMono.ai are documented here.
 
 ### Changed
 
+- **Qwen4 profiles for Strata 0.2.28** — the table pins Strata v0.2.28 (engine 0.1.76, source builds at commit 7f7dda3) and the Dec 7 Unsloth files by commit and sha256. `24gb-ram64` and `2x32gb` serve UD-Q4_K_XL with spec 4; `8gb-ram32` and the estimated 8 GB rows use spec 3 with `--mmap-experts` on the tested row; `12gb-ram16` uses spec 3 and a q4_0 MTP drafter. `qwen4.sh prepare` rebuilds the drafter at Qwen revision e45bb9529f2e after Strata's setup (`qwen4.sh mtp-drafter`) and writes `qwen4_mtp_spec` into the Strata config. Weight downloads and existing files are checked against sha256.
+- **7940HS bricks** — new opt-in profile `7940hs-vulkan` and `scripts/qwen4-brick.sh` (native llama.cpp aa16847d7 with Vulkan, UD-Q4_K_XL, MTP depth 1, 2 slots of 32K). It is never auto-selected.
 - **Gateway port 7480** — `openmono start` and `openmono upgrade` move an existing `GATEWAY_PORT=7480` to 47480 when 47480 is free, and rewrite local `web.gateway` and backend `web_gateway` URLs. Set `OPENMONO_GATEWAY_PORT=7480` to keep the old port. If 47480 is in use, the legacy port is left in place.
 - **Qwen4 Strata binds loopback** — `scripts/qwen4.sh` defaults `STRATA_HOST` to `127.0.0.1` and starts the docker-bridge relay. `STRATA_HOST=0.0.0.0` exposes the port and still requires the API key.
 - **Setup banner** — a Qwen4 install reports Qwen4-35B-A3B (or the selected model name) instead of Qwen3.8-Flash-Next.

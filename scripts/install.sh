@@ -113,6 +113,9 @@ qwen4_apply_backend() {
         MODEL_ACCURACY="qwen4"
         _MODEL_LABEL="Qwen4-35B-A3B ${QWEN4_QUANT_LABEL:-${QWEN4_QUANT:-}}"
         QWEN4_LLAMA=1
+        if [ "${QWEN4_LLAMA_NATIVE:-0}" = "1" ]; then
+            info "Profile ${QWEN4_PROFILE:-} is a native llama.cpp row (MTP, 2 slots). Build and serve it with: bash scripts/qwen4-brick.sh fetch && bash scripts/qwen4-brick.sh build && bash scripts/qwen4-brick.sh serve"
+        fi
         STRATA_FLAVOR=""
         export QWEN4_LLAMA
         unset STRATA_FLAVOR

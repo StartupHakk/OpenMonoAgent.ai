@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# OpenMonoAgent.ai — Qwen4-35B-A3B profiles for Strata v0.2.26.
+# OpenMonoAgent.ai — Qwen4-35B-A3B profiles for Strata v0.2.28 (engine 0.1.76).
 #
 # The profile table is scripts/qwen4-profiles.json. This script detects the
 # machine, selects a row, and writes the server config plus the OMA client
@@ -11,7 +11,8 @@
 #   qwen4.sh detect                shell assignments for install.sh
 #   qwen4.sh render                write qwen4-server.json and settings
 #   qwen4.sh prepare               render, weights, and the Strata package
-#   qwen4.sh fetch-weights         download the GGUF shards for the decision
+#   qwen4.sh fetch-weights         download the GGUF shards for the decision (sha256 checked)
+#   qwen4.sh mtp-drafter           rebuild the MTP drafter at the profile's Qwen revision
 #   qwen4.sh serve|stop|status|logs
 #   qwen4.sh self-test             mocked hardware cases
 #
@@ -23,9 +24,10 @@
 #   QWEN4_MOCK_CPUFLAGS="avx avx2 fma f16c"
 #   QWEN4_MOCK_DISK_ROTATIONAL=0                 1 = HDD
 #   QWEN4_MOCK_DISK_MBPS=1800                    empty means not measured
+#   QWEN4_MOCK_AMD_IGPU=1                        Ryzen 9 7940HS + Radeon 780M
 #   OPENMONO_QWEN4_PROFILE=24gb-ram64            optional override
 #
-# Strata v0.2.26 rejects --parallel together with --batch. Every Qwen4
+# Strata rejects --parallel together with --batch. Every Qwen4
 # profile is one slot, and serve never passes --parallel.
 set -euo pipefail
 
@@ -156,8 +158,9 @@ probe_disk() {
 
 cmd_probe() {
     need_jq
-    local gpus cuda ram flags rota mbps
+    local gpus cuda ram flags rota mbps amd=false
     if [[ "${QWEN4_MOCK:-0}" == "1" ]]; then
+        [[ "${QWEN4_MOCK_AMD_IGPU:-0}" == "1" ]] && amd=true
         gpus="$(printf '%s\n' "${QWEN4_MOCK_GPUS:-}" | probe_gpus_from_lines)"
         cuda="${QWEN4_MOCK_CUDA:-}"
         ram="${QWEN4_MOCK_RAM_GIB:-0}"
@@ -184,6 +187,11 @@ cmd_probe() {
             flags="$(awk -F: '/^flags/{gsub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo)"
         fi
         read -r rota mbps < <(probe_disk)
+        # Ryzen 9 7940HS with the Radeon 780M iGPU (the same test install_prereqs.sh uses).
+        if grep -m1 '^model name' /proc/cpuinfo 2>/dev/null | grep -qi '7940HS' \
+            && { lspci 2>/dev/null | grep -qi 'radeon\|amdgpu' || lsmod 2>/dev/null | grep -q '^amdgpu '; }; then
+            amd=true
+        fi
     fi
     [[ "$ram" =~ ^[0-9]+$ ]] || ram=0
     local flag_json rota_json mbps_json cuda_json
@@ -205,7 +213,8 @@ cmd_probe() {
         --argjson flags "$flag_json" \
         --argjson rota "$rota_json" \
         --argjson mbps "$mbps_json" \
-        '{gpus:$gpus, cuda:$cuda, ram_gib:$ram, cpu_flags:$flags, disk_rotational:$rota, disk_mbps:$mbps}'
+        --argjson amd "$amd" \
+        '{gpus:$gpus, cuda:$cuda, ram_gib:$ram, cpu_flags:$flags, disk_rotational:$rota, disk_mbps:$mbps, amd_igpu:$amd}'
 }
 
 run_decide() {
@@ -241,7 +250,7 @@ write_settings() {
         | del(.llm.reasoning_effort)
         | .llm.context_size = ($d.client.context_size // $d.server.context // .llm.context_size)
         | .inference = (.inference // {})
-        | .inference.parallel_slots = 1
+        | .inference.parallel_slots = ($d.parallel_slots // 1)
         | .inference.ctx_size = ($d.server.context // .inference.ctx_size)
         | .inference.qwen4_profile = $d.profile_id
         | .model_presets = (.model_presets // {})
@@ -299,15 +308,29 @@ EOF
     jq -r '.reason' <<<"$decision"
 }
 
+# True when the file's sha256 is the expected one. No expected value, or
+# QWEN4_SKIP_SHA=1, accepts the file. Unsloth re-uploaded these files with the
+# same sizes (the Dec 7 MTP update), so the size alone cannot tell a stale copy.
+sha_ok() {
+    local file="$1" want="${2:-}" got
+    [[ -z "$want" || "${QWEN4_SKIP_SHA:-0}" == "1" ]] && return 0
+    got="$(sha256sum "$file" | awk '{print $1}')"
+    [[ "$got" == "$want" ]]
+}
+
 fetch_one() {
-    local url="$1" dest="$2" bytes="$3"
+    local url="$1" dest="$2" bytes="$3" sha="${4:-}"
     mkdir -p "$(dirname "$dest")"
     if [[ -f "$dest" ]]; then
         local got
         got="$(stat -c%s "$dest" 2>/dev/null || echo 0)"
         if [[ "$bytes" =~ ^[0-9]+$ && "$bytes" -gt 0 && "$got" == "$bytes" ]]; then
-            info "Already present: $(basename "$dest")"
-            return 0
+            if sha_ok "$dest" "$sha"; then
+                info "Already present: $(basename "$dest")"
+                return 0
+            fi
+            warn "$(basename "$dest") has the right size but another sha256 (an older upload). Downloading it again."
+            rm -f "$dest"
         fi
     fi
     info "Downloading $(basename "$dest")"
@@ -316,6 +339,10 @@ fetch_one() {
         local got
         got="$(stat -c%s "$dest.partial" 2>/dev/null || echo 0)"
         [[ "$got" == "$bytes" ]] || die "Size mismatch for $(basename "$dest") (got $got, expected $bytes)"
+    fi
+    if ! sha_ok "$dest.partial" "$sha"; then
+        rm -f "$dest.partial"
+        die "Checksum mismatch for $(basename "$dest") (expected sha256 $sha)"
     fi
     mv "$dest.partial" "$dest"
 }
@@ -329,13 +356,14 @@ cmd_fetch_weights() {
     local use
     use="$(jq -r '.use_qwen4' "$json")"
     [[ "$use" == "true" ]] || { info "Qwen4 weights not used for this machine"; return 0; }
-    local count i url dest bytes
+    local count i url dest bytes sha
     count="$(jq -r '.model_shards | length' "$json")"
     for ((i = 0; i < count; i++)); do
         url="$(jq -r ".model_shards[$i].url" "$json")"
         dest="$MODEL_DIR/$(jq -r ".model_shards[$i].name" "$json")"
         bytes="$(jq -r ".model_shards[$i].bytes" "$json")"
-        fetch_one "$url" "$dest" "$bytes"
+        sha="$(jq -r ".model_shards[$i].sha256 // empty" "$json")"
+        fetch_one "$url" "$dest" "$bytes" "$sha"
     done
     link_strata_shard2 "$json"
 }
@@ -381,6 +409,7 @@ cmd_prepare() {
         cmd_build_source
     fi
     cmd_strata_setup
+    cmd_mtp_drafter
     cmd_apply_config
 }
 
@@ -396,15 +425,29 @@ cmd_strata_clone() {
     refresh_paths
     need_jq
     [[ "${QWEN4_MOCK:-0}" == "1" ]] && { info "mock: clone skipped"; return 0; }
-    local tag repo
+    local tag repo commit
     tag="$(jq -r '.git_tag' "$PROFILES")"
     repo="$(jq -r '.repo' "$PROFILES")"
+    commit="$(jq -r '.git_commit // empty' "$PROFILES")"
     if [[ -f "$STRATA_SRC/setup.sh" ]]; then
         info "Strata checkout present: $STRATA_SRC"
+        if [[ -n "$commit" && "$(git -C "$STRATA_SRC" rev-parse HEAD 2>/dev/null || true)" != "$commit" ]]; then
+            git -C "$STRATA_SRC" fetch --quiet --depth 1 origin "$commit" 2>/dev/null \
+                && git -C "$STRATA_SRC" checkout --quiet "$commit" 2>/dev/null \
+                && info "Strata checkout moved to $commit" \
+                || warn "Could not move the Strata checkout to $commit. Leaving it as it is."
+        fi
         return 0
     fi
     info "Cloning Strata $tag into $STRATA_SRC"
     git clone --depth 1 --branch "$tag" "$repo" "$STRATA_SRC"
+    # The tag's engine source is older than the 0.1.76 engine and Control the
+    # profiles use; git_commit is the commit that has them.
+    if [[ -n "$commit" ]]; then
+        git -C "$STRATA_SRC" fetch --depth 1 origin "$commit" \
+            && git -C "$STRATA_SRC" checkout --quiet "$commit" \
+            || die "Could not fetch Strata commit $commit"
+    fi
 }
 
 # Strata's own setup prepares the GGUF for the engine (trunk view, pack, expert
@@ -451,6 +494,73 @@ cmd_strata_setup() {
     chmod 0600 "$STRATA_STATE" 2>/dev/null || true
     STRATA_CONFIG="$cfg"
     info "Strata server config: $cfg"
+}
+
+# Strata's setup builds the drafter at its own older pinned Qwen revision with
+# q8_0 experts. The profile names the Dec 7 revision (and q4_0 experts on the
+# 12 GB row); rebuild it in place, in the folder the config's qwen4_mtp key
+# names, with Strata's own tools. A failure keeps the drafter setup made.
+cmd_mtp_drafter() {
+    refresh_paths
+    need_jq
+    local json="$STATE_DIR/qwen4-server.json"
+    [[ -f "$json" ]] || die "No $json. Run: bash scripts/qwen4.sh render"
+    [[ "$(jq -r '.backend' "$json")" == "strata" ]] || return 0
+    local repo rev experts
+    repo="$(jq -r '.mtp_drafter.repo // empty' "$json")"
+    rev="$(jq -r '.mtp_drafter.revision // empty' "$json")"
+    experts="$(jq -r '.mtp_drafter.experts // empty' "$json")"
+    [[ -n "$rev" ]] || { info "No MTP drafter revision in the profile table"; return 0; }
+    [[ "$experts" == "q8_0" || "$experts" == "q4_0" ]] || die "Unknown MTP drafter experts format '$experts' (q8_0 or q4_0)"
+    local base="${HF_ENDPOINT:-https://huggingface.co}"
+    local src="${base%/}/$repo/resolve/$rev/"
+    local ctl="$STRATA_SRC/terminal" py="$STRATA_SRC/terminal/.venv/bin/python"
+    [[ -x "$py" ]] || py="python3"
+    if [[ "${QWEN4_MOCK:-0}" == "1" ]]; then
+        printf 'mtp-drafter %s experts=%s via tools/mtp_fetch.py, mtp_pack.py --experts %s, mtp_rt.py\n' "$rev" "$experts" "$experts"
+        return 0
+    fi
+    [[ -n "$STRATA_CONFIG" && -f "$STRATA_CONFIG" ]] || die "No Strata server config. Run: bash scripts/qwen4.sh prepare"
+    local rt
+    rt="$(jq -r '.qwen4_mtp // empty' "$STRATA_CONFIG")"
+    if [[ -z "$rt" ]]; then
+        warn "The Strata config has no qwen4_mtp drafter (MTP is off here). Skipping the drafter rebuild."
+        return 0
+    fi
+    local want="$repo@$rev experts=$experts" marker="$rt/.openmono-drafter"
+    if [[ -f "$rt/dense.bin" && -f "$marker" && "$(cat "$marker")" == "$want" ]]; then
+        info "MTP drafter already at $rev ($experts)"
+        return 0
+    fi
+    local tool
+    for tool in mtp_fetch mtp_pack mtp_rt; do
+        [[ -f "$ctl/tools/$tool.py" ]] || { warn "Strata has no tools/$tool.py. Keeping the drafter its setup made."; return 0; }
+    done
+    local work="${rt%/}.build" log="$STATE_DIR/logs/qwen4-drafter.log"
+    mkdir -p "$STATE_DIR/logs"
+    info "Building the MTP drafter at Qwen revision ${rev:0:12} with $experts experts (log: $log)"
+    rm -rf "$work"
+    mkdir -p "$work"
+    if ! (
+        cd "$ctl"
+        export PYTHONPATH="$ctl"
+        "$py" tools/mtp_fetch.py fetch --out "$work/bf16" --repo "$src"
+        "$py" tools/mtp_pack.py --src "$work/bf16" --experts "$experts" --out "$work/mtp-$experts.gguf"
+        "$py" tools/mtp_rt.py --gguf "$work/mtp-$experts.gguf" --out "$work/rt"
+        [[ -f "$ctl/data/draft_vocab.bin" ]] && cp "$ctl/data/draft_vocab.bin" "$work/rt/draft_vocab.bin"
+        [[ -f "$work/rt/dense.bin" ]]
+    ) >"$log" 2>&1; then
+        tail -n 12 "$log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' >&2 || true
+        rm -rf "$work"
+        warn "The MTP drafter rebuild failed. Keeping the drafter Strata's setup made."
+        return 0
+    fi
+    printf '%s\n' "$want" > "$work/rt/.openmono-drafter"
+    rm -rf "${rt%/}.old"
+    mv "$rt" "${rt%/}.old"
+    mv "$work/rt" "$rt"
+    rm -rf "${rt%/}.old" "$work"
+    info "MTP drafter ready: $rt ($experts experts, Qwen revision ${rev:0:12})"
 }
 
 shared_api_key() {
@@ -908,12 +1018,12 @@ cmd_self_test() {
     # Tested 24 GB GPU + 64 GB RAM, CUDA 13.
     export QWEN4_MOCK_RAM_GIB=62
     export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3090 Ti,24576"
-    run_case "3090-64-cuda13" 24gb-ram64 tested UD-IQ4_XS strata \
-        '.package=="cuda13" and .server.expert_cache==10240 and .server.context==262144 and .server.prefill==8192 and .server.vram_reserve==64 and .server.spec==4 and .server.spec_min_p==0.35 and .server.lock_expert_arena==false and (.argv|index("--parallel")|not) and (.argv|index("--expert-cache"))'
+    run_case "3090-64-cuda13" 24gb-ram64 tested UD-Q4_K_XL strata \
+        '.package=="cuda13" and .package_file=="strata-q4-lite-0.1.76-linux-x86_64-cuda-cuda13.tar.gz" and .server.expert_cache=="auto" and .server.context==262144 and .server.prefill==8192 and .server.vram_reserve_mib==64 and .server.ple_io=="ram" and .server.spec==4 and .server.spec_min_p==0.35 and .server.lock_expert_arena==false and (.argv|index("--parallel")|not) and (.argv|index("--expert-cache")) and (.argv|index("--ple-io")) and .mtp_drafter.revision=="e45bb9529f2e6c3f4c2c91984926a3e1619f296d" and .mtp_drafter.experts=="q8_0" and (.model_shards|map(.sha256|length==64)|all) and (.model_shards[0].url|test("resolve/252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c/UD-Q4_K_XL/")) and .strata_version=="0.2.28" and .engine_version=="0.1.76"'
 
     # Same box, driver only speaks CUDA 12.
     export QWEN4_MOCK_CUDA=12.4
-    run_case "3090-64-cuda12" 24gb-ram64 tested UD-IQ4_XS strata '.package=="cuda12"'
+    run_case "3090-64-cuda12" 24gb-ram64 tested UD-Q4_K_XL strata '.package=="cuda12"'
     export QWEN4_MOCK_CUDA=13.0
 
     # Driver too old for either package.
@@ -923,7 +1033,7 @@ cmd_self_test() {
 
     # No AVX2 on the tested GPU: keep the 24 GB server row, build from source.
     export QWEN4_MOCK_CPUFLAGS="avx fma f16c"
-    run_case "3090-no-avx2" 24gb-ram64 tested UD-IQ4_XS strata \
+    run_case "3090-no-avx2" 24gb-ram64 tested UD-Q4_K_XL strata \
         '.package=="source" and (.cmake_flags|index("-DSTRATA_ISA_FLOOR=avx")) and (.cmake_flags|index("-DSTRATA_GEOMETRY=q4_lite")) and (.reason|test("FMA yes")) and (.reason|test("F16C yes")) and (.reason|test("AVX2 no"))'
     export QWEN4_MOCK_CPUFLAGS="avx avx2 fma f16c"
 
@@ -937,7 +1047,7 @@ cmd_self_test() {
     export QWEN4_MOCK_RAM_GIB=240
     run_case "ram256" 24gb-ram256 "untested, estimated" UD-IQ4_XS strata '.server.expert_cache==30720 and .server.context==262144'
     export QWEN4_MOCK_RAM_GIB=64
-    run_case "ram64-exact" 24gb-ram64 tested UD-IQ4_XS strata '.server.expert_cache==10240'
+    run_case "ram64-exact" 24gb-ram64 tested UD-Q4_K_XL strata '.server.expert_cache=="auto"'
     export QWEN4_MOCK_RAM_GIB=40
     run_case "24gb-ram32-too-small" llama fallback "" llama '.use_qwen4==false'
 
@@ -945,7 +1055,7 @@ cmd_self_test() {
     export QWEN4_MOCK_RAM_GIB=30
     export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3070,8192"
     run_case "3070-32" 8gb-ram32 tested UD-IQ4_XS strata \
-        '.server.context==65536 and .server.prefill==2048 and .server.expert_cache==null and .server.resident_budget_gib==18 and .server.lock_expert_arena==false and (.argv|index("--expert-cache")|not) and (.argv|index("--lock-expert-arena")|not) and (.argv|index("--resident-budget-gib"))'
+        '.server.context==65536 and .server.prefill==2048 and .server.expert_cache==null and .server.resident_budget_gib==18 and .server.spec==3 and .server.ple_io=="direct" and .server.mmap_experts==true and .server.vram_reserve_mib==512 and .server.lock_expert_arena==false and (.argv|index("--expert-cache")|not) and (.argv|index("--lock-expert-arena")|not) and (.argv|index("--resident-budget-gib")) and (.argv|index("--mmap-experts")) and .mtp_drafter.experts=="q8_0"'
     export QWEN4_MOCK_RAM_GIB=15
     run_case "3070-16ram" llama fallback "" llama '.use_qwen4==false'
 
@@ -979,11 +1089,11 @@ cmd_self_test() {
     export QWEN4_MOCK_RAM_GIB=128
     export QWEN4_MOCK_CUDA=12.2
     export QWEN4_MOCK_GPUS=$'Tesla V100,32768,7.0\nTesla V100,32768,7.0'
-    run_case "2x32" 2x32gb tested UD-IQ4_XS strata \
-        '.package=="cuda12" and .server.context==262144 and .server.prefill==512 and .server.spec==4 and .server.spec_min_p==0.35 and .server.reasoning_budget_tokens==256 and .server.layer_split=="auto" and .server.batch==1 and .server.kv=="int8" and (.argv|index("--layer-split")) and (.argv|index("--batch")) and (.argv|index("--parallel")|not) and (.argv|index("--tensor-split")|not) and (.reason|test("layer split"))'
+    run_case "2x32" 2x32gb tested UD-Q4_K_XL strata \
+        '.package=="cuda12" and .server.context==262144 and .server.prefill==512 and .server.spec==4 and .server.spec_min_p==0.35 and .server.ple_io=="ram" and (.server.reasoning_budget_tokens==null) and .server.layer_split=="auto" and (.server.batch==null) and .server.kv=="int8" and (.argv|index("--layer-split")) and (.argv|index("--batch")|not) and (.argv|index("--reasoning-budget-tokens")|not) and (.argv|index("--parallel")|not) and (.argv|index("--tensor-split")|not) and (.reason|test("layer split"))'
     # A CUDA 13 driver still selects cuda12 for sm_70.
     export QWEN4_MOCK_CUDA=13.0
-    run_case "2x32-sm70-cuda12" 2x32gb tested UD-IQ4_XS strata '.package=="cuda12"'
+    run_case "2x32-sm70-cuda12" 2x32gb tested UD-Q4_K_XL strata '.package=="cuda12"'
     export QWEN4_MOCK_CUDA=13.0
     # Four GPUs are past the verified 2-GPU Strata split, and Q8 stays single-card.
     export QWEN4_MOCK_GPUS=$'GPU A,24576\nGPU B,24576\nGPU C,24576\nGPU D,24576'
@@ -994,7 +1104,7 @@ cmd_self_test() {
     # Strata unusable (driver older than cuda12): llama.cpp tensor split keeps the 2x32 quant.
     export QWEN4_MOCK_CUDA=11.4
     export QWEN4_MOCK_GPUS=$'Tesla V100,32768,7.0\nTesla V100,32768,7.0'
-    run_case "2x32-old-cuda" 2x32gb tested UD-IQ4_XS llama \
+    run_case "2x32-old-cuda" 2x32gb tested UD-Q4_K_XL llama \
         '.backend=="llama" and .tensor_split=="32768,32768" and (.reason|test("llama.cpp")) and (.reason|test("tensor split"))'
     export QWEN4_MOCK_CUDA=13.0
 
@@ -1015,7 +1125,7 @@ cmd_self_test() {
     export QWEN4_MOCK_CPUFLAGS="avx avx2 fma f16c"
     export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3060,12288,8.6"
     run_case "12gb-ram16-avx2" 12gb-ram16 tested UD-IQ4_XS strata \
-        '.package=="cuda12" and .server.context==32768 and .client.context_size==24576 and .client.max_output_tokens==6144 and .server.expert_cache=="auto" and .server.prefill=="auto" and .server.ple_io=="mmap" and .server.mtp=="all" and .server.spec==4 and .server.spec_min_p==0.35 and .server.vram_reserve_mib==64 and .server.lock_expert_arena==false and (.argv|index("--expert-cache")) and (.argv|index("--ple-io")) and (.argv|index("--mtp-q4")) and (.argv|index("--vram-reserve-mib")) and (.argv|index("--lock-expert-arena")|not) and (.cmake_flags|length==0)'
+        '.package=="cuda12" and .server.context==32768 and .client.context_size==24576 and .client.max_output_tokens==6144 and .server.expert_cache=="auto" and .server.prefill=="auto" and .server.ple_io=="mmap" and .server.mtp_experts=="q4_0" and .mtp_drafter.experts=="q4_0" and .server.spec==3 and .server.spec_min_p==0.35 and .server.vram_reserve_mib==64 and .server.lock_expert_arena==false and (.argv|index("--expert-cache")) and (.argv|index("--ple-io")) and (.argv|index("--mtp-q4")|not) and (.argv|index("--vram-reserve-mib")) and (.argv|index("--lock-expert-arena")|not) and (.cmake_flags|length==0)'
     export QWEN4_MOCK_CUDA=13.0
     run_case "12gb-ram16-avx2-cuda13" 12gb-ram16 tested UD-IQ4_XS strata '.package=="cuda13"'
     export QWEN4_MOCK_CPUFLAGS="avx fma"
@@ -1162,7 +1272,8 @@ cmd_self_test() {
         || die "FAIL crai2 cmake flags: $(jq -c '.cmake_flags' <<<"$d")"
     assert_eq "crai2 strata setup args" "$(jq -r '.strata_setup_args | join(" ")' <<<"$d")" \
         "--family qwen4-35b-a3b --model UD-IQ4_XS --context 32768 --kv int8 --vision no --parallel 1 --cuda 13"
-    assert_eq "crai2 mtp-q4" "$(jq -r '.argv as $a | ($a|index("--mtp-q4")) as $i | $a[$i+1]' <<<"$d")" "all"
+    assert_eq "crai2 no mtp-q4 flag" "$(jq -r '.argv | index("--mtp-q4") // "none"' <<<"$d")" "none"
+    assert_eq "crai2 drafter" "$(jq -r '.mtp_drafter | "\(.revision) \(.experts)"' <<<"$d")" "e45bb9529f2e6c3f4c2c91984926a3e1619f296d q4_0"
     local tdir
     tdir="$(mktemp -d)"
     (
@@ -1191,13 +1302,46 @@ CFG
             and (.args[(.args|index("--expert-cache"))+1]=="3000")
             and (.args[(.args|index("--vram-reserve-mib"))+1]=="512")
             and (.args[(.args|index("--spec"))+1]=="2")
+            and .qwen4_mtp_spec==3
             and (.args|index("--lock-expert-arena")|not)
             and (.args|index("--parallel")|not) and (.args|index("--mtp-q4")|not)' "$tdir/cfg.json" >/dev/null \
             || die "FAIL apply-config result: $(jq -c '.args' "$tdir/cfg.json")"
         [[ "$(stat -c %a "$tdir/cfg.json")" == "600" ]] || die "FAIL apply-config must leave the config 0600"
+        # The drafter step plans the Dec 7 revision with q4_0 experts on this row.
+        cmd_mtp_drafter > "$tdir/drafter.txt"
+        grep -q "mtp-drafter e45bb9529f2e6c3f4c2c91984926a3e1619f296d experts=q4_0" "$tdir/drafter.txt" \
+            || die "FAIL drafter plan: $(cat "$tdir/drafter.txt")"
+        # sha256 check: a file with the right size and another hash is refused.
+        printf 'abc' > "$tdir/f.bin"
+        sha_ok "$tdir/f.bin" "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" || die "FAIL sha_ok on the right hash"
+        sha_ok "$tdir/f.bin" "0000000000000000000000000000000000000000000000000000000000000000" && die "FAIL sha_ok accepted a wrong hash"
+        sha_ok "$tdir/f.bin" "" || die "FAIL sha_ok must accept an empty expectation"
+        fetch_one "file://$tdir/f.bin" "$tdir/ok.bin" 3 "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" >/dev/null 2>&1 \
+            || die "FAIL fetch_one with a good sha"
+        ( fetch_one "file://$tdir/f.bin" "$tdir/bad.bin" 3 "0000000000000000000000000000000000000000000000000000000000000000" >/dev/null 2>&1 ) \
+            && die "FAIL fetch_one accepted a wrong sha"
+        [[ ! -e "$tdir/bad.bin" ]] || die "FAIL fetch_one kept a file with a wrong sha"
     ) || die "FAIL crai2 install plan"
     rm -rf "$tdir"
     info "ok crai2 install plan (12gb-ram16, source build, Strata setup, shared models dir)"
+
+    # Brick (7940HS iGPU): opt-in only. Never auto-selected, native llama.cpp row.
+    (
+        export QWEN4_MOCK_GPUS="" QWEN4_MOCK_RAM_GIB=29 QWEN4_MOCK_AMD_IGPU=1 QWEN4_MOCK_CPUFLAGS="avx avx2 fma f16c"
+        local auto forced
+        auto="$(cmd_decide)"
+        assert_eq "brick not auto-selected" "$(jq -r '.use_qwen4' <<<"$auto")" "false"
+        forced="$(OPENMONO_QWEN4_PROFILE=7940hs-vulkan cmd_decide)"
+        jq -e '.profile_id=="7940hs-vulkan" and .backend=="llama" and .use_qwen4==true and .quant=="UD-Q4_K_XL"
+            and .server.context==65536 and .server.parallel_slots==2 and .parallel_slots==2
+            and .package==null and (.argv|length==0)
+            and .llama_native.commit=="aa16847d7c49c1094d076dc8e1cdd2413b485a98"
+            and (.llama_native.args|index("draft-mtp")) and (.llama_native.args|index("--spec-draft-n-max"))
+            and (.reason|test("qwen4-brick.sh"))' <<<"$forced" >/dev/null \
+            || die "FAIL brick decision: $(jq -c '{profile_id,backend,quant,package,server}' <<<"$forced")"
+        assert_eq "brick native flag" "$(OPENMONO_QWEN4_PROFILE=7940hs-vulkan cmd_detect | sed -n 's/^QWEN4_LLAMA_NATIVE=//p')" "1"
+    ) || die "FAIL brick profile"
+    info "ok brick profile (7940hs-vulkan, opt-in, native llama.cpp)"
 
     info "self-test ok"
 }
@@ -1215,6 +1359,7 @@ case "${1:-help}" in
     disk-preflight) shift; cmd_disk_preflight "$@" ;;
     gateway-port)  shift; cmd_gateway_port "$@" ;;
     fetch-weights) shift; cmd_fetch_weights "$@" ;;
+    mtp-drafter)   shift; cmd_mtp_drafter "$@" ;;
     serve|start)   shift; cmd_serve "$@" ;;
     stop)          shift; cmd_stop "$@" ;;
     status)        shift; cmd_status "$@" ;;

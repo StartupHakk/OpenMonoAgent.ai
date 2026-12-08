@@ -123,6 +123,8 @@ def profile_matches(profile: dict, hw: dict, rows: list[dict]) -> bool:
         for gpu in rows:
             if not _in_range(gpu["vram_mib"], match.get("vram_each_mib_min"), match.get("vram_each_mib_max")):
                 return False
+    if "amd_igpu" in match and bool(hw.get("amd_igpu")) != bool(match["amd_igpu"]):
+        return False
     ram = int(hw.get("ram_gib") or 0)
     if "ram_gib_min" in match or "ram_gib_max" in match:
         if not _in_range(ram, match.get("ram_gib_min"), match.get("ram_gib_max")):
@@ -184,6 +186,7 @@ def quant_files(table: dict, quant: str) -> list[dict]:
         files.append({
             "name": name,
             "bytes": int(item.get("bytes") or 0),
+            "sha256": str(item.get("sha256") or ""),
             "url": f"{base}/{folder}/{name}",
         })
     return files
@@ -253,7 +256,10 @@ OVERLAY_VALUE_FLAGS = (
     "--ple-io", "--resident-budget-gib",
     "--layer-split", "--gpus", "--batch", "--reasoning-budget-tokens",
 )
-OVERLAY_BOOL_FLAGS: tuple[str, ...] = ()
+#: Config key of the drafter depth K. Strata 0.2.28 turns it into --spec K at the
+#: start (with --mtp <qwen4_mtp>), so the profile sets the key, not --spec.
+MTP_SPEC_KEY = "qwen4_mtp_spec"
+OVERLAY_BOOL_FLAGS: tuple[str, ...] = ("--mmap-experts",)
 
 
 def mtp_q4_value(value) -> str:
@@ -348,6 +354,10 @@ def apply_strata_config(cfg: dict, decision: dict, exe: str = "", host: str = ""
         del args[j:j + 2]
         changed.append("dropped --parallel (one slot)")
     cfg["args"] = args
+    spec = (decision.get("server") or {}).get("spec")
+    if isinstance(spec, int) and spec > 0 and cfg.get(MTP_SPEC_KEY) != spec:
+        cfg[MTP_SPEC_KEY] = spec
+        changed.append(f"{MTP_SPEC_KEY} {spec}")
     if exe and cfg.get("exe") != exe:
         cfg["exe"] = exe
         changed.append("exe " + exe)
@@ -387,6 +397,8 @@ def server_argv(server: dict | None) -> list[str]:
         argv += ["--mtp-q4", mtp_q4]
     if server.get("resident_budget_gib") is not None:
         argv += ["--resident-budget-gib", str(server["resident_budget_gib"])]
+    if server.get("mmap_experts") is True:
+        argv += ["--mmap-experts"]
     if server.get("lock_expert_arena") is True:
         argv += ["--lock-expert-arena"]
     if server.get("stream_experts") is False:
@@ -401,6 +413,18 @@ def server_argv(server: dict | None) -> list[str]:
     if server.get("reasoning_budget_tokens") is not None:
         argv += ["--reasoning-budget-tokens", str(server["reasoning_budget_tokens"])]
     return argv
+
+
+def mtp_drafter(table: dict, server: dict) -> dict | None:
+    """The drafter qwen4.sh mtp-drafter builds after Strata's setup: Qwen repo, revision, experts format."""
+    spec = table.get("mtp_drafter") or {}
+    if not spec.get("revision"):
+        return None
+    return {
+        "repo": spec.get("repo") or "Qwen/Qwen4-35B-A3B",
+        "revision": spec["revision"],
+        "experts": str(server.get("mtp_experts") or spec.get("experts") or "q8_0"),
+    }
 
 
 def decide(hw: dict, table: dict, override: str | None = None) -> dict:
@@ -453,6 +477,8 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
 
     if chosen is None:
         for profile in table.get("profiles") or []:
+            if profile.get("auto") is False:
+                continue  # opt-in rows are only reached through --qwen4-profile=<id>
             if profile_matches(profile, hw, rows):
                 chosen = profile
                 break
@@ -495,7 +521,13 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
     package_file = None
     package_note = ""
     strata_unusable = ""
-    if force_source:
+    native_llama = str(chosen.get("backend") or "") == "llama" and bool(chosen.get("llama"))
+    if native_llama:
+        # A native llama.cpp row (scripts/qwen4-brick.sh): no Strata package, no CUDA.
+        force_source = False
+        cmake = []
+        package_note = "native llama.cpp build"
+    elif force_source:
         package = "source"
         package_note = str(source.get("note") or "source build")
     else:
@@ -517,7 +549,8 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
     multi = table.get("strata_multigpu") or {}
     max_gpus = int(multi.get("max_gpus") or 2)
     strata_split = (
-        len(rows) > 1
+        not native_llama
+        and len(rows) > 1
         and bool(multi.get("supported"))
         and len(rows) <= max_gpus
         and not strata_unusable
@@ -532,7 +565,7 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
             f"Strata layer split {server['layer_split']} across {len(rows)} GPUs "
             f"({flag} {server['layer_split']})."
         )
-    elif len(rows) > 1 and backend == "strata":
+    elif len(rows) > 1 and backend == "strata" and not native_llama:
         backend = "llama"
         split = tensor_split(rows)
         llama_args = ["--split-mode", "layer", "--tensor-split", split]
@@ -551,13 +584,15 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
     if slow and overridden:
         bits.append("Warning: the disk looks slow for Strata expert streaming.")
     bits.append(str(chosen.get("summary") or ""))
+    if native_llama:
+        bits.append("Native llama.cpp row: build and serve with scripts/qwen4-brick.sh.")
     if package == "source":
         bits.append("Package: source build. Flags: " + " ".join(cmake))
     elif package:
         bits.append(f"Package: {package} ({package_file}).")
     if multi_note:
         bits.append(multi_note)
-    if missing and chosen.get("id") != "cpu-no-avx2":
+    if missing and chosen.get("id") != "cpu-no-avx2" and not native_llama:
         bits.append(
             "AVX2 is missing, so the shipped binary is not used. "
             + str(source.get("note") or "")
@@ -596,6 +631,8 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
         "argv": server_argv(server) if backend == "strata" else [],
         "strata_setup_args": strata_setup_args(table, server, package, toolkit, rows) if backend == "strata" else [],
         "cuda_arch": cuda_arch(rows),
+        "llama_native": chosen.get("llama") if native_llama else None,
+        "mtp_drafter": mtp_drafter(table, server) if backend == "strata" else None,
         "strata_version": table.get("strata_version"),
         "engine": table.get("engine"),
         "engine_version": table.get("engine_version"),
@@ -628,6 +665,7 @@ def shell_assignments(decision: dict) -> str:
         f"QWEN4_GPU_COUNT={int(decision.get('gpu_count') or 0)}",
         f"QWEN4_REASON={shlex.quote(str(decision.get('reason') or ''))}",
         f"QWEN4_CMAKE_FLAGS={shlex.quote(' '.join(decision.get('cmake_flags') or []))}",
+        f"QWEN4_LLAMA_NATIVE={'1' if decision.get('llama_native') else '0'}",
         f"SLOW_DISK={slow}",
         f"QWEN4_FORCE_LLAMA={force_llama}",
         f"CAN_QWEN4={use}",

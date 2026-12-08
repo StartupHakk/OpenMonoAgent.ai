@@ -1,9 +1,9 @@
 {
   "_comment": [
-    "OpenMonoAgent.ai Qwen4-35B-A3B hardware profiles for Strata v0.2.26.",
+    "OpenMonoAgent.ai Qwen4-35B-A3B hardware profiles for Strata v0.2.28 (engine 0.1.76).",
     "This file is the only profile table. Add a row to profiles[] to cover a new size.",
     "Selection uses VRAM and RAM thresholds, never a GPU product name.",
-    "status tested: measured on OMA v1.9.0, 4 Dec 2026.",
+    "status tested: measured on OMA v1.9.0 (4 Dec 2026) or OMA 1.10.1 qwen4 a722f35 (7 Dec 2026, Strata 0.2.28, Dec 7 MTP drafter).",
     "status untested, estimated: scaled from the tested rows, not yet benched.",
     "status specified: the build flags are required; the runtime shape is not a bench.",
     "First matching row wins. Put the larger threshold above the smaller one.",
@@ -13,14 +13,15 @@
     "package the driver cannot run, falls back to llama.cpp tensor split."
   ],
   "schema": 1,
-  "strata_version": "0.2.26",
+  "strata_version": "0.2.28",
   "engine": "strata-q4-lite",
-  "engine_version": "0.1.74",
-  "feed": "https://github.com/Niko1221/Strata/releases/download/v0.2.26",
+  "engine_version": "0.1.76",
+  "feed": "https://github.com/Niko1221/Strata/releases/download/v0.2.28",
   "repo": "https://github.com/Niko1221/Strata.git",
-  "git_tag": "v0.2.26",
+  "git_tag": "v0.2.28",
+  "git_commit": "7f7dda380ce302f21439c5ad7f94d854f6048afd",
   "model_name": "Qwen4-35B-A3B",
-  "weights_base": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main",
+  "weights_base": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
   "client": {
     "max_output_tokens": 16384,
     "temperature": 1.0,
@@ -47,13 +48,13 @@
   "cuda_packages": {
     "cuda12": {
       "min_version": "12.0",
-      "file": "strata-q4-lite-0.1.74-linux-x86_64-cuda-cuda12.tar.gz",
-      "sha256": "7aeaccedbf7bae025bdebfabde204957a2817adccb68bd4b9a2a710f2114567e"
+      "file": "strata-q4-lite-0.1.76-linux-x86_64-cuda-cuda12.tar.gz",
+      "sha256": "db70d597b73e385b25987df09d856669d304a7aa35fe71ede373eb8a97f343eb"
     },
     "cuda13": {
       "min_version": "13.0",
-      "file": "strata-q4-lite-0.1.74-linux-x86_64-cuda-cuda13.tar.gz",
-      "sha256": "5247077894851509c3d8f2cb44f4d67a7bcdf780b5cd0050cf767868f6090ebd"
+      "file": "strata-q4-lite-0.1.76-linux-x86_64-cuda-cuda13.tar.gz",
+      "sha256": "f65d423d202d4ead1e09ed7b69e6042dce4de8c92457bc2752f106c1ff018f8e"
     }
   },
   "source_build": {
@@ -62,13 +63,19 @@
     "cmake_flags_common": ["-DSTRATA_ENABLE_CUDA=ON", "-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_BUILD_TESTS=OFF"],
     "cmake_source_subdir": "engine",
     "cmake_target": "strata",
-    "note": "The shipped Strata engine (and the q4_lite engine Strata's setup downloads) refuses to start when AVX2 is missing. Build the engine from the v0.2.26 tag: cmake -S <src>/engine with these flags, the CUDA architecture of the detected GPU, and --target strata. The Strata server config then points at that binary."
+    "note": "The shipped Strata engine (and the q4_lite engine Strata's setup downloads) refuses to start when AVX2 is missing. Build the engine from the pinned git_commit (Control and engine 0.1.76): cmake -S <src>/engine with these flags, the CUDA architecture of the detected GPU, and --target strata. The Strata server config then points at that binary."
   },
   "strata_setup": {
-    "_comment": "Strata's own ./setup.sh (tag v0.2.26) prepares the Unsloth GGUF for the engine: the trunk view, the pack, the expert profile and the MTP runtime, and writes terminal/strata-<model>.json for serve/server.py. OpenMonoAgent.ai downloads the shards first and passes --gguf-dir, so nothing is downloaded twice.",
+    "_comment": "Strata's own ./setup.sh (v0.2.28, git_commit) prepares the Unsloth GGUF for the engine: the trunk view, the pack, the expert profile and the MTP runtime, and writes terminal/strata-<model>.json for serve/server.py. OpenMonoAgent.ai downloads the shards first and passes --gguf-dir, so nothing is downloaded twice.",
     "family": "qwen4-35b-a3b",
     "shard2_strata_name": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
     "gguf_quants": ["UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS"]
+  },
+  "mtp_drafter": {
+    "_comment": "Strata's setup builds the Qwen4 drafter at its own older pinned Qwen revision with q8_0 experts. After setup, scripts/qwen4.sh mtp-drafter rebuilds it at this revision (tools/mtp_fetch.py, mtp_pack.py, mtp_rt.py from the Strata checkout) into the folder named by the config key qwen4_mtp. A profile sets server.mtp_experts to override the experts format. Strata does not hash-check tensors of a revision it does not pin.",
+    "repo": "Qwen/Qwen4-35B-A3B",
+    "revision": "e45bb9529f2e6c3f4c2c91984926a3e1619f296d",
+    "experts": "q8_0"
   },
   "strata_multigpu": {
     "supported": true,
@@ -82,16 +89,16 @@
     "UD-IQ4_XS": {
       "label": "UD-IQ4_XS",
       "files": [
-        {"name": "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", "bytes": 20516282464},
-        {"name": "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", "bytes": 11520258240}
+        {"name": "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", "bytes": 20516282464, "sha256": "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"},
+        {"name": "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", "bytes": 11520258240, "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"}
       ],
       "prepare_bytes": 29200000000
     },
     "UD-Q4_K_XL": {
       "label": "UD-Q4_K_XL",
       "files": [
-        {"name": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "bytes": 24719106144},
-        {"name": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", "bytes": 11520258240}
+        {"name": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "bytes": 24719106144, "sha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"},
+        {"name": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", "bytes": 11520258240, "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"}
       ],
       "prepare_bytes": 33200000000
     },
@@ -115,11 +122,11 @@
     {
       "id": "2x32gb",
       "status": "tested",
-      "summary": "Two 32 GB-class GPUs (64 GB total), for example 2x V100. Tested 4 Dec 2026 on Strata v0.2.26: UD-IQ4_XS, context 262144, int8 KV, MTP spec 4, spec-min-p 0.35, prefill 512, reasoning budget 256, one slot via --batch (not --parallel), layer split auto. V100 (sm_70) uses the cuda12 package.",
+      "summary": "Two 32 GB-class GPUs (64 GB total), for example 2x V100. Tested 4 Dec 2026 on Strata v0.2.26: UD-IQ4_XS, context 262144, int8 KV, MTP spec 4, spec-min-p 0.35, prefill 512, reasoning budget 256, one slot via --batch, layer split auto. Retested 7 Dec 2026 (Strata 0.2.28, Dec 7 MTP drafter, OMA 1.10.1) on UD-Q4_K_XL, the daily quant: spec 4, ple-io ram, prefill 512, layer split auto, no --batch and no reasoning budget (decode 271 / 190 tok/s short / code, HumanEval 19/20, GSM8K 20/20, tools 48/50, SWE 18/20). V100 (sm_70) uses the cuda12 package.",
       "backend": "strata",
       "match": {"gpu_count": 2, "vram_each_mib_min": 30000, "vram_each_mib_max": 36000},
       "server": {
-        "quant": "UD-IQ4_XS",
+        "quant": "UD-Q4_K_XL",
         "context": 262144,
         "kv": "int8",
         "expert_cache": null,
@@ -127,10 +134,9 @@
         "vram_reserve": null,
         "spec": 4,
         "spec_min_p": 0.35,
+        "ple_io": "ram",
         "parallel_slots": 1,
-        "batch": 1,
         "layer_split": "auto",
-        "reasoning_budget_tokens": 256,
         "lock_expert_arena": false,
         "stream_experts": true,
         "model_resident": "partial",
@@ -272,16 +278,17 @@
     {
       "id": "24gb-ram64",
       "status": "tested",
-      "summary": "One 24 GB-class GPU and 64 GB-class system RAM. Tested 4 Dec 2026 on an RTX 3090 Ti with 64 GB RAM: UD-IQ4_XS, context 262144, int8 KV, expert cache 10240, prefill 8192, vram reserve 64, MTP spec 4.",
+      "summary": "One 24 GB-class GPU and 64 GB-class system RAM. Tested 7 Dec 2026 on an RTX 3090 Ti with 64 GB RAM (Strata 0.2.28, Dec 7 MTP drafter, OMA 1.10.1): UD-Q4_K_XL, context 262144, int8 KV, expert cache auto (10240 does not fit beside the drafter), ple-io ram, prefill 8192, vram reserve 64, MTP spec 4, spec-min-p 0.35. Decode 327 / 287 tok/s short / code, HumanEval 20/20, GSM8K 20/20, tools 48/50, SWE 15/20.",
       "backend": "strata",
       "match": {"gpu_count": 1, "vram_mib_min": 20000, "vram_mib_max": 43999, "ram_gib_min": 56, "ram_gib_max": 79},
       "server": {
-        "quant": "UD-IQ4_XS",
+        "quant": "UD-Q4_K_XL",
         "context": 262144,
         "kv": "int8",
-        "expert_cache": 10240,
+        "expert_cache": "auto",
         "prefill": 8192,
-        "vram_reserve": 64,
+        "vram_reserve_mib": 64,
+        "ple_io": "ram",
         "spec": 4,
         "spec_min_p": 0.35,
         "parallel_slots": 1,
@@ -304,7 +311,7 @@
         "expert_cache": null,
         "prefill": 2048,
         "vram_reserve": null,
-        "spec": 4,
+        "spec": 3,
         "spec_min_p": 0.35,
         "parallel_slots": 1,
         "lock_expert_arena": false,
@@ -326,7 +333,7 @@
         "expert_cache": null,
         "prefill": 2048,
         "vram_reserve": null,
-        "spec": 4,
+        "spec": 3,
         "spec_min_p": 0.35,
         "parallel_slots": 1,
         "lock_expert_arena": false,
@@ -348,7 +355,7 @@
         "expert_cache": null,
         "prefill": 2048,
         "vram_reserve": null,
-        "spec": 4,
+        "spec": 3,
         "spec_min_p": 0.35,
         "parallel_slots": 1,
         "lock_expert_arena": false,
@@ -370,7 +377,7 @@
         "expert_cache": null,
         "prefill": 2048,
         "vram_reserve": null,
-        "spec": 4,
+        "spec": 3,
         "spec_min_p": 0.35,
         "parallel_slots": 1,
         "lock_expert_arena": false,
@@ -382,7 +389,7 @@
     {
       "id": "8gb-ram32",
       "status": "tested",
-      "summary": "One 8 GB-class GPU and 32 GB-class RAM. Tested 4 Dec 2026 on an RTX 3070 with 32 GB RAM: UD-IQ4_XS, context 65536, int8 KV, MTP spec 4, prefill 2048, default expert cache, resident budget 18 GiB, expert arena not locked.",
+      "summary": "One 8 GB-class GPU and 32 GB-class RAM. Tested 4 Dec 2026 on an RTX 3070 with 32 GB RAM: UD-IQ4_XS, context 65536, int8 KV, MTP spec 3 (spec 4 fails to load on 8 GB), prefill 2048, expert cache auto, resident budget 18 GiB, expert arena not locked. Retested 7 Dec 2026 (Strata 0.2.28, Dec 7 MTP drafter): UD-IQ4_XS, spec 3, ple-io direct, mmap experts, vram reserve 512, decode 90 / 67 tok/s short / code, HumanEval 18/20, GSM8K 20/20, tools 49/50.",
       "backend": "strata",
       "match": {"gpu_count": 1, "vram_mib_min": 7000, "vram_mib_max": 11999, "ram_gib_min": 28, "ram_gib_max": 55},
       "server": {
@@ -391,8 +398,10 @@
         "kv": "int8",
         "expert_cache": null,
         "prefill": 2048,
-        "vram_reserve": null,
-        "spec": 4,
+        "vram_reserve_mib": 512,
+        "ple_io": "direct",
+        "mmap_experts": true,
+        "spec": 3,
         "spec_min_p": 0.35,
         "parallel_slots": 1,
         "lock_expert_arena": false,
@@ -404,7 +413,7 @@
     {
       "id": "12gb-ram16",
       "status": "tested",
-      "summary": "One 12 GB-class GPU and 16 GB-class RAM (the box reports about 14 to 16 GiB). Tested 4 to 5 Dec 2026 on crai2: RTX 3060 12 GB (sm_86), 16 GB RAM, AMD A10-7870K with no AVX2, Strata v0.2.26. UD-IQ4_XS trunk40 pack, server context 32768, client context 24576, max output 6144, int8 KV, ple-io mmap, vram reserve 64 MiB, expert cache auto (the engine chose 4748 slots, about 7.5 GiB; the full 16 GiB arena does not fit, so the arena is not locked), MTP q4_0, spec 4, spec-min-p 0.35, prefill auto. An 8 hour autonomous accountant app build passed 46/46 hidden checks by hour 6, the agent's own tests passed 73/73, decode about 30 tok/s, peak GPU temp 54 C, no crashes. On this box agent tasks are prefill and SSD bound. No AVX2 uses the source build (tag v0.2.26, CUDA 12, -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ISA_FLOOR=avx -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_Q6K_EXPERTS=ON). A 12 GB box with AVX2 uses the shipped binary (cuda12 or cuda13).",
+      "summary": "One 12 GB-class GPU and 16 GB-class RAM (the box reports about 14 to 16 GiB). Tested 4 to 5 Dec 2026 on crai2: RTX 3060 12 GB (sm_86), 16 GB RAM, AMD A10-7870K with no AVX2, Strata v0.2.26. UD-IQ4_XS trunk40 pack, server context 32768, client context 24576, max output 6144, int8 KV, ple-io mmap, vram reserve 64 MiB, expert cache auto (the engine chose 4748 slots, about 7.5 GiB; the full 16 GiB arena does not fit, so the arena is not locked), MTP spec 3, spec-min-p 0.35, prefill auto. Retested 7 Dec 2026 on Strata 0.2.28 (engine 0.1.76 source build at the pinned git_commit) with the Dec 7 MTP drafter built with q4_0 experts (547 MiB; the q8_0 drafter takes 931 MiB of the 3060 and cut the expert cache from 4748 to 4047 slots): decode after 4K 17 to 20 tok/s (+17% over q8_0), short about 50, HumanEval 19/20, GSM8K 20/20, tools 49/50. An 8 hour autonomous accountant app build passed 46/46 hidden checks by hour 6, the agent's own tests passed 73/73, decode about 30 tok/s, peak GPU temp 54 C, no crashes. On this box agent tasks are prefill and SSD bound. No AVX2 uses the source build (tag v0.2.26, CUDA 12, -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ISA_FLOOR=avx -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_Q6K_EXPERTS=ON). A 12 GB box with AVX2 uses the shipped binary (cuda12 or cuda13).",
       "backend": "strata",
       "cmake_flags_extra": ["-DSTRATA_NATIVE_EXPERTS=ON", "-DSTRATA_Q6K_EXPERTS=ON"],
       "match": {"gpu_count": 1, "vram_mib_min": 12000, "vram_mib_max": 19999, "ram_gib_min": 12, "ram_gib_max": 27},
@@ -417,8 +426,8 @@
         "prefill": "auto",
         "vram_reserve_mib": 64,
         "ple_io": "mmap",
-        "mtp": "all",
-        "spec": 4,
+        "mtp_experts": "q4_0",
+        "spec": 3,
         "spec_min_p": 0.35,
         "parallel_slots": 1,
         "lock_expert_arena": false,
@@ -449,6 +458,37 @@
         "model_resident": "partial",
         "resident_budget_gib": 18,
         "package": "source"
+      }
+    },
+    {
+      "id": "7940hs-vulkan",
+      "status": "tested",
+      "auto": false,
+      "summary": "Ryzen 9 7940HS with the Radeon 780M iGPU and about 30 GB RAM (a brick). Opt-in only (--qwen4-profile=7940hs-vulkan): never auto-selected. Tested 7 Dec 2026 on echo11 and echo22 with llama.cpp aa16847d7 (b13085) built natively with Vulkan, UD-Q4_K_XL, MTP draft depth 1 (the model's own MTP head), 2 slots of 32K (context 65536), f16 KV, flash attention on, per-layer token embeddings on the CPU, reasoning off. Decode 30 / 27 tok/s short / code, 26 after 4K, 21 after 16K, MTP acceptance 83 to 86%, HumanEval 19/20, tools 48/50. Depth 2 is faster on short and code prompts (34 to 35 / 32 to 33) but slower after 4K (21 to 26 vs 26 to 30), so depth 1 is the agent setting. No ghcr Vulkan image exists for this build, so scripts/qwen4-brick.sh builds and serves it.",
+      "backend": "llama",
+      "match": {"amd_igpu": true, "ram_gib_min": 28},
+      "client": {"context_size": 24576, "max_output_tokens": 6144, "max_concurrent_requests": 2, "parallel_slots": 2},
+      "server": {
+        "quant": "UD-Q4_K_XL",
+        "context": 65536,
+        "kv": "f16",
+        "parallel_slots": 2
+      },
+      "llama": {
+        "repo": "https://github.com/ggml-org/llama.cpp.git",
+        "commit": "aa16847d7c49c1094d076dc8e1cdd2413b485a98",
+        "tag": "b13085",
+        "cmake_flags": ["-DGGML_VULKAN=ON", "-DCMAKE_BUILD_TYPE=Release", "-DLLAMA_BUILD_TESTS=OFF"],
+        "env": {"GGML_VK_ALLOW_GRAPHICS_QUEUE": "1"},
+        "args": [
+          "-ngl", "999", "-fa", "on", "--jinja",
+          "--cache-type-k", "f16", "--cache-type-v", "f16",
+          "-b", "2048", "-ub", "512", "-cram", "2048", "--threads", "8",
+          "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0.0",
+          "--metrics", "--load-mode", "mmap", "--lazy-mode", "on",
+          "-ot", "per_layer_token_embd=CPU", "--no-mmproj", "--reasoning", "off",
+          "--spec-type", "draft-mtp", "--spec-draft-n-max", "1"
+        ]
       }
     }
   ],
