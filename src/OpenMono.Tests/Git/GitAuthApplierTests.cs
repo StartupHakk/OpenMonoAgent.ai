@@ -212,7 +212,8 @@ public class GitAuthApplierTests : IDisposable
         if (gen.ExitCode != 0) return;                 // ssh-keygen unavailable
 
         var real = "/usr/bin/ssh-keygen";
-        if (!File.Exists(real) || OperatingSystem.IsWindows())
+        // The wrapper reads /proc/self/cmdline and uses GNU stat -c, so it is Linux-only.
+        if (!File.Exists(real) || !OperatingSystem.IsLinux())
         {
             GitAuthApplier.VerifyPassphrase(keyPath, pass).Should().BeTrue();
             GitAuthApplier.VerifyPassphrase(keyPath, pass + "x").Should().BeFalse();
@@ -263,6 +264,31 @@ public class GitAuthApplierTests : IDisposable
         File.ReadAllText(log + ".askpass").Should().Contain("OPENMONO_SSH_PASS");
         File.ReadAllText(log + ".mode").Trim().Should().Be("700");
         File.ReadAllText(log + ".dirmode").Trim().Should().Be("700");
+    }
+
+    [Fact]
+    public void VerifyPassphrase_AskpassDirUnavailable_ReturnsFalse()
+    {
+        // The askpass helper lives under the data dir. When that path is a regular
+        // file, the helper cannot be created; verify must report "not verified"
+        // instead of throwing.
+        var keyPath = Path.Combine(_tempHome, ".ssh", "any_key");
+        File.WriteAllText(keyPath, "not a real key");
+        var blocker = Path.Combine(_tempHome, "data-is-a-file");
+        File.WriteAllText(blocker, "");
+
+        var saved = Environment.GetEnvironmentVariable("OPENMONO_DATA_DIR");
+        Environment.SetEnvironmentVariable("OPENMONO_DATA_DIR", blocker);
+        try
+        {
+            var act = () => GitAuthApplier.VerifyPassphrase(keyPath, "secret-pass");
+            act.Should().NotThrow();
+            GitAuthApplier.VerifyPassphrase(keyPath, "secret-pass").Should().BeFalse();
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("OPENMONO_DATA_DIR", saved);
+        }
     }
 
     [Theory]

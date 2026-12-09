@@ -616,7 +616,7 @@ cmd_oc_disable() {
 
 cmd_oc_enable() {
     sudo_run rm -f "$OC_DISABLED" /var/lib/openmono/rtx3060-oc.backed-off
-    [[ -x "$OC_BIN" ]] || die "Overclock helper is not installed. Re-run: bash scripts/rtx3060-12gb.sh install-services"
+    [[ -x "$OC_BIN" ]] || die "Overclock helper is not installed. Re-run: OPENMONO_RTX3060_OC=1 bash scripts/rtx3060-12gb.sh install-services"
     sudo_run systemctl enable --now openmono-rtx3060-oc.service
     info "Overclock enabled (212 W, core +150 MHz, memory +2000 MHz)"
 }

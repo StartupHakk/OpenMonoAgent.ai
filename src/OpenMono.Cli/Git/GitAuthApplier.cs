@@ -116,7 +116,8 @@ public static class GitAuthApplier
     /// other users. OpenSSH 8.4+ is asked with <c>SSH_ASKPASS_REQUIRE=force</c>
     /// and the passphrase is not written to stdin, so askpass is what unlocks
     /// the key. Older builds also get <c>DISPLAY</c> (when unset) and the
-    /// passphrase on stdin. Callers wipe their own copy after.
+    /// passphrase on stdin. Callers wipe their own copy after. If the askpass
+    /// helper cannot be created, this returns false and logs a warning.
     /// </summary>
     public static bool VerifyPassphrase(string keyPath, string passphrase)
     {
@@ -126,7 +127,20 @@ public static class GitAuthApplier
         string? askpassDir = null;
         try
         {
-            var askpass = CreateEphemeralAskpass(out askpassDir);
+            string askpass;
+            try
+            {
+                askpass = CreateEphemeralAskpass(out askpassDir);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // No askpass helper means the passphrase cannot be checked. Treat it as
+                // not verified rather than failing the caller. The message names the
+                // failure only, never the passphrase.
+                OpenMono.Utils.Log.Warn(
+                    $"[OMA_GITPASS] passphrase check skipped: could not create the askpass helper ({ex.GetType().Name}: {ex.Message})");
+                return false;
+            }
             var env = new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["SSH_ASKPASS"] = askpass,
