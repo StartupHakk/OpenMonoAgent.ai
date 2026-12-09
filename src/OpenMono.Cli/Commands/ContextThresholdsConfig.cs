@@ -195,7 +195,8 @@ public static class ContextThresholdsConfig
         else
         {
             window = DefaultBackendOverlay.Read(dataDir)?.ContextSize;
-            windowNote = "the default backend's context_size, a cap: the server's real window may be smaller";
+            windowNote = "the default backend's configured context_size (a fallback for display only — "
+                + "the live window is probed from the server and may differ)";
         }
 
         var maxOut = new AppConfig().Llm.MaxOutputTokens;

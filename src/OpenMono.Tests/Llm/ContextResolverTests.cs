@@ -362,8 +362,26 @@ public class ContextResolverTests
     }
 
     [Fact]
-    public async Task EnsureSessionContext_DefaultBackend_SeedsFromStartupWithoutProbing()
+    public async Task EnsureSessionContext_DefaultBackend_ExplicitlyConfigured_SeedsWithoutProbing()
     {
+        var handler = new CapturingHandler(Props(PropsBody));
+        var resolver = new ContextResolver(new FakeTimeProvider(), () => handler) { Registry = Registry(DefaultBackend, OtherBackend) };
+        var config = Config(ctx: 131_072);
+        config.Llm.ContextSizeSource = ContextSizeSource.Configured;
+        var session = new SessionState();
+
+        var size = await resolver.EnsureSessionContextAsync(session, config, CancellationToken.None);
+
+        size.Should().Be(131_072);
+        handler.Paths.Should().BeEmpty();
+        session.EffectiveContext!.Source.Should().Be(ContextSizeSource.Configured);
+    }
+
+    [Fact]
+    public async Task EnsureSessionContext_DefaultBackend_ServerSourcedStartupValue_IsNotSeeded_ProbesInstead()
+    {
+        // A detection-overwritten Llm.ContextSize is a measurement of the DEFAULT backend at
+        // startup — it must not be passed off as this session's own measurement without a probe.
         var handler = new CapturingHandler(Props(PropsBody));
         var resolver = new ContextResolver(new FakeTimeProvider(), () => handler) { Registry = Registry(DefaultBackend, OtherBackend) };
         var config = Config(ctx: 131_072);
@@ -372,8 +390,8 @@ public class ContextResolverTests
 
         var size = await resolver.EnsureSessionContextAsync(session, config, CancellationToken.None);
 
-        size.Should().Be(131_072);
-        handler.Paths.Should().BeEmpty();
+        size.Should().Be(65536); // the probed value, not the startup value
+        handler.Paths.Should().NotBeEmpty();
         session.EffectiveContext!.Source.Should().Be(ContextSizeSource.Server);
     }
 
@@ -402,7 +420,9 @@ public class ContextResolverTests
         var handler = new CapturingHandler(Props(PropsBody));
         var resolver = new ContextResolver(new FakeTimeProvider(), () => handler) { Registry = registry };
         var config = Config(ctx: 131_072);
-        config.Llm.ContextSizeSource = ContextSizeSource.Server;
+        // Explicitly configured: the default-backend sessions seed from it without probing,
+        // so the test isolates the switch behavior from the probe path.
+        config.Llm.ContextSizeSource = ContextSizeSource.Configured;
         var a = new SessionState();
         var b = new SessionState();
         await resolver.EnsureSessionContextAsync(a, config, CancellationToken.None);

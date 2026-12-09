@@ -45,20 +45,6 @@ public static class ContextSizeResolver
     }
 
     /// <summary>
-    /// The configured cap that applies to one backend. A backend's own <c>context_size</c>
-    /// caps that backend (and is the fallback when its server reports nothing). Without
-    /// one, only the default backend (or no registry at all) falls back to the process-wide
-    /// <c>llm.context_size</c>; another backend is never clamped by a value that was set
-    /// for the default one.
-    /// </summary>
-    public static (bool Explicit, int Configured) CapFor(LlmConfig llm, BackendDefinition? backend, bool isDefaultBackend)
-    {
-        if (IsPlausible(backend?.ContextSize))
-            return (true, backend!.ContextSize!.Value);
-        return isDefaultBackend ? (llm.ContextSizeExplicit, llm.ExplicitContextSizeForResolve) : (false, 0);
-    }
-
-    /// <summary>
     /// The cap for a backend whose server has just answered for this session: a
     /// backend's own <c>context_size</c> is a fallback for when the server reports
     /// nothing, never a cap — what the server reports IS what the slot actually

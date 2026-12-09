@@ -60,9 +60,14 @@ public sealed class ContextResolver
             || string.IsNullOrWhiteSpace(session.ActiveBackend)
             || !registry.Has(session.ActiveBackend)
             || string.Equals(session.ActiveBackend, registry.DefaultName, StringComparison.OrdinalIgnoreCase);
-        if (session.EffectiveContext is null && onDefault && config.Llm.ContextSizeSource != ContextSizeSource.Unknown
+        if (session.EffectiveContext is null && onDefault
+            && config.Llm.ContextSizeSource == ContextSizeSource.Configured
             && config.Llm.ContextSize > 0)
         {
+            // Only an EXPLICITLY configured size seeds the session without a probe. A
+            // detection-overwritten Llm.ContextSize (source Server) is a measurement of the
+            // DEFAULT backend at startup — seeding a session from it would pass a stale
+            // number off as this session's own measurement.
             session.EffectiveContext = new EffectiveContext(
                 config.Llm.ContextSize, config.Llm.ContextSizeSource, config.Llm.Endpoint.TrimEnd('/'),
                 session.Model ?? NullIfEmpty(config.Llm.Model), null, null, _clock.GetUtcNow().UtcDateTime);

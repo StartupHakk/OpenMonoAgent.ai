@@ -7,8 +7,21 @@ namespace OpenMono.Tests.Llm;
 public class BackendRegistryTests : IDisposable
 {
     private readonly string _tempDir = Path.Combine(Path.GetTempPath(), $"openmono-bkreg-{Guid.NewGuid():N}");
+    // These tests write backends.json in a temp dir; the agent-container write guard
+    // (ConfigStore.InAgentContainer, driven by env markers) would refuse that when the
+    // suite itself runs inside a container. Markers are cleared per test and restored
+    // after (same pattern as ConfigDirectoryTests).
+    private readonly string? _envReadonly = Environment.GetEnvironmentVariable("OPENMONO_SETTINGS_READONLY");
+    private readonly string? _envInContainer = Environment.GetEnvironmentVariable("OPENMONO_IN_CONTAINER");
+    private readonly string? _envHostWorkspace = Environment.GetEnvironmentVariable("OPENMONO_HOST_WORKSPACE");
 
-    public BackendRegistryTests() => Directory.CreateDirectory(_tempDir);
+    public BackendRegistryTests()
+    {
+        Directory.CreateDirectory(_tempDir);
+        Environment.SetEnvironmentVariable("OPENMONO_SETTINGS_READONLY", null);
+        Environment.SetEnvironmentVariable("OPENMONO_IN_CONTAINER", null);
+        Environment.SetEnvironmentVariable("OPENMONO_HOST_WORKSPACE", null);
+    }
 
     [Fact]
     public void ManagedFlag_RoundTripsThroughTheFile_AndIsOmittedWhenAbsent()
@@ -107,6 +120,9 @@ public class BackendRegistryTests : IDisposable
 
     public void Dispose()
     {
+        Environment.SetEnvironmentVariable("OPENMONO_SETTINGS_READONLY", _envReadonly);
+        Environment.SetEnvironmentVariable("OPENMONO_IN_CONTAINER", _envInContainer);
+        Environment.SetEnvironmentVariable("OPENMONO_HOST_WORKSPACE", _envHostWorkspace);
         try { Directory.Delete(_tempDir, true); } catch { }
     }
 
@@ -294,6 +310,58 @@ public class BackendRegistryTests : IDisposable
         var r = new BackendRegistry();
         r.LoadFromFile(Path.Combine(_tempDir, "does-not-exist.json"));
         r.All.Should().BeEmpty();
+        r.RegistryError.Should().BeNull();
+    }
+
+    [Fact]
+    public void LoadFromFile_CorruptJson_SetsRegistryError_AndKeepsOnlySeededEntries()
+    {
+        var path = Path.Combine(_tempDir, "backends.json");
+        // Trailing comma — strictly invalid JSON; the loader must NOT forgive it.
+        File.WriteAllText(path, """{ "a": { "endpoint": "http://a", }, }""");
+
+        var r = new BackendRegistry();
+        r.Add(Def("seeded", "http://seeded")); // in-memory seed survives
+        r.LoadFromFile(path);
+
+        r.RegistryError.Should().NotBeNull();
+        r.RegistryError!.Should().Contain(path);
+        r.All.Select(d => d.Name).Should().ContainSingle().Which.Should().Be("seeded");
+    }
+
+    [Fact]
+    public void LoadFromFile_ValidAfterCorrupt_ClearsRegistryError()
+    {
+        var path = Path.Combine(_tempDir, "backends.json");
+        File.WriteAllText(path, "{ broken");
+        var r = new BackendRegistry();
+        r.LoadFromFile(path);
+        r.RegistryError.Should().NotBeNull();
+
+        File.WriteAllText(path, """{ "ok": { "endpoint": "http://ok" } }""");
+        r.LoadFromFile(path);
+
+        r.RegistryError.Should().BeNull();
+        r.Get("ok").Should().NotBeNull();
+    }
+
+    [Fact]
+    public void ReloadIfChanged_CorruptEdit_SetsRegistryError_WithoutWipingMemory()
+    {
+        var path = Path.Combine(_tempDir, "backends.json");
+        var r = new BackendRegistry();
+        r.Add(Def("one", "http://one"));
+        r.SaveToFile(path);
+        r.RegistryError.Should().BeNull();
+
+        // Simulate a hand-edit that left a trailing comma (strictly invalid JSON);
+        // the mtime/size change triggers a reload that must fail loudly, not silently.
+        File.WriteAllText(path, """{ "one": { "endpoint": "http://one", }, }""");
+        r.ReloadIfChanged(path);
+
+        r.RegistryError.Should().NotBeNull();
+        r.RegistryError!.Should().Contain(path);
+        r.Get("one").Should().NotBeNull(); // last in-memory entry untouched, no stale copy served
     }
 
     [Fact]

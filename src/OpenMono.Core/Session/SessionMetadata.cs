@@ -13,8 +13,11 @@ public sealed class SessionMetadata
     public int ToolDefTokens { get; set; }
 
     /// <summary>
-    /// Context window recorded in the session header the last time it was saved (runtime copy;
-    /// the live window is <see cref="SessionState.EffectiveContext"/>, re-resolved per process).
+    /// The context window the session LAST RAN WITH — recorded in the session header on save.
+    /// Used ONLY for shrink reconciliation (a resumed session whose new backend serves a
+    /// smaller window folds history before its next request). NEVER a source of truth for the
+    /// live window: that is <see cref="SessionState.EffectiveContext"/>, re-resolved (probed)
+    /// per process against the backend serving the session.
     /// </summary>
     public int? PersistedContextSize { get; set; }
 
