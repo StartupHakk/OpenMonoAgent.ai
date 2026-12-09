@@ -195,7 +195,7 @@ public class GitAuthApplierTests : IDisposable
     public void VerifyPassphrase_ContainingQuotes_VerifiesExactly()
     {
         // The passphrase used to be ssh-keygen -P, visible in ps. Verification
-        // now uses SSH_ASKPASS. A wrapper records the real process cmdline.
+        // now uses SSH_ASKPASS. A wrapper records the argv ssh-keygen is given.
         var pass = "p'a ss\"w0rd";
         var keyPath = Path.Combine(_tempHome, ".ssh", "quoted_key");
         var psi = new ProcessStartInfo("ssh-keygen")
@@ -211,15 +211,28 @@ public class GitAuthApplierTests : IDisposable
         gen.WaitForExit(15_000);
         if (gen.ExitCode != 0) return;                 // ssh-keygen unavailable
 
-        var real = "/usr/bin/ssh-keygen";
-        // The wrapper reads /proc/self/cmdline and uses GNU stat -c, so it is Linux-only.
-        if (!File.Exists(real) || !OperatingSystem.IsLinux())
+        // Find the real ssh-keygen on PATH so the wrapper below can exec it.
+        string? real = null;
+        if (!OperatingSystem.IsWindows())
+        {
+            foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "")
+                         .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            {
+                var candidate = Path.Combine(dir, "ssh-keygen");
+                if (File.Exists(candidate)) { real = Path.GetFullPath(candidate); break; }
+            }
+        }
+        if (real is null || OperatingSystem.IsWindows())
         {
             GitAuthApplier.VerifyPassphrase(keyPath, pass).Should().BeTrue();
             GitAuthApplier.VerifyPassphrase(keyPath, pass + "x").Should().BeFalse();
             return;
         }
 
+        // The wrapper records its own argv, what `ps` shows for it (the same argv
+        // the real ssh-keygen gets after exec), a copy of the askpass helper, and
+        // the helper's file and directory permissions while the helper exists.
+        // Only POSIX sh, ps and ls are used, so it runs on Linux and macOS.
         var binDir = Path.Combine(_tempHome, "bin-real");
         Directory.CreateDirectory(binDir);
         var log = Path.Combine(_tempHome, "real-argv");
@@ -227,12 +240,11 @@ public class GitAuthApplierTests : IDisposable
         File.WriteAllText(wrap,
             "#!/bin/sh\n" +
             "printf '%s\\0' \"$0\" \"$@\" >> \"$OPENMONO_ARGV_LOG\"\n" +
-            "tr '\\0' '\\n' < /proc/self/cmdline >> \"$OPENMONO_ARGV_LOG.cmdline\"\n" +
-            "printf '\\n' >> \"$OPENMONO_ARGV_LOG.cmdline\"\n" +
+            "if ps -ww -o args= -p $$ >> \"$OPENMONO_ARGV_LOG.ps\" 2>/dev/null; then :; else echo NO_PS >> \"$OPENMONO_ARGV_LOG.ps\"; fi\n" +
             "if [ -n \"$SSH_ASKPASS\" ] && [ -f \"$SSH_ASKPASS\" ]; then\n" +
             "  cp \"$SSH_ASKPASS\" \"$OPENMONO_ARGV_LOG.askpass\"\n" +
-            "  stat -c '%a' \"$SSH_ASKPASS\" > \"$OPENMONO_ARGV_LOG.mode\"\n" +
-            "  stat -c '%a' \"$(dirname \"$SSH_ASKPASS\")\" > \"$OPENMONO_ARGV_LOG.dirmode\"\n" +
+            "  ls -ld \"$SSH_ASKPASS\" | cut -c1-10 >> \"$OPENMONO_ARGV_LOG.mode\"\n" +
+            "  ls -ld \"$(dirname \"$SSH_ASKPASS\")\" | cut -c1-10 >> \"$OPENMONO_ARGV_LOG.dirmode\"\n" +
             "fi\n" +
             "exec \"" + real + "\" \"$@\"\n");
         File.SetUnixFileMode(wrap,
@@ -257,13 +269,20 @@ public class GitAuthApplierTests : IDisposable
             Environment.SetEnvironmentVariable("OPENMONO_ARGV_LOG", savedLog);
         }
 
-        var recorded = File.ReadAllText(log) + File.ReadAllText(log + ".cmdline");
-        recorded.Should().NotContain(pass);
-        recorded.Should().NotContain("-P");
+        // The wrapper ran for every verify call.
+        var argv = File.ReadAllText(log);
+        argv.Split('\0').Count(a => a == "-y").Should().Be(4);
+        var ps = File.ReadAllText(log + ".ps");
+        if (!ps.Contains("NO_PS"))
+            ps.Should().Contain("-y");
+
+        (argv + ps).Should().NotContain(pass);
+        argv.Split('\0').Should().NotContain("-P");
+        ps.Should().NotContain(" -P ");
         File.ReadAllText(log + ".askpass").Should().NotContain(pass);
         File.ReadAllText(log + ".askpass").Should().Contain("OPENMONO_SSH_PASS");
-        File.ReadAllText(log + ".mode").Trim().Should().Be("700");
-        File.ReadAllText(log + ".dirmode").Trim().Should().Be("700");
+        File.ReadAllLines(log + ".mode").Should().HaveCount(4).And.OnlyContain(m => m == "-rwx------");
+        File.ReadAllLines(log + ".dirmode").Should().HaveCount(4).And.OnlyContain(m => m == "drwx------");
     }
 
     [Fact]
