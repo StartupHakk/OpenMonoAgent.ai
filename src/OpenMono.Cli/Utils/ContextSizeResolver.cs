@@ -59,6 +59,16 @@ public static class ContextSizeResolver
     }
 
     /// <summary>
+    /// The cap for a backend whose server has just answered for this session: a
+    /// backend's own <c>context_size</c> is a fallback for when the server reports
+    /// nothing, never a cap — what the server reports IS what the slot actually
+    /// serves, so a stale registry value must not clamp it. Only a process-wide
+    /// <c>llm.context_size</c> explicitly configured for the default backend caps.
+    /// </summary>
+    public static (bool Explicit, int Configured) CapForMeasured(LlmConfig llm, BackendDefinition? backend, bool isDefaultBackend)
+        => isDefaultBackend ? (llm.ContextSizeExplicit, llm.ExplicitContextSizeForResolve) : (false, 0);
+
+    /// <summary>
     /// Applies a startup detection result to the LLM config and emits the matching warning.
     /// A null detection (server unreachable or the probe itself failed) is treated as "no
     /// server value" — with no explicit configuration the source becomes Unknown and the

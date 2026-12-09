@@ -168,10 +168,13 @@ public enum ContextSizeSource
 
 public class LlmConfig
 {
+    /// <summary>The built-in default context size; a value equal to this is "not configured".</summary>
+    public const int ContextSizeDefault = 196608;
+
     public string Endpoint { get; set; } = "http://localhost:7474";
     public string Model { get; set; } = "";
     public string? ApiKey { get; set; }
-    public int ContextSize { get; set; } = 196608;
+    public int ContextSize { get; set; } = ContextSizeDefault;
     public int MaxOutputTokens { get; set; } = 16384;
     // Bounded retry attempts within one turn when the model stalls by burning the whole
     // output budget on reasoning and never emits a tool call (thinking-only truncation).
@@ -200,6 +203,10 @@ public class LlmConfig
 
     [JsonIgnore]
     public bool ContextSizeExplicit { get; set; }
+
+    /// <summary>Set by the loader when settings.json (or an env var) configured context_size.</summary>
+    [JsonIgnore]
+    public bool ContextSizeSetFromSettings { get; set; }
 
     /// <summary>
     /// The explicitly configured context size as loaded, kept after startup detection overwrites

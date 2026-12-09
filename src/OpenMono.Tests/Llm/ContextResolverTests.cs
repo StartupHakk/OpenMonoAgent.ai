@@ -126,7 +126,7 @@ public class ContextResolverTests
     }
 
     [Fact]
-    public async Task BackendContextSize_CapsTheServerValue_AndIsTheFallback()
+    public async Task BackendContextSize_IsTheFallback_AndNeverCapsAMeasuredValue()
     {
         var withSize = OtherBackend with { ProviderType = "openai-compat", ContextSize = 40_960 };
         var registry = Registry(DefaultBackend, withSize);
@@ -136,13 +136,14 @@ public class ContextResolverTests
         fallback.Size.Should().Be(40_960);
         fallback.Source.Should().Be(ContextSizeSource.Configured);
 
-        // The server reports 65536; the backend's own cap is lower, so it wins.
+        // The server reports 65536: what it actually serves wins over the backend's
+        // (stale) context_size — a registry value never clamps a measured window.
         var reporting = new ContextResolver(new FakeTimeProvider(), () => new CapturingHandler(Props(PropsBody)));
-        var capped = await reporting.ResolveForSessionAsync(new SessionState { ActiveBackend = "remote" }, registry, Config(), CancellationToken.None);
-        capped.Size.Should().Be(40_960);
-        capped.Source.Should().Be(ContextSizeSource.Configured);
+        var measured = await reporting.ResolveForSessionAsync(new SessionState { ActiveBackend = "remote" }, registry, Config(), CancellationToken.None);
+        measured.Size.Should().Be(65536);
+        measured.Source.Should().Be(ContextSizeSource.Server);
 
-        // A cap above what the server reports changes nothing: the server value stands.
+        // Same for a backend context_size above what the server reports.
         var roomy = OtherBackend with { ProviderType = "openai-compat", ContextSize = 200_000 };
         var fresh = new ContextResolver(new FakeTimeProvider(), () => new CapturingHandler(Props(PropsBody)));
         var server = await fresh.ResolveForSessionAsync(new SessionState { ActiveBackend = "remote" }, Registry(DefaultBackend, roomy), Config(), CancellationToken.None);

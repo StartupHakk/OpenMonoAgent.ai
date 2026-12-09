@@ -35,7 +35,6 @@ public static class ConfigLoader
         WorkspaceTrustMode trustMode = WorkspaceTrustMode.Auto)
     {
         var config = new AppConfig();
-        var defaultContextSize = config.Llm.ContextSize;
         var cwd = Path.GetFullPath(workingDirectory ?? Directory.GetCurrentDirectory());
         config.WorkingDirectory = cwd;
 
@@ -118,13 +117,14 @@ public static class ConfigLoader
         config.Context.HotReload = true;
         config.ResolveVision();
 
-        if (!config.Llm.ContextSizeExplicit &&
-            config.Llm.ContextSize != defaultContextSize)
+        // A value the default-backend overlay wrote is a fallback, not an explicit cap:
+        // only a context_size the user actually configured (settings.json or env) is explicit.
+        if (!config.Llm.ContextSizeExplicit && config.Llm.ContextSizeSetFromSettings)
         {
             config.Llm.ContextSizeExplicit = true;
         }
         if (config.Inference.CtxSize > 0 && !config.Llm.ContextSizeExplicit &&
-            config.Llm.ContextSize == defaultContextSize)
+            config.Llm.ContextSize == LlmConfig.ContextSizeDefault)
         {
             config.Llm.ContextSize = config.Inference.CtxSize;
         }
@@ -293,6 +293,11 @@ public static class ConfigLoader
             if (projectTrust is { } mode)
                 EvaluateProjectTrust(config, overrides, path, mode);
 
+            // llm.context_size presence in the file is what makes it an explicit cap:
+            // the overlay's backend value and the built-in default are fallbacks.
+            if (FileSetsLlmContextSize(json))
+                config.Llm.ContextSizeSetFromSettings = true;
+
             // Sampling keys need key-presence semantics: the deserialized LlmConfig
             // already carries the class defaults, so MergeFrom's value heuristics
             // (Temperature > 0, PresencePenalty != 0, …) cannot distinguish an
@@ -354,6 +359,23 @@ public static class ConfigLoader
         catch (IOException ex)
         {
             warn?.Invoke($"Cannot read config file {path}: {ex.Message}");
+        }
+    }
+
+    private static bool FileSetsLlmContextSize(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("llm", out var llm)
+                && llm.ValueKind == JsonValueKind.Object
+                && llm.TryGetProperty("context_size", out var ctx)
+                && ctx.ValueKind == JsonValueKind.Number;
+        }
+        catch (JsonException)
+        {
+            return false; // MergeFromFile reports the malformed-file warning
         }
     }
 

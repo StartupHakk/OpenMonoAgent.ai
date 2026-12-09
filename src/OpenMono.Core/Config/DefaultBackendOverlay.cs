@@ -73,7 +73,10 @@ public static class DefaultBackendOverlay
         if (conn.ContextSize is { } ctx)
         {
             config.Llm.ContextSize = ctx;
-            config.Llm.ContextSizeExplicit = true;
+            // NOT a cap: the backend's context_size is a fallback for when its server
+            // reports nothing. What the server actually serves wins everywhere the
+            // endpoint is probed (startup detection, per-session resolve, live
+            // refresh); only an explicit llm.context_size / OPENMONO_CONTEXT_SIZE caps.
         }
     }
 
