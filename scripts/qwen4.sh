@@ -1002,9 +1002,9 @@ cmd_self_test() {
     local id status
     while IFS=$'\t' read -r id status; do
         case "$id" in
-            24gb-ram64|8gb-ram32|2x32gb|12gb-ram16) [[ "$status" == "tested" ]] || die "table $id must stay tested" ;;
+            24gb-ram64|24gb-ram32|8gb-ram32|2x32gb|12gb-ram16) [[ "$status" == "tested" ]] || die "table $id must stay tested" ;;
             cpu-no-avx2) [[ "$status" == "specified" ]] || die "table $id must stay specified" ;;
-            vram*|24gb-ram96|24gb-ram128|24gb-ram256|24gb-ram32|24gb-ram-low|12gb-ram32|12gb-ram64|8gb-ram64|8gb-ram96|8gb-ram128|8gb-ram256)
+            vram*|24gb-ram96|24gb-ram128|24gb-ram256|24gb-ram-low|12gb-ram32|12gb-ram64|8gb-ram64|8gb-ram96|8gb-ram128|8gb-ram256)
                 [[ "$status" == "untested, estimated" ]] || die "table $id must be untested, estimated" ;;
         esac
     done < <(jq -r '.profiles[] | [.id, .status] | @tsv' "$PROFILES")
@@ -1057,17 +1057,20 @@ cmd_self_test() {
     run_case "ram64-exact" 24gb-ram64 tested UD-Q4_K_XL strata '.server.expert_cache=="auto"'
 
     # 24 GB-class GPU below the tested 64 GB RAM bar. RAM is reported GiB (a 32 GB
-    # box reports ~30). 28-55 is 24gb-ram32 (placeholder: the tested 64 GB block);
+    # box reports ~30). 28-55 is 24gb-ram32 (tested under a 28 GiB memory cap: the 64 GB
+    # block plus a resident budget from RAM, 16 across the band);
     # under 28 is 24gb-ram-low with no RAM floor and a resident budget sized from RAM.
     export QWEN4_MOCK_RAM_GIB=44
-    run_case "ram48" 24gb-ram32 "untested, estimated" UD-Q4_K_XL strata \
-        '.server.expert_cache=="auto" and .server.context==262144 and .server.prefill==8192 and .server.ple_io=="ram" and .server.spec==4 and .server.stream_experts==true'
+    run_case "ram48" 24gb-ram32 tested UD-Q4_K_XL strata \
+        '.server.expert_cache=="auto" and .server.context==262144 and .server.prefill==8192 and .server.ple_io=="ram" and .server.spec==4 and .server.stream_experts==true and .server.resident_budget_gib==16 and (.server|has("resident_budget_from_ram")|not)'
     export QWEN4_MOCK_RAM_GIB=30
-    run_case "ram30" 24gb-ram32 "untested, estimated" UD-Q4_K_XL strata '.server.context==262144'
+    run_case "ram30" 24gb-ram32 tested UD-Q4_K_XL strata \
+        '.server.context==262144 and .server.resident_budget_gib==16 and (.argv|index("--resident-budget-gib")) as $i | .argv[$i+1]=="16" and (.strata_setup_args|index("--resident-budget-gib")) as $j | .strata_setup_args[$j+1]=="16"'
     export QWEN4_MOCK_RAM_GIB=28
-    run_case "ram28-boundary" 24gb-ram32 "untested, estimated" UD-Q4_K_XL strata '.server.context==262144'
+    run_case "ram28-boundary" 24gb-ram32 tested UD-Q4_K_XL strata \
+        '.server.context==262144 and .server.resident_budget_gib==16 and (.argv|index("--resident-budget-gib")) as $i | .argv[$i+1]=="16" and (.strata_setup_args|index("--resident-budget-gib")) as $j | .strata_setup_args[$j+1]=="16"'
     export QWEN4_MOCK_RAM_GIB=55
-    run_case "ram55" 24gb-ram32 "untested, estimated" UD-Q4_K_XL strata '.server.expert_cache=="auto"'
+    run_case "ram55" 24gb-ram32 tested UD-Q4_K_XL strata '.server.expert_cache=="auto" and .server.resident_budget_gib==16'
     export QWEN4_MOCK_RAM_GIB=27
     run_case "ram27-boundary" 24gb-ram-low "untested, estimated" UD-IQ4_XS strata \
         '.server.expert_cache=="auto" and .server.context==131072 and .server.prefill==4096 and .server.ple_io=="mmap" and .server.spec==3 and .server.mtp_experts=="q4_0" and .server.stream_experts==true and .server.resident_budget_gib==16 and (.server|has("resident_budget_from_ram")|not)'

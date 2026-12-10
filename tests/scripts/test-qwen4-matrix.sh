@@ -59,6 +59,23 @@ for pair in 4:2 8:2 16:7 24:15 27:16; do
     [[ "$got" == "$want,$want,$want" ]] && ok "resident budget at $r GiB = $want" || bad "resident budget at $r GiB: got $got, want $want"
 done
 
+# 24gb-ram32 (28-55 GiB) gets the same rule, 16 across the band; without it the engine's
+# automatic budget loaded slowly or not at all under a 28 GiB or lower memory cap.
+for r in 28 30 46 55; do
+    out="$(QWEN4_MOCK_GPUS="NVIDIA Test GPU,24576,8.6" QWEN4_MOCK_RAM_GIB="$r" QWEN4_MOCK_CUDA=13.0 bash "$REPO/scripts/qwen4.sh" decide 2>/dev/null)"
+    got="$(jq -r '[.profile_id, .server.resident_budget_gib, (.argv|index("--resident-budget-gib")) as $i | .argv[$i+1], (.strata_setup_args|index("--resident-budget-gib")) as $j | .strata_setup_args[$j+1]] | map(tostring) | join(",")' <<<"$out")"
+    [[ "$got" == "24gb-ram32,16,16,16" ]] && ok "24gb-ram32 resident budget at $r GiB = 16" || bad "24gb-ram32 resident budget at $r GiB: got $got"
+done
+# End to end: apply-config puts the budget into the config Strata's server runs,
+# replacing whatever Strata's setup wrote.
+tdir="$(mktemp -d)"
+QWEN4_MOCK_GPUS="NVIDIA Test GPU,24576,8.6" QWEN4_MOCK_RAM_GIB=30 QWEN4_MOCK_CUDA=13.0 bash "$REPO/scripts/qwen4.sh" decide >"$tdir/d.json" 2>/dev/null
+printf '{"args":["--pack","p","--resident-budget-gib","4","--max-context","65536"]}' >"$tdir/cfg.json"
+python3 "$REPO/scripts/qwen4_select.py" apply-config --config "$tdir/cfg.json" --decision "$tdir/d.json" >/dev/null 2>&1
+got="$(jq -r '.args as $a | ($a|index("--resident-budget-gib")) as $i | ($a|index("--max-context")) as $m | "\($a[$i+1]),\($a[$m+1]),\([$a[]|select(.=="--resident-budget-gib")]|length)"' "$tdir/cfg.json" 2>/dev/null)"
+[[ "$got" == "16,262144,1" ]] && ok "apply-config writes --resident-budget-gib 16 for 24gb-ram32" || bad "apply-config 24gb-ram32: got $got"
+rm -rf "$tdir"
+
 # Table invariants.
 inv="$(python3 - "$REPO/scripts" <<'PY'
 import json, sys

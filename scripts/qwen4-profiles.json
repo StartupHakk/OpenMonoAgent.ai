@@ -306,8 +306,8 @@
     },
     {
       "id": "24gb-ram32",
-      "status": "untested, estimated",
-      "summary": "One 24 GB-class GPU and 32-48 GB-class system RAM (reported 28-55 GiB: a 32 GB box reports about 30, a 48 GB box about 46). Replaces the earlier 24gb-ram32 (32-39) and 24gb-ram48 (40-55) rows, which carried the same settings. Placeholder server block, provisional, pending measurement on a 24 GB card with 32 GB RAM: it is the tested 24gb-ram64 block (UD-Q4_K_XL, 262144 context, int8 KV, ple-io ram, MTP spec 4). The tested 64 GB box peaked at 29 GB RAM, so a 32 GB box is tight; the lower-memory alternative is UD-IQ4_XS, 131072 context, ple-io direct, mmap experts, resident budget 16. Untested: first load is slow while the weights stream; if the KV cache does not fit at full context, drop --max-context (the engine reports what fits).",
+      "status": "tested",
+      "summary": "One 24 GB-class GPU and 32-48 GB-class system RAM (reported 28-55 GiB: a 32 GB box reports about 30, a 48 GB box about 46). Replaces the earlier 24gb-ram32 (32-39) and 24gb-ram48 (40-55) rows. The tested 24gb-ram64 block (UD-Q4_K_XL, 262144 context, int8 KV, ple-io ram, MTP spec 4) plus an explicit resident budget from reported RAM: min(16, max(2, RAM - 9)) GiB, which is 16 across this band. Tested 9 Dec 2026 on a 24 GB card with system memory capped by a cgroup (MemoryMax): at a 28 GiB cap, UD-Q4_K_XL, 262144 context, resident budget 16: prefill 5155 tok/s at 30K, decode 148 tok/s, no memory-limit events. Budget 12 at the same cap: 5157 / 143. A 24 GiB cap with budget 16: 5177 / 142. A 20 GiB cap with budget 12: 4618 / 144. Context 131072 at a 28 GiB cap: 5193 / 146. Without an explicit budget (engine auto) the 28 GiB cap gave 509 / 95 and the 24 and 20 GiB caps failed to load, so the budget is required. UD-IQ4_XS at 131072 with budget 16 at a 28 GiB cap: 2674 / 173.",
       "backend": "strata",
       "match": {"gpu_count": 1, "vram_mib_min": 20000, "vram_mib_max": 43999, "ram_gib_min": 28, "ram_gib_max": 55},
       "server": {
@@ -324,7 +324,8 @@
         "lock_expert_arena": false,
         "stream_experts": true,
         "model_resident": "partial",
-        "resident_budget_gib": null
+        "resident_budget_gib": null,
+        "resident_budget_from_ram": {"max_gib": 16, "headroom_gib": 9, "min_gib": 2}
       }
     },
     {
