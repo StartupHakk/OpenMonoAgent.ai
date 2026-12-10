@@ -55,7 +55,9 @@ public sealed class DefaultBackendOverlayTests : IDisposable
         config.Llm.Model.Should().Be("relay-model");
         config.Llm.ApiKey.Should().Be("relay-key");
         config.Llm.ContextSize.Should().Be(65536);
-        config.Llm.ContextSizeExplicit.Should().BeTrue("a backend's context_size is a cap");
+        config.Llm.ContextSizeExplicit.Should().BeFalse(
+            "a backend's context_size is a fallback for when its server reports nothing, " +
+            "not a cap — the server's own answer wins");
     }
 
     [Fact]

@@ -52,6 +52,14 @@ public sealed class BackendRegistry : IDisposable
     private long _trackedSecretsSize = -1;
     private HashSet<string> _fileBackends = new(StringComparer.OrdinalIgnoreCase);
 
+    // Set when the registry file exists but could not be read/parsed/reloaded. The registry
+    // then serves ONLY its in-memory seeded entries (never a stale copy of the file), and
+    // the error is surfaced on GET /api/v1/backends and /api/v1/models so the UI can show
+    // "check backends.json" instead of silently looking normal. A successful load/reload
+    // clears it.
+    private string? _registryError;
+    private DateTime _registryErrorSince = default;
+
     /// <summary>Default backend name — the one a session uses when no backend is set.</summary>
     public const string DefaultBackendName = "default";
 
@@ -65,6 +73,41 @@ public sealed class BackendRegistry : IDisposable
     public string DefaultName
     {
         get { lock (_backends) return _defaultName; }
+    }
+
+    /// <summary>
+    /// Non-null when the registry file could not be read/parsed/reloaded — the registry is
+    /// serving only its in-memory seeded entries. Names the file and the failure; cleared by
+    /// the next successful load or reload. Surfaced as <c>registry_error</c> on the ACP
+    /// backends/models endpoints.
+    /// </summary>
+    public string? RegistryError
+    {
+        get { lock (_reloadLock) return _registryError; }
+    }
+
+    /// <summary>When <see cref="RegistryError"/> was first set (default when null).</summary>
+    public DateTime RegistryErrorSince
+    {
+        get { lock (_reloadLock) return _registryErrorSince; }
+    }
+
+    private void SetRegistryError(string message)
+    {
+        lock (_reloadLock)
+        {
+            _registryError ??= message;
+            if (_registryErrorSince == default) _registryErrorSince = DateTime.UtcNow;
+        }
+    }
+
+    private void ClearRegistryError()
+    {
+        lock (_reloadLock)
+        {
+            _registryError = null;
+            _registryErrorSince = default;
+        }
     }
 
     /// <summary>
@@ -236,6 +279,7 @@ public sealed class BackendRegistry : IDisposable
         catch (Exception ex)
         {
             Log.Warn($"BackendRegistry: reload of {path} failed: {ex.Message}");
+            SetRegistryError($"reload of {path} failed: {ex.Message}");
             return false;
         }
     }
@@ -269,6 +313,7 @@ public sealed class BackendRegistry : IDisposable
         catch (Exception ex)
         {
             Log.Warn($"BackendRegistry: could not read {path}: {ex.Message}");
+            SetRegistryError($"could not read {path}: {ex.Message}");
             return;
         }
 
@@ -372,10 +417,14 @@ public sealed class BackendRegistry : IDisposable
                 _trackedSecretsSize = loadedSecretsSize;
                 _fileBackends = loadedNames;
             }
+            ClearRegistryError();
+            Log.Info($"BackendRegistry: loaded {loadedNames.Count} backend(s) from {path}"
+                + (string.IsNullOrWhiteSpace(resolvedDefault) ? "" : $" (default: {resolvedDefault})"));
         }
         catch (Exception ex)
         {
             Log.Warn($"BackendRegistry: could not parse {path}: {ex.Message}");
+            SetRegistryError($"could not parse {path}: {ex.Message}");
         }
     }
 

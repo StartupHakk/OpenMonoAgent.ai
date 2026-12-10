@@ -10,8 +10,10 @@ namespace OpenMono.Utils;
 /// Live re-measurement of the window the session's backend serves right now: one
 /// <c>/props</c> request with a short timeout, read with the same n_ctx rule as every other
 /// probe (<see cref="ContextProbeRules"/>) and resolved with
-/// <see cref="ContextSizeResolver.Resolve"/>, so an explicit <c>llm.context_size</c> still caps
-/// it. Run at the start of every turn and before every retry. A failed probe (timeout, no
+/// <see cref="ContextSizeResolver.Resolve"/>, so an explicitly configured
+/// <c>llm.context_size</c> still caps it (a backend's own <c>context_size</c> is only the
+/// fallback when the server reports nothing). Run at the start of every turn and before every
+/// retry. A failed probe (timeout, no
 /// <c>/props</c>, unparsable) keeps the last known value and never fails the turn.
 /// </summary>
 public static class ContextWindowProbe
@@ -93,7 +95,7 @@ public static class ContextWindowProbe
         var activeName = !string.IsNullOrWhiteSpace(session.ActiveBackend) && registry?.Has(session.ActiveBackend) == true
             ? session.ActiveBackend!
             : registry?.DefaultName;
-        var (capExplicit, capValue) = ContextSizeResolver.CapFor(
+        var (capExplicit, capValue) = ContextSizeResolver.CapForMeasured(
             config.Llm,
             activeName is null ? null : registry!.Get(activeName),
             registry is null || string.Equals(activeName, registry.DefaultName, StringComparison.OrdinalIgnoreCase));

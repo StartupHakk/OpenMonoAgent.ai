@@ -60,9 +60,17 @@ public sealed class ContextResolver
             || string.IsNullOrWhiteSpace(session.ActiveBackend)
             || !registry.Has(session.ActiveBackend)
             || string.Equals(session.ActiveBackend, registry.DefaultName, StringComparison.OrdinalIgnoreCase);
-        if (session.EffectiveContext is null && onDefault && config.Llm.ContextSizeSource != ContextSizeSource.Unknown
+        if (session.EffectiveContext is null && onDefault
+            && (config.Llm.ContextSizeSource is ContextSizeSource.Configured or ContextSizeSource.Unresolved)
             && config.Llm.ContextSize > 0)
         {
+            // An EXPLICITLY configured size seeds the session without a probe, and so does an
+            // Unresolved one: startup resolution never ran (a host driving the loop directly),
+            // so the config value is the only size this host has. A detection-overwritten
+            // Llm.ContextSize (source Server) is a measurement of the DEFAULT backend at
+            // startup — seeding a session from it would pass a stale number off as this
+            // session's own measurement, so it probes (results are cached per endpoint and
+            // model for CacheTtl, so sessions opened together share one probe).
             session.EffectiveContext = new EffectiveContext(
                 config.Llm.ContextSize, config.Llm.ContextSizeSource, config.Llm.Endpoint.TrimEnd('/'),
                 session.Model ?? NullIfEmpty(config.Llm.Model), null, null, _clock.GetUtcNow().UtcDateTime);
@@ -178,10 +186,18 @@ public sealed class ContextResolver
             Log.Debug($"Context probe failed for {endpoint} ({ex.GetType().Name})");
         }
 
-        // The backend's own context_size caps it (min with what the server reports) and is
-        // the fallback when the server reports nothing; see ContextSizeResolver.CapFor.
-        var (capExplicit, capValue) = ContextSizeResolver.CapFor(config.Llm, definition, isDefault || registry is null);
-        var (size, source) = ContextSizeResolver.Resolve(detection?.ContextSize, capExplicit, capValue);
+        // The server's own answer wins; the backend's context_size is only the fallback
+        // when the server reports nothing, never a cap on a measured value (see
+        // ContextSizeResolver.CapForMeasured).
+        var (capExplicit, capValue) = ContextSizeResolver.CapForMeasured(config.Llm, definition, isDefault || registry is null);
+        var fallback = ContextSizeResolver.IsPlausible(definition?.ContextSize)
+            ? definition!.ContextSize!.Value
+            : 0;
+        var (size, source) = detection?.ContextSize is { } server
+            ? ContextSizeResolver.Resolve(server, capExplicit, capValue)
+            : fallback is > 0
+                ? (fallback, ContextSizeSource.Configured)
+                : ContextSizeResolver.Resolve(null, capExplicit, capValue);
 
         return new EffectiveContext(
             size, source, endpoint, model, detection?.TotalSlots,

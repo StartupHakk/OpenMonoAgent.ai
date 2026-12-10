@@ -34,8 +34,16 @@ public sealed record BackendDefinition
     [JsonPropertyName("is_local")]
     public bool IsLocal { get; init; }
 
-    /// <summary>Optional context size for this backend (backends.json <c>context_size</c>).
-    /// Used only when the server reports nothing; a reported size always takes precedence.</summary>
+    /// <summary>
+    /// Optional context size for this backend (persisted as <c>backends.json</c>
+    /// <c>context_size</c>). A FALLBACK ONLY: used solely when the backend's server reports
+    /// no context size at all (the session then runs with <c>source=configured</c>); a value
+    /// the server reports always wins and is never capped by this. Written by
+    /// <c>config set llm.context_size</c>, <c>config backend set --context-size</c>,
+    /// <c>backends ensure-managed --context-size</c> (the installers record the managed local
+    /// server's intended --ctx-size here) and <c>POST /api/v1/backends</c>. A value stamped
+    /// here by an old migration is stale config, not a measurement — never treat it as one.
+    /// </summary>
     [JsonPropertyName("context_size")]
     public int? ContextSize { get; init; }
 

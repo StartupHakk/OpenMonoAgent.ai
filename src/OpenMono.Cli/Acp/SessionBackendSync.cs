@@ -79,11 +79,12 @@ public static class SessionBackendSync
                 {
                     // A fresh measurement of the window this backend serves right now. It
                     // feeds the same per-session EffectiveContext the switch pipeline uses
-                    // (an explicit llm.context_size caps it), and flags a reconcile so the
+                    // (the server's answer wins; the backend's context_size is only the
+                    // fallback when the server reports nothing), and flags a reconcile so the
                     // loop compares it with the window the session last ran with and folds
                     // history before the next request when it shrank. Never a stored value.
                     var activeName = string.IsNullOrWhiteSpace(state.ActiveBackend) ? backends?.DefaultName : state.ActiveBackend;
-                    var (capExplicit, capValue) = ContextSizeResolver.CapFor(
+                    var (capExplicit, capValue) = ContextSizeResolver.CapForMeasured(
                         config.Llm,
                         activeName is null ? null : backends?.Get(activeName),
                         backends is null || string.Equals(activeName, backends.DefaultName, StringComparison.OrdinalIgnoreCase));

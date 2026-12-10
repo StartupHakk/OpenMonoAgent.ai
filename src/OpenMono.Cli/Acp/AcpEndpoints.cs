@@ -1326,6 +1326,11 @@ public static class AcpEndpoints
             default_backend = registry.DefaultName,
             default_model = defaultModel,
             models = rows,
+            // Non-null when the registry file could not be read/parsed — the rows above are
+            // then only the in-memory seeded entries. Surfaced so the UI shows a warning
+            // instead of a silently shortened list that looks complete.
+            registry_error = registry.RegistryError,
+            registry_backend_count = rows.Count,
         });
     }
 
@@ -1654,8 +1659,9 @@ public static class AcpEndpoints
         // re-resolves this session's window against the new backend (with that
         // backend's key — never the process-global size) and, when the forward
         // estimate already exceeds the new window, marks the session for a pre-turn
-        // fold (checkpoint, else compaction) on the next request. An explicit
-        // llm.context_size always wins via the fallback.
+        // fold (checkpoint, else compaction) on the next request. The new backend's
+        // server-reported window wins; an explicitly configured llm.context_size caps it
+        // (a backend's own context_size is only the fallback when the server reports nothing).
         await settings.ApplyBackendModelAsync(
             name,
             newModel,
