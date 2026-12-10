@@ -1,10 +1,12 @@
 # Setup & Commands
 
 > [!NOTE]
-> **Strata (Qwen3.8-Flash-Next) is the default on high-end Linux boxes** — an NVIDIA
-> card with 24 GB+ VRAM behind 48 GB-class RAM. Other Linux boxes default to
-> Qwen3.8-27B or Bonsai on llama.cpp; see [MODELS.md](MODELS.md). On a qualifying
-> box Strata serves an OpenAI-compatible API at `http://127.0.0.1:7474/v1`. See
+> **Qwen4-35B-A3B on Strata is the default on NVIDIA boxes** that match a row in
+> `scripts/qwen4-profiles.json` — every 24 GB-class card at any RAM size, and smaller
+> cards on the RAM tiers in [MODELS.md](MODELS.md). **Qwen3.8-Flash-Next (Strata)** is the opt-in default only on 48 GB-class boxes
+> (`--model=flash-next`). Other Linux boxes default to Qwen3.8-27B or Bonsai on
+> llama.cpp; see [MODELS.md](MODELS.md). On a qualifying box Strata serves an
+> OpenAI-compatible API at `http://127.0.0.1:7474/v1`. See
 > [STRATA.md](STRATA.md) for requirements, install/start/stop, dual-box relay, and
 > switching back to the legacy llama.cpp path (`OPENMONO_INFERENCE_BACKEND=llama`).
 
@@ -95,6 +97,7 @@ RAM — first match wins, and the full policy is in [MODELS.md](MODELS.md):
 
 | GPU / RAM | Model | Size | Accuracy | Context (vision on) |
 |-----------|-------|------|----------|---------------------|
+| Any NVIDIA box matching a Qwen4 row (24 GB-class at any RAM, 12-19 GB from 12 GiB with the RTX 3060 12 GB at 12-27 GiB only, 8 GB-class from 28, 2x32 GB, no-AVX2 CPU) | Qwen4-35B-A3B (Strata 0.2.29) | ~30-36 GB | Per-row quant | 32k-262k per row |
 | NVIDIA 24 GB+ VRAM **and** 48 GB-class RAM | Qwen3.8-Flash-Next (Strata) | ~70 GB | Full | Strata picks per box |
 | NVIDIA 24 GB+ | Qwen3.8-27B-Q4_K_M | ~15.5 GB | Full | 168k |
 | NVIDIA 16 GB | Qwen3.8-27B-UD-IQ3_XXS | ~12 GB | Lower | 96k |

@@ -597,11 +597,16 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
     # and OS compete for the rest). Gate on system RAM so smaller machines
     # never see the option (48GB-class boxes report ~46-47 GiB in /proc/meminfo
     # once firmware/kernel reservations are subtracted; 32GB boxes report ~31).
+    # NOTE: this gate is Flash-Next ONLY. Qwen4 has its own RAM ladder in
+    # scripts/qwen4-profiles.json (CAN_QWEN4, set by qwen4.sh detect): a
+    # 24 GB-class card gets a row at any RAM size, a 12-19 GB card from 12 GiB
+    # (the RTX 3060 12 GB only at 12-27), an 8 GB-class card from 28. It is
+    # never refused here just because the box is under 48GB-class.
     if [ "$CAN_STRATA" = "1" ]; then
         _MEM_GB=$(awk '/^MemTotal:/{printf "%d", $2/1048576}' /proc/meminfo 2>/dev/null || echo 0)
         if [ "${_MEM_GB:-0}" -lt 44 ]; then
             CAN_STRATA=0
-            info "RAM: ${_MEM_GB}GB — Strata (~70GB weights) not offered; it needs a 48GB-class box."
+            info "RAM: ${_MEM_GB}GB — Qwen3.8-Flash-Next (~70GB weights) not offered; it needs a 48GB-class box. Qwen4 has its own RAM ladder."
         fi
     fi
     # RTX 3060 12GB only. A different 12 GB card keeps the stock Bonsai pick.

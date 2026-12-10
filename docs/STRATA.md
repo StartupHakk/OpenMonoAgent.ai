@@ -35,7 +35,7 @@ Strata runs on the host, not in Docker. OpenMono installs it on this box:
 | | |
 |---|---|
 | **GPU** | NVIDIA RTX 20/30/40/50 or AMD RX 7900/7800/7700/9060/9070 (XT), AI PRO R9700, RX 6800/6900. **12 GB+ VRAM** |
-| **RAM** | 48 GB-class box (about 44 GiB or more of system RAM). Weights are about 70 GB and stream from disk. |
+| **RAM** | 48 GB-class box (about 44 GiB or more of system RAM). Weights are about 70 GB and stream from disk. (Qwen4 on Strata has its own RAM ladder — see [MODELS.md](MODELS.md) — and does not need a 48 GB-class box.) |
 | **Disk** | About 80 GB free. An SSD is preferred. |
 | **OS** | Linux. Ubuntu and Ubuntu derivatives (tested on Ubuntu 24.04 LTS), with a current NVIDIA driver. CUDA 13 is installed during setup. |
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -100,6 +101,31 @@ def _in_range(value: int, low, high) -> bool:
     return True
 
 
+def is_rtx3060_12gb(gpu: dict) -> bool:
+    """The RTX 3060 12 GB rule from scripts/rtx3060-12gb.sh cmd_detect. Keep the two in sync:
+    the name matches "rtx 3060" (case-insensitive), is not a 3060 Ti or a Super, and the card
+    reports 11000-14000 MiB."""
+    name = str(gpu.get("name") or "").lower()
+    if re.search(r"3060\s*ti", name) or "super" in name:
+        return False
+    if not re.search(r"rtx\s*3060", name):
+        return False
+    return 11000 <= int(gpu.get("vram_mib") or 0) <= 14000
+
+
+#: Names accepted by a row's match.exclude_gpu.
+GPU_EXCLUSIONS = {"rtx3060-12gb": is_rtx3060_12gb}
+
+
+def resident_budget_from_ram(rule: dict, ram_gib: int) -> int:
+    """min(max_gib, max(min_gib, ram_gib - headroom_gib)): a resident budget that cannot
+    over-commit a low-RAM box."""
+    top = int(rule.get("max_gib", 16))
+    headroom = int(rule.get("headroom_gib", 9))
+    floor = int(rule.get("min_gib", 2))
+    return min(top, max(floor, int(ram_gib) - headroom))
+
+
 def profile_matches(profile: dict, hw: dict, rows: list[dict]) -> bool:
     match = profile.get("match") or {}
     count = len(rows)
@@ -128,6 +154,12 @@ def profile_matches(profile: dict, hw: dict, rows: list[dict]) -> bool:
     ram = int(hw.get("ram_gib") or 0)
     if "ram_gib_min" in match or "ram_gib_max" in match:
         if not _in_range(ram, match.get("ram_gib_min"), match.get("ram_gib_max")):
+            return False
+    for key in match.get("exclude_gpu") or []:
+        rule = GPU_EXCLUSIONS.get(str(key))
+        if rule is None:
+            raise SystemExit(f"Unknown exclude_gpu rule '{key}' in profile {profile.get('id')}")
+        if any(rule(gpu) for gpu in rows):
             return False
     missing = [str(f).lower() for f in match.get("require_missing_flags") or []]
     have = flag_set(hw)
@@ -486,7 +518,8 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
     if chosen is None:
         if len(rows) >= 2:
             why = (
-                f"No Qwen4 tier for {len(rows)} GPUs under 48 GB total VRAM. "
+                f"No Qwen4 tier for {len(rows)} GPUs with this VRAM/RAM combination "
+                f"(the rows in scripts/qwen4-profiles.json cover specific tiers). "
                 f"{detected}. Leaving the existing llama.cpp pick in place."
             )
         elif len(rows) == 1:
@@ -502,6 +535,10 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
         return fallback_decision(table, hw, why, slow=False)
 
     server = dict(chosen.get("server") or {})
+    budget_rule = server.pop("resident_budget_from_ram", None)
+    if budget_rule:
+        # Resolved here so the engine argv and Strata's setup get the same number.
+        server["resident_budget_gib"] = resident_budget_from_ram(budget_rule, ram)
     quant = str(server.get("quant") or "")
     quant_spec = (table.get("quants") or {}).get(quant) or {}
     shards = quant_files(table, quant) if quant else []

@@ -37,12 +37,21 @@ Qwen4-35B-A3B is chosen first when `scripts/qwen4-profiles.json` matches this ma
 
 | # | VRAM | System RAM | Model | Engine | Context / KV | Vision |
 |---|------|------------|-------|--------|--------------|--------|
+| 0 | NVIDIA **8 GB+** | per the Qwen4 rows | **Qwen4-35B-A3B** | Strata 0.2.29 | per row (32768–262144) | off |
 | 1 | NVIDIA **24 GB+** | **44 GB+** (48 GB-class) | Qwen3.8-Flash-Next | Strata (CUDA 13) | sized by Strata | on |
 | 2 | NVIDIA **24 GB+** | **under 44 GB** | Qwen3.8-27B-UD-Q4_K_M | llama.cpp (CUDA) | 196608 / q8_0 | on |
 | 3 | NVIDIA **16 GB** | any | Qwen3.8-27B-UD-IQ3_XXS | llama.cpp (CUDA) | 180224 / q4_0 | on |
 | 4 | NVIDIA **12 GB** | any | Ternary-Bonsai-2-27B **PQ2_0** | Prism (CUDA) | 98304 / q4_0 | on |
 | 5 | AMD **iGPU** (Ryzen 9 7940HS / Radeon 780M) | **32 GB+** | Ternary-Bonsai-2-27B **PQ2_0** | Prism (Vulkan) | 196608 / q8_0 | on |
 | 6 | **none** (CPU) | 24 GB+ | Qwen3.6-35B-A3B-UD-Q4_K_XL | llama.cpp (CPU) | 196608 / q8_0 | on |
+
+Row 0 is the Qwen4 ladder in `scripts/qwen4-profiles.json`. RAM bands are reported GiB
+(a 32 GB box reports ~30). A 24 GB-class card gets a row at any RAM size (no RAM floor;
+under 28 GiB the weights stream from disk and the resident budget shrinks with RAM). A
+12-19 GB card gets a row from 12 GiB, except an RTX 3060 12 GB, which uses Qwen4 only at
+12-27 GiB and Inkling 2 Mini otherwise (see below). An 8 GB-class card gets a row from
+28 GiB. There are also two-32 GB-GPU and no-AVX2-CPU rows. The rows below row 0 are what a
+box gets when no Qwen4 row matches (or the disk is slow, or the driver is older than CUDA 12).
 
 The **Context / KV** column lists the tier preset, which is what setup writes when
 vision is turned off. As shipped — with vision on — the encoder's ~1–2 GB of VRAM is
@@ -60,7 +69,8 @@ the server's `max_context`. We do not print a number we did not choose.
 Rows 1 and 2 are the **same card** split by system RAM: the Flash-Next weights are
 ~70 GB and stream from disk, so the card alone is not enough — the box needs to be
 48 GB-class. The gate tests 44 GB rather than 48 because a 48 GB box reports 46–47 GB
-once firmware and kernel reservations are subtracted.
+once firmware and kernel reservations are subtracted. This gate is Flash-Next only;
+Qwen4 (row 0) has its own RAM ladder and never needs a 48 GB-class box.
 
 A single **12 GB-class** GPU with **16 GB-class RAM** (about 12 to 27 GiB reported) matches the tested Qwen4 row `12gb-ram16` and does not use row 4. Server context is 32768 and the client context is 24576. An RTX 3060 12GB with more RAM still uses Inkling 2 Mini on Strata 0.2.22 unless you pass `--model=qwen4`. The 3060 overclock is opt-in (`OPENMONO_RTX3060_OC=1`). See [SETUP.md](SETUP.md#qwen4-35b-a3b) and [SETUP.md](SETUP.md#rtx-3060-12gb).
 
@@ -129,7 +139,7 @@ The two llama.cpp models, for reference:
 | **Disk** | ~15.5 GB | ~17.6 GB |
 | **VRAM / RAM** | ~23 GB (model + KV cache) | ~20 GB |
 | **Context** | 192K tokens | 192K tokens |
-| **When** | 24 GB+ VRAM on a sub-48 GB box, or `--model=qwen` | No GPU, or no nvidia runtime |
+| **When** | 24 GB+ VRAM with no Qwen4 row (slow disk, driver older than CUDA 12), or `--model=qwen` | No GPU, or no nvidia runtime |
 
 ### Why the llama.cpp models differ between GPU and CPU
 
