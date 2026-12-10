@@ -472,7 +472,7 @@ om_um_llama_rollback() {
 # 1 not started (nothing changed; the caller runs the normal refresh),
 # 2 rolled back.
 om_um_swap_llama() {
-    local state img prev env_file override model_file alias ctx slots
+    local state img prev env_file override model_file alias ctx slots kvt
     state="$(om_um_state_dir)"
     env_file="$DOCKER_DIR/.env"; override="$(om_um_override)"
     img="$(vp_effective_image llama_vulkan llama)"
@@ -489,8 +489,10 @@ om_um_swap_llama() {
     alias="$(jq -r '.model_name // "Qwen4-35B-A3B"' "$state/qwen4-server.json")"
     ctx="$(jq -r '.server.context // 131072' "$state/qwen4-server.json")"
     slots="$(jq -r '.parallel_slots // 1' "$state/qwen4-server.json")"
+    kvt="$(jq -r '.server.kv // "q8_0"' "$state/qwen4-server.json")"
     info "Switching ${OM_UM_CURRENT_LABEL} (${prev:-no container}) → ${OM_UM_TARGET_LABEL} ($img)"
-    # Image + model + config in one step: override, docker/.env, settings.json.
+    # Image + model + config in one step: override, docker/.env (with the row's
+    # context and KV type, so earlier tuning cannot override it), settings.json.
     if ! (
         # shellcheck disable=SC1090
         eval "$(cat "$state/qwen4.env")"
@@ -504,7 +506,8 @@ om_um_swap_llama() {
     fi
     local kv
     for kv in "MODEL_NAME=$model_file" "MODEL_ALIAS=$alias" "MODEL_MMPROJ=" "CTX_SIZE=$ctx" \
-              "INFERENCE_PARALLEL=$slots" "OPENMONO_VISION_ENABLED=0" "LLAMA_IMAGE=$img"; do
+              "INFERENCE_PARALLEL=$slots" "OPENMONO_VISION_ENABLED=0" "LLAMA_IMAGE=$img" \
+              "KV_CACHE_K=$kvt" "KV_CACHE_V=$kvt"; do
         om_um_env_set "$env_file" "${kv%%=*}" "${kv#*=}"
     done
     om_um_install_settings '.inference = (.inference // {})

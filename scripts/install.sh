@@ -1352,6 +1352,14 @@ if [ -f "$DOCKER_ENV_FILE" ]; then
     mv "${DOCKER_ENV_FILE}.tmp" "$DOCKER_ENV_FILE"
 fi
 printf "INFERENCE_BACKEND=llama\nINFERENCE_PORT=%s\nLLAMA_UPSTREAM=llama-server:7474\nMODEL_NAME=%s\nMODEL_ALIAS=%s\nMODEL_MMPROJ=%s\nCTX_SIZE=%s\nINFERENCE_PARALLEL=%s\n" "${INFERENCE_PORT:-7474}" "$MODEL_NAME" "$MODEL_ALIAS" "${MODEL_MMPROJ:-}" "${_CTX:-$CTX_CPU}" "${PARALLEL_SLOTS:-1}" >> "$DOCKER_ENV_FILE"
+# A Qwen4 iGPU row sets its own KV cache type (the opt-in Q4_K_XL row is f16):
+# record it, so a KV_CACHE_K/V left in docker/.env by an earlier install cannot
+# override the row (docker/.env wins over the override's defaults).
+if [ "${QWEN4_LLAMA:-0}" = "1" ] && [ -n "${QWEN4_DOCKER_ARGS:-}" ] && [ -n "${_VK_KV:-}" ]; then
+    grep -v -E "^KV_CACHE_K=|^KV_CACHE_V=" "$DOCKER_ENV_FILE" > "${DOCKER_ENV_FILE}.tmp" || true
+    printf "KV_CACHE_K=%s\nKV_CACHE_V=%s\n" "$_VK_KV" "$_VK_KV" >> "${DOCKER_ENV_FILE}.tmp"
+    mv "${DOCKER_ENV_FILE}.tmp" "$DOCKER_ENV_FILE"
+fi
 # Record the acceleration mode too — 'openmono upgrade' reads these to pick the
 # llama image flavor (cuda|vulkan|cpu). Without them a Vulkan iGPU box was
 # misread as CPU and its llama-server silently downgraded to the CPU image.

@@ -153,8 +153,8 @@ check "prepare: no restart yet (no compose call)" '! grep -q compose "$STUB/dock
 check "prepare: settings.json staged, not installed yet" '[[ -f "$STUB/state/settings.json.upgrade-new" ]] && grep -q "$BONSAI" "$STUB/state/settings.json"'
 out="$(om_um_swap_llama)"; rc=$?
 check "swap: rc 0" '[[ $rc -eq 0 ]]'
-check "swap: docker/.env MODEL_NAME, LLAMA_IMAGE, CTX_SIZE, slots, vision" \
-    'grep -qx "MODEL_NAME=$IQ4" "$STUB/docker/.env" && grep -qx "LLAMA_IMAGE=$STOCK" "$STUB/docker/.env" && grep -qx CTX_SIZE=131072 "$STUB/docker/.env" && grep -qx INFERENCE_PARALLEL=1 "$STUB/docker/.env" && grep -qx OPENMONO_VISION_ENABLED=0 "$STUB/docker/.env"'
+check "swap: docker/.env MODEL_NAME, LLAMA_IMAGE, CTX_SIZE, slots, vision, KV" \
+    'grep -qx KV_CACHE_K=q8_0 "$STUB/docker/.env" && grep -qx KV_CACHE_V=q8_0 "$STUB/docker/.env" && grep -qx "MODEL_NAME=$IQ4" "$STUB/docker/.env" && grep -qx "LLAMA_IMAGE=$STOCK" "$STUB/docker/.env" && grep -qx CTX_SIZE=131072 "$STUB/docker/.env" && grep -qx INFERENCE_PARALLEL=1 "$STUB/docker/.env" && grep -qx OPENMONO_VISION_ENABLED=0 "$STUB/docker/.env"'
 ov="$STUB/docker/docker-compose.override.yml"
 check "swap: override is the setup iGPU override for the row" \
     'grep -qF "image: \${LLAMA_IMAGE:-$STOCK}" "$ov" && grep -qF -- "--spec-type draft-mtp --spec-draft-n-max 2" "$ov" && grep -qF -- "--load-mode \${LLAMA_LOAD_MODE:-mmap}" "$ov" && ! grep -q -- "--no-mmap" "$ov" && grep -q GGML_VK_ALLOW_GRAPHICS_QUEUE=1 "$ov"'

@@ -169,5 +169,34 @@ cmd="$(python3 -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1]))['ser
 grep -qx 'LLAMA_IMAGE=ghcr.io/ggml-org/llama.cpp:server-vulkan-b12110' "$tdir/.env" && ok "stock path leaves docker/.env LLAMA_IMAGE alone" || bad "stock path changed LLAMA_IMAGE"
 rm -rf "$tdir"
 
+# docker/.env as install.sh writes it after the override (the real blocks): the
+# row's context and KV type, even over values an earlier install left behind.
+gen_env() { # <dir> <profile> <initial .env text>
+    local tdir="$1" prof="$2" init="$3" ovb envb
+    ovb="$(awk '/_VULKAN_IMAGE="\$\(vp_effective_image llama_vulkan llama\)"/{f=1} f{print} /ok "AMD iGPU override written"/{if(f)exit}' "$REPO/scripts/install.sh")"
+    envb="$(awk '/^if \[ -f "\$DOCKER_ENV_FILE" \]; then/{f=1} f{print} /^# A Qwen4 iGPU row sets its own KV/{g=1} g&&/^fi$/{if(f)exit}' "$REPO/scripts/install.sh")"
+    (
+        info(){ :; }; warn(){ :; }; ok(){ :; }; detail(){ :; }
+        # shellcheck source=/dev/null
+        source "$REPO/scripts/lib/llama-compose.sh"
+        vp_effective_image() { jq -r '.images.llama_vulkan' "$REPO/versions.json"; }
+        CTX_VISION=172032; CTX_CPU=196608; IS_BONSAI=0; MODEL_MMPROJ=""; PARALLEL_SLOTS=1
+        OVERRIDE_FILE="$tdir/override.yml"; DOCKER_ENV_FILE="$tdir/.env"
+        printf '%b' "$init" > "$DOCKER_ENV_FILE"
+        eval "$(AMD_IGPU_MODE=1 OPENMONO_QWEN4_PROFILE="$prof" QWEN4_MOCK_RAM_GIB=30 bash "$REPO/scripts/qwen4.sh" detect 2>/dev/null)"
+        QWEN4_LLAMA=1; MODEL_NAME="$QWEN4_MODEL_FILE"; MODEL_ALIAS=x
+        eval "$ovb"; eval "$envb"
+    )
+}
+tdir="$(mktemp -d)"
+envs_of() { grep -E '^(CTX_SIZE|KV_CACHE_K|KV_CACHE_V)=' "$tdir/.env" | sort | tr '\n' ' '; }
+gen_env "$tdir" 7940hs-vulkan ""
+[[ "$(envs_of)" == "CTX_SIZE=65536 KV_CACHE_K=f16 KV_CACHE_V=f16 " ]] && ok "--qwen4-profile=7940hs-vulkan: docker/.env CTX_SIZE 65536, f16 KV" || bad "Q4_K_XL docker/.env: $(envs_of)"
+gen_env "$tdir" 7940hs-vulkan 'CTX_SIZE=131072\nKV_CACHE_K=q8_0\nKV_CACHE_V=q8_0\n'
+[[ "$(envs_of)" == "CTX_SIZE=65536 KV_CACHE_K=f16 KV_CACHE_V=f16 " ]] && ok "7940hs-vulkan over an earlier IQ4 docker/.env: 65536, f16" || bad "Q4_K_XL over stale .env: $(envs_of)"
+gen_env "$tdir" "" 'KV_CACHE_K=f16\n'
+[[ "$(envs_of)" == "CTX_SIZE=131072 KV_CACHE_K=q8_0 KV_CACHE_V=q8_0 " ]] && ok "IQ4 row: docker/.env CTX_SIZE 131072, q8_0 KV" || bad "IQ4 docker/.env: $(envs_of)"
+rm -rf "$tdir"
+
 echo "$pass passed, $fail failed"
 [[ "$fail" -eq 0 ]]
