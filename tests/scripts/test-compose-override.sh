@@ -345,6 +345,47 @@ check_eq "vulkan b13119 mmap row: --load-mode mmap" "1" "$(vk f16 f16 8 ghcr.io/
 check_eq "vulkan kv defaults follow the arguments" "2" "$(vk f16 f16 8 ghcr.io/ggml-org/llama.cpp:server-vulkan-b13119 | grep -cE -- '--cache-type-[kv] \$\{KV_CACHE_[KV]:-f16\}')"
 check_eq "vulkan prism (unknown build): --no-mmap" "1" "$(OM_LLAMA_VERSIONS_FILE="$T/versions-unknown.json" vk q8_0 q8_0 8 startuphakk/prism-llama.cpp_vulkan:latest | grep -cx -- '      --no-mmap')"
 
+# ── (xi) Vulkan: every flag once (llama.cpp warns on a repeat, keeps the last) ──
+# Flags of the argument lines (a "-x" or "--xx" word after the indent), repeated ones only.
+vk_repeats() { sed -n 's/^      \(-[-a-z]*\).*/\1/p' | sort | uniq -d | tr '\n' ' '; }
+check_eq "vulkan: no flag repeated" "" "$(vk q8_0 q8_0 8 ghcr.io/ggml-org/llama.cpp:server-vulkan-b13119 | vk_repeats)"
+check_eq "vulkan: -ngl short form gone, --n-gpu-layers once" "0 1" \
+    "$(vk | grep -c -- '^      -ngl ') $(vk | grep -cxF -- '      --n-gpu-layers ${N_GPU_LAYERS:-99}')"
+check_eq "vulkan: batch / ubatch / ngl defaults 512 / 256 / 99" "$(vk q8_0 q8_0 8 '' none 512 256 99)" "$(vk)"
+check_eq "vulkan: batch / ubatch / ngl from the arguments" "3" \
+    "$(vk q8_0 q8_0 8 '' none 2048 512 80 | grep -cxE -- '      --(batch-size \$\{LLAMA_BATCH:-2048\}|ubatch-size \$\{LLAMA_UBATCH:-512\}|n-gpu-layers \$\{N_GPU_LAYERS:-80\})')"
+
+# The Qwen4 iGPU override: the row's --batch-size / --ubatch-size become the
+# defaults of the shared lines, not a second copy at the end; the rest of the
+# row's arguments stay in order.
+vk_override() { # <docker args>
+    (
+        info() { :; }; warn() { :; }
+        QWEN4_LLAMA=1 QWEN4_DOCKER_ARGS="$1" QWEN4_CONTEXT=65536 QWEN4_KV=f16 \
+            QWEN4_DOCKER_LOAD_MODE=mmap QWEN4_DOCKER_ENV="GGML_VK_ALLOW_GRAPHICS_QUEUE=1" \
+            QWEN4_DOCKER_MIN_BUILD=13119 QWEN4_PROFILE=7940hs-vulkan QWEN4_PARALLEL_SLOTS=1
+        export QWEN4_LLAMA QWEN4_DOCKER_ARGS QWEN4_CONTEXT QWEN4_KV QWEN4_DOCKER_LOAD_MODE \
+            QWEN4_DOCKER_ENV QWEN4_DOCKER_MIN_BUILD QWEN4_PROFILE QWEN4_PARALLEL_SLOTS
+        _VULKAN_IMAGE=ghcr.io/ggml-org/llama.cpp:server-vulkan-b13119 _CTX=196608
+        OVERRIDE_FILE="$T/vk-override.yml" DOCKER_ENV_FILE="$T/vk.env"
+        : > "$DOCKER_ENV_FILE"
+        om_llama_write_vulkan_override
+        sed -n '/command: >/,$p' "$OVERRIDE_FILE"
+    )
+}
+row='--spec-type draft-mtp --spec-draft-n-max 1 --lazy-mode on -ot per_layer_token_embd=CPU --no-mmproj -cram 2048 --batch-size 2048 --ubatch-size 512'
+vko="$(vk_override "$row")"
+check_eq "Qwen4 iGPU override: no flag repeated" "" "$(vk_repeats <<<"$vko")"
+check_eq "Qwen4 iGPU override: one --batch-size / --ubatch-size / gpu-layers" "1 1 1 0" \
+    "$(grep -o -- '--batch-size' <<<"$vko" | wc -l) $(grep -o -- '--ubatch-size' <<<"$vko" | wc -l) $(grep -o -- '--n-gpu-layers' <<<"$vko" | wc -l) $(grep -c -- '-ngl' <<<"$vko")"
+check_eq "Qwen4 iGPU override: the row's batch 2048 / ubatch 512" "2" \
+    "$(grep -cxE -- '      --(batch-size \$\{LLAMA_BATCH:-2048\}|ubatch-size \$\{LLAMA_UBATCH:-512\})' <<<"$vko")"
+check_eq "Qwen4 iGPU override: the other row arguments, in order" \
+    "      --spec-type draft-mtp --spec-draft-n-max 1 --lazy-mode on -ot per_layer_token_embd=CPU --no-mmproj -cram 2048" \
+    "$(tail -1 <<<"$vko")"
+check_eq "Qwen4 iGPU override: a row -ngl becomes the gpu-layers default" "1 0" \
+    "$(vk_override '--no-mmproj -ngl 80' | grep -cxF -- '      --n-gpu-layers ${N_GPU_LAYERS:-80}') $(vk_override '--no-mmproj -ngl 80' | grep -c -- '-ngl')"
+
 # The shipped catalog carries the pin key.
 command -v jq >/dev/null 2>&1 && {
     jq -e 'has("prism_upstream_build")' "$REPO_DIR/versions.json" >/dev/null \

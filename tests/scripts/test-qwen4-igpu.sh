@@ -151,12 +151,15 @@ envs="$(python3 -c "import yaml,sys; print('\n'.join(yaml.safe_load(open(sys.arg
 img="$(python3 -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1]))['services']['llama-server']['image'])" "$ov" 2>/dev/null)"
 for want in '--ctx-size ${CTX_SIZE:-65536}' '--cache-type-k ${KV_CACHE_K:-f16}' '--cache-type-v ${KV_CACHE_V:-f16}' \
     '--parallel ${INFERENCE_PARALLEL:-1}' '--load-mode ${LLAMA_LOAD_MODE:-mmap}' '--spec-type draft-mtp --spec-draft-n-max 1' \
-    '--lazy-mode on' '-ot per_layer_token_embd=CPU' '--no-mmproj' '-cram 2048' '--batch-size 2048 --ubatch-size 512' \
+    '--lazy-mode on' '-ot per_layer_token_embd=CPU' '--no-mmproj' '-cram 2048' '--batch-size ${LLAMA_BATCH:-2048}' '--ubatch-size ${LLAMA_UBATCH:-512}' \
     '--reasoning off' '--flash-attn ${LLAMA_FLASH_ATTN:-on}' '--jinja'; do
     [[ "$cmd" == *"$want"* ]] && ok "Q4_K_XL override has: $want" || bad "Q4_K_XL override lacks: $want"
 done
 [[ "$cmd" != *--no-mmap* ]] && ok "Q4_K_XL override: no --no-mmap" || bad "Q4_K_XL override still has --no-mmap"
 [[ "$(grep -o -- '--cache-type-k' <<<"$cmd" | wc -l)" == "1" ]] && ok "Q4_K_XL override: one --cache-type-k" || bad "Q4_K_XL override repeats --cache-type-k"
+# Each flag once (llama.cpp warns "specified multiple times" and keeps the last value).
+reps="$(grep -oE -- '(^| )--?[a-z][-a-z]*' <<<"$cmd" | tr -d ' ' | sort | uniq -d | tr '\n' ' ')"
+[[ -z "$reps" ]] && ok "Q4_K_XL override: no flag repeated" || bad "Q4_K_XL override repeats: $reps"
 grep -qx 'GGML_VK_ALLOW_GRAPHICS_QUEUE=1' <<<"$envs" && ok "Q4_K_XL override env has GGML_VK_ALLOW_GRAPHICS_QUEUE=1" || bad "Q4_K_XL override env: $envs"
 [[ "$img" == *server-vulkan-b13119* ]] && ok "Q4_K_XL override image default b13119" || bad "Q4_K_XL override image: $img"
 grep -q WARN "$tdir/err" && bad "Q4_K_XL unexpected warning: $(cat "$tdir/err")" || ok "Q4_K_XL: no build warning with the pinned image"

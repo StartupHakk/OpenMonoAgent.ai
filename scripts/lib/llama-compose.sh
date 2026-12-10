@@ -102,7 +102,7 @@ om_llama_flag_supported() {
     [[ "$build" =~ ^[0-9]+$ ]] && (( build >= floor ))
 }
 
-# om_llama_command_lines <variant> <ctx> [kv_k] [kv_v] [threads] [image] [load_mode]
+# om_llama_command_lines <variant> <ctx> [kv_k] [kv_v] [threads] [image] [load_mode] [batch] [ubatch] [ngl]
 #
 #   variant  cuda | vulkan | cpu
 #   ctx      default --ctx-size (installer-computed context budget)
@@ -117,6 +117,10 @@ om_llama_flag_supported() {
 #            or after b10875, where llama.cpp replaced --mmap/--no-mmap with
 #            --load-mode and refuses --no-mmap. "none" (the default) is the old
 #            --no-mmap behaviour. Older, unknown (Prism) or no image: --no-mmap.
+#   batch / ubatch / ngl
+#            vulkan only: defaults for --batch-size (512), --ubatch-size (256)
+#            and --n-gpu-layers (99). A Qwen4 iGPU row passes its own values
+#            here instead of repeating the flags (see om_llama_write_vulkan_override).
 #
 # Prints the llama-server command: argument lines, one per line, 6-space
 # indented to match the `command: >` block shape. The optional-knob lines are
@@ -124,6 +128,7 @@ om_llama_flag_supported() {
 om_llama_command_lines() {
     local variant="$1" ctx="$2"
     local kv_k="${3:-q8_0}" kv_v="${4:-q8_0}" threads="${5:-8}" image="${6:-}" load_mode="${7:-none}"
+    local batch="${8:-512}" ubatch="${9:-256}" ngl="${10:-99}"
 
     cat <<EOF
       --model /models/\${MODEL_NAME}
@@ -146,8 +151,8 @@ EOF
 EOF
             ;;
         vulkan)
-            # -ngl and --n-gpu-layers are both passed: harmless duplicate that
-            # predates this lib — kept so regenerated overrides stay identical.
+            # Each flag once: llama.cpp warns on a repeated flag and keeps the last
+            # value (-ngl is the short form of --n-gpu-layers).
             if [[ -n "$image" ]] && om_llama_flag_supported "$OM_LLAMA_LOAD_MODE_BUILD" "$(om_llama_image_build "$image")"; then
                 printf '      --load-mode ${LLAMA_LOAD_MODE:-%s}\n' "$load_mode"
             else
@@ -156,10 +161,9 @@ EOF
             cat <<EOF
       --threads \${LLAMA_THREADS:-8}
       --threads-batch \${LLAMA_THREADS:-8}
-      --batch-size \${LLAMA_BATCH:-512}
-      --ubatch-size \${LLAMA_UBATCH:-256}
-      -ngl \${N_GPU_LAYERS:-99}
-      --n-gpu-layers \${N_GPU_LAYERS:-99}
+      --batch-size \${LLAMA_BATCH:-${batch}}
+      --ubatch-size \${LLAMA_UBATCH:-${ubatch}}
+      --n-gpu-layers \${N_GPU_LAYERS:-${ngl}}
       --flash-attn \${LLAMA_FLASH_ATTN:-on}
       --cache-type-k \${KV_CACHE_K:-${kv_k}}
       --cache-type-v \${KV_CACHE_V:-${kv_v}}
@@ -325,8 +329,12 @@ om_llama_repair_no_mmap() {
 # QWEN4_CONTEXT, QWEN4_KV, QWEN4_DOCKER_LOAD_MODE, QWEN4_DOCKER_ENV,
 # QWEN4_DOCKER_MIN_BUILD, QWEN4_PROFILE, QWEN4_PARALLEL_SLOTS) plus
 # _VULKAN_IMAGE, _CTX (the default context) and DOCKER_ENV_FILE. Sets _CTX,
-# _VK_KV, _VK_LOAD_MODE, _QWEN4_VK_ARGS and _QWEN4_VK_ENV for the caller's
-# summary. The caller defines info and warn.
+# _VK_KV, _VK_LOAD_MODE, _VK_BATCH, _VK_UBATCH, _VK_NGL, _QWEN4_VK_ARGS and
+# _QWEN4_VK_ENV for the caller's summary. The caller defines info and warn.
+#
+# A row flag the shared command already has (--batch-size, --ubatch-size,
+# -ngl / --n-gpu-layers) becomes that line's default instead of a second copy,
+# so each flag appears once and docker/.env (LLAMA_BATCH, ...) still tunes it.
 om_llama_write_vulkan_override() {
     # Qwen4 iGPU row (scripts/qwen4-profiles.json "docker"): its context, KV,
     # draft (MTP) flags and environment go into this override; the caller sets slots.
@@ -334,9 +342,23 @@ om_llama_write_vulkan_override() {
     _QWEN4_VK_ENV=""
     _VK_KV="q8_0"
     _VK_LOAD_MODE="none"
+    _VK_BATCH=512
+    _VK_UBATCH=256
+    _VK_NGL=99
     if [ "${QWEN4_LLAMA:-0}" = "1" ] && [ -n "${QWEN4_DOCKER_ARGS:-}" ]; then
         [ "${QWEN4_CONTEXT:-0}" -gt 0 ] && _CTX="$QWEN4_CONTEXT"
-        _QWEN4_VK_ARGS="$QWEN4_DOCKER_ARGS"
+        local -a _vk_in=() _vk_rest=()
+        local _vk_i=0
+        read -r -a _vk_in <<<"$QWEN4_DOCKER_ARGS"
+        while [ "$_vk_i" -lt "${#_vk_in[@]}" ]; do
+            case "${_vk_in[$_vk_i]}" in
+                --batch-size)          _VK_BATCH="${_vk_in[$((_vk_i + 1))]}";  _vk_i=$((_vk_i + 2)) ;;
+                --ubatch-size)         _VK_UBATCH="${_vk_in[$((_vk_i + 1))]}"; _vk_i=$((_vk_i + 2)) ;;
+                -ngl|--n-gpu-layers)   _VK_NGL="${_vk_in[$((_vk_i + 1))]}";    _vk_i=$((_vk_i + 2)) ;;
+                *) _vk_rest+=("${_vk_in[$_vk_i]}"); _vk_i=$((_vk_i + 1)) ;;
+            esac
+        done
+        _QWEN4_VK_ARGS="${_vk_rest[*]}"
         _VK_KV="${QWEN4_KV:-q8_0}"
         _VK_LOAD_MODE="${QWEN4_DOCKER_LOAD_MODE:-none}"
         for _kv_pair in ${QWEN4_DOCKER_ENV:-}; do
@@ -380,7 +402,7 @@ $(om_llama_api_key_env_lines)
       - GGML_VULKAN_DEVICE=0
       - RADV_PERFTEST=compute
 ${_QWEN4_VK_ENV}    command: >
-$(om_llama_command_lines vulkan "$_CTX" "$_VK_KV" "$_VK_KV" 8 "$_VULKAN_IMAGE" "$_VK_LOAD_MODE")${_QWEN4_VK_ARGS:+
+$(om_llama_command_lines vulkan "$_CTX" "$_VK_KV" "$_VK_KV" 8 "$_VULKAN_IMAGE" "$_VK_LOAD_MODE" "$_VK_BATCH" "$_VK_UBATCH" "$_VK_NGL")${_QWEN4_VK_ARGS:+
       ${_QWEN4_VK_ARGS}}
 EOF
 }
