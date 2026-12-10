@@ -151,6 +151,8 @@ def profile_matches(profile: dict, hw: dict, rows: list[dict]) -> bool:
                 return False
     if "amd_igpu" in match and bool(hw.get("amd_igpu")) != bool(match["amd_igpu"]):
         return False
+    if "amd_igpu_mode" in match and bool(hw.get("amd_igpu_mode")) != bool(match["amd_igpu_mode"]):
+        return False
     ram = int(hw.get("ram_gib") or 0)
     if "ram_gib_min" in match or "ram_gib_max" in match:
         if not _in_range(ram, match.get("ram_gib_min"), match.get("ram_gib_max")):
@@ -568,11 +570,13 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
     package_note = ""
     strata_unusable = ""
     native_llama = str(chosen.get("backend") or "") == "llama" and bool(chosen.get("llama"))
-    if native_llama:
+    # A Docker llama.cpp row (the iGPU Vulkan image): no Strata package, no CUDA either.
+    docker_llama = str(chosen.get("backend") or "") == "llama" and bool(chosen.get("docker")) and not native_llama
+    if native_llama or docker_llama:
         # A native llama.cpp row (scripts/qwen4-brick.sh): no Strata package, no CUDA.
         force_source = False
         cmake = []
-        package_note = "native llama.cpp build"
+        package_note = "native llama.cpp build" if native_llama else "llama.cpp Docker image"
     elif force_source:
         package = "source"
         package_note = str(source.get("note") or "source build")
@@ -638,7 +642,7 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
         bits.append(f"Package: {package} ({package_file}).")
     if multi_note:
         bits.append(multi_note)
-    if missing and chosen.get("id") != "cpu-no-avx2" and not native_llama:
+    if missing and chosen.get("id") != "cpu-no-avx2" and not native_llama and not docker_llama:
         bits.append(
             "AVX2 is missing, so the shipped binary is not used. "
             + str(source.get("note") or "")
@@ -678,6 +682,7 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
         "strata_setup_args": strata_setup_args(table, server, package, toolkit, rows) if backend == "strata" else [],
         "cuda_arch": cuda_arch(rows),
         "llama_native": chosen.get("llama") if native_llama else None,
+        "docker": chosen.get("docker") if backend == "llama" and not native_llama else None,
         "mtp_drafter": mtp_drafter(table, server) if backend == "strata" else None,
         "strata_version": table.get("strata_version"),
         "engine": table.get("engine"),
@@ -693,6 +698,7 @@ def shell_assignments(decision: dict) -> str:
     # Slow disk skips Flash-Next as well. A normal "no Qwen4 tier" result does not.
     force_llama = "1" if decision.get("slow_disk") else "0"
     server = decision.get("server") or {}
+    docker = decision.get("docker") or {}
     lines = [
         f"QWEN4_PROFILE={shlex.quote(str(decision.get('profile_id') or ''))}",
         f"QWEN4_STATUS={shlex.quote(str(decision.get('status') or ''))}",
@@ -712,6 +718,11 @@ def shell_assignments(decision: dict) -> str:
         f"QWEN4_REASON={shlex.quote(str(decision.get('reason') or ''))}",
         f"QWEN4_CMAKE_FLAGS={shlex.quote(' '.join(decision.get('cmake_flags') or []))}",
         f"QWEN4_LLAMA_NATIVE={'1' if decision.get('llama_native') else '0'}",
+        f"QWEN4_KV={shlex.quote(str(server.get('kv') or ''))}",
+        f"QWEN4_PARALLEL_SLOTS={int(decision.get('parallel_slots') or 1)}",
+        f"QWEN4_DOCKER_ARGS={shlex.quote(' '.join(docker.get('args') or []))}",
+        f"QWEN4_DOCKER_ENV={shlex.quote(' '.join(f'{k}={v}' for k, v in (docker.get('env') or {}).items()))}",
+        f"QWEN4_DOCKER_MIN_BUILD={int(docker.get('min_build') or 0)}",
         f"SLOW_DISK={slow}",
         f"QWEN4_FORCE_LLAMA={force_llama}",
         f"CAN_QWEN4={use}",

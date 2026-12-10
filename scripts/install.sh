@@ -625,7 +625,7 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
     # Probe Qwen4 before the 3060 Inkling shortcut. A 12 GB card with 16 GB-class
     # RAM matches the tested 12gb-ram16 row and must not be replaced by Inkling.
     if [ "${OPENMONO_MODEL:-auto}" != "inkling-2-mini" ]; then
-        _qwen4_detect="$(OPENMONO_QWEN4_PROFILE="${OPENMONO_QWEN4_PROFILE:-}" bash "$SCRIPT_DIR/qwen4.sh" detect 2>/dev/null || true)"
+        _qwen4_detect="$(AMD_IGPU_MODE="${AMD_IGPU_MODE:-0}" OPENMONO_QWEN4_PROFILE="${OPENMONO_QWEN4_PROFILE:-}" bash "$SCRIPT_DIR/qwen4.sh" detect 2>/dev/null || true)"
         if [ -n "$_qwen4_detect" ] && printf '%s\n' "$_qwen4_detect" | grep -Eqv '^[A-Z_][A-Z0-9_]*='; then
             warn "Qwen4 detector returned unexpected output. Keeping the existing model pick."
             _qwen4_detect=""
@@ -722,8 +722,16 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
         info "Parallel slots: $OM_PARALLEL_SLOTS (pass --options to change)"
     fi
     PARALLEL_SLOTS="$OM_PARALLEL_SLOTS"
-    # Strata v0.2.26 rejects --parallel together with --batch. Qwen4 is one slot.
-    if [ "${QWEN4_USE:-0}" = "1" ] && [ "${PARALLEL_SLOTS:-1}" != "1" ]; then
+    # Strata v0.2.26 rejects --parallel together with --batch. Qwen4 is one slot,
+    # except a llama.cpp Docker row that sets its own slot count (the iGPU row: 2).
+    if [ "${QWEN4_USE:-0}" = "1" ] && [ -n "${QWEN4_DOCKER_ARGS:-}" ] && [ "${QWEN4_PARALLEL_SLOTS:-1}" -gt 1 ]; then
+        if [ "${PARALLEL_SLOTS:-1}" != "$QWEN4_PARALLEL_SLOTS" ]; then
+            info "Qwen4 profile ${QWEN4_PROFILE:-}: ${QWEN4_PARALLEL_SLOTS} parallel slots."
+            PARALLEL_SLOTS="$QWEN4_PARALLEL_SLOTS"
+            OM_PARALLEL_SLOTS="$QWEN4_PARALLEL_SLOTS"
+            om_persist_parallel_slots "$QWEN4_PARALLEL_SLOTS"
+        fi
+    elif [ "${QWEN4_USE:-0}" = "1" ] && [ "${PARALLEL_SLOTS:-1}" != "1" ]; then
         warn "Qwen4 uses one request slot. Ignoring parallel slot count ${PARALLEL_SLOTS}."
         PARALLEL_SLOTS=1
         OM_PARALLEL_SLOTS=1
@@ -1198,7 +1206,7 @@ elif [ "${AMD_IGPU_MODE:-0}" = "1" ]; then
     # stock Qwen keeps the upstream Vulkan image.
     # Pinned in versions.json (override with LLAMA_IMAGE in docker/.env).
     _VULKAN_IMAGE="$(vp_effective_image llama_vulkan llama)"
-    _VULKAN_IMAGE="${_VULKAN_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-vulkan-b12110}"
+    _VULKAN_IMAGE="${_VULKAN_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-vulkan-b13119}"
     if [ "${IS_BONSAI:-0}" = "1" ]; then
         pull_prism_image vulkan || die "Prism Vulkan image pull failed — cannot run Bonsai without it"
         _VULKAN_IMAGE="$(prism_image_ref vulkan)"
@@ -1212,6 +1220,38 @@ elif [ "${AMD_IGPU_MODE:-0}" = "1" ]; then
         detail "Vision enabled: context reduced from $(( _CTX_ORIG / 1024 ))k → $(( CTX_VISION / 1024 ))k to fit mmproj in GTT allocation"
     fi
     MMPROJ_OPT="${MODEL_MMPROJ:+--mmproj /models/${MODEL_MMPROJ} --image-min-tokens 1024 --image-max-tokens 1280}"
+
+    # Qwen4 iGPU row (scripts/qwen4-profiles.json "docker"): its context, KV,
+    # draft (MTP) flags and environment go into this override; slots are set above.
+    _QWEN4_VK_ARGS=""
+    _QWEN4_VK_ENV=""
+    if [ "${QWEN4_LLAMA:-0}" = "1" ] && [ "${QWEN4_LLAMA_NATIVE:-0}" != "1" ] && [ -n "${QWEN4_DOCKER_ARGS:-}" ]; then
+        [ "${QWEN4_CONTEXT:-0}" -gt 0 ] && _CTX="$QWEN4_CONTEXT"
+        _QWEN4_VK_ARGS="$QWEN4_DOCKER_ARGS"
+        if [ -n "${QWEN4_KV:-}" ] && [ "$QWEN4_KV" != "q8_0" ]; then
+            _QWEN4_VK_ARGS="$_QWEN4_VK_ARGS --cache-type-k $QWEN4_KV --cache-type-v $QWEN4_KV"
+        fi
+        for _kv_pair in ${QWEN4_DOCKER_ENV:-}; do
+            _QWEN4_VK_ENV="${_QWEN4_VK_ENV}      - ${_kv_pair}
+"
+        done
+        _vk_build="$(om_llama_image_build "$_VULKAN_IMAGE")"
+        if ! om_llama_flag_supported "${QWEN4_DOCKER_MIN_BUILD:-0}" "$_vk_build"; then
+            warn "Qwen4 ${QWEN4_PROFILE:-} needs llama.cpp b${QWEN4_DOCKER_MIN_BUILD} or newer for the MTP draft flags; $_VULKAN_IMAGE is build ${_vk_build}."
+        fi
+        # An earlier 'openmono upgrade' may have left an older LLAMA_IMAGE in docker/.env,
+        # which wins over this file's default. Point it at the pinned image instead.
+        if [ -f "$DOCKER_ENV_FILE" ] && grep -q '^LLAMA_IMAGE=' "$DOCKER_ENV_FILE"; then
+            _env_img="$(sed -n 's/^LLAMA_IMAGE=//p' "$DOCKER_ENV_FILE" | tail -1)"
+            if ! om_llama_flag_supported "${QWEN4_DOCKER_MIN_BUILD:-0}" "$(om_llama_image_build "$_env_img")"; then
+                grep -v '^LLAMA_IMAGE=' "$DOCKER_ENV_FILE" > "${DOCKER_ENV_FILE}.tmp" || true
+                printf 'LLAMA_IMAGE=%s\n' "$_VULKAN_IMAGE" >> "${DOCKER_ENV_FILE}.tmp"
+                mv "${DOCKER_ENV_FILE}.tmp" "$DOCKER_ENV_FILE"
+                info "docker/.env LLAMA_IMAGE: $_env_img → $_VULKAN_IMAGE (Qwen4 needs b${QWEN4_DOCKER_MIN_BUILD}+)"
+            fi
+        fi
+        info "Qwen4 on the iGPU: ${QWEN4_PROFILE:-}, context $_CTX, ${QWEN4_PARALLEL_SLOTS:-1} slots, image $_VULKAN_IMAGE"
+    fi
 
     cat > "$OVERRIDE_FILE" <<EOF
 # AMD Radeon 780M iGPU / Vulkan configuration (auto-generated by install.sh)
@@ -1232,8 +1272,9 @@ services:
 $(om_llama_api_key_env_lines)
       - GGML_VULKAN_DEVICE=0
       - RADV_PERFTEST=compute
-    command: >
-$(om_llama_command_lines vulkan "$_CTX" q8_0 q8_0 8 "$_VULKAN_IMAGE")
+${_QWEN4_VK_ENV}    command: >
+$(om_llama_command_lines vulkan "$_CTX" q8_0 q8_0 8 "$_VULKAN_IMAGE")${_QWEN4_VK_ARGS:+
+      ${_QWEN4_VK_ARGS}}
 EOF
     ok "AMD iGPU override written"
     printf "     ${DIM}model: $MODEL_NAME  ·  ctx: $(( _CTX / 1024 ))k  ·  kv: q8_0  ·  gpu-layers: 99  ·  vision: ${MODEL_MMPROJ:-disabled}${NC}\n"

@@ -38,11 +38,12 @@ Qwen4-35B-A3B is chosen first when `scripts/qwen4-profiles.json` matches this ma
 | # | VRAM | System RAM | Model | Engine | Context / KV | Vision |
 |---|------|------------|-------|--------|--------------|--------|
 | 0 | NVIDIA **8 GB+** | per the Qwen4 rows | **Qwen4-35B-A3B** | Strata 0.2.29 | per row (32768–262144) | off |
+| 0i | AMD **iGPU** (Ryzen 9 7940HS / Radeon 780M), iGPU (Vulkan) mode | **28 GiB+** | **Qwen4-35B-A3B UD-IQ4_XS** (`7940hs-vulkan-iq4`) | llama.cpp (Vulkan, b13119) | 131072 as 2 slots of 65536 / q8_0 | off |
 | 1 | NVIDIA **24 GB+** | **44 GB+** (48 GB-class) | Qwen3.8-Flash-Next (opt-in: `--model=flash-next`) | Strata (CUDA 13) | sized by Strata | on |
 | 2 | NVIDIA **24 GB+** | any | Qwen3.8-27B-UD-Q4_K_M | llama.cpp (CUDA) | 196608 / q8_0 | on |
 | 3 | NVIDIA **16 GB** | any | Qwen3.8-27B-UD-IQ3_XXS | llama.cpp (CUDA) | 180224 / q4_0 | on |
 | 4 | NVIDIA **12 GB** | any | Ternary-Bonsai-2-27B **PQ2_0** | Prism (CUDA) | 98304 / q4_0 | on |
-| 5 | AMD **iGPU** (Ryzen 9 7940HS / Radeon 780M) | **32 GB+** | Ternary-Bonsai-2-27B **PQ2_0** | Prism (Vulkan) | 196608 / q8_0 | on |
+| 5 | AMD **iGPU** (Ryzen 9 7940HS / Radeon 780M) | under 28 GiB | Ternary-Bonsai-2-27B **PQ2_0** | Prism (Vulkan) | 196608 / q8_0 | on |
 | 6 | **none** (CPU) | 24 GB+ | Qwen3.6-35B-A3B-UD-Q4_K_XL | llama.cpp (CPU) | 196608 / q8_0 | on |
 | 7 | NVIDIA **8 GB** | under 28 GiB | Qwen3.6-35B-A3B-UD-Q4_K_XL (the `cpu` tier key) | llama.cpp (CUDA) | 196608 / q4_0 | on |
 
@@ -82,7 +83,7 @@ Row 3 stays on Qwen3.8-27B: IQ3_XXS (~12 GB) fits a 16 GB card with room for the
 cache, so there is no reason to fall back to a ternary quant. Row 4 is where Qwen has
 no 27B option left — a 12 GB card only fits the 9B model — which is exactly where
 PQ2_0 (7.21 GB) buys a real 27B instead. The bucket spans 12 to 15 GB in the detector but
-is labelled 12 GB because NVIDIA ships no 13 to 15 GB card. Row 5 uses PQ2_0 rather than the smaller PTQ1_0 because the iGPU is UMA: it addresses system RAM, so the extra ~1.3 GB of weights comes out of the same pool the model already uses, which is why the row is documented at 32 GB+ of RAM. Below 32 GB the pick is still Bonsai, because the Qwen fallback needs ~20 GB and would not load; setup warns instead of downgrading. Qwen is still selectable on the iGPU row (see below) — there it runs on the 780M through the Vulkan image, not on CPU.
+is labelled 12 GB because NVIDIA ships no 13 to 15 GB card. Row 5 uses PQ2_0 rather than the smaller PTQ1_0 because the iGPU is UMA: it addresses system RAM, so the extra ~1.3 GB of weights comes out of the same pool the model already uses, Row 0i takes the iGPU from 28 reported GiB when the iGPU (Vulkan) mode was picked at setup, so row 5 now covers smaller boxes. There the pick is still Bonsai, because the Qwen fallback needs ~20 GB and would not load; setup warns instead of downgrading. Without the Vulkan mode the box uses the CPU rows. Qwen is still selectable on the iGPU row (see below) — there it runs on the 780M through the Vulkan image, not on CPU.
 NVIDIA cards below 12 GB are not a supported inference target; those boxes stay on the
 Qwen row that matches their tier.
 
@@ -230,11 +231,17 @@ Token generation is memory-bandwidth bound — **RAM channel count matters as mu
 
 > Halving RAM channels halves throughput. Always fill both DIMM slots.
 
+### AMD iGPU (Vulkan): Qwen4-35B-A3B UD-IQ4_XS
+
+| Hardware | Memory | tok/s | Notes |
+|----------|--------|-------|-------|
+| Radeon 780M (Ryzen 9 7940HS) | 28 GiB reported | 33–34 code, 22–23 creative; prefill 352 / 310 / 269 at 16K / 32K / 59K | Row `7940hs-vulkan-iq4`: upstream llama.cpp `server-vulkan-b13119`, 2 slots of 65536, q8_0 KV, MTP draft (`--spec-type draft-mtp --spec-draft-n-max 2`), vision off. 2 concurrent requests about 13 tok/s each; minimum MemAvailable 5.85 GiB. The opt-in `7940hs-vulkan` row (UD-Q4_K_XL, 65536, f16 KV) needs 32 GiB: at 28 GiB a 32K prefill ran the host out of memory, because the iGPU's GTT memory is not counted by a container memory cap |
+
 ### AMD iGPU (Vulkan): Ternary-Bonsai-2-27B PQ2_0
 
 | Hardware | Memory | tok/s | Notes |
 |----------|--------|-------|-------|
-| Radeon 780M (Ryzen 9 7940HS) | 32 GB+ DDR5 5600, dual-channel, UMA | ~17 to 20 | The iGPU addresses system RAM over UMA, so throughput tracks the same DDR5 bandwidth as the CPU row above |
+| Radeon 780M (Ryzen 9 7940HS) | under 28 GiB reported (or `--model=bonsai-pq2`), DDR5 5600, dual-channel, UMA | ~17 to 20 | The iGPU addresses system RAM over UMA, so throughput tracks the same DDR5 bandwidth as the CPU row above |
 
 ### Apple Silicon (Metal)
 

@@ -158,7 +158,9 @@ probe_disk() {
 
 cmd_probe() {
     need_jq
-    local gpus cuda ram flags rota mbps amd=false
+    local gpus cuda ram flags rota mbps amd=false vk=false
+    # AMD_IGPU_MODE=1: the person picked the iGPU (Vulkan) stack at setup (install_prereqs.sh).
+    [[ "${AMD_IGPU_MODE:-0}" == "1" ]] && vk=true
     if [[ "${QWEN4_MOCK:-0}" == "1" ]]; then
         [[ "${QWEN4_MOCK_AMD_IGPU:-0}" == "1" ]] && amd=true
         gpus="$(printf '%s\n' "${QWEN4_MOCK_GPUS:-}" | probe_gpus_from_lines)"
@@ -214,7 +216,8 @@ cmd_probe() {
         --argjson rota "$rota_json" \
         --argjson mbps "$mbps_json" \
         --argjson amd "$amd" \
-        '{gpus:$gpus, cuda:$cuda, ram_gib:$ram, cpu_flags:$flags, disk_rotational:$rota, disk_mbps:$mbps, amd_igpu:$amd}'
+        --argjson vk "$vk" \
+        '{gpus:$gpus, cuda:$cuda, ram_gib:$ram, cpu_flags:$flags, disk_rotational:$rota, disk_mbps:$mbps, amd_igpu:$amd, amd_igpu_mode:$vk}'
 }
 
 run_decide() {
@@ -1385,8 +1388,11 @@ CFG
     (
         export QWEN4_MOCK_GPUS="" QWEN4_MOCK_RAM_GIB=29 QWEN4_MOCK_AMD_IGPU=1 QWEN4_MOCK_CPUFLAGS="avx avx2 fma f16c"
         local auto forced
-        auto="$(cmd_decide)"
-        assert_eq "brick not auto-selected" "$(jq -r '.use_qwen4' <<<"$auto")" "false"
+        auto="$(AMD_IGPU_MODE=0 cmd_decide)"
+        assert_eq "iGPU without Vulkan mode: no Qwen4" "$(jq -r '.use_qwen4' <<<"$auto")" "false"
+        auto="$(AMD_IGPU_MODE=1 cmd_decide)"
+        jq -e '.profile_id=="7940hs-vulkan-iq4" and .backend=="llama" and .quant=="UD-IQ4_XS" and .server.context==131072 and .server.kv=="q8_0" and .parallel_slots==2 and .llama_native==null and (.docker.args|index("draft-mtp"))' <<<"$auto" >/dev/null \
+            || die "FAIL iGPU Vulkan auto row: $(jq -c '{profile_id,backend,quant,server}' <<<"$auto")"
         forced="$(OPENMONO_QWEN4_PROFILE=7940hs-vulkan cmd_decide)"
         jq -e '.profile_id=="7940hs-vulkan" and .backend=="llama" and .use_qwen4==true and .quant=="UD-Q4_K_XL"
             and .server.context==65536 and .server.parallel_slots==2 and .parallel_slots==2
@@ -1397,7 +1403,7 @@ CFG
             || die "FAIL brick decision: $(jq -c '{profile_id,backend,quant,package,server}' <<<"$forced")"
         assert_eq "brick native flag" "$(OPENMONO_QWEN4_PROFILE=7940hs-vulkan cmd_detect | sed -n 's/^QWEN4_LLAMA_NATIVE=//p')" "1"
     ) || die "FAIL brick profile"
-    info "ok brick profile (7940hs-vulkan, opt-in, native llama.cpp)"
+    info "ok brick profiles (7940hs-vulkan-iq4 auto with Vulkan mode, 7940hs-vulkan opt-in native llama.cpp)"
 
     info "self-test ok"
 }

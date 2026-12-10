@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Qwen4 on the Ryzen 9 7940HS / Radeon 780M iGPU: which row the selector picks
+# (reported RAM x the Vulkan mode picked at setup), the model the installer falls
+# back to, and the Docker Vulkan override install.sh writes for the auto row.
+# Mocked probes only: no GPU, no Docker, no network.
+set -uo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "$SCRIPT_DIR/../.." && pwd)"
+pass=0; fail=0
+ok()  { echo "ok   - $*"; pass=$((pass + 1)); }
+bad() { echo "FAIL - $*"; fail=$((fail + 1)); }
+
+export QWEN4_MOCK=1 QWEN4_MOCK_GPUS="" QWEN4_MOCK_AMD_IGPU=1 \
+    QWEN4_MOCK_CPUFLAGS="avx avx2 fma f16c" QWEN4_MOCK_DISK_ROTATIONAL=0 QWEN4_MOCK_DISK_MBPS=1000
+unset OPENMONO_QWEN4_PROFILE QWEN4_PROFILE_OVERRIDE
+
+pick() { # ram mode [profile] -> profile id or "llama"
+    AMD_IGPU_MODE="$2" OPENMONO_QWEN4_PROFILE="${3:-}" QWEN4_MOCK_RAM_GIB="$1" \
+        bash "$REPO/scripts/qwen4.sh" decide 2>/dev/null | jq -r 'if .use_qwen4 then .profile_id else "llama" end'
+}
+expect() { # ram mode want [profile]
+    local got; got="$(pick "$1" "$2" "${4:-}")"
+    [[ "$got" == "$3" ]] && ok "iGPU ${1} GiB, Vulkan mode $2${4:+, --qwen4-profile=$4} -> $3" \
+        || bad "iGPU ${1} GiB, Vulkan mode $2${4:+, --qwen4-profile=$4}: got $got, want $3"
+}
+
+# Vulkan mode on: Qwen4 IQ4_XS from 28 reported GiB, Bonsai (no Qwen4 row) below.
+expect 24 1 llama
+expect 27 1 llama
+for r in 28 30 64; do expect "$r" 1 7940hs-vulkan-iq4; done
+# Vulkan mode off (CPU only picked at setup): never a Vulkan row.
+for r in 24 28 30 64; do expect "$r" 0 llama; done
+# The opt-in native Q4_K_XL row still works through the flag, with or without the mode.
+expect 30 1 7940hs-vulkan 7940hs-vulkan
+expect 64 0 7940hs-vulkan 7940hs-vulkan
+# Not a 7940HS: the Vulkan mode alone does not select it.
+got="$(AMD_IGPU_MODE=1 QWEN4_MOCK_AMD_IGPU=0 QWEN4_MOCK_RAM_GIB=30 bash "$REPO/scripts/qwen4.sh" decide 2>/dev/null | jq -r '.profile_id')"
+[[ "$got" == "llama" ]] && ok "no iGPU detected -> llama" || bad "no iGPU detected: got $got"
+
+# The auto row's settings and the shell view install.sh evaluates.
+sh="$(AMD_IGPU_MODE=1 QWEN4_MOCK_RAM_GIB=30 bash "$REPO/scripts/qwen4.sh" detect 2>/dev/null)"
+for want in "QWEN4_PROFILE=7940hs-vulkan-iq4" "QWEN4_BACKEND=llama" "QWEN4_USE=1" "QWEN4_CONTEXT=131072" \
+    "QWEN4_KV=q8_0" "QWEN4_PARALLEL_SLOTS=2" "QWEN4_LLAMA_NATIVE=0" "QWEN4_DOCKER_MIN_BUILD=13119" \
+    "QWEN4_MODEL_FILE=Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf" "QWEN4_DOCKER_ENV=GGML_VK_ALLOW_GRAPHICS_QUEUE=1" \
+    "QWEN4_PACKAGE=''" "STRATA_FLAVOR="; do
+    grep -qxF "$want" <<<"$sh" && ok "detect: $want" || bad "detect: missing $want"
+done
+grep -q "^QWEN4_DOCKER_ARGS='--spec-type draft-mtp --spec-draft-n-max 2 .*--no-mmproj" <<<"$sh" \
+    && ok "detect: MTP draft args and no vision" || bad "detect: docker args: $(grep DOCKER_ARGS <<<"$sh")"
+
+# install.sh passes the Vulkan mode to the detector.
+grep -q 'AMD_IGPU_MODE="${AMD_IGPU_MODE:-0}" OPENMONO_QWEN4_PROFILE=' "$REPO/scripts/install.sh" \
+    && ok "install.sh passes AMD_IGPU_MODE to qwen4.sh detect" || bad "install.sh does not pass AMD_IGPU_MODE to detect"
+
+# The pinned Vulkan image is new enough for the row.
+pin="$(jq -r '.images.llama_vulkan' "$REPO/versions.json")"
+[[ "$pin" == "ghcr.io/ggml-org/llama.cpp:server-vulkan-b13119" ]] && ok "versions.json llama_vulkan pin $pin" || bad "llama_vulkan pin: $pin"
+
+# Model pick: Qwen4 when the row matches, Bonsai otherwise.
+auto_pick() { # can_qwen4 -> model id
+    (
+        # shellcheck source=/dev/null
+        source "$REPO/scripts/lib/model-catalog.sh" >/dev/null 2>&1
+        MC_PLATFORM=linux GPU_MODE=0 AMD_IGPU_MODE=1 CAN_BONSAI=1 CAN_QWEN4="$1" SLOW_DISK=0 _GPU_TIER=0 TOTAL_MEM=30 mc_auto_pick
+    )
+}
+[[ "$(auto_pick 1)" == "qwen4" ]] && ok "auto pick with the row: qwen4" || bad "auto pick with the row: $(auto_pick 1)"
+[[ "$(auto_pick 0)" == "bonsai-pq2" ]] && ok "auto pick without the row: bonsai-pq2" || bad "auto pick without the row: $(auto_pick 0)"
+
+# The Docker Vulkan override install.sh writes for the row (the real block, stubbed around).
+# shellcheck disable=SC2034  # the variables are read by the eval'd install.sh block
+gen_override() { # mode: qwen4 | stock
+    local tdir="$1" mode="$2" blk
+    blk="$(awk '/_VULKAN_IMAGE="\$\(vp_effective_image llama_vulkan llama\)"/{f=1} f{print} /ok "AMD iGPU override written"/{if(f)exit}' "$REPO/scripts/install.sh")"
+    (
+        info(){ :; }; warn(){ echo "WARN $*" >&2; }; ok(){ :; }; detail(){ :; }; die(){ echo "DIE $*" >&2; exit 1; }
+        # The override header has a backquoted `docker compose` hint that the heredoc runs.
+        docker(){ :; }
+        # shellcheck source=/dev/null
+        source "$REPO/scripts/lib/llama-compose.sh"
+        om_llama_api_key_env_lines() { printf '      - LLAMA_ARG_API_KEY_FILE=/run/secrets/llama_api_key\n'; }
+        vp_effective_image() { jq -r '.images.llama_vulkan' "$REPO/versions.json"; }
+        CTX_VISION=172032; IS_BONSAI=0; MODEL_MMPROJ=""
+        OVERRIDE_FILE="$tdir/override.yml"; DOCKER_ENV_FILE="$tdir/.env"
+        printf 'LLAMA_IMAGE=ghcr.io/ggml-org/llama.cpp:server-vulkan-b12110\nMODEL_NAME=x\n' > "$DOCKER_ENV_FILE"
+        if [[ "$mode" == qwen4 ]]; then
+            eval "$(AMD_IGPU_MODE=1 QWEN4_MOCK_RAM_GIB=30 bash "$REPO/scripts/qwen4.sh" detect 2>/dev/null)"
+            QWEN4_LLAMA=1
+        else
+            QWEN4_LLAMA=0; QWEN4_DOCKER_ARGS=""
+        fi
+        eval "$blk"
+    )
+}
+tdir="$(mktemp -d)"
+gen_override "$tdir" qwen4 2>"$tdir/err"
+ov="$tdir/override.yml"
+python3 -c "import yaml,sys; yaml.safe_load(open(sys.argv[1]))" "$ov" 2>/dev/null && ok "qwen4 override is valid YAML" || bad "qwen4 override is not valid YAML: $(cat "$tdir/err")"
+cmd="$(python3 -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1]))['services']['llama-server']['command'])" "$ov" 2>/dev/null)"
+envs="$(python3 -c "import yaml,sys; print('\n'.join(yaml.safe_load(open(sys.argv[1]))['services']['llama-server']['environment']))" "$ov" 2>/dev/null)"
+img="$(python3 -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1]))['services']['llama-server']['image'])" "$ov" 2>/dev/null)"
+for want in '--ctx-size ${CTX_SIZE:-131072}' '--cache-type-k ${KV_CACHE_K:-q8_0}' '--parallel ${INFERENCE_PARALLEL:-1}' \
+    '--spec-type draft-mtp --spec-draft-n-max 2' '-ot per_layer_token_embd=CPU' '--no-mmproj' '--flash-attn ${LLAMA_FLASH_ATTN:-on}' '--jinja'; do
+    [[ "$cmd" == *"$want"* ]] && ok "override command has: $want" || bad "override command lacks: $want"
+done
+grep -qx 'GGML_VK_ALLOW_GRAPHICS_QUEUE=1' <<<"$envs" && ok "override env has GGML_VK_ALLOW_GRAPHICS_QUEUE=1" || bad "override env: $envs"
+[[ "$img" == *server-vulkan-b13119* ]] && ok "override image default b13119" || bad "override image: $img"
+grep -qx 'LLAMA_IMAGE=ghcr.io/ggml-org/llama.cpp:server-vulkan-b13119' "$tdir/.env" \
+    && ok "an older LLAMA_IMAGE in docker/.env is moved to b13119" || bad "docker/.env LLAMA_IMAGE: $(grep LLAMA_IMAGE "$tdir/.env")"
+grep -q WARN "$tdir/err" && bad "unexpected warning: $(cat "$tdir/err")" || ok "no build warning with the pinned image"
+# Stock (non-Qwen4) iGPU override is unchanged: no Qwen4 flags, .env image left alone.
+gen_override "$tdir" stock 2>/dev/null
+cmd="$(python3 -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1]))['services']['llama-server']['command'])" "$ov" 2>/dev/null)"
+[[ "$cmd" != *draft-mtp* && "$cmd" == *'--ctx-size ${CTX_SIZE:-196608}'* ]] && ok "stock iGPU override has no Qwen4 flags" || bad "stock iGPU override: $cmd"
+grep -qx 'LLAMA_IMAGE=ghcr.io/ggml-org/llama.cpp:server-vulkan-b12110' "$tdir/.env" && ok "stock path leaves docker/.env LLAMA_IMAGE alone" || bad "stock path changed LLAMA_IMAGE"
+rm -rf "$tdir"
+
+echo "$pass passed, $fail failed"
+[[ "$fail" -eq 0 ]]
