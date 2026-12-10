@@ -55,6 +55,53 @@ under 28 GiB the weights stream from disk and the resident budget shrinks with R
 28 GiB. There are also single 48, 64 and 80 GB+ card rows, a two-32 GB-GPU row and a no-AVX2-CPU row. The rows below row 0 are what a
 box gets when no Qwen4 row matches (or the disk is slow, or the driver is older than CUDA 12).
 
+#### Qwen4 rows in detail
+
+The README hardware image sums the Qwen4 ladder up as one row ("8 GB+, per row").
+This is the full ladder from `scripts/qwen4-profiles.json`, first match wins. VRAM is the
+profile gate in MiB / 1000 (a 24 GB card reports about 24 GB). Speed is measured decode
+tok/s, short / code prompts, from the latest run in the profile summary; — = not measured.
+
+| Profile | GPU (VRAM) | RAM GiB | Quant | Server context | Status | Decode tok/s |
+|---|---|---|---|---|---|---|
+| `2x32gb` | two GPUs, 30–36 GB each | any | UD-Q4_K_XL, layer split | 262144 | tested | 232 / 190 |
+| `vram80plus` | one, 76 GB+ | any | Q8_0 | 262144 | untested, estimated | — |
+| `vram64` | one, 60–75 GB | any | UD-Q6_K | 262144 | untested, estimated | — |
+| `vram48` | one, 44–59 GB | any | UD-Q4_K_XL | 262144 | untested, estimated | — |
+| `24gb-ram256` | 20–43 GB | 192+ | UD-IQ4_XS | 262144 | untested, estimated | — |
+| `24gb-ram128` | 20–43 GB | 112–191 | UD-IQ4_XS | 262144 | untested, estimated | — |
+| `24gb-ram96` | 20–43 GB | 80–111 | UD-IQ4_XS | 262144 | untested, estimated | — |
+| `24gb-ram64` | 20–43 GB | 56–79 | UD-Q4_K_XL | 262144 | tested | 374 / 280 |
+| `24gb-ram32` | 20–43 GB | 28–55 | UD-Q4_K_XL | 262144 | tested (memory cap) | — / 252; 204 at 30K |
+| `24gb-ram-low` | 20–43 GB | under 28 | UD-IQ4_XS | 131072 | untested, estimated | — |
+| `8gb-ram256` / `128` / `96` / `64` | 7–11 GB | 56+ (four bands) | UD-IQ4_XS | 262144 | untested, estimated | — |
+| `8gb-ram32` | 7–11 GB | 28–55 | UD-IQ4_XS | 65536 | tested | 89 / 68 |
+| `12gb-ram32` | 12–19 GB, not an RTX 3060 12 GB | 28–55 | UD-IQ4_XS | 65536 | untested, estimated | — |
+| `12gb-ram64` | 12–19 GB, not an RTX 3060 12 GB | 56+ | UD-IQ4_XS | 262144 | untested, estimated | — |
+| `12gb-ram16` | 12–19 GB | 12–27 | UD-IQ4_XS | 32768 | tested (RTX 3060 12 GB) | 44 / 17 |
+| `cpu-no-avx2` | none, CPU without AVX2 | any | UD-IQ4_XS (Strata source build) | 65536 | specified | — |
+| `7940hs-vulkan-iq4` | Radeon 780M iGPU, iGPU (Vulkan) mode | 28+ | UD-IQ4_XS, llama.cpp Vulkan | 131072 | tested | — / 33 (22 creative) |
+| `7940hs-vulkan` | Radeon 780M iGPU, iGPU (Vulkan) mode | 32+ | UD-Q4_K_XL, llama.cpp Vulkan | 65536 | tested, opt-in only (`--qwen4-profile=7940hs-vulkan`) | — / 28 (23 creative) |
+
+Notes the image leaves out:
+
+- `24gb-ram32` was measured on a 24 GB card with system memory capped at 28 GiB:
+  with the draft layer (MTP) at spec 4, decode at 30K context 204 tok/s (252 on code),
+  prefill about 5090 tok/s at 30K.
+- `12gb-ram16` was measured on an RTX 3060 12 GB; the other 12–19 GB rows are scaled
+  from the 8 GB rows. The RTX 3060 12 GB is excluded from `12gb-ram32` and `12gb-ram64`
+  and uses Inkling 2 Mini on Strata 0.2.22 under 12 GiB (32K context) and from 28 GiB
+  (64K start, 66 tok/s short decode measured), see [SETUP.md](SETUP.md#rtx-3060-12gb).
+- The Radeon 780M rows need the iGPU (Vulkan) mode picked at setup; without it the box
+  uses the CPU rows. Under 28 GiB the iGPU keeps Ternary-Bonsai-2-27B PQ2_0 (row 5 above,
+  168k as installed with vision on; ~17 to 20 tok/s, see the benchmarks below).
+- Cards with 20–23.9 GB use the 24 GB-class Qwen4 rows, but their llama.cpp fallback is
+  the 16 GB model (row 3).
+- Fallback speeds, when no Qwen4 row matches: Qwen3.8-27B Q4_K_M on 24 GB ~45 to 70,
+  Qwen3.8-27B IQ3_XXS on 16 GB ~20 to 42 (earlier published figure), Bonsai PQ2_0 on
+  12 GB ~28 to 32; the 8 GB and CPU fallbacks are not measured here (see the CPU table
+  below for CPU bandwidth figures). Flash-Next (opt-in) ~80 to 160.
+
 The **Context / KV** column lists the tier preset, which is what setup writes when
 vision is turned off. As shipped — with vision on — the encoder's ~1–2 GB of VRAM is
 paid for out of the KV budget, so the README tables show the as-installed numbers:
