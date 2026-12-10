@@ -68,6 +68,10 @@ gen_override "$T/cpu.yml"     cpu     "example.test/server:test" 65536
 for f in cuda vulkan cpu; do
     [[ -s "$T/$f.yml" ]] && ok "generated $f override" || bad "generated $f override (empty)"
 done
+# One slot unless docker/.env says otherwise (the iGPU Qwen4 row and the other defaults run -np 1).
+for f in cuda vulkan cpu; do
+    check_eq "$f: --parallel defaults to 1 slot" "1" "$(grep -cF -- '--parallel ${INFERENCE_PARALLEL:-1}' "$T/$f.yml")"
+done
 
 # ── (i) No --api-key anywhere in generated output ─────────────────────────────
 # (--api-key-file, which takes only a path, is fine; ARGV_KEY matches the key flag.)

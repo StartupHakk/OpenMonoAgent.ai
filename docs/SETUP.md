@@ -104,7 +104,7 @@ RAM — first match wins, and the full policy is in [MODELS.md](MODELS.md):
 | NVIDIA 16 GB, no Qwen4 row | Qwen3.8-27B-UD-IQ3_XXS | ~12 GB | Lower | 96k |
 | NVIDIA 12 GB, no Qwen4 row | Ternary-Bonsai-2-27B **PQ2_0** | ~7.2 GB | 27B (ternary) | 96k |
 | NVIDIA 8 GB, under 28 GiB RAM | Qwen3.6-35B-A3B-UD-Q4_K_XL | ~17.6 GB | Full | 96k |
-| AMD iGPU (7940HS / 780M), iGPU (Vulkan) mode, 28 GiB+ reported | Qwen4-35B-A3B UD-IQ4_XS (llama.cpp Vulkan) | ~32 GB | Per-row quant | 128k (2 slots of 64k, vision off) |
+| AMD iGPU (7940HS / 780M), iGPU (Vulkan) mode, 28 GiB+ reported | Qwen4-35B-A3B UD-IQ4_XS (llama.cpp Vulkan) | ~32 GB | Per-row quant | 128k (one slot, vision off) |
 | AMD iGPU (7940HS / 780M), iGPU (Vulkan) mode, under 28 GiB | Ternary-Bonsai-2-27B **PQ2_0** | ~7.2 GB | 27B (ternary) | 168k |
 | CPU | Qwen3.6-35B-A3B-UD-Q4_K_XL | ~17.6 GB | Full | 168k |
 
@@ -138,7 +138,7 @@ openmono setup --cpu     # force CPU
 > image — it never silently swaps a Vulkan box to CPU or back. With the iGPU
 > mode and 28 reported GiB or more, setup installs Qwen4-35B-A3B UD-IQ4_XS
 > (`7940hs-vulkan-iq4`) on the pinned upstream Vulkan image (`server-vulkan-b13119`)
-> with 2 slots and the MTP draft flags; below 28 GiB it keeps Bonsai. The
+> with one 128k slot and the MTP draft flags; below 28 GiB it keeps Bonsai. The
 > UD-Q4_K_XL native build stays opt-in (`--qwen4-profile=7940hs-vulkan`, 32 GiB+).
 
 > [!NOTE]

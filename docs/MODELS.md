@@ -38,7 +38,7 @@ Qwen4-35B-A3B is chosen first when `scripts/qwen4-profiles.json` matches this ma
 | # | VRAM | System RAM | Model | Engine | Context / KV | Vision |
 |---|------|------------|-------|--------|--------------|--------|
 | 0 | NVIDIA **8 GB+** | per the Qwen4 rows | **Qwen4-35B-A3B** | Strata 0.2.29 | per row (32768–262144) | off |
-| 0i | AMD **iGPU** (Ryzen 9 7940HS / Radeon 780M), iGPU (Vulkan) mode | **28 GiB+** | **Qwen4-35B-A3B UD-IQ4_XS** (`7940hs-vulkan-iq4`) | llama.cpp (Vulkan, b13119) | 131072 as 2 slots of 65536 / q8_0 | off |
+| 0i | AMD **iGPU** (Ryzen 9 7940HS / Radeon 780M), iGPU (Vulkan) mode | **28 GiB+** | **Qwen4-35B-A3B UD-IQ4_XS** (`7940hs-vulkan-iq4`) | llama.cpp (Vulkan, b13119) | 131072, one slot / q8_0 | off |
 | 1 | NVIDIA **24 GB+** | **44 GB+** (48 GB-class) | Qwen3.8-Flash-Next (opt-in: `--model=flash-next`) | Strata (CUDA 13) | sized by Strata | on |
 | 2 | NVIDIA **24 GB+** | any | Qwen3.8-27B-UD-Q4_K_M | llama.cpp (CUDA) | 196608 / q8_0 | on |
 | 3 | NVIDIA **16 GB** | any | Qwen3.8-27B-UD-IQ3_XXS | llama.cpp (CUDA) | 180224 / q4_0 | on |
@@ -235,7 +235,7 @@ Token generation is memory-bandwidth bound — **RAM channel count matters as mu
 
 | Hardware | Memory | tok/s | Notes |
 |----------|--------|-------|-------|
-| Radeon 780M (Ryzen 9 7940HS) | 28 GiB reported | 33–34 code, 22–23 creative; prefill 352 / 310 / 269 at 16K / 32K / 59K | Row `7940hs-vulkan-iq4`: upstream llama.cpp `server-vulkan-b13119`, 2 slots of 65536, q8_0 KV, MTP draft (`--spec-type draft-mtp --spec-draft-n-max 2`), vision off. 2 concurrent requests about 13 tok/s each; minimum MemAvailable 5.85 GiB. The opt-in `7940hs-vulkan` row (UD-Q4_K_XL, 65536, f16 KV) needs 32 GiB: at 28 GiB a 32K prefill ran the host out of memory, because the iGPU's GTT memory is not counted by a container memory cap |
+| Radeon 780M (Ryzen 9 7940HS) | 28 GiB reported | 33–34 code, 22–23 creative; prefill 352 / 310 / 269 at 16K / 32K / 59K | Row `7940hs-vulkan-iq4`: upstream llama.cpp `server-vulkan-b13119`, one slot of 131072 (measured as 2 slots of 65536, the same total KV), q8_0 KV, MTP draft (`--spec-type draft-mtp --spec-draft-n-max 2`), vision off. With the measured 2 slots, 2 concurrent requests ran about 13 tok/s each; minimum MemAvailable 5.85 GiB. The opt-in `7940hs-vulkan` row (UD-Q4_K_XL, 65536, f16 KV) needs 32 GiB: at 28 GiB a 32K prefill ran the host out of memory, because the iGPU's GTT memory is not counted by a container memory cap |
 
 ### AMD iGPU (Vulkan): Ternary-Bonsai-2-27B PQ2_0
 

@@ -564,11 +564,11 @@
     {
       "id": "7940hs-vulkan-iq4",
       "status": "tested",
-      "summary": "Ryzen 9 7940HS with the Radeon 780M iGPU, the iGPU (Vulkan) mode picked at setup (AMD_IGPU_MODE=1), and 28 or more reported GiB. Served by the Docker Vulkan path on upstream llama.cpp ghcr.io/ggml-org/llama.cpp:server-vulkan-b13119 (the llama_vulkan pin in versions.json). UD-IQ4_XS, context 131072 as 2 slots of 65536, q8_0 KV, the model's own MTP head (--spec-type draft-mtp --spec-draft-n-max 2), flash attention on, per-layer token embeddings on the CPU, vision off, GGML_VK_ALLOW_GRAPHICS_QUEUE=1. Tested 9 Dec 2026 on a 7940HS box reporting 28 GiB: decode 33-34 tok/s code and 22-23 creative, prefill 352 / 310 / 269 tok/s at 16K / 32K / 59K, 2 concurrent requests about 13 tok/s each, tool calls and the reasoning toggle OK, minimum MemAvailable 5.85 GiB. Below 28 GiB, or without the Vulkan mode, the iGPU keeps Ternary-Bonsai-2-27B on Prism.",
+      "summary": "Ryzen 9 7940HS with the Radeon 780M iGPU, the iGPU (Vulkan) mode picked at setup (AMD_IGPU_MODE=1), and 28 or more reported GiB. Served by the Docker Vulkan path on upstream llama.cpp ghcr.io/ggml-org/llama.cpp:server-vulkan-b13119 (the llama_vulkan pin in versions.json). UD-IQ4_XS, context 131072 in one slot (-np 1), q8_0 KV, the model's own MTP head (--spec-type draft-mtp --spec-draft-n-max 2), flash attention on, per-layer token embeddings on the CPU, vision off, GGML_VK_ALLOW_GRAPHICS_QUEUE=1. Tested 9 Dec 2026 on a 7940HS box reporting 28 GiB, as 2 slots of 65536 (the same total KV as one 131072 slot; the default install uses one slot): decode 33-34 tok/s code and 22-23 creative, prefill 352 / 310 / 269 tok/s at 16K / 32K / 59K, 2 concurrent requests about 13 tok/s each, tool calls and the reasoning toggle OK, minimum MemAvailable 5.85 GiB. Below 28 GiB, or without the Vulkan mode, the iGPU keeps Ternary-Bonsai-2-27B on Prism.",
       "backend": "llama",
       "match": {"gpu_count": 0, "amd_igpu": true, "amd_igpu_mode": true, "ram_gib_min": 28},
-      "client": {"context_size": 57344, "max_output_tokens": 8192, "max_concurrent_requests": 2, "parallel_slots": 2},
-      "server": {"quant": "UD-IQ4_XS", "context": 131072, "kv": "q8_0", "parallel_slots": 2},
+      "client": {"context_size": 122880, "max_output_tokens": 8192, "max_concurrent_requests": 1, "parallel_slots": 1},
+      "server": {"quant": "UD-IQ4_XS", "context": 131072, "kv": "q8_0", "parallel_slots": 1},
       "docker": {
         "image_key": "llama_vulkan",
         "min_build": 13119,

@@ -40,7 +40,7 @@ got="$(AMD_IGPU_MODE=1 QWEN4_MOCK_AMD_IGPU=0 QWEN4_MOCK_RAM_GIB=30 bash "$REPO/s
 # The auto row's settings and the shell view install.sh evaluates.
 sh="$(AMD_IGPU_MODE=1 QWEN4_MOCK_RAM_GIB=30 bash "$REPO/scripts/qwen4.sh" detect 2>/dev/null)"
 for want in "QWEN4_PROFILE=7940hs-vulkan-iq4" "QWEN4_BACKEND=llama" "QWEN4_USE=1" "QWEN4_CONTEXT=131072" \
-    "QWEN4_KV=q8_0" "QWEN4_PARALLEL_SLOTS=2" "QWEN4_LLAMA_NATIVE=0" "QWEN4_DOCKER_MIN_BUILD=13119" \
+    "QWEN4_KV=q8_0" "QWEN4_PARALLEL_SLOTS=1" "QWEN4_LLAMA_NATIVE=0" "QWEN4_DOCKER_MIN_BUILD=13119" \
     "QWEN4_MODEL_FILE=Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf" "QWEN4_DOCKER_ENV=GGML_VK_ALLOW_GRAPHICS_QUEUE=1" \
     "QWEN4_PACKAGE=''" "STRATA_FLAVOR="; do
     grep -qxF "$want" <<<"$sh" && ok "detect: $want" || bad "detect: missing $want"
@@ -51,6 +51,21 @@ grep -q "^QWEN4_DOCKER_ARGS='--spec-type draft-mtp --spec-draft-n-max 2 .*--no-m
 # install.sh passes the Vulkan mode to the detector.
 grep -q 'AMD_IGPU_MODE="${AMD_IGPU_MODE:-0}" OPENMONO_QWEN4_PROFILE=' "$REPO/scripts/install.sh" \
     && ok "install.sh passes AMD_IGPU_MODE to qwen4.sh detect" || bad "install.sh does not pass AMD_IGPU_MODE to detect"
+
+# Slots: the default install is one slot for this row (install.sh's slot block, run for real).
+slots_after() { # starting PARALLEL_SLOTS -> slots after install.sh's Qwen4 slot rule
+    local blk
+    blk="$(awk '/# Strata v0.2.26 rejects --parallel together with --batch/{f=1} /om_warn_parallel_slots "\$INFERENCE_BACKEND"/{f=0} f' "$REPO/scripts/install.sh")"
+    (
+        info(){ :; }; warn(){ :; }; om_persist_parallel_slots(){ :; }
+        eval "$(AMD_IGPU_MODE=1 QWEN4_MOCK_RAM_GIB=30 bash "$REPO/scripts/qwen4.sh" detect 2>/dev/null)"
+        PARALLEL_SLOTS="$1"
+        eval "$blk"
+        printf '%s' "$PARALLEL_SLOTS"
+    )
+}
+[[ "$(slots_after 1)" == "1" ]] && ok "default install: 1 slot" || bad "default install slots: $(slots_after 1)"
+[[ "$(slots_after 3)" == "1" ]] && ok "a larger slot count is brought back to 1" || bad "slot count 3 became $(slots_after 3)"
 
 # The pinned Vulkan image is new enough for the row.
 pin="$(jq -r '.images.llama_vulkan' "$REPO/versions.json")"
