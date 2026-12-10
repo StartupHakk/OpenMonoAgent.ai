@@ -61,13 +61,16 @@ public sealed class ContextResolver
             || !registry.Has(session.ActiveBackend)
             || string.Equals(session.ActiveBackend, registry.DefaultName, StringComparison.OrdinalIgnoreCase);
         if (session.EffectiveContext is null && onDefault
-            && config.Llm.ContextSizeSource == ContextSizeSource.Configured
+            && (config.Llm.ContextSizeSource is ContextSizeSource.Configured or ContextSizeSource.Unresolved)
             && config.Llm.ContextSize > 0)
         {
-            // Only an EXPLICITLY configured size seeds the session without a probe. A
-            // detection-overwritten Llm.ContextSize (source Server) is a measurement of the
-            // DEFAULT backend at startup — seeding a session from it would pass a stale
-            // number off as this session's own measurement.
+            // An EXPLICITLY configured size seeds the session without a probe, and so does an
+            // Unresolved one: startup resolution never ran (a host driving the loop directly),
+            // so the config value is the only size this host has. A detection-overwritten
+            // Llm.ContextSize (source Server) is a measurement of the DEFAULT backend at
+            // startup — seeding a session from it would pass a stale number off as this
+            // session's own measurement, so it probes (results are cached per endpoint and
+            // model for CacheTtl, so sessions opened together share one probe).
             session.EffectiveContext = new EffectiveContext(
                 config.Llm.ContextSize, config.Llm.ContextSizeSource, config.Llm.Endpoint.TrimEnd('/'),
                 session.Model ?? NullIfEmpty(config.Llm.Model), null, null, _clock.GetUtcNow().UtcDateTime);

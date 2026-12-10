@@ -378,6 +378,40 @@ public class ContextResolverTests
     }
 
     [Fact]
+    public async Task EnsureSessionContext_DefaultBackend_Unresolved_SeedsFromConfigWithoutProbing()
+    {
+        // Startup resolution never ran (a host driving the loop directly): the configured
+        // size is the only one this host has, so it seeds the session without a probe.
+        var handler = new CapturingHandler(Props(PropsBody));
+        var resolver = new ContextResolver(new FakeTimeProvider(), () => handler) { Registry = Registry(DefaultBackend, OtherBackend) };
+        var config = Config(ctx: 131_072);
+        config.Llm.ContextSizeSource = ContextSizeSource.Unresolved;
+        var session = new SessionState();
+
+        var size = await resolver.EnsureSessionContextAsync(session, config, CancellationToken.None);
+
+        size.Should().Be(131_072);
+        handler.Paths.Should().BeEmpty();
+        session.EffectiveContext!.Source.Should().Be(ContextSizeSource.Unresolved);
+    }
+
+    [Fact]
+    public async Task EnsureSessionContext_DefaultBackend_UnknownStartupValue_IsNotSeeded_ProbesInstead()
+    {
+        // Startup resolution ran and found nothing: there is no value to reuse, so it probes.
+        var handler = new CapturingHandler(Props(PropsBody));
+        var resolver = new ContextResolver(new FakeTimeProvider(), () => handler) { Registry = Registry(DefaultBackend, OtherBackend) };
+        var config = Config(ctx: 131_072);
+        config.Llm.ContextSizeSource = ContextSizeSource.Unknown;
+        var session = new SessionState();
+
+        var size = await resolver.EnsureSessionContextAsync(session, config, CancellationToken.None);
+
+        size.Should().Be(65536);
+        handler.Paths.Should().NotBeEmpty();
+    }
+
+    [Fact]
     public async Task EnsureSessionContext_DefaultBackend_ServerSourcedStartupValue_IsNotSeeded_ProbesInstead()
     {
         // A detection-overwritten Llm.ContextSize is a measurement of the DEFAULT backend at
