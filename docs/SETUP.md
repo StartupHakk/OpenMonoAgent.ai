@@ -3,7 +3,7 @@
 > [!NOTE]
 > **Qwen4-35B-A3B on Strata is the default on NVIDIA boxes** that match a row in
 > `scripts/qwen4-profiles.json` — every 24 GB-class card at any RAM size, and smaller
-> cards on the RAM tiers in [MODELS.md](MODELS.md). **Qwen3.8-Flash-Next (Strata)** is the opt-in default only on 48 GB-class boxes
+> cards on the RAM tiers in [MODELS.md](MODELS.md). **Qwen3.8-Flash-Next (Strata)** is opt-in only, on 48 GB-class boxes
 > (`--model=flash-next`). Other Linux boxes default to Qwen3.8-27B or Bonsai on
 > llama.cpp; see [MODELS.md](MODELS.md). On a qualifying box Strata serves an
 > OpenAI-compatible API at `http://127.0.0.1:7474/v1`. See
@@ -97,15 +97,17 @@ RAM — first match wins, and the full policy is in [MODELS.md](MODELS.md):
 
 | GPU / RAM | Model | Size | Accuracy | Context (vision on) |
 |-----------|-------|------|----------|---------------------|
-| Any NVIDIA box matching a Qwen4 row (24 GB-class at any RAM, 12-19 GB from 12 GiB with the RTX 3060 12 GB at 12-27 GiB only, 8 GB-class from 28, 2x32 GB, no-AVX2 CPU) | Qwen4-35B-A3B (Strata 0.2.29) | ~30-36 GB | Per-row quant | 32k-262k per row |
-| NVIDIA 24 GB+ VRAM **and** 48 GB-class RAM | Qwen3.8-Flash-Next (Strata) | ~70 GB | Full | Strata picks per box |
-| NVIDIA 24 GB+ | Qwen3.8-27B-Q4_K_M | ~15.5 GB | Full | 168k |
-| NVIDIA 16 GB | Qwen3.8-27B-UD-IQ3_XXS | ~12 GB | Lower | 96k |
-| NVIDIA 12 GB | Ternary-Bonsai-2-27B **PQ2_0** | ~7.2 GB | 27B (ternary) | 96k |
+| Any NVIDIA box matching a Qwen4 row (24 GB-class at any RAM, 12-19 GB from 12 GiB with the RTX 3060 12 GB at 12-27 GiB only, 8 GB-class from 28, single 48/64/80 GB+ cards, 2x32 GB, no-AVX2 CPU) | Qwen4-35B-A3B (Strata 0.2.29) | ~30-36 GB | Per-row quant | 32k-262k per row |
+| RTX 3060 12 GB below 12 GiB or at 28 GiB and up | Inkling 2 Mini (Strata 0.2.22) | — | — | 32k / 64k (no vision) |
+| NVIDIA 24 GB+ VRAM **and** 48 GB-class RAM, opt-in only (`--model=flash-next`) | Qwen3.8-Flash-Next (Strata) | ~70 GB | Full | Strata picks per box |
+| NVIDIA 24 GB+, no Qwen4 row | Qwen3.8-27B-Q4_K_M | ~15.5 GB | Full | 168k |
+| NVIDIA 16 GB, no Qwen4 row | Qwen3.8-27B-UD-IQ3_XXS | ~12 GB | Lower | 96k |
+| NVIDIA 12 GB, no Qwen4 row | Ternary-Bonsai-2-27B **PQ2_0** | ~7.2 GB | 27B (ternary) | 96k |
+| NVIDIA 8 GB, under 28 GiB RAM | Qwen3.6-35B-A3B-UD-Q4_K_XL | ~17.6 GB | Full | 96k |
 | AMD iGPU (7940HS / 780M), 32 GB+ RAM | Ternary-Bonsai-2-27B **PQ2_0** | ~7.2 GB | 27B (ternary) | 168k |
 | CPU | Qwen3.6-35B-A3B-UD-Q4_K_XL | ~17.6 GB | Full | 168k |
 
-An **RTX 3060 12GB** on this branch does not use the 12 GB Bonsai row. See [RTX 3060 12GB](#rtx-3060-12gb). Every other GPU keeps the table above.
+An **RTX 3060 12GB** does not use the 12 GB Bonsai row: it gets Qwen4 `12gb-ram16` at 12-27 GiB and Inkling 2 Mini otherwise. See [RTX 3060 12GB](#rtx-3060-12gb). Every other GPU keeps the table above.
 
 Model, vision and parallel slots are hardware-defaulted — none of the three is
 asked. Pass `--options` to choose them yourself, or `--model=<name>` to pin one.
@@ -350,7 +352,7 @@ Strata listens on the LAN (`--access lan`, port 7474) with the same API key as `
 
 ### 16 GB RAM
 
-Not tested on this card. Setup selects it when MemTotal is under 24 GiB (a 32 GB machine reports about 30 GiB). Context is capped at 32K and the KV cache is k8v4, which measured 63.7 tok/s on the 32 GB box. **A larger context will swap.** Do not raise it on a 16 GB machine.
+Not tested on this card. The detector selects it when MemTotal is under 24 GiB (a 32 GB machine reports about 30 GiB). By default it is only installed below 12 GiB, because 12-27 GiB uses Qwen4 `12gb-ram16`; `--model=inkling-2-mini` installs it at 12-23 GiB. Context is capped at 32K and the KV cache is k8v4, which measured 63.7 tok/s on the 32 GB box. **A larger context will swap.** Do not raise it on a 16 GB machine.
 
 ### Overclock
 

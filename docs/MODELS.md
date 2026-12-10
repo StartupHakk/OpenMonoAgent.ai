@@ -33,24 +33,25 @@ runtime preset-switch command yet.
 
 ### Linux
 
-Qwen4-35B-A3B is chosen first when `scripts/qwen4-profiles.json` matches this machine. The table below is the fallback (Flash-Next, Qwen, Bonsai). A slow disk skips both Qwen4 and Flash-Next and stays on llama.cpp. Details and the 4 Dec 2026 bench numbers: [Qwen4-35B-A3B](../README.md#qwen4-35b-a3b).
+Qwen4-35B-A3B is chosen first when `scripts/qwen4-profiles.json` matches this machine. Rows 2-7 below are the fallback when no Qwen4 row matches (Qwen, Bonsai); row 1 (Flash-Next) is opt-in only. A slow disk skips both Qwen4 and Flash-Next and stays on llama.cpp. Details and the 4 Dec 2026 bench numbers: [Qwen4-35B-A3B](../README.md#qwen4-35b-a3b).
 
 | # | VRAM | System RAM | Model | Engine | Context / KV | Vision |
 |---|------|------------|-------|--------|--------------|--------|
 | 0 | NVIDIA **8 GB+** | per the Qwen4 rows | **Qwen4-35B-A3B** | Strata 0.2.29 | per row (32768–262144) | off |
-| 1 | NVIDIA **24 GB+** | **44 GB+** (48 GB-class) | Qwen3.8-Flash-Next | Strata (CUDA 13) | sized by Strata | on |
-| 2 | NVIDIA **24 GB+** | **under 44 GB** | Qwen3.8-27B-UD-Q4_K_M | llama.cpp (CUDA) | 196608 / q8_0 | on |
+| 1 | NVIDIA **24 GB+** | **44 GB+** (48 GB-class) | Qwen3.8-Flash-Next (opt-in: `--model=flash-next`) | Strata (CUDA 13) | sized by Strata | on |
+| 2 | NVIDIA **24 GB+** | any | Qwen3.8-27B-UD-Q4_K_M | llama.cpp (CUDA) | 196608 / q8_0 | on |
 | 3 | NVIDIA **16 GB** | any | Qwen3.8-27B-UD-IQ3_XXS | llama.cpp (CUDA) | 180224 / q4_0 | on |
 | 4 | NVIDIA **12 GB** | any | Ternary-Bonsai-2-27B **PQ2_0** | Prism (CUDA) | 98304 / q4_0 | on |
 | 5 | AMD **iGPU** (Ryzen 9 7940HS / Radeon 780M) | **32 GB+** | Ternary-Bonsai-2-27B **PQ2_0** | Prism (Vulkan) | 196608 / q8_0 | on |
 | 6 | **none** (CPU) | 24 GB+ | Qwen3.6-35B-A3B-UD-Q4_K_XL | llama.cpp (CPU) | 196608 / q8_0 | on |
+| 7 | NVIDIA **8 GB** | under 28 GiB | Qwen3.6-35B-A3B-UD-Q4_K_XL (the `cpu` tier key) | llama.cpp (CUDA) | 196608 / q4_0 | on |
 
 Row 0 is the Qwen4 ladder in `scripts/qwen4-profiles.json`. RAM bands are reported GiB
 (a 32 GB box reports ~30). A 24 GB-class card gets a row at any RAM size (no RAM floor;
 under 28 GiB the weights stream from disk and the resident budget shrinks with RAM). A
 12-19 GB card gets a row from 12 GiB, except an RTX 3060 12 GB, which uses Qwen4 only at
 12-27 GiB and Inkling 2 Mini otherwise (see below). An 8 GB-class card gets a row from
-28 GiB. There are also two-32 GB-GPU and no-AVX2-CPU rows. The rows below row 0 are what a
+28 GiB. There are also single 48, 64 and 80 GB+ card rows, a two-32 GB-GPU row and a no-AVX2-CPU row. The rows below row 0 are what a
 box gets when no Qwen4 row matches (or the disk is slow, or the driver is older than CUDA 12).
 
 The **Context / KV** column lists the tier preset, which is what setup writes when
@@ -66,13 +67,16 @@ context to the box (its guided setup asks, with a recommended answer per card).
 Whatever it picked is the running truth — `openmono status` prints it as `ctx=` from
 the server's `max_context`. We do not print a number we did not choose.
 
-Rows 1 and 2 are the **same card** split by system RAM: the Flash-Next weights are
-~70 GB and stream from disk, so the card alone is not enough — the box needs to be
-48 GB-class. The gate tests 44 GB rather than 48 because a 48 GB box reports 46–47 GB
-once firmware and kernel reservations are subtracted. This gate is Flash-Next only;
-Qwen4 (row 0) has its own RAM ladder and never needs a 48 GB-class box.
+Row 1 is opt-in only (`--model=flash-next`, or the `--options` menu): the Flash-Next
+weights are ~70 GB and stream from disk, so the card alone is not enough — the box needs
+to be 48 GB-class. The gate tests 44 GB rather than 48 because a 48 GB box reports
+46–47 GB once firmware and kernel reservations are subtracted. This gate is Flash-Next
+only; Qwen4 (row 0) has its own RAM ladder and never needs a 48 GB-class box. Row 2 is
+what a 24 GB+ card gets at any RAM size when Qwen4 cannot run (slow disk, a driver older
+than CUDA 12, or an unsupported multi-GPU mix). Row 7 is an 8 GB card under 28 GiB: no
+Qwen4 row matches and the llama.cpp tier table has no 8 GB key, so it uses the `cpu` key.
 
-A single **12 GB-class** GPU with **16 GB-class RAM** (about 12 to 27 GiB reported) matches the tested Qwen4 row `12gb-ram16` and does not use row 4. Server context is 32768 and the client context is 24576. An RTX 3060 12GB with more RAM still uses Inkling 2 Mini on Strata 0.2.22 unless you pass `--model=qwen4`. The 3060 overclock is opt-in (`OPENMONO_RTX3060_OC=1`). See [SETUP.md](SETUP.md#qwen4-35b-a3b) and [SETUP.md](SETUP.md#rtx-3060-12gb).
+A single **12 GB-class** GPU with **16 GB-class RAM** (about 12 to 27 GiB reported) matches the tested Qwen4 row `12gb-ram16` and does not use row 4. Server context is 32768 and the client context is 24576. An RTX 3060 12GB below 12 GiB or at 28 GiB and up uses Inkling 2 Mini on Strata 0.2.22. There `--model=qwen4` is refused (no row matches); `--qwen4-profile=<id>` forces a row, and `--options` or `--model=qwen` keeps the stock pick. The 3060 overclock is opt-in (`OPENMONO_RTX3060_OC=1`). See [SETUP.md](SETUP.md#qwen4-35b-a3b) and [SETUP.md](SETUP.md#rtx-3060-12gb).
 
 Row 3 stays on Qwen3.8-27B: IQ3_XXS (~12 GB) fits a 16 GB card with room for the KV
 cache, so there is no reason to fall back to a ternary quant. Row 4 is where Qwen has

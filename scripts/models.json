@@ -232,7 +232,7 @@
       "prism": false,
       "aliases": ["qwen4", "qwen4-35b", "qwen4-35b-a3b"],
       "requires": "CAN_QWEN4",
-      "deny": "Qwen4-35B-A3B needs a matching row in scripts/qwen4-profiles.json: a 24 GB-class card at any RAM size, a 12-19 GB card from 12 GiB (an RTX 3060 12 GB only at 12-27 GiB), an 8 GB-class card from 28 GiB, two 32 GB GPUs, or a CPU without AVX2. Slow disks stay on llama.cpp. Re-run with --model=qwen or --model=flash-next.",
+      "deny": "Qwen4-35B-A3B needs a matching row in scripts/qwen4-profiles.json: a 24 GB-class card at any RAM size, a 12-19 GB card from 12 GiB (an RTX 3060 12 GB only at 12-27 GiB), an 8 GB-class card from 28 GiB, a single 48, 64 or 80 GB+ card, two 32 GB GPUs, or a CPU without AVX2. Slow disks stay on llama.cpp. Re-run with --model=qwen or --model=flash-next.",
       "menu": {
         "label": "Qwen4-35B-A3B via Strata 0.2.29",
         "tag": "recommended",
