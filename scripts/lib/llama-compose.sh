@@ -270,3 +270,48 @@ om_llama_repair_legacy_api_key() {
     fi
     cat "$tmp" > "$file" && rm -f "$tmp"
 }
+
+# om_llama_saved_load_mode <qwen4-server.json> <model-name>
+#
+# Prints the load mode of the saved Qwen4 decision when it is a Docker llama
+# row (the 780M rows) serving <model-name>; prints nothing otherwise.
+om_llama_saved_load_mode() {
+    local json="$1" model="$2"
+    [[ -f "$json" && -n "$model" ]] && command -v jq >/dev/null 2>&1 || return 0
+    jq -r --arg m "$model" \
+        'if .use_qwen4 == true and .backend == "llama" and .model_file == $m then (.docker.load_mode // "") else "" end' \
+        "$json" 2>/dev/null || true
+}
+
+# om_llama_repair_no_mmap <override-file> <image> [load_mode]
+#
+# An override generated before the --load-mode change passes --no-mmap, which
+# llama.cpp b10875 and newer refuse. When <image> is a stock build at or after
+# b10875 (Prism and unknown builds are left alone), replace that one line with
+# --load-mode ${LLAMA_LOAD_MODE:-<load_mode>} (default none, the old --no-mmap
+# behaviour), after a same-directory timestamped backup. Nothing else in the
+# file changes. Idempotent. Returns 0 when it changed the file, 1 when nothing
+# was needed, 2 on an error. Prints the backup path on success.
+om_llama_repair_no_mmap() {
+    local file="$1" image="$2" mode="${3:-none}" build bak tmp
+    [[ -f "$file" ]] || return 1
+    grep -qE '^[[:space:]]*--no-mmap[[:space:]]*$' "$file" || return 1
+    [[ "$image" == *prism* ]] && return 1
+    grep -q 'prism-llama.cpp' "$file" && return 1
+    build="$(om_llama_image_build "$image")"
+    om_llama_flag_supported "$OM_LLAMA_LOAD_MODE_BUILD" "$build" || return 1
+    [[ "$mode" =~ ^[a-z+]+$ ]] || mode="none"
+    bak="$file.bak.$(date +%Y%m%d-%H%M%S)"
+    [[ -e "$bak" ]] && bak="$bak.$$"
+    cp -p "$file" "$bak" || return 2
+    tmp="$file.tmp.$$"
+    awk -v m="$mode" '
+        /^[[:space:]]*--no-mmap[[:space:]]*$/ {
+            match($0, /^[[:space:]]*/)
+            printf "%s--load-mode ${LLAMA_LOAD_MODE:-%s}\n", substr($0, 1, RLENGTH), m
+            next
+        }
+        { print }' "$file" > "$tmp" || { rm -f "$tmp"; return 2; }
+    cat "$tmp" > "$file" && rm -f "$tmp" || return 2
+    printf '%s' "$bak"
+}

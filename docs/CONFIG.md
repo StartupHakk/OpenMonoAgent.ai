@@ -115,7 +115,11 @@ the `prism_cuda` / `prism_vulkan` catalog keys (not the stock `llama_*` keys)
 and **never** replaces a live Prism image with a stock llama.cpp image — the
 stock image rejects the ternary packings and the `--no-mmap` flag that the
 Prism override passes, which would crash-loop the box. (Stock Vulkan overrides
-use `--load-mode` instead: llama.cpp b10875 and newer refuse `--no-mmap`.)
+use `--load-mode` instead: llama.cpp b10875 and newer refuse `--no-mmap`.
+`openmono upgrade` swaps the `--no-mmap` line of an older stock Vulkan override
+for `--load-mode ${LLAMA_LOAD_MODE:-none}`, or the saved Qwen4 780M row's mode,
+after a timestamped `.bak` copy beside it; Prism and unknown builds are left
+alone.)
 
 **What `openmono upgrade` does (in order):**
 

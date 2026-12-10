@@ -2681,11 +2681,19 @@ _om_upgrade_refresh_llama() {
     [[ -n "$target" ]] || return 1
     # The image the container is currently running (empty when stopped/absent).
     current_img="$(docker ps -a --filter "name=llama-server" --format '{{.Image}}' 2>/dev/null | head -1 || true)"
+    local repaired=0
     if [[ -n "$current_img" && "$current_img" == "$target" ]]; then
+        [[ "$flavor" == "vulkan" ]] && _om_upgrade_repair_no_mmap "$target" && repaired=1
         # Already at the target — but record the concrete pin so a fresh box is
         # not left un-recorded and exposed to a future flavor mis-detection.
         # vp_box_record_installed preserves the user's status.
         vp_box_record_installed llama "$target"
+        if [[ "$repaired" == "1" ]]; then
+            _llama_key_prepare
+            (cd "$DOCKER_DIR" && docker compose up -d --force-recreate llama-server >/dev/null 2>&1) \
+                || warn "llama-server recreate failed — run: openmono start"
+            return 0
+        fi
         return 1
     fi
     # Guard: never downgrade a live Prism (Bonsai) server to a stock llama.cpp
@@ -2703,6 +2711,7 @@ _om_upgrade_refresh_llama() {
     fi
     # Point the override at the new image, then recreate so it applies.
     _om_upgrade_set_llama_image_env "$target"
+    [[ "$flavor" == "vulkan" ]] && _om_upgrade_repair_no_mmap "$target"
     if (cd "$DOCKER_DIR" && docker compose ps --services 2>/dev/null | grep -q '^llama-server$'); then
         _llama_key_prepare
         (cd "$DOCKER_DIR" && docker compose up -d --force-recreate llama-server >/dev/null 2>&1) \
@@ -2710,6 +2719,18 @@ _om_upgrade_refresh_llama() {
     fi
     # Record what actually landed; status (pin vs latest) is preserved.
     vp_box_record_installed llama "$target"
+    return 0
+}
+
+# A Vulkan override generated before the --load-mode change passes --no-mmap,
+# which the pinned stock image (b10875+) refuses. Swap that line for
+# --load-mode (the saved Qwen4 780M row's mode, else none). $1 = target image.
+_om_upgrade_repair_no_mmap() {
+    local override="$DOCKER_DIR/docker-compose.override.yml" mode bak
+    mode="$(om_llama_saved_load_mode "${OPENMONO_STATE_DIR:-$HOME/.openmono}/qwen4-server.json" "$(_env_get MODEL_NAME)")"
+    mode="${mode:-none}"
+    bak="$(om_llama_repair_no_mmap "$override" "$1" "$mode")" || return 1
+    info "docker-compose.override.yml: --no-mmap → --load-mode \${LLAMA_LOAD_MODE:-$mode} ($1 refuses --no-mmap; backup $bak)"
     return 0
 }
 
