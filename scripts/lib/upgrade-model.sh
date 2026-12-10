@@ -35,8 +35,10 @@
 # scripts/lib/versions.sh, curl-key.sh and llama-compose.sh functions.
 # ──────────────────────────────────────────────────────────────────────────────
 
-# Rough size of the draft layer Strata's setup downloads (the model's MTP head).
-OM_UM_DRAFT_GIB="2.7"
+# The draft layer Strata's setup fetches (the model's MTP head: 31 BF16 tensors,
+# measured on a real prepare at about 1.7 GB downloaded, about 0.9 GB on disk
+# once packed). The repo has no byte count for it, so this is the measured value.
+OM_UM_DRAFT_SIZE="1.7 GB"
 
 om_um_state_dir() { printf '%s' "${OPENMONO_STATE_DIR:-$HOME/.openmono}"; }
 om_um_qwen4_sh()  { printf '%s' "${OM_UM_QWEN4_SH:-$REPO_DIR/scripts/qwen4.sh}"; }
@@ -176,12 +178,12 @@ om_um_verify_inference() {
 # Sets OM_UM_STATUS (unchanged | switch | hint | locked), OM_UM_KIND (model |
 # draft), OM_UM_DECISION (the selector's JSON), OM_UM_TARGET_BACKEND,
 # OM_UM_TARGET_PROFILE, OM_UM_TARGET_LABEL, OM_UM_CURRENT_LABEL,
-# OM_UM_DOWNLOAD_GIB, OM_UM_KEY and OM_UM_LOCK_COMP.
+# OM_UM_DOWNLOAD_SIZE (with its unit), OM_UM_KEY and OM_UM_LOCK_COMP.
 om_um_plan() {
     local backend="$1" flavor="${2:-}" state amd decision
     OM_UM_STATUS="unchanged"; OM_UM_KIND="model"; OM_UM_DECISION=""
     OM_UM_TARGET_BACKEND=""; OM_UM_TARGET_PROFILE=""; OM_UM_TARGET_LABEL=""
-    OM_UM_CURRENT_LABEL=""; OM_UM_DOWNLOAD_GIB="0"; OM_UM_KEY=""; OM_UM_LOCK_COMP=""
+    OM_UM_CURRENT_LABEL=""; OM_UM_DOWNLOAD_SIZE="0 GiB"; OM_UM_KEY=""; OM_UM_LOCK_COMP=""
     command -v jq >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 || return 0
     state="$(om_um_state_dir)"
     # The same inputs setup gives the selector: the iGPU (Vulkan) mode chosen at
@@ -264,9 +266,11 @@ om_um_plan() {
         have="$(stat -c%s "$models_dir/$name" 2>/dev/null || echo 0)"
         [[ "$have" == "$bytes" ]] || need=$((need + bytes))
     done
-    OM_UM_DOWNLOAD_GIB="$(awk -v b="$need" 'BEGIN { printf "%.1f", b / 1073741824 }')"
+    # The byte counts are the shard sizes in scripts/qwen4-profiles.json (quants),
+    # which qwen4.sh also checks every download against.
+    OM_UM_DOWNLOAD_SIZE="$(awk -v b="$need" 'BEGIN { printf "%.1f GiB", b / 1073741824 }')"
     if [[ "$OM_UM_KIND" == "draft" ]]; then
-        OM_UM_DOWNLOAD_GIB="$OM_UM_DRAFT_GIB"
+        OM_UM_DOWNLOAD_SIZE="$OM_UM_DRAFT_SIZE"
     fi
 
     if [[ "$OM_UM_STATUS" == "switch" ]] && vp_box_locked "$OM_UM_LOCK_COMP"; then
@@ -280,9 +284,9 @@ om_um_check_line() {
     case "$OM_UM_STATUS" in
         switch)
             if [[ "$OM_UM_KIND" == "draft" ]]; then
-                printf "    %-14s draft layer available for %s (~%s GB; run: openmono upgrade --switch-model)\n" model "$OM_UM_TARGET_PROFILE" "$OM_UM_DOWNLOAD_GIB"
+                printf "    %-14s draft layer available for %s (~%s download; run: openmono upgrade --switch-model)\n" model "$OM_UM_TARGET_PROFILE" "$OM_UM_DOWNLOAD_SIZE"
             else
-                printf "    %-14s new default available: %s (~%s GB; run: openmono upgrade --switch-model)\n" model "$OM_UM_TARGET_LABEL" "$OM_UM_DOWNLOAD_GIB"
+                printf "    %-14s new default available: %s (~%s download; run: openmono upgrade --switch-model)\n" model "$OM_UM_TARGET_LABEL" "$OM_UM_DOWNLOAD_SIZE"
             fi ;;
         locked)
             printf "    %-14s new default %s, but %s is locked (see ~/.openmono/versions.json)\n" model "$OM_UM_TARGET_LABEL" "$OM_UM_LOCK_COMP" ;;
@@ -308,7 +312,7 @@ om_um_prompt_text() {
         echo "  The Qwen4 draft layer (MTP) is available for profile ${OM_UM_TARGET_PROFILE}."
         echo "    why:      a fresh 'openmono setup' installs it; it speeds up decoding with"
         echo "              identical output, for about 1 GB more VRAM"
-        echo "    download: ~${OM_UM_DOWNLOAD_GIB} GB, while the current server keeps running"
+        echo "    download: ~${OM_UM_DOWNLOAD_SIZE}, while the current server keeps running"
         echo "  The server restarts once afterwards and is checked; on a failure the"
         echo "  previous setup is restored."
     else
@@ -317,7 +321,7 @@ om_um_prompt_text() {
         echo "    new:      ${OM_UM_TARGET_LABEL}"
         echo "    why:      this release makes it the default for this hardware (what a fresh"
         echo "              'openmono setup' installs here)"
-        echo "    download: ~${OM_UM_DOWNLOAD_GIB} GB, while the current server keeps running"
+        echo "    download: ~${OM_UM_DOWNLOAD_SIZE}, while the current server keeps running"
         echo "  Image, model and config then switch together with one restart, and the"
         echo "  server is checked; on a failure the previous setup is restored."
     fi
@@ -392,7 +396,7 @@ om_um_prepare() {
     if [[ -f "$settings" ]]; then cp -p "$settings" "$staged"; else echo '{}' > "$staged"; fi
     chmod 0600 "$staged" 2>/dev/null || true
     OM_UM_STAGED_SETTINGS="$staged"
-    info "Downloading ${OM_UM_TARGET_LABEL} (~${OM_UM_DOWNLOAD_GIB} GB). The current server keeps running."
+    info "Downloading ${OM_UM_TARGET_LABEL} (~${OM_UM_DOWNLOAD_SIZE}). The current server keeps running."
     local -a envs=(OPENMONO_SETTINGS_FILE="$staged" AMD_IGPU_MODE="$(_env_get AMD_IGPU_MODE)")
     if [[ "$OM_UM_TARGET_BACKEND" == "llama" ]]; then
         # The llama.cpp container mounts <repo>/models, where setup downloads too.

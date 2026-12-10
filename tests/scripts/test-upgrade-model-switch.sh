@@ -136,11 +136,14 @@ check "opt-in Flash-Next on Strata: never nagged (unchanged)" '[[ "$OM_UM_STATUS
 box yes 30 "$BONSAI" "$PRISM"
 om_um_plan llama prism_vulkan
 check "780M 30 GiB on Bonsai: switch to the Qwen4 IQ4 row" '[[ "$OM_UM_STATUS" == switch && "$OM_UM_TARGET_PROFILE" == 7940hs-vulkan-iq4 ]]'
-check "download size from the shards: ~29.8 GB" '[[ "$OM_UM_DOWNLOAD_GIB" == 29.8 ]]'
+# The two UD-IQ4_XS shards in scripts/qwen4-profiles.json, in GiB.
+want_size="$(jq -r '.quants["UD-IQ4_XS"].files | map(.bytes) | add' "$REPO/scripts/qwen4-profiles.json" 2>/dev/null)"
+want_size="$(awk -v b="$want_size" 'BEGIN { printf "%.1f GiB", b / 1073741824 }')"
+check "download size = the UD-IQ4_XS shard bytes in the profile table ($want_size)" '[[ "$OM_UM_DOWNLOAD_SIZE" == "$want_size" && "$want_size" == "29.8 GiB" ]]'
 out="$(OPENMONO_UPGRADE_INTERACTIVE=1 om_um_choose false <<<"y")"; rc=$?
 check "terminal yes: switch (rc 0)" '[[ $rc -eq 0 ]]'
 for want in "A new default model is available for this hardware." "now:      $BONSAI" \
-            "new:      Qwen4-35B-A3B UD-IQ4_XS (profile 7940hs-vulkan-iq4)" "download: ~29.8 GB" "[y/N]"; do
+            "new:      Qwen4-35B-A3B UD-IQ4_XS (profile 7940hs-vulkan-iq4)" "download: ~29.8 GiB" "[y/N]"; do
     check "prompt shows: $want" 'grep -qF -- "$want" <<<"$out"'
 done
 echo "$out" > "$T/prompt.txt"
@@ -261,7 +264,7 @@ strata_box() { # <name> <profile> <config has qwen4_mtp 0|1>
 strata_box draft 24gb-ram64 0; om_um_plan strata ""
 check "Strata 24gb-ram64 without the draft layer: switch (draft)" '[[ "$OM_UM_STATUS" == switch && "$OM_UM_KIND" == draft ]]'
 out="$(OPENMONO_UPGRADE_INTERACTIVE=1 om_um_choose false <<<"n")"
-check "draft prompt: names the draft layer, size and default No" 'grep -q "The Qwen4 draft layer (MTP) is available for profile 24gb-ram64" <<<"$out" && grep -q "download: ~2.7 GB" <<<"$out" && grep -qF "Add the draft layer now? [y/N]" <<<"$out"'
+check "draft prompt: names the draft layer, size and default No" 'grep -q "The Qwen4 draft layer (MTP) is available for profile 24gb-ram64" <<<"$out" && grep -q "download: ~1.7 GB" <<<"$out" && grep -qF "Add the draft layer now? [y/N]" <<<"$out"'
 strata_box drafton 24gb-ram64 1; om_um_plan strata ""
 check "Strata 24gb-ram64 with the draft layer: unchanged" '[[ "$OM_UM_STATUS" == unchanged ]]'
 strata_box row 24gb-ram96 1; om_um_plan strata ""
