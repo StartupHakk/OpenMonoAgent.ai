@@ -1062,7 +1062,7 @@ cmd_self_test() {
     # under 28 is 24gb-ram-low with no RAM floor and a resident budget sized from RAM.
     export QWEN4_MOCK_RAM_GIB=44
     run_case "ram48" 24gb-ram32 tested UD-Q4_K_XL strata \
-        '.server.expert_cache=="auto" and .server.context==262144 and .server.prefill==8192 and .server.ple_io=="ram" and .server.spec==4 and .server.stream_experts==true and .server.resident_budget_gib==16 and (.server|has("resident_budget_from_ram")|not)'
+        '.server.expert_cache=="auto" and .server.context==262144 and .server.prefill==8192 and .server.ple_io=="ram" and .server.spec==2 and .server.mtp_mode=="off" and (.strata_setup_args|index("--mtp")) as $m | .strata_setup_args[$m+1]=="off" and .server.stream_experts==true and .server.resident_budget_gib==16 and (.server|has("resident_budget_from_ram")|not)'
     export QWEN4_MOCK_RAM_GIB=30
     run_case "ram30" 24gb-ram32 tested UD-Q4_K_XL strata \
         '.server.context==262144 and .server.resident_budget_gib==16 and (.argv|index("--resident-budget-gib")) as $i | .argv[$i+1]=="16" and (.strata_setup_args|index("--resident-budget-gib")) as $j | .strata_setup_args[$j+1]=="16"'
@@ -1320,7 +1320,7 @@ cmd_self_test() {
     jq -e '(.cmake_flags|index("-DSTRATA_ENABLE_CUDA=ON")) and (.cmake_flags|index("-DCMAKE_BUILD_TYPE=Release")) and (.cmake_flags|index("-DSTRATA_BUILD_TESTS=OFF")) and (.cmake_flags|index("-DCMAKE_CUDA_ARCHITECTURES=86-real")) and (.cmake_flags|index("-DSTRATA_ISA_FLOOR=avx")) and (.cmake_flags|index("-DSTRATA_GEOMETRY=q4_lite"))' <<<"$d" >/dev/null \
         || die "FAIL 3060-no-avx2 cmake flags: $(jq -c '.cmake_flags' <<<"$d")"
     assert_eq "3060-no-avx2 strata setup args" "$(jq -r '.strata_setup_args | join(" ")' <<<"$d")" \
-        "--family qwen4-35b-a3b --model UD-IQ4_XS --context 32768 --kv int8 --vision no --parallel 1 --cuda 13"
+        "--family qwen4-35b-a3b --model UD-IQ4_XS --context 32768 --kv int8 --vision no --parallel 1 --mtp on --cuda 13"
     assert_eq "3060-no-avx2 no mtp-q4 flag" "$(jq -r '.argv | index("--mtp-q4") // "none"' <<<"$d")" "none"
     assert_eq "3060-no-avx2 drafter" "$(jq -r '.mtp_drafter | "\(.revision) \(.experts)"' <<<"$d")" "e45bb9529f2e6c3f4c2c91984926a3e1619f296d q4_0"
     local tdir

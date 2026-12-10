@@ -331,6 +331,15 @@ def strata_setup_args(table: dict, server: dict, package, toolkit: str, rows: li
         "--vision", "no",
         "--parallel", "1",
     ]
+    # Strata 0.2.28+ skips the draft layer when the main files are already on disk and
+    # MTP is left on auto (our --gguf-dir case), so the row's spec would never run.
+    # Ask for it by name; a row that was measured without it says mtp_mode "off".
+    mtp_mode = str(server.get("mtp_mode") or "").strip().lower()
+    spec = server.get("spec")
+    if mtp_mode == "off":
+        args += ["--mtp", "off"]
+    elif isinstance(spec, int) and not isinstance(spec, bool) and spec > 0:
+        args += ["--mtp", "on"]
     major = {"cuda12": "12", "cuda13": "13"}.get(str(package or ""), toolkit or "")
     if major in ("12", "13"):
         args += ["--cuda", major]
