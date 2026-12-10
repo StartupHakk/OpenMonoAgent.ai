@@ -1392,7 +1392,7 @@ CFG
         auto="$(AMD_IGPU_MODE=0 cmd_decide)"
         assert_eq "iGPU without Vulkan mode: no Qwen4" "$(jq -r '.use_qwen4' <<<"$auto")" "false"
         auto="$(AMD_IGPU_MODE=1 cmd_decide)"
-        jq -e '.profile_id=="7940hs-vulkan-iq4" and .backend=="llama" and .quant=="UD-IQ4_XS" and .server.context==131072 and .server.kv=="q8_0" and .parallel_slots==1 and .server.parallel_slots==1 and .client.context_size==122880 and .client.max_output_tokens==8192 and .llama_native==null and (.docker.args|index("draft-mtp"))' <<<"$auto" >/dev/null \
+        jq -e '.profile_id=="7940hs-vulkan-iq4" and .backend=="llama" and .quant=="UD-IQ4_XS" and .server.context==131072 and .server.kv=="q8_0" and .parallel_slots==1 and .server.parallel_slots==1 and .client.context_size==122880 and .client.max_output_tokens==8192 and .llama_native==null and (.docker.args|index("draft-mtp")) and .docker.load_mode=="mmap" and (.docker.args|index("--lazy-mode"))' <<<"$auto" >/dev/null \
             || die "FAIL iGPU Vulkan auto row: $(jq -c '{profile_id,backend,quant,server}' <<<"$auto")"
         forced="$(AMD_IGPU_MODE=1 OPENMONO_QWEN4_PROFILE=7940hs-vulkan cmd_decide)"
         jq -e '.profile_id=="7940hs-vulkan" and .backend=="llama" and .use_qwen4==true and .quant=="UD-Q4_K_XL"

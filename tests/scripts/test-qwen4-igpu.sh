@@ -43,7 +43,7 @@ sh="$(AMD_IGPU_MODE=1 QWEN4_MOCK_RAM_GIB=30 bash "$REPO/scripts/qwen4.sh" detect
 for want in "QWEN4_PROFILE=7940hs-vulkan-iq4" "QWEN4_BACKEND=llama" "QWEN4_USE=1" "QWEN4_CONTEXT=131072" \
     "QWEN4_KV=q8_0" "QWEN4_PARALLEL_SLOTS=1" "QWEN4_DOCKER_MIN_BUILD=13119" \
     "QWEN4_MODEL_FILE=Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf" "QWEN4_DOCKER_ENV=GGML_VK_ALLOW_GRAPHICS_QUEUE=1" \
-    "QWEN4_PACKAGE=''" "QWEN4_DOCKER_LOAD_MODE=''" "STRATA_FLAVOR="; do
+    "QWEN4_PACKAGE=''" "QWEN4_DOCKER_LOAD_MODE=mmap" "STRATA_FLAVOR="; do
     grep -qxF "$want" <<<"$sh" && ok "detect: $want" || bad "detect: missing $want"
 done
 grep -q "^QWEN4_DOCKER_ARGS='--spec-type draft-mtp --spec-draft-n-max 2 .*--no-mmproj" <<<"$sh" \
@@ -137,9 +137,9 @@ grep -qx 'GGML_VK_ALLOW_GRAPHICS_QUEUE=1' <<<"$envs" && ok "override env has GGM
 grep -qx 'LLAMA_IMAGE=ghcr.io/ggml-org/llama.cpp:server-vulkan-b13119' "$tdir/.env" \
     && ok "an older LLAMA_IMAGE in docker/.env is moved to b13119" || bad "docker/.env LLAMA_IMAGE: $(grep LLAMA_IMAGE "$tdir/.env")"
 grep -q WARN "$tdir/err" && bad "unexpected warning: $(cat "$tdir/err")" || ok "no build warning with the pinned image"
-# b13119 refuses --no-mmap (llama.cpp b10875 replaced it with --load-mode).
-[[ "$cmd" == *'--load-mode ${LLAMA_LOAD_MODE:-none}'* && "$cmd" != *--no-mmap* ]] \
-    && ok "IQ4 override: --load-mode none, no --no-mmap" || bad "IQ4 override load mode: $cmd"
+# b13119 refuses --no-mmap (llama.cpp b10875 replaced it with --load-mode); the row was measured with mmap + lazy on.
+[[ "$cmd" == *'--load-mode ${LLAMA_LOAD_MODE:-mmap}'* && "$cmd" == *'--lazy-mode on'* && "$cmd" != *--no-mmap* ]] \
+    && ok "IQ4 override: --load-mode mmap --lazy-mode on, no --no-mmap" || bad "IQ4 override load mode: $cmd"
 
 # The opt-in Q4_K_XL row through the same block.
 gen_override "$tdir" qwen4 7940hs-vulkan 2>"$tdir/err"
