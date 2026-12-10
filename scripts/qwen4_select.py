@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -100,6 +101,31 @@ def _in_range(value: int, low, high) -> bool:
     return True
 
 
+def is_rtx3060_12gb(gpu: dict) -> bool:
+    """The RTX 3060 12 GB rule from scripts/rtx3060-12gb.sh cmd_detect. Keep the two in sync:
+    the name matches "rtx 3060" (case-insensitive), is not a 3060 Ti or a Super, and the card
+    reports 11000-14000 MiB."""
+    name = str(gpu.get("name") or "").lower()
+    if re.search(r"3060\s*ti", name) or "super" in name:
+        return False
+    if not re.search(r"rtx\s*3060", name):
+        return False
+    return 11000 <= int(gpu.get("vram_mib") or 0) <= 14000
+
+
+#: Names accepted by a row's match.exclude_gpu.
+GPU_EXCLUSIONS = {"rtx3060-12gb": is_rtx3060_12gb}
+
+
+def resident_budget_from_ram(rule: dict, ram_gib: int) -> int:
+    """min(max_gib, max(min_gib, ram_gib - headroom_gib)): a resident budget that cannot
+    over-commit a low-RAM box."""
+    top = int(rule.get("max_gib", 16))
+    headroom = int(rule.get("headroom_gib", 9))
+    floor = int(rule.get("min_gib", 2))
+    return min(top, max(floor, int(ram_gib) - headroom))
+
+
 def profile_matches(profile: dict, hw: dict, rows: list[dict]) -> bool:
     match = profile.get("match") or {}
     count = len(rows)
@@ -125,9 +151,17 @@ def profile_matches(profile: dict, hw: dict, rows: list[dict]) -> bool:
                 return False
     if "amd_igpu" in match and bool(hw.get("amd_igpu")) != bool(match["amd_igpu"]):
         return False
+    if "amd_igpu_mode" in match and bool(hw.get("amd_igpu_mode")) != bool(match["amd_igpu_mode"]):
+        return False
     ram = int(hw.get("ram_gib") or 0)
     if "ram_gib_min" in match or "ram_gib_max" in match:
         if not _in_range(ram, match.get("ram_gib_min"), match.get("ram_gib_max")):
+            return False
+    for key in match.get("exclude_gpu") or []:
+        rule = GPU_EXCLUSIONS.get(str(key))
+        if rule is None:
+            raise SystemExit(f"Unknown exclude_gpu rule '{key}' in profile {profile.get('id')}")
+        if any(rule(gpu) for gpu in rows):
             return False
     missing = [str(f).lower() for f in match.get("require_missing_flags") or []]
     have = flag_set(hw)
@@ -299,6 +333,15 @@ def strata_setup_args(table: dict, server: dict, package, toolkit: str, rows: li
         "--vision", "no",
         "--parallel", "1",
     ]
+    # Strata 0.2.28+ skips the draft layer when the main files are already on disk and
+    # MTP is left on auto (our --gguf-dir case), so the row's spec would never run.
+    # Ask for it by name; a row that was measured without it says mtp_mode "off".
+    mtp_mode = str(server.get("mtp_mode") or "").strip().lower()
+    spec = server.get("spec")
+    if mtp_mode == "off":
+        args += ["--mtp", "off"]
+    elif isinstance(spec, int) and not isinstance(spec, bool) and spec > 0:
+        args += ["--mtp", "on"]
     major = {"cuda12": "12", "cuda13": "13"}.get(str(package or ""), toolkit or "")
     if major in ("12", "13"):
         args += ["--cuda", major]
@@ -382,8 +425,10 @@ def server_argv(server: dict | None) -> list[str]:
         "--max-context", str(server.get("context")),
         "--prefill", str(server.get("prefill")),
         "--spec", str(server.get("spec")),
-        "--spec-min-p", str(server.get("spec_min_p")),
     ]
+    # A row with the draft layer on may leave spec_min_p out: Strata forces 0.5 then.
+    if server.get("spec_min_p") is not None:
+        argv += ["--spec-min-p", str(server["spec_min_p"])]
     if server.get("expert_cache") is not None:
         argv += ["--expert-cache", str(server["expert_cache"])]
     if server.get("vram_reserve_mib") is not None:
@@ -486,7 +531,8 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
     if chosen is None:
         if len(rows) >= 2:
             why = (
-                f"No Qwen4 tier for {len(rows)} GPUs under 48 GB total VRAM. "
+                f"No Qwen4 tier for {len(rows)} GPUs with this VRAM/RAM combination "
+                f"(the rows in scripts/qwen4-profiles.json cover specific tiers). "
                 f"{detected}. Leaving the existing llama.cpp pick in place."
             )
         elif len(rows) == 1:
@@ -502,6 +548,10 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
         return fallback_decision(table, hw, why, slow=False)
 
     server = dict(chosen.get("server") or {})
+    budget_rule = server.pop("resident_budget_from_ram", None)
+    if budget_rule:
+        # Resolved here so the engine argv and Strata's setup get the same number.
+        server["resident_budget_gib"] = resident_budget_from_ram(budget_rule, ram)
     quant = str(server.get("quant") or "")
     quant_spec = (table.get("quants") or {}).get(quant) or {}
     shards = quant_files(table, quant) if quant else []
@@ -521,12 +571,12 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
     package_file = None
     package_note = ""
     strata_unusable = ""
-    native_llama = str(chosen.get("backend") or "") == "llama" and bool(chosen.get("llama"))
-    if native_llama:
-        # A native llama.cpp row (scripts/qwen4-brick.sh): no Strata package, no CUDA.
+    # A Docker llama.cpp row (the iGPU Vulkan image): no Strata package, no CUDA.
+    docker_llama = str(chosen.get("backend") or "") == "llama" and bool(chosen.get("docker"))
+    if docker_llama:
         force_source = False
         cmake = []
-        package_note = "native llama.cpp build"
+        package_note = "llama.cpp Docker image"
     elif force_source:
         package = "source"
         package_note = str(source.get("note") or "source build")
@@ -549,8 +599,7 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
     multi = table.get("strata_multigpu") or {}
     max_gpus = int(multi.get("max_gpus") or 2)
     strata_split = (
-        not native_llama
-        and len(rows) > 1
+        len(rows) > 1
         and bool(multi.get("supported"))
         and len(rows) <= max_gpus
         and not strata_unusable
@@ -565,7 +614,7 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
             f"Strata layer split {server['layer_split']} across {len(rows)} GPUs "
             f"({flag} {server['layer_split']})."
         )
-    elif len(rows) > 1 and backend == "strata" and not native_llama:
+    elif len(rows) > 1 and backend == "strata":
         backend = "llama"
         split = tensor_split(rows)
         llama_args = ["--split-mode", "layer", "--tensor-split", split]
@@ -584,15 +633,13 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
     if slow and overridden:
         bits.append("Warning: the disk looks slow for Strata expert streaming.")
     bits.append(str(chosen.get("summary") or ""))
-    if native_llama:
-        bits.append("Native llama.cpp row: build and serve with scripts/qwen4-brick.sh.")
     if package == "source":
         bits.append("Package: source build. Flags: " + " ".join(cmake))
     elif package:
         bits.append(f"Package: {package} ({package_file}).")
     if multi_note:
         bits.append(multi_note)
-    if missing and chosen.get("id") != "cpu-no-avx2" and not native_llama:
+    if missing and chosen.get("id") != "cpu-no-avx2" and not docker_llama:
         bits.append(
             "AVX2 is missing, so the shipped binary is not used. "
             + str(source.get("note") or "")
@@ -631,7 +678,7 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
         "argv": server_argv(server) if backend == "strata" else [],
         "strata_setup_args": strata_setup_args(table, server, package, toolkit, rows) if backend == "strata" else [],
         "cuda_arch": cuda_arch(rows),
-        "llama_native": chosen.get("llama") if native_llama else None,
+        "docker": chosen.get("docker") if backend == "llama" else None,
         "mtp_drafter": mtp_drafter(table, server) if backend == "strata" else None,
         "strata_version": table.get("strata_version"),
         "engine": table.get("engine"),
@@ -647,6 +694,7 @@ def shell_assignments(decision: dict) -> str:
     # Slow disk skips Flash-Next as well. A normal "no Qwen4 tier" result does not.
     force_llama = "1" if decision.get("slow_disk") else "0"
     server = decision.get("server") or {}
+    docker = decision.get("docker") or {}
     lines = [
         f"QWEN4_PROFILE={shlex.quote(str(decision.get('profile_id') or ''))}",
         f"QWEN4_STATUS={shlex.quote(str(decision.get('status') or ''))}",
@@ -665,7 +713,12 @@ def shell_assignments(decision: dict) -> str:
         f"QWEN4_GPU_COUNT={int(decision.get('gpu_count') or 0)}",
         f"QWEN4_REASON={shlex.quote(str(decision.get('reason') or ''))}",
         f"QWEN4_CMAKE_FLAGS={shlex.quote(' '.join(decision.get('cmake_flags') or []))}",
-        f"QWEN4_LLAMA_NATIVE={'1' if decision.get('llama_native') else '0'}",
+        f"QWEN4_KV={shlex.quote(str(server.get('kv') or ''))}",
+        f"QWEN4_PARALLEL_SLOTS={int(decision.get('parallel_slots') or 1)}",
+        f"QWEN4_DOCKER_ARGS={shlex.quote(' '.join(docker.get('args') or []))}",
+        f"QWEN4_DOCKER_ENV={shlex.quote(' '.join(f'{k}={v}' for k, v in (docker.get('env') or {}).items()))}",
+        f"QWEN4_DOCKER_MIN_BUILD={int(docker.get('min_build') or 0)}",
+        f"QWEN4_DOCKER_LOAD_MODE={shlex.quote(str(docker.get('load_mode') or ''))}",
         f"SLOW_DISK={slow}",
         f"QWEN4_FORCE_LLAMA={force_llama}",
         f"CAN_QWEN4={use}",

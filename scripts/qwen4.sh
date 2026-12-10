@@ -158,7 +158,9 @@ probe_disk() {
 
 cmd_probe() {
     need_jq
-    local gpus cuda ram flags rota mbps amd=false
+    local gpus cuda ram flags rota mbps amd=false vk=false
+    # AMD_IGPU_MODE=1: the person picked the iGPU (Vulkan) stack at setup (install_prereqs.sh).
+    [[ "${AMD_IGPU_MODE:-0}" == "1" ]] && vk=true
     if [[ "${QWEN4_MOCK:-0}" == "1" ]]; then
         [[ "${QWEN4_MOCK_AMD_IGPU:-0}" == "1" ]] && amd=true
         gpus="$(printf '%s\n' "${QWEN4_MOCK_GPUS:-}" | probe_gpus_from_lines)"
@@ -214,7 +216,8 @@ cmd_probe() {
         --argjson rota "$rota_json" \
         --argjson mbps "$mbps_json" \
         --argjson amd "$amd" \
-        '{gpus:$gpus, cuda:$cuda, ram_gib:$ram, cpu_flags:$flags, disk_rotational:$rota, disk_mbps:$mbps, amd_igpu:$amd}'
+        --argjson vk "$vk" \
+        '{gpus:$gpus, cuda:$cuda, ram_gib:$ram, cpu_flags:$flags, disk_rotational:$rota, disk_mbps:$mbps, amd_igpu:$amd, amd_igpu_mode:$vk}'
 }
 
 run_decide() {
@@ -1002,9 +1005,9 @@ cmd_self_test() {
     local id status
     while IFS=$'\t' read -r id status; do
         case "$id" in
-            24gb-ram64|8gb-ram32|2x32gb|12gb-ram16) [[ "$status" == "tested" ]] || die "table $id must stay tested" ;;
+            24gb-ram64|24gb-ram32|8gb-ram32|2x32gb|12gb-ram16) [[ "$status" == "tested" ]] || die "table $id must stay tested" ;;
             cpu-no-avx2) [[ "$status" == "specified" ]] || die "table $id must stay specified" ;;
-            vram*|24gb-ram96|24gb-ram128|24gb-ram256|8gb-ram64|8gb-ram96|8gb-ram128|8gb-ram256)
+            vram*|24gb-ram96|24gb-ram128|24gb-ram256|24gb-ram-low|12gb-ram32|12gb-ram64|8gb-ram64|8gb-ram96|8gb-ram128|8gb-ram256)
                 [[ "$status" == "untested, estimated" ]] || die "table $id must be untested, estimated" ;;
         esac
     done < <(jq -r '.profiles[] | [.id, .status] | @tsv' "$PROFILES")
@@ -1055,8 +1058,50 @@ cmd_self_test() {
     run_case "ram256" 24gb-ram256 "untested, estimated" UD-IQ4_XS strata '.server.expert_cache==30720 and .server.context==262144'
     export QWEN4_MOCK_RAM_GIB=64
     run_case "ram64-exact" 24gb-ram64 tested UD-Q4_K_XL strata '.server.expert_cache=="auto"'
-    export QWEN4_MOCK_RAM_GIB=40
-    run_case "24gb-ram32-too-small" llama fallback "" llama '.use_qwen4==false'
+
+    # 24 GB-class GPU below the tested 64 GB RAM bar. RAM is reported GiB (a 32 GB
+    # box reports ~30). 28-55 is 24gb-ram32 (tested under a 28 GiB memory cap: the 64 GB
+    # block with MTP on at spec 4, plus a resident budget from RAM, 16 across the band);
+    # under 28 is 24gb-ram-low with no RAM floor and a resident budget sized from RAM.
+    export QWEN4_MOCK_RAM_GIB=44
+    run_case "ram48" 24gb-ram32 tested UD-Q4_K_XL strata \
+        '.server.expert_cache=="auto" and .server.context==262144 and .server.prefill==8192 and .server.ple_io=="ram" and .server.spec==4 and (.server|has("mtp_mode")|not) and (.server.spec_min_p==null) and (.argv|index("--spec-min-p")|not) and (.strata_setup_args|index("--mtp")) as $m | .strata_setup_args[$m+1]=="on" and .server.stream_experts==true and .server.resident_budget_gib==16 and (.server|has("resident_budget_from_ram")|not)'
+    export QWEN4_MOCK_RAM_GIB=30
+    run_case "ram30" 24gb-ram32 tested UD-Q4_K_XL strata \
+        '.server.context==262144 and .server.resident_budget_gib==16 and (.argv|index("--resident-budget-gib")) as $i | .argv[$i+1]=="16" and (.strata_setup_args|index("--resident-budget-gib")) as $j | .strata_setup_args[$j+1]=="16"'
+    export QWEN4_MOCK_RAM_GIB=28
+    run_case "ram28-boundary" 24gb-ram32 tested UD-Q4_K_XL strata \
+        '.server.context==262144 and .server.resident_budget_gib==16 and (.argv|index("--resident-budget-gib")) as $i | .argv[$i+1]=="16" and (.strata_setup_args|index("--resident-budget-gib")) as $j | .strata_setup_args[$j+1]=="16"'
+    export QWEN4_MOCK_RAM_GIB=55
+    run_case "ram55" 24gb-ram32 tested UD-Q4_K_XL strata '.server.expert_cache=="auto" and .server.resident_budget_gib==16'
+    export QWEN4_MOCK_RAM_GIB=27
+    run_case "ram27-boundary" 24gb-ram-low "untested, estimated" UD-IQ4_XS strata \
+        '.server.expert_cache=="auto" and .server.context==131072 and .server.prefill==4096 and .server.ple_io=="mmap" and .server.spec==3 and .server.mtp_experts=="q4_0" and .server.stream_experts==true and .server.resident_budget_gib==16 and (.server|has("resident_budget_from_ram")|not)'
+    export QWEN4_MOCK_RAM_GIB=24
+    run_case "ram-low-24" 24gb-ram-low "untested, estimated" UD-IQ4_XS strata \
+        '.server.resident_budget_gib==15 and (.argv|index("--resident-budget-gib")) as $i | .argv[$i+1]=="15" and (.strata_setup_args|index("--resident-budget-gib")) as $j | .strata_setup_args[$j+1]=="15"'
+    export QWEN4_MOCK_RAM_GIB=16
+    run_case "ram-low-16" 24gb-ram-low "untested, estimated" UD-IQ4_XS strata \
+        '.server.spec==3 and .server.context==131072 and .server.resident_budget_gib==7 and (.argv|index("--resident-budget-gib")) as $i | .argv[$i+1]=="7"'
+    export QWEN4_MOCK_RAM_GIB=8
+    run_case "ram-low-8" 24gb-ram-low "untested, estimated" UD-IQ4_XS strata \
+        '.server.spec==3 and .server.resident_budget_gib==2 and (.strata_setup_args|index("--resident-budget-gib")) as $j | .strata_setup_args[$j+1]=="2"'
+    export QWEN4_MOCK_RAM_GIB=56
+    run_case "ram56-boundary" 24gb-ram64 tested UD-Q4_K_XL strata '.server.expert_cache=="auto"'
+
+    # 12-19 GB cards with 28+ GiB: the gap rows (scaled from the 8 GB rows). The
+    # RTX 3060 12 GB is excluded (exclude_gpu) and keeps its Inkling profile.
+    export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 4070,12282"
+    export QWEN4_MOCK_RAM_GIB=30
+    run_case "12gb-ram32" 12gb-ram32 "untested, estimated" UD-IQ4_XS strata \
+        '.server.context==65536 and .server.prefill==2048 and .server.ple_io=="direct" and .server.spec==3 and .server.resident_budget_gib==18'
+    export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3060,12288"
+    run_case "3060-ram30-excluded" llama fallback "" llama '.use_qwen4==false'
+    export QWEN4_MOCK_RAM_GIB=62
+    run_case "3060-ram62-excluded" llama fallback "" llama '.use_qwen4==false'
+    export QWEN4_MOCK_RAM_GIB=24
+    run_case "3060-ram24" 12gb-ram16 tested UD-IQ4_XS strata '.server.context==32768'
+    export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3090 Ti,24576"
 
     # Tested 8 GB + 32 GB RAM.
     export QWEN4_MOCK_RAM_GIB=30
@@ -1119,13 +1164,13 @@ cmd_self_test() {
     export QWEN4_MOCK_GPUS=$'GPU A,8192\nGPU B,8192'
     run_case "2x8" llama fallback "" llama '.use_qwen4==false'
 
-    # 16 GB VRAM, and a 12 GB card with 64 GB RAM, are outside 12gb-ram16.
+    # 16 GB VRAM and a non-3060 12 GB card with 64 GB RAM use the 12gb-ram64 gap row.
     export QWEN4_MOCK_GPUS="GPU,16384"
     export QWEN4_MOCK_RAM_GIB=64
-    run_case "16gb" llama fallback "" llama '.use_qwen4==false'
+    run_case "16gb" 12gb-ram64 "untested, estimated" UD-IQ4_XS strata '.server.context==262144'
     export QWEN4_MOCK_GPUS="GPU,12288"
     export QWEN4_MOCK_RAM_GIB=64
-    run_case "12gb-ram64" llama fallback "" llama '.use_qwen4==false'
+    run_case "12gb-ram64" 12gb-ram64 "untested, estimated" UD-IQ4_XS strata '.server.context==262144 and .server.resident_budget_gib==40'
     # Tested 12 GB GPU + 16 GB RAM. AVX2 uses the shipped package. No AVX2 builds from source.
     export QWEN4_MOCK_RAM_GIB=16
     export QWEN4_MOCK_CUDA=12.4
@@ -1265,22 +1310,22 @@ cmd_self_test() {
     unset STRATA_HOST
     info "ok strata bind"
 
-    # crai2 shape (RTX 3060 12 GB sm_86, 14 GiB RAM, no AVX2, CUDA 13 driver).
+    # Tested 12gb-ram16 shape (RTX 3060 12 GB sm_86, 14 GiB RAM, no AVX2, CUDA 13 driver).
     export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3060,12288,8.6"
     export QWEN4_MOCK_RAM_GIB=14
     export QWEN4_MOCK_CUDA=13.0
     export QWEN4_MOCK_CPUFLAGS="avx fma"
     local d
     d="$(cmd_decide)"
-    assert_eq "crai2 profile" "$(jq -r '.profile_id' <<<"$d")" "12gb-ram16"
-    assert_eq "crai2 package" "$(jq -r '.package' <<<"$d")" "source"
-    assert_eq "crai2 cuda arch" "$(jq -r '.cuda_arch' <<<"$d")" "86-real"
+    assert_eq "3060-no-avx2 profile" "$(jq -r '.profile_id' <<<"$d")" "12gb-ram16"
+    assert_eq "3060-no-avx2 package" "$(jq -r '.package' <<<"$d")" "source"
+    assert_eq "3060-no-avx2 cuda arch" "$(jq -r '.cuda_arch' <<<"$d")" "86-real"
     jq -e '(.cmake_flags|index("-DSTRATA_ENABLE_CUDA=ON")) and (.cmake_flags|index("-DCMAKE_BUILD_TYPE=Release")) and (.cmake_flags|index("-DSTRATA_BUILD_TESTS=OFF")) and (.cmake_flags|index("-DCMAKE_CUDA_ARCHITECTURES=86-real")) and (.cmake_flags|index("-DSTRATA_ISA_FLOOR=avx")) and (.cmake_flags|index("-DSTRATA_GEOMETRY=q4_lite"))' <<<"$d" >/dev/null \
-        || die "FAIL crai2 cmake flags: $(jq -c '.cmake_flags' <<<"$d")"
-    assert_eq "crai2 strata setup args" "$(jq -r '.strata_setup_args | join(" ")' <<<"$d")" \
-        "--family qwen4-35b-a3b --model UD-IQ4_XS --context 32768 --kv int8 --vision no --parallel 1 --cuda 13"
-    assert_eq "crai2 no mtp-q4 flag" "$(jq -r '.argv | index("--mtp-q4") // "none"' <<<"$d")" "none"
-    assert_eq "crai2 drafter" "$(jq -r '.mtp_drafter | "\(.revision) \(.experts)"' <<<"$d")" "e45bb9529f2e6c3f4c2c91984926a3e1619f296d q4_0"
+        || die "FAIL 3060-no-avx2 cmake flags: $(jq -c '.cmake_flags' <<<"$d")"
+    assert_eq "3060-no-avx2 strata setup args" "$(jq -r '.strata_setup_args | join(" ")' <<<"$d")" \
+        "--family qwen4-35b-a3b --model UD-IQ4_XS --context 32768 --kv int8 --vision no --parallel 1 --mtp on --cuda 13"
+    assert_eq "3060-no-avx2 no mtp-q4 flag" "$(jq -r '.argv | index("--mtp-q4") // "none"' <<<"$d")" "none"
+    assert_eq "3060-no-avx2 drafter" "$(jq -r '.mtp_drafter | "\(.revision) \(.experts)"' <<<"$d")" "e45bb9529f2e6c3f4c2c91984926a3e1619f296d q4_0"
     local tdir
     tdir="$(mktemp -d)"
     (
@@ -1335,27 +1380,32 @@ CFG
         ( fetch_one "file://$tdir/f.bin" "$tdir/bad.bin" 3 "0000000000000000000000000000000000000000000000000000000000000000" >/dev/null 2>&1 ) \
             && die "FAIL fetch_one accepted a wrong sha"
         [[ ! -e "$tdir/bad.bin" ]] || die "FAIL fetch_one kept a file with a wrong sha"
-    ) || die "FAIL crai2 install plan"
+    ) || die "FAIL 3060-no-avx2 install plan"
     rm -rf "$tdir"
-    info "ok crai2 install plan (12gb-ram16, source build, Strata setup, shared models dir)"
+    info "ok 3060-no-avx2 install plan (12gb-ram16, source build, Strata setup, shared models dir)"
 
-    # Brick (7940HS iGPU): opt-in only. Never auto-selected, native llama.cpp row.
+    # 7940HS iGPU: the IQ4_XS row is automatic with the Vulkan mode; the Q4_K_XL
+    # row is opt-in. Both run on the Docker Vulkan image (no native build).
     (
-        export QWEN4_MOCK_GPUS="" QWEN4_MOCK_RAM_GIB=29 QWEN4_MOCK_AMD_IGPU=1 QWEN4_MOCK_CPUFLAGS="avx avx2 fma f16c"
+        export QWEN4_MOCK_GPUS="" QWEN4_MOCK_RAM_GIB=33 QWEN4_MOCK_AMD_IGPU=1 QWEN4_MOCK_CPUFLAGS="avx avx2 fma f16c"
         local auto forced
-        auto="$(cmd_decide)"
-        assert_eq "brick not auto-selected" "$(jq -r '.use_qwen4' <<<"$auto")" "false"
-        forced="$(OPENMONO_QWEN4_PROFILE=7940hs-vulkan cmd_decide)"
+        auto="$(AMD_IGPU_MODE=0 cmd_decide)"
+        assert_eq "iGPU without Vulkan mode: no Qwen4" "$(jq -r '.use_qwen4' <<<"$auto")" "false"
+        auto="$(AMD_IGPU_MODE=1 cmd_decide)"
+        jq -e '.profile_id=="7940hs-vulkan-iq4" and .backend=="llama" and .quant=="UD-IQ4_XS" and .server.context==131072 and .server.kv=="q8_0" and .parallel_slots==1 and .server.parallel_slots==1 and .client.context_size==122880 and .client.max_output_tokens==8192 and .llama_native==null and (.docker.args|index("draft-mtp")) and .docker.load_mode=="mmap" and (.docker.args|index("--lazy-mode"))' <<<"$auto" >/dev/null \
+            || die "FAIL iGPU Vulkan auto row: $(jq -c '{profile_id,backend,quant,server}' <<<"$auto")"
+        forced="$(AMD_IGPU_MODE=1 OPENMONO_QWEN4_PROFILE=7940hs-vulkan cmd_decide)"
         jq -e '.profile_id=="7940hs-vulkan" and .backend=="llama" and .use_qwen4==true and .quant=="UD-Q4_K_XL"
-            and .server.context==65536 and .server.parallel_slots==2 and .parallel_slots==2
-            and .package==null and (.argv|length==0)
-            and .llama_native.commit=="aa16847d7c49c1094d076dc8e1cdd2413b485a98"
-            and (.llama_native.args|index("draft-mtp")) and (.llama_native.args|index("--spec-draft-n-max"))
-            and (.reason|test("qwen4-brick.sh"))' <<<"$forced" >/dev/null \
-            || die "FAIL brick decision: $(jq -c '{profile_id,backend,quant,package,server}' <<<"$forced")"
-        assert_eq "brick native flag" "$(OPENMONO_QWEN4_PROFILE=7940hs-vulkan cmd_detect | sed -n 's/^QWEN4_LLAMA_NATIVE=//p')" "1"
-    ) || die "FAIL brick profile"
-    info "ok brick profile (7940hs-vulkan, opt-in, native llama.cpp)"
+            and .server.context==65536 and .server.kv=="f16" and .server.parallel_slots==1 and .parallel_slots==1
+            and .client.context_size==57344 and .client.max_output_tokens==8192
+            and .package==null and (.argv|length==0) and .llama_native==null
+            and .docker.image_key=="llama_vulkan" and .docker.min_build==13119 and .docker.load_mode=="mmap"
+            and (.docker.args|index("draft-mtp")) and (.docker.args|index("--spec-draft-n-max"))
+            and (.reason|test("qwen4-brick")|not)' <<<"$forced" >/dev/null \
+            || die "FAIL Q4_K_XL iGPU decision: $(jq -c '{profile_id,backend,quant,package,server,docker}' <<<"$forced")"
+        assert_eq "Q4_K_XL iGPU load mode" "$(AMD_IGPU_MODE=1 OPENMONO_QWEN4_PROFILE=7940hs-vulkan cmd_detect | sed -n 's/^QWEN4_DOCKER_LOAD_MODE=//p')" "mmap"
+    ) || die "FAIL 7940HS iGPU profiles"
+    info "ok 7940HS iGPU profiles (7940hs-vulkan-iq4 auto with Vulkan mode, 7940hs-vulkan opt-in, both on the Docker Vulkan image)"
 
     info "self-test ok"
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/qwen4-brick.sh: the 7940hs-vulkan profile's llama-server command.
+# scripts/qwen4-brick.sh (legacy, manual only): the 7940hs-vulkan source build's llama-server command.
 # Loopback by default, a non-loopback bind needs a key, and the key reaches
 # llama-server only as --api-key-file (never inline). Self-contained: the
 # binary is a stub that records its argv.
@@ -19,7 +19,7 @@ BRICK="$REPO/scripts/qwen4-brick.sh"
 unset STRATA_HOST QWEN4_API_KEY_FILE
 
 out="$(bash "$BRICK" print-cmd 2>&1)"
-for want in "--host 127.0.0.1" "--port 7474" "-c 65536" "-np 2" "--spec-type draft-mtp" "--spec-draft-n-max 1" \
+for want in "--host 127.0.0.1" "--port 7474" "-c 65536" "-np 1" "--spec-type draft-mtp" "--spec-draft-n-max 1" \
             "--cache-type-k f16" "--cache-type-v f16" "-fa on" "--reasoning off" "per_layer_token_embd=CPU" "--no-mmproj"; do
     grep -q -- "$want" <<<"$out" && ok "default command has: $want" || bad "default command lacks: $want ($out)"
 done

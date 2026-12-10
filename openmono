@@ -54,6 +54,8 @@ source "$REPO_DIR/scripts/lib/curl-key.sh"
 source "$REPO_DIR/scripts/lib/llama-key.sh"
 # shellcheck source=scripts/lib/llama-compose.sh
 source "$REPO_DIR/scripts/lib/llama-compose.sh"
+# shellcheck source=scripts/lib/upgrade-model.sh
+source "$REPO_DIR/scripts/lib/upgrade-model.sh"
 
 # On macOS Apple Silicon, llama-server runs natively via Homebrew (Metal GPU).
 # It is never started/stopped via Docker on this platform.
@@ -2466,8 +2468,10 @@ cmd_graphify() {
 # `openmono upgrade` is a reconciler: for each component that is present on this
 # box, it compares the version actually installed against the *effective* pin
 # (repo versions.json, unless the user locked it in ~/.openmono/versions.json)
-# and updates only what changed. Config and credentials (settings.json,
-# relay.json, frpc.toml, API keys, model files) are never touched.
+# and updates only what changed. Credentials and config (relay.json, frpc.toml,
+# API keys) are never touched; the model (settings.json model choices, model
+# files) changes only on a yes to the new-default-model question
+# (scripts/lib/upgrade-model.sh).
 
 # Print the frpc version string ("0.71.1"), empty when frpc is absent.
 _om_upgrade_frpc_installed() {
@@ -2671,7 +2675,9 @@ _om_upgrade_llama_catalog_key() {
 }
 
 # Refresh the llama-server image to the effective pin (pull + recreate).
-# Returns 0 when it did something, 1 when nothing was needed.
+# Returns 0 when it did something, 1 when nothing was needed, 2 when the
+# restarted server failed the health check and the previous image + config
+# were restored (see _om_upgrade_verify_llama).
 _om_upgrade_refresh_llama() {
     local flavor target key current_img
     flavor="$(_om_upgrade_llama_flavor)"
@@ -2681,11 +2687,26 @@ _om_upgrade_refresh_llama() {
     [[ -n "$target" ]] || return 1
     # The image the container is currently running (empty when stopped/absent).
     current_img="$(docker ps -a --filter "name=llama-server" --format '{{.Image}}' 2>/dev/null | head -1 || true)"
+    # Back up docker/.env (LLAMA_IMAGE) and the override before either can
+    # change, so a failed restart can put the previous image + config back.
+    # The backups are dropped again when nothing changes.
+    om_um_snapshot_reset
+    om_um_snapshot_add "$REPO_DIR/docker/.env" "$DOCKER_DIR/docker-compose.override.yml"
+    local repaired=0
     if [[ -n "$current_img" && "$current_img" == "$target" ]]; then
+        [[ "$flavor" == "vulkan" ]] && _om_upgrade_repair_no_mmap "$target" && repaired=1
+        [[ "$repaired" == "1" ]] || om_um_snapshot_discard
         # Already at the target — but record the concrete pin so a fresh box is
         # not left un-recorded and exposed to a future flavor mis-detection.
         # vp_box_record_installed preserves the user's status.
         vp_box_record_installed llama "$target"
+        if [[ "$repaired" == "1" ]]; then
+            _llama_key_prepare
+            (cd "$DOCKER_DIR" && docker compose up -d --force-recreate llama-server >/dev/null 2>&1) \
+                || warn "llama-server recreate failed — run: openmono start"
+            _om_upgrade_verify_llama "$current_img" || return 2
+            return 0
+        fi
         return 1
     fi
     # Guard: never downgrade a live Prism (Bonsai) server to a stock llama.cpp
@@ -2694,22 +2715,62 @@ _om_upgrade_refresh_llama() {
     # is actually running.
     if [[ -n "$current_img" && "$current_img" == *prism-llama.cpp* && "$target" != *prism-llama.cpp* ]]; then
         warn "llama-server runs the Prism image ($current_img); not replacing it with $target."
+        om_um_snapshot_discard
         return 1
     fi
     info "Updating llama-server image: ${current_img:-not installed} → $target"
     if ! (cd "$DOCKER_DIR" && docker pull "$target" >/dev/null 2>&1); then
         warn "Pull of $target failed — llama-server image left as-is."
+        om_um_snapshot_discard
         return 1
     fi
     # Point the override at the new image, then recreate so it applies.
     _om_upgrade_set_llama_image_env "$target"
+    [[ "$flavor" == "vulkan" ]] && _om_upgrade_repair_no_mmap "$target"
     if (cd "$DOCKER_DIR" && docker compose ps --services 2>/dev/null | grep -q '^llama-server$'); then
         _llama_key_prepare
         (cd "$DOCKER_DIR" && docker compose up -d --force-recreate llama-server >/dev/null 2>&1) \
             || warn "llama-server recreate failed — run: openmono start"
+        _om_upgrade_verify_llama "$current_img" || return 2
     fi
     # Record what actually landed; status (pin vs latest) is preserved.
     vp_box_record_installed llama "$target"
+    return 0
+}
+
+# After a llama-server recreate: /health plus a one-token completion. On a
+# failure, restore the docker/.env + override backups (the previous
+# LLAMA_IMAGE / image default), recreate once more and report it. $1 = the
+# image that ran before. 0 = healthy, 1 = rolled back.
+_om_upgrade_verify_llama() {
+    local prev="$1"
+    info "Checking llama-server (health + a one-token completion)..."
+    if om_um_verify_inference "$(om_um_port)" "$(_env_get MODEL_ALIAS)"; then
+        ok "llama-server is healthy."
+        return 0
+    fi
+    err "llama-server failed the health check after the update. Rolling back to ${prev:-the previous image} and the previous config."
+    om_um_snapshot_restore
+    _llama_key_prepare
+    (cd "$DOCKER_DIR" && docker compose up -d --force-recreate llama-server >/dev/null 2>&1) || true
+    if om_um_verify_inference "$(om_um_port)" "$(_env_get MODEL_ALIAS)"; then
+        warn "Rolled back: llama-server is healthy on ${prev:-the previous image}."
+    else
+        err "Rolled back, but the previous setup does not pass the health check either. Check: openmono logs"
+    fi
+    om_um_report_backups
+    return 1
+}
+
+# A Vulkan override generated before the --load-mode change passes --no-mmap,
+# which the pinned stock image (b10875+) refuses. Swap that line for
+# --load-mode (the saved Qwen4 780M row's mode, else none). $1 = target image.
+_om_upgrade_repair_no_mmap() {
+    local override="$DOCKER_DIR/docker-compose.override.yml" mode bak
+    mode="$(om_llama_saved_load_mode "${OPENMONO_STATE_DIR:-$HOME/.openmono}/qwen4-server.json" "$(_env_get MODEL_NAME)")"
+    mode="${mode:-none}"
+    bak="$(om_llama_repair_no_mmap "$override" "$1" "$mode")" || return 1
+    info "docker-compose.override.yml: --no-mmap → --load-mode \${LLAMA_LOAD_MODE:-$mode} ($1 refuses --no-mmap; backup $bak)"
     return 0
 }
 
@@ -2851,12 +2912,15 @@ _om_upgrade_restart_agent() {
 }
 
 cmd_upgrade() {
-    local check_only=false
-    case "${1:-}" in
+    local check_only=false switch_model=false
+    while [[ $# -gt 0 ]]; do
+    case "$1" in
         --check|-n)
             check_only=true ;;
+        --switch-model)
+            switch_model=true ;;
         --help|-h)
-            echo "Usage: openmono upgrade [--check]"
+            echo "Usage: openmono upgrade [--check] [--switch-model]"
             echo ""
             echo "Updates OpenMono.ai and every component installed on this box:"
             echo "  1. Fast-forwards the checkout in $REPO_DIR to the latest commit"
@@ -2868,23 +2932,45 @@ cmd_upgrade() {
             echo "     vision, backend) from settings.json so a model swap or ctx"
             echo "     change survives the pull + image rebuild"
             echo ""
+            echo "New default model: right after the pull, upgrade asks the same selector"
+            echo "a fresh 'openmono setup' uses what it would install on this hardware. When"
+            echo "that differs from the installed model (or a Qwen4 row's draft layer is"
+            echo "missing), it asks on a terminal (default No) with the model, the download"
+            echo "size and why. On yes it downloads first while the current server keeps"
+            echo "running, then switches image + model + config together with one restart."
+            echo "Without a terminal, or on no, the model stays and a hint is printed; the"
+            echo "answer No is remembered for that model. Switches that would change the"
+            echo "inference backend (llama.cpp <-> Strata) are left to 'openmono setup'."
+            echo ""
+            echo "Health check: after any llama-server or Strata restart, upgrade checks"
+            echo "/health and a one-token completion. On a failure it restores the previous"
+            echo "image tag, the .bak.<timestamp> copies of docker/.env, the override and"
+            echo "settings.json (and the previous model), restarts, and says so."
+            echo ""
             echo "Per-component locks: set a component's version to an explicit value in"
             echo "$HOME/.openmono/versions.json and upgrade will leave it alone."
             echo "'latest' (default) tracks the repo's versions.json."
             echo ""
-            echo "Never touched: settings.json model choices, relay.json, frpc.toml,"
-            echo "API keys, model files."
+            echo "A locked llama or strata component also locks its model: no switch prompt."
             echo ""
-            echo "  --check   Report whether an update is available without applying it"
+            echo "Never touched without a yes: settings.json model choices, model files."
+            echo "Never touched: relay.json, frpc.toml, API keys."
+            echo ""
+            echo "  --check          Report whether an update (or a new default model) is"
+            echo "                   available without applying it"
+            echo "  --switch-model   Switch to the new default model without asking (for"
+            echo "                   scripts and non-interactive shells)"
+            echo "  OPENMONO_UPGRADE_INTERACTIVE=0|1   never / always ask (default: ask on a terminal)"
             echo ""
             echo "Install directory: $REPO_DIR"
             return 0 ;;
-        "") ;;
         *)
             err "Unknown upgrade option: $1"
             echo "Run: openmono upgrade --help"
             return 1 ;;
     esac
+    shift
+    done
 
     if [[ ! -d "$REPO_DIR/.git" ]]; then
         err "$REPO_DIR is not a git checkout — cannot self-upgrade."
@@ -2934,6 +3020,10 @@ cmd_upgrade() {
     # before the reconciler (no pull, no recreate, no versions.json writes).
     if [[ "$check_only" == "true" ]]; then
         _om_upgrade_check_report "$code_changed"
+        if [[ "$(vp_box_role)" != "agent" && "$NATIVE_INFERENCE" != "true" ]] && _has_local_inference; then
+            om_um_plan "$(_inference_backend)" "$(_om_upgrade_llama_flavor)"
+            om_um_check_line
+        fi
         echo ""
         info "Dry run — nothing changed. Run 'openmono upgrade' to apply."
         return 0
@@ -2963,6 +3053,12 @@ cmd_upgrade() {
     new_version="$(cat "$REPO_DIR/VERSION" 2>/dev/null | tr -d '[:space:]' || echo "$current_version")"
     if [[ "$code_changed" == "true" ]]; then
         ok "Code updated: v${current_version} → v${new_version}"
+        # Use the pulled model check and override writer, not the copies this
+        # process loaded before the pull.
+        # shellcheck source=scripts/lib/llama-compose.sh
+        source "$REPO_DIR/scripts/lib/llama-compose.sh"
+        # shellcheck source=scripts/lib/upgrade-model.sh
+        source "$REPO_DIR/scripts/lib/upgrade-model.sh"
     fi
 
     # ── Reconcile components ─────────────────────────────────────────────────
@@ -2972,8 +3068,23 @@ cmd_upgrade() {
     local role
     role="$(vp_box_role)"
 
-    local _r_updated=() _r_current=() _r_locked=() _r_skipped=()
+    local _r_updated=() _r_current=() _r_locked=() _r_skipped=() _r_rolled_back=()
     local comp
+
+    # ── New default model: selection → prompt → download ─────────────────────
+    # Before any component is touched: what would a fresh setup install here?
+    # Unchanged → nothing. Changed → ask (or --switch-model); a yes downloads
+    # now, while the current server keeps running; the swap happens below in
+    # the llama-server / Strata step, in one restart.
+    local _um_switch=false
+    if [[ "$role" != "agent" && "$NATIVE_INFERENCE" != "true" ]] && _has_local_inference; then
+        om_um_plan "$(_inference_backend)" "$(_om_upgrade_llama_flavor)"
+        if om_um_choose "$switch_model" && om_um_prepare; then
+            _um_switch=true
+        fi
+    elif [[ "$switch_model" == "true" ]]; then
+        warn "--switch-model: no local inference backend on this box; nothing to switch."
+    fi
 
     # Report components the user explicitly locked (status: "pinned").
     # Auto-refreshed components (frp/caddy/searxng) keep status "latest" after
@@ -2996,10 +3107,21 @@ cmd_upgrade() {
 
     # llama-server image — inference boxes running a llama.cpp container.
     if [[ "$role" != "agent" && "$NATIVE_INFERENCE" != "true" ]]; then
-        if _om_upgrade_refresh_llama; then
-            _r_updated+=("llama-server")
-        else
-            _r_current+=("llama-server")
+        local _llama_rc=1 _um_rc=1
+        if [[ "$_um_switch" == "true" && "$OM_UM_TARGET_BACKEND" == "llama" ]]; then
+            om_um_swap_llama; _um_rc=$?
+            case "$_um_rc" in
+                0) _r_updated+=("llama-server" "model") ;;
+                2) _r_rolled_back+=("model") ;;
+            esac
+        fi
+        if [[ "$_um_rc" != "0" ]]; then
+            _om_upgrade_refresh_llama; _llama_rc=$?
+            case "$_llama_rc" in
+                0) _r_updated+=("llama-server") ;;
+                2) _r_rolled_back+=("llama-server") ;;
+                *) _r_current+=("llama-server") ;;
+            esac
         fi
     fi
 
@@ -3048,6 +3170,15 @@ cmd_upgrade() {
         else
             _r_skipped+=("strata")
         fi
+    fi
+    # The prepared Qwen4 Strata row (or draft layer): one restart, then checked.
+    if [[ "$_um_switch" == "true" && "$OM_UM_TARGET_BACKEND" == "strata" ]]; then
+        local _um_src=0
+        om_um_swap_strata || _um_src=$?
+        case "$_um_src" in
+            0) _r_updated+=("model") ;;
+            2) _r_rolled_back+=("model") ;;
+        esac
     fi
 
     # ── Reconcile the box file to reality (write-after-install) ───────────────
@@ -3103,6 +3234,9 @@ cmd_upgrade() {
     done
     for item in "${_r_skipped[@]}"; do
         printf "    %-14s skipped (run manually)\n" "$item"
+    done
+    for item in "${_r_rolled_back[@]}"; do
+        printf "    %-14s rolled back (failed the health check; previous setup restored)\n" "$item"
     done
     echo ""
     ok "Upgrade complete — now on v${new_version}."

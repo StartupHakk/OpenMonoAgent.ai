@@ -68,6 +68,10 @@ gen_override "$T/cpu.yml"     cpu     "example.test/server:test" 65536
 for f in cuda vulkan cpu; do
     [[ -s "$T/$f.yml" ]] && ok "generated $f override" || bad "generated $f override (empty)"
 done
+# One slot unless docker/.env says otherwise (the iGPU Qwen4 row and the other defaults run -np 1).
+for f in cuda vulkan cpu; do
+    check_eq "$f: --parallel defaults to 1 slot" "1" "$(grep -cF -- '--parallel ${INFERENCE_PARALLEL:-1}' "$T/$f.yml")"
+done
 
 # ── (i) No --api-key anywhere in generated output ─────────────────────────────
 # (--api-key-file, which takes only a path, is fine; ARGV_KEY matches the key flag.)
@@ -319,6 +323,68 @@ OM_LLAMA_VERSIONS_FILE="$T/versions-pinned.json" \
     > "$T/fork-pinned.txt" 2> "$T/fork-pinned.err"
 check_eq "fork pinned b11800: --spec-type emitted" "1" "$(count_occurrences "$T/fork-pinned.txt" ':+--spec-type')"
 check_eq "fork pinned b11800: no warnings" "" "$(cat "$T/fork-pinned.err")"
+
+# ── (xi) install.sh override heredocs: no unescaped backquote (it would run
+# the hint as a command while the file is written) ─────────────────────────
+# The Vulkan override moved to scripts/lib/llama-compose.sh (shared with
+# openmono upgrade); install.sh calls it, so check both files.
+bq="$(awk '/cat > "\$OVERRIDE_FILE" <<EOF/{f=1; next} f && /^EOF$/{f=0} f && /(^|[^\\])`/{print FILENAME":"NR": "$0}' "$REPO_DIR/scripts/install.sh" "$REPO_DIR/scripts/lib/llama-compose.sh")"
+check_eq "override heredocs (install.sh + lib): no unescaped backquotes" "" "$bq"
+check_eq "install.sh: two override heredocs checked" "2" "$(grep -c 'cat > "$OVERRIDE_FILE" <<EOF' "$REPO_DIR/scripts/install.sh")"
+check_eq "llama-compose.sh: the Vulkan override heredoc checked" "1" "$(grep -c 'cat > "$OVERRIDE_FILE" <<EOF' "$REPO_DIR/scripts/lib/llama-compose.sh")"
+check_eq "install.sh writes the Vulkan override through the lib" "1" "$(grep -cx '    om_llama_write_vulkan_override' "$REPO_DIR/scripts/install.sh")"
+
+# ── (x) Vulkan model loading: --no-mmap before b10875, --load-mode from then ──
+# llama.cpp b10875 replaced --mmap/--no-mmap with --load-mode and rejects --no-mmap.
+vk() { om_llama_command_lines vulkan 65536 "$@" 2>/dev/null; }
+check_eq "vulkan, no image: --no-mmap kept" "1" "$(vk | grep -cx -- '      --no-mmap')"
+check_eq "vulkan b10874: --no-mmap" "1" "$(vk q8_0 q8_0 8 ghcr.io/ggml-org/llama.cpp:server-vulkan-b10874 | grep -cx -- '      --no-mmap')"
+check_eq "vulkan b10875: --load-mode none" "1" "$(vk q8_0 q8_0 8 ghcr.io/ggml-org/llama.cpp:server-vulkan-b10875 | grep -cxF -- '      --load-mode ${LLAMA_LOAD_MODE:-none}')"
+check_eq "vulkan b13119: no --no-mmap" "0" "$(vk q8_0 q8_0 8 ghcr.io/ggml-org/llama.cpp:server-vulkan-b13119 | grep -c -- '--no-mmap')"
+check_eq "vulkan b13119 mmap row: --load-mode mmap" "1" "$(vk f16 f16 8 ghcr.io/ggml-org/llama.cpp:server-vulkan-b13119 mmap | grep -cxF -- '      --load-mode ${LLAMA_LOAD_MODE:-mmap}')"
+check_eq "vulkan kv defaults follow the arguments" "2" "$(vk f16 f16 8 ghcr.io/ggml-org/llama.cpp:server-vulkan-b13119 | grep -cE -- '--cache-type-[kv] \$\{KV_CACHE_[KV]:-f16\}')"
+check_eq "vulkan prism (unknown build): --no-mmap" "1" "$(OM_LLAMA_VERSIONS_FILE="$T/versions-unknown.json" vk q8_0 q8_0 8 startuphakk/prism-llama.cpp_vulkan:latest | grep -cx -- '      --no-mmap')"
+
+# ── (xi) Vulkan: every flag once (llama.cpp warns on a repeat, keeps the last) ──
+# Flags of the argument lines (a "-x" or "--xx" word after the indent), repeated ones only.
+vk_repeats() { sed -n 's/^      \(-[-a-z]*\).*/\1/p' | sort | uniq -d | tr '\n' ' '; }
+check_eq "vulkan: no flag repeated" "" "$(vk q8_0 q8_0 8 ghcr.io/ggml-org/llama.cpp:server-vulkan-b13119 | vk_repeats)"
+check_eq "vulkan: -ngl short form gone, --n-gpu-layers once" "0 1" \
+    "$(vk | grep -c -- '^      -ngl ') $(vk | grep -cxF -- '      --n-gpu-layers ${N_GPU_LAYERS:-99}')"
+check_eq "vulkan: batch / ubatch / ngl defaults 512 / 256 / 99" "$(vk q8_0 q8_0 8 '' none 512 256 99)" "$(vk)"
+check_eq "vulkan: batch / ubatch / ngl from the arguments" "3" \
+    "$(vk q8_0 q8_0 8 '' none 2048 512 80 | grep -cxE -- '      --(batch-size \$\{LLAMA_BATCH:-2048\}|ubatch-size \$\{LLAMA_UBATCH:-512\}|n-gpu-layers \$\{N_GPU_LAYERS:-80\})')"
+
+# The Qwen4 iGPU override: the row's --batch-size / --ubatch-size become the
+# defaults of the shared lines, not a second copy at the end; the rest of the
+# row's arguments stay in order.
+vk_override() { # <docker args>
+    (
+        info() { :; }; warn() { :; }
+        QWEN4_LLAMA=1 QWEN4_DOCKER_ARGS="$1" QWEN4_CONTEXT=65536 QWEN4_KV=f16 \
+            QWEN4_DOCKER_LOAD_MODE=mmap QWEN4_DOCKER_ENV="GGML_VK_ALLOW_GRAPHICS_QUEUE=1" \
+            QWEN4_DOCKER_MIN_BUILD=13119 QWEN4_PROFILE=7940hs-vulkan QWEN4_PARALLEL_SLOTS=1
+        export QWEN4_LLAMA QWEN4_DOCKER_ARGS QWEN4_CONTEXT QWEN4_KV QWEN4_DOCKER_LOAD_MODE \
+            QWEN4_DOCKER_ENV QWEN4_DOCKER_MIN_BUILD QWEN4_PROFILE QWEN4_PARALLEL_SLOTS
+        _VULKAN_IMAGE=ghcr.io/ggml-org/llama.cpp:server-vulkan-b13119 _CTX=196608
+        OVERRIDE_FILE="$T/vk-override.yml" DOCKER_ENV_FILE="$T/vk.env"
+        : > "$DOCKER_ENV_FILE"
+        om_llama_write_vulkan_override
+        sed -n '/command: >/,$p' "$OVERRIDE_FILE"
+    )
+}
+row='--spec-type draft-mtp --spec-draft-n-max 1 --lazy-mode on -ot per_layer_token_embd=CPU --no-mmproj -cram 2048 --batch-size 2048 --ubatch-size 512'
+vko="$(vk_override "$row")"
+check_eq "Qwen4 iGPU override: no flag repeated" "" "$(vk_repeats <<<"$vko")"
+check_eq "Qwen4 iGPU override: one --batch-size / --ubatch-size / gpu-layers" "1 1 1 0" \
+    "$(grep -o -- '--batch-size' <<<"$vko" | wc -l) $(grep -o -- '--ubatch-size' <<<"$vko" | wc -l) $(grep -o -- '--n-gpu-layers' <<<"$vko" | wc -l) $(grep -c -- '-ngl' <<<"$vko")"
+check_eq "Qwen4 iGPU override: the row's batch 2048 / ubatch 512" "2" \
+    "$(grep -cxE -- '      --(batch-size \$\{LLAMA_BATCH:-2048\}|ubatch-size \$\{LLAMA_UBATCH:-512\})' <<<"$vko")"
+check_eq "Qwen4 iGPU override: the other row arguments, in order" \
+    "      --spec-type draft-mtp --spec-draft-n-max 1 --lazy-mode on -ot per_layer_token_embd=CPU --no-mmproj -cram 2048" \
+    "$(tail -1 <<<"$vko")"
+check_eq "Qwen4 iGPU override: a row -ngl becomes the gpu-layers default" "1 0" \
+    "$(vk_override '--no-mmproj -ngl 80' | grep -cxF -- '      --n-gpu-layers ${N_GPU_LAYERS:-80}') $(vk_override '--no-mmproj -ngl 80' | grep -c -- '-ngl')"
 
 # The shipped catalog carries the pin key.
 command -v jq >/dev/null 2>&1 && {

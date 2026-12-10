@@ -290,16 +290,15 @@ _mc_set_identity() {
 #   4. macOS unified 24-47GB       (CAN_BONSAI)  → bonsai-pq2
 #   5. macOS unified 16-23GB       (CAN_BONSAI)  → bonsai-ptq1
 #   6. everything else                            → qwen
-# Row 6 covers NVIDIA 16GB and 24GB+ with under 48GB RAM: both run Qwen3.8-27B
-# (IQ3_XXS and Q4_K_M respectively) — a 27B Qwen fits, so no ternary quant.
+# Row 6 covers NVIDIA 16GB and 24GB+ boxes whose Qwen4 detect found no row
+# (slow disk, or a driver older than CUDA 12):
+# both run Qwen3.8-27B (IQ3_XXS and Q4_K_M respectively) — a 27B Qwen fits,
+# so no ternary quant.
 # PQ2_0 (7.21GB) is the better ternary build and is used wherever it fits: the
 # 12GB tier budgets 7.21 + ~0.63mmproj + KV in VRAM, and the iGPU path shares
 # system RAM over UMA, so the higher quant is fine there too.
 mc_auto_pick() {
     local vram="${_GPU_TIER:-0}" ram="${TOTAL_MEM:-0}"
-    # 44, not 48: a 48GB-class box reports ~46-47 GiB once firmware/kernel
-    # reservations are subtracted, and this is the same bar install.sh uses to
-    # set CAN_STRATA. Using 48 here would silently drop real 48GB boxes to Qwen.
     # Qwen4 profiles live in scripts/qwen4-profiles.json. install.sh exports
     # CAN_QWEN4 only when a row matches. A slow disk skips every Strata pick.
     if [ "${SLOW_DISK:-0}" != "1" ] && [ "${CAN_QWEN4:-0}" = "1" ]; then

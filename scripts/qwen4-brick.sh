@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # OpenMonoAgent.ai — Qwen4-35B-A3B on a 7940HS "brick" (Radeon 780M iGPU):
-# native llama.cpp with Vulkan and the model's own MTP head. Profile
-# 7940hs-vulkan in scripts/qwen4-profiles.json, opt-in only
-# (--qwen4-profile=7940hs-vulkan); it is never auto-selected, and no ghcr
-# Vulkan image exists for the tested llama.cpp build, so this script builds it.
+# native llama.cpp with Vulkan and the model's own MTP head.
+#
+# LEGACY / MANUAL ONLY. install.sh does not use this script. Profile
+# 7940hs-vulkan (opt-in, --qwen4-profile=7940hs-vulkan) now installs and serves
+# through the Docker Vulkan path on the shared llama_vulkan image pin, like
+# the automatic 7940hs-vulkan-iq4 row. This script is kept for building the
+# row's earlier native llama.cpp commit (the profile's "source_build" block)
+# by hand, e.g. to compare against the Docker image.
 #
 #   qwen4-brick.sh fetch       download the UD-Q4_K_XL shards (sha256 checked)
 #   qwen4-brick.sh build       build llama-server at the profile's commit with Vulkan
@@ -11,8 +15,9 @@
 #   qwen4-brick.sh serve       start llama-server in the background (--foreground for a unit)
 #   qwen4-brick.sh stop|status|logs
 #
-# Settings come from the profile: context 65536 as 2 slots of 32K, f16 KV, flash
-# attention, MTP draft depth 1, reasoning off. Environment:
+# Settings come from the profile: context and slots from "server" (65536, one
+# slot), the build and llama-server flags from "source_build" (f16 KV, flash
+# attention, MTP draft depth 1, reasoning off). Environment:
 #   STRATA_HOST=0.0.0.0     LAN access (default 127.0.0.1, like the Strata rows).
 #                           A non-loopback bind needs a key.
 #   QWEN4_API_KEY_FILE      file holding the bearer key (0600). Default: the key
@@ -78,7 +83,7 @@ build_args() {
     ctx="$(profile '.server.context')"
     slots="$(profile '.server.parallel_slots')"
     printf '%s\n' -m "$model" --alias model --host "$HOST" --port "$PORT" -c "$ctx" -np "$slots"
-    profile '.llama.args[]'
+    profile '.source_build.args[]'
     [[ -n "$kf" ]] && printf '%s\n' --api-key-file "$kf"
     return 0
 }
@@ -90,8 +95,8 @@ cmd_fetch() {
 
 cmd_build() {
     local repo commit
-    repo="$(profile '.llama.repo')"
-    commit="$(profile '.llama.commit')"
+    repo="$(profile '.source_build.repo')"
+    commit="$(profile '.source_build.commit')"
     command -v cmake >/dev/null 2>&1 || die "cmake is required (and the Vulkan headers and glslc: sudo apt install cmake libvulkan-dev glslc)"
     command -v git >/dev/null 2>&1 || die "git is required"
     if [[ ! -d "$SRC_DIR/.git" ]]; then
@@ -100,12 +105,12 @@ cmd_build() {
         git -C "$SRC_DIR" remote add origin "$repo"
     fi
     if [[ "$(git -C "$SRC_DIR" rev-parse HEAD 2>/dev/null || true)" != "$commit" ]]; then
-        info "Fetching llama.cpp $commit ($(profile '.llama.tag'))"
+        info "Fetching llama.cpp $commit ($(profile '.source_build.tag'))"
         git -C "$SRC_DIR" fetch --depth 1 origin "$commit"
         git -C "$SRC_DIR" checkout -q "$commit"
     fi
     local -a flags=()
-    while IFS= read -r f; do flags+=("$f"); done < <(profile '.llama.cmake_flags[]')
+    while IFS= read -r f; do flags+=("$f"); done < <(profile '.source_build.cmake_flags[]')
     info "Building llama-server with Vulkan (several minutes)"
     cmake -S "$SRC_DIR" -B "$SRC_DIR/build" "${flags[@]}"
     cmake --build "$SRC_DIR/build" -j "$(nproc 2>/dev/null || echo 4)" --target llama-server
@@ -143,7 +148,7 @@ cmd_serve() {
     local k v
     while IFS=$'\t' read -r k v; do
         [[ -n "$k" ]] && export "$k=$v"
-    done < <(profile '(.llama.env // {}) | to_entries[] | [.key, .value] | @tsv')
+    done < <(profile '(.source_build.env // {}) | to_entries[] | [.key, .value] | @tsv')
     if [[ "$foreground" == "1" ]]; then
         exec "$BIN" "${argv[@]}"
     fi
