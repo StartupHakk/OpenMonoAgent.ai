@@ -326,9 +326,13 @@ check_eq "fork pinned b11800: no warnings" "" "$(cat "$T/fork-pinned.err")"
 
 # ── (xi) install.sh override heredocs: no unescaped backquote (it would run
 # the hint as a command while the file is written) ─────────────────────────
-bq="$(awk '/cat > "\$OVERRIDE_FILE" <<EOF/{f=1; next} f && /^EOF$/{f=0} f && /(^|[^\\])`/{print FILENAME":"NR": "$0}' "$REPO_DIR/scripts/install.sh")"
-check_eq "install.sh override heredocs: no unescaped backquotes" "" "$bq"
-check_eq "install.sh: three override heredocs checked" "3" "$(grep -c 'cat > "$OVERRIDE_FILE" <<EOF' "$REPO_DIR/scripts/install.sh")"
+# The Vulkan override moved to scripts/lib/llama-compose.sh (shared with
+# openmono upgrade); install.sh calls it, so check both files.
+bq="$(awk '/cat > "\$OVERRIDE_FILE" <<EOF/{f=1; next} f && /^EOF$/{f=0} f && /(^|[^\\])`/{print FILENAME":"NR": "$0}' "$REPO_DIR/scripts/install.sh" "$REPO_DIR/scripts/lib/llama-compose.sh")"
+check_eq "override heredocs (install.sh + lib): no unescaped backquotes" "" "$bq"
+check_eq "install.sh: two override heredocs checked" "2" "$(grep -c 'cat > "$OVERRIDE_FILE" <<EOF' "$REPO_DIR/scripts/install.sh")"
+check_eq "llama-compose.sh: the Vulkan override heredoc checked" "1" "$(grep -c 'cat > "$OVERRIDE_FILE" <<EOF' "$REPO_DIR/scripts/lib/llama-compose.sh")"
+check_eq "install.sh writes the Vulkan override through the lib" "1" "$(grep -cx '    om_llama_write_vulkan_override' "$REPO_DIR/scripts/install.sh")"
 
 # ── (x) Vulkan model loading: --no-mmap before b10875, --load-mode from then ──
 # llama.cpp b10875 replaced --mmap/--no-mmap with --load-mode and rejects --no-mmap.
