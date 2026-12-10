@@ -124,6 +124,11 @@ for `--load-mode ${LLAMA_LOAD_MODE:-none}`, or the saved Qwen4 780M row's mode,
 after a timestamped `.bak` copy beside it; Prism and unknown builds are left
 alone.)
 
+On the Radeon 780M, both Qwen4 rows load the model with `--load-mode mmap
+--lazy-mode on`, as measured. Stock Qwen on the iGPU uses `none` (the old
+`--no-mmap`). To change it, set `LLAMA_LOAD_MODE` in `docker/.env` (`none` or
+`mmap`; llama.cpp b10875 and newer).
+
 **New default model:**
 
 A release can change what a fresh `openmono setup` installs on a machine (for

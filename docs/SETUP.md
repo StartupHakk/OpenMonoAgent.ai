@@ -15,10 +15,10 @@
 | | |
 |--|--|
 | **OS** | Ubuntu and Ubuntu derivatives (tested on Ubuntu 24.04 LTS) · **macOS 14+** (Sonoma/Sequoia) |
-| **GPU mode** (Linux) | NVIDIA GPU · 12 GB VRAM minimum · 24 GB recommended |
+| **GPU mode** (Linux) | NVIDIA GPU · 8 GB VRAM minimum (an 8 GB card needs 28 GiB of RAM for Qwen4) · 24 GB recommended |
 | **CPU mode** (Linux) | 24 GB RAM |
 | **Apple Silicon** (macOS) | M1+ · **48 GB+ unified memory recommended** (tested) · 24–47 GB and 16–23 GB run Bonsai with a tighter context · 16 GB minimum |
-| **Disk** | ~22 GB free (model + ~900 MB vision projector) |
+| **Disk** | ~22 GB free for the llama.cpp models (model + ~900 MB vision projector). Qwen4 on Strata needs about 70-80 GB; setup checks free space before it downloads. |
 
 > [!NOTE]
 > Both Linux and macOS use the same install command — the installer detects your OS and architecture automatically. Intel Macs are supported in **agent-only** mode; native inference requires Apple Silicon. See [macOS notes](#macos-notes) below.
@@ -92,23 +92,41 @@ If the NVIDIA drivers are being installed fresh, a reboot is required:
 
 ### Model download
 
-The only slow step. The installer picks the right model from your GPU **and** system
-RAM — first match wins, and the full policy is in [MODELS.md](MODELS.md):
+The only slow step. The installer picks the model from your GPU **and** system RAM.
+RAM is what Linux reports, which is a little under the marketed size (a 32 GB box
+reports about 30 GiB). The full policy is in [MODELS.md](MODELS.md).
 
-| GPU / RAM | Model | Size | Accuracy | Context (vision on) |
-|-----------|-------|------|----------|---------------------|
-| Any NVIDIA box matching a Qwen4 row (24 GB-class at any RAM, 12-19 GB from 12 GiB with the RTX 3060 12 GB at 12-27 GiB only, 8 GB-class from 28, single 48/64/80 GB+ cards, 2x32 GB, no-AVX2 CPU) | Qwen4-35B-A3B (Strata 0.2.29) | ~30-36 GB | Per-row quant | 32k-262k per row |
-| RTX 3060 12 GB below 12 GiB or at 28 GiB and up | Inkling 2 Mini (Strata 0.2.22) | — | — | 32k / 64k (no vision) |
-| NVIDIA 24 GB+ VRAM **and** 48 GB-class RAM, opt-in only (`--model=flash-next`) | Qwen3.8-Flash-Next (Strata) | ~70 GB | Full | Strata picks per box |
-| NVIDIA 24 GB+, no Qwen4 row | Qwen3.8-27B-Q4_K_M | ~15.5 GB | Full | 168k |
-| NVIDIA 16 GB, no Qwen4 row | Qwen3.8-27B-UD-IQ3_XXS | ~12 GB | Lower | 96k |
-| NVIDIA 12 GB, no Qwen4 row | Ternary-Bonsai-2-27B **PQ2_0** | ~7.2 GB | 27B (ternary) | 96k |
-| NVIDIA 8 GB, under 28 GiB RAM | Qwen3.6-35B-A3B-UD-Q4_K_XL | ~17.6 GB | Full | 96k |
-| AMD iGPU (7940HS / 780M), iGPU (Vulkan) mode, 28 GiB+ reported | Qwen4-35B-A3B UD-IQ4_XS (llama.cpp Vulkan) | ~32 GB | Per-row quant | 128k (one slot, vision off) |
-| AMD iGPU (7940HS / 780M), iGPU (Vulkan) mode, under 28 GiB | Ternary-Bonsai-2-27B **PQ2_0** | ~7.2 GB | 27B (ternary) | 168k |
-| CPU | Qwen3.6-35B-A3B-UD-Q4_K_XL | ~17.6 GB | Full | 168k |
+| GPU / RAM | Model | Size | Accuracy | Context |
+|-----------|-------|------|----------|---------|
+| NVIDIA 8 GB, 28 GiB+ RAM | Qwen4-35B-A3B UD-IQ4_XS (Strata) | ~32 GB | - | 64k; 256k from 56 GiB |
+| NVIDIA 12 GB, 12 GiB+ RAM | Qwen4-35B-A3B UD-IQ4_XS (Strata) | ~32 GB | - | 32k at 12-27 GiB; 64k at 28-55 GiB; 256k from 56 GiB |
+| NVIDIA 16 GB, 12 GiB+ RAM | Qwen4-35B-A3B UD-IQ4_XS (Strata) | ~32 GB | - | 32k at 12-27 GiB; 64k at 28-55 GiB; 256k from 56 GiB |
+| NVIDIA 24 GB, any RAM | Qwen4-35B-A3B (Strata): UD-Q4_K_XL at 28-79 GiB, UD-IQ4_XS otherwise | ~36 GB / ~32 GB | - | 256k; 128k under 28 GiB |
+| NVIDIA 32 GB (one card), any RAM | Same as 24 GB | ~36 GB / ~32 GB | - | 256k; 128k under 28 GiB |
+| NVIDIA 48 GB (one card), any RAM | Qwen4-35B-A3B UD-Q4_K_XL (Strata) | ~36 GB | - | 256k |
+| NVIDIA 64 GB (one card), any RAM | Qwen4-35B-A3B UD-Q6_K (Strata) | ~51 GB | - | 256k |
+| NVIDIA 80 GB+ (one card), any RAM | Qwen4-35B-A3B Q8_0 (Strata) | ~60 GB | - | 256k |
+| Two NVIDIA 32 GB cards, any RAM | Qwen4-35B-A3B UD-Q4_K_XL (Strata, split across both) | ~36 GB | - | 256k |
+| No GPU, CPU without AVX2 | Qwen4-35B-A3B UD-IQ4_XS (Strata, built from source) | ~32 GB | - | 64k |
+| RTX 3060 12 GB, under 12 GiB or 28 GiB+ RAM | Inkling 2 Mini (Strata 0.2.22) | ~10.5 GB | - | 32k under 12 GiB; 64k from 28 GiB |
+| AMD 780M iGPU (iGPU mode), 28 GiB+ RAM | Qwen4-35B-A3B UD-IQ4_XS (llama.cpp Vulkan) | ~32 GB | - | 128k |
+| AMD 780M iGPU (iGPU mode), under 28 GiB RAM | Ternary-Bonsai-2-27B **PQ2_0** | ~7.2 GB | 27B (ternary) | 168k |
+| Opt-in: NVIDIA 24 GB+ and 48 GB-class RAM (`--model=flash-next`) | Qwen3.8-Flash-Next (Strata) | ~70 GB | Full | Set by Strata |
+| Fallback: NVIDIA 24 GB+, no Qwen4 | Qwen3.8-27B-UD-Q4_K_M | ~15.5 GB | Full | 168k |
+| Fallback: NVIDIA 16 GB, no Qwen4 | Qwen3.8-27B-UD-IQ3_XXS | ~12 GB | Lower | 96k |
+| Fallback: NVIDIA 12 GB, no Qwen4 | Ternary-Bonsai-2-27B **PQ2_0** | ~7.2 GB | 27B (ternary) | 96k |
+| Fallback: NVIDIA 8 GB, under 28 GiB RAM | Qwen3.6-35B-A3B-UD-Q4_K_XL | ~17.6 GB | Standard | 96k |
+| CPU only (with AVX2) | Qwen3.6-35B-A3B-UD-Q4_K_XL | ~17.6 GB | Standard | 168k |
 
-An **RTX 3060 12GB** does not use the 12 GB Bonsai row: it gets Qwen4 `12gb-ram16` at 12-27 GiB and Inkling 2 Mini otherwise. See [RTX 3060 12GB](#rtx-3060-12gb). Every other GPU keeps the table above.
+- Size is the model download. Strata rows also download the draft layer (~1.7 GB), and
+  Strata's setup writes about 30-34 GB more next to the model.
+- Qwen4 and Inkling run with vision off. The other rows ship with vision on.
+- A 32 GB card counts as a 24 GB-class card. Cards with 20-23 GB use the 24 GB rows for
+  Qwen4 and the 16 GB fallback.
+- The RTX 3060 12 GB gets Qwen4 at 12-27 GiB and Inkling 2 Mini otherwise. See
+  [RTX 3060 12GB](#rtx-3060-12gb).
+- A fallback row is used when Qwen4 can't run: a slow disk, a driver older than CUDA 12,
+  or less RAM than the Qwen4 row needs.
 
 Model, vision and parallel slots are hardware-defaulted — none of the three is
 asked. Pass `--options` to choose them yourself, or `--model=<name>` to pin one.
@@ -127,23 +145,14 @@ openmono setup --cpu     # force CPU
 ```
 
 > [!NOTE]
-> On an AMD Ryzen 9 7940HS box the CPU-vs-iGPU choice is its own prompt during
-> setup (**1** = CPU only on stock llama.cpp, **2** = Radeon 780M via Vulkan —
-> the iGPU path modifies the kernel config and needs a reboot). The choice is
-> remembered across setup re-runs; `openmono setup --cpu` forces true CPU mode
-> and overrides a saved iGPU choice. Qwen on that row then runs on the CPU, not
-> on the 780M — the `[AMD iGPU / Vulkan]` label only appears when iGPU mode is
-> active. `openmono upgrade` detects the running flavor (CUDA / Vulkan / CPU)
-> from `docker/.env` (`GPU_MODE` / `AMD_IGPU_MODE`) and keeps the box on its
-> image — it never silently swaps a Vulkan box to CPU or back. With the iGPU
-> mode and 28 reported GiB or more, setup installs Qwen4-35B-A3B UD-IQ4_XS
-> (`7940hs-vulkan-iq4`) on the pinned upstream Vulkan image (`server-vulkan-b13119`)
-> with one 128k slot and the MTP draft flags; below 28 GiB it keeps Bonsai. The
-> UD-Q4_K_XL row stays opt-in (`--qwen4-profile=7940hs-vulkan`, 32 GiB+) and runs on
-> the same image: one 64k slot, f16 KV, MTP draft depth 1. On b10875+ images the
-> override uses `--load-mode` (`LLAMA_LOAD_MODE` in `docker/.env`) because those builds
-> refuse `--no-mmap`: both Qwen4 rows default to `mmap` with `--lazy-mode on` (as
-> measured); stock Qwen on the iGPU defaults to `none` (the old `--no-mmap`).
+> On an AMD Ryzen 9 7940HS box, setup asks whether to run on the CPU (**1**) or on
+> the Radeon 780M iGPU (**2**). The iGPU choice changes a kernel setting and needs a
+> reboot. Setup remembers it, and `openmono setup --cpu` switches back to CPU mode.
+> With the iGPU and 28 GiB of RAM or more, setup installs Qwen4-35B-A3B UD-IQ4_XS on
+> llama.cpp (Vulkan) with a 128k context. The larger UD-Q4_K_XL build is opt-in
+> (`--qwen4-profile=7940hs-vulkan`) and needs 32 GiB. Under 28 GiB the iGPU gets
+> Ternary-Bonsai-2-27B PQ2_0. `openmono upgrade` keeps the box on the same kind of
+> image (CUDA, Vulkan or CPU).
 
 > [!NOTE]
 > You may see a `.NET SDK not installed` warning at the start of Phase 2 — safe to ignore. The SDK was just installed but the current shell session hasn't loaded it yet.
@@ -319,7 +328,7 @@ Reuse GGUFs you already have, and move the Caddy gateway off 7480 (Strata's cont
 openmono setup --model=qwen4 --models-dir "$HOME/qwen4/models" --gateway-port 47480
 ```
 
-`OPENMONO_MODELS_DIR` and `OPENMONO_GATEWAY_PORT` are the same switches. If 7480 is busy and you do not pin a port, setup picks the next free port and writes `GATEWAY_PORT` in `docker/.env`. The install checks free disk first (CUDA toolkit about 4 GiB when a source build needs it, Strata source and build, the OpenMonoAgent image, the Caddy image, and about 32 GB for UD-IQ4_XS unless those files are already in the models dir) and stops if there is not enough room. See [Qwen4-35B-A3B](../README.md#qwen4-35b-a3b).
+`OPENMONO_MODELS_DIR` and `OPENMONO_GATEWAY_PORT` are the same switches. If 7480 is busy and you do not pin a port, setup picks the next free port and writes `GATEWAY_PORT` in `docker/.env`. The install checks free disk first (CUDA toolkit about 4 GiB when a source build needs it, Strata source and build, the OpenMonoAgent image, the Caddy image, about 32 GB for UD-IQ4_XS unless those files are already in the models dir, and the 30-34 GB that Strata's setup writes next to them) and stops if there is not enough room. See [Qwen4-35B-A3B](../README.md#qwen4-35b-a3b).
 
 ## RTX 3060 12GB
 

@@ -37,14 +37,14 @@ Qwen4-35B-A3B is chosen first when `scripts/qwen4-profiles.json` matches this ma
 
 | # | VRAM | System RAM | Model | Engine | Context / KV | Vision |
 |---|------|------------|-------|--------|--------------|--------|
-| 0 | NVIDIA **8 GB+** | per the Qwen4 rows | **Qwen4-35B-A3B** | Strata 0.2.29 | per row (32768–262144) | off |
+| 0 | NVIDIA **8 GB+** (one card, or two 32 GB cards), or a CPU without AVX2 | see [Qwen4 rows in detail](#qwen4-rows-in-detail) | **Qwen4-35B-A3B** | Strata 0.2.29 | 32768–262144, see below | off |
 | 0i | AMD **iGPU** (Ryzen 9 7940HS / Radeon 780M), iGPU (Vulkan) mode | **28 GiB+** | **Qwen4-35B-A3B UD-IQ4_XS** (`7940hs-vulkan-iq4`) | llama.cpp (Vulkan, b13119) | 131072, one slot / q8_0 | off |
 | 1 | NVIDIA **24 GB+** | **44 GB+** (48 GB-class) | Qwen3.8-Flash-Next (opt-in: `--model=flash-next`) | Strata (CUDA 13) | sized by Strata | on |
 | 2 | NVIDIA **24 GB+** | any | Qwen3.8-27B-UD-Q4_K_M | llama.cpp (CUDA) | 196608 / q8_0 | on |
 | 3 | NVIDIA **16 GB** | any | Qwen3.8-27B-UD-IQ3_XXS | llama.cpp (CUDA) | 180224 / q4_0 | on |
 | 4 | NVIDIA **12 GB** | any | Ternary-Bonsai-2-27B **PQ2_0** | Prism (CUDA) | 98304 / q4_0 | on |
 | 5 | AMD **iGPU** (Ryzen 9 7940HS / Radeon 780M) | under 28 GiB | Ternary-Bonsai-2-27B **PQ2_0** | Prism (Vulkan) | 196608 / q8_0 | on |
-| 6 | **none** (CPU) | 24 GB+ | Qwen3.6-35B-A3B-UD-Q4_K_XL | llama.cpp (CPU) | 196608 / q8_0 | on |
+| 6 | **none** (CPU with AVX2) | 24 GB+ | Qwen3.6-35B-A3B-UD-Q4_K_XL | llama.cpp (CPU) | 196608 / q8_0 | on |
 | 7 | NVIDIA **8 GB** | under 28 GiB | Qwen3.6-35B-A3B-UD-Q4_K_XL (the `cpu` tier key) | llama.cpp (CUDA) | 196608 / q4_0 | on |
 
 Row 0 is the Qwen4 ladder in `scripts/qwen4-profiles.json`. RAM bands are reported GiB
@@ -57,8 +57,7 @@ box gets when no Qwen4 row matches (or the disk is slow, or the driver is older 
 
 #### Qwen4 rows in detail
 
-The README hardware image sums the Qwen4 ladder up as one row ("8 GB+, per row").
-This is the full ladder from `scripts/qwen4-profiles.json`, first match wins. VRAM is the
+This is the full Qwen4 ladder from `scripts/qwen4-profiles.json`, first match wins. VRAM is the
 profile gate in MiB / 1000 (a 24 GB card reports about 24 GB). Speed is measured decode
 tok/s, short / code prompts, from the latest run in the profile summary; — = not measured.
 
@@ -83,7 +82,7 @@ tok/s, short / code prompts, from the latest run in the profile summary; — = n
 | `7940hs-vulkan-iq4` | Radeon 780M iGPU, iGPU (Vulkan) mode | 28+ | UD-IQ4_XS, llama.cpp Vulkan | 131072 | tested | — / 33 (22 creative) |
 | `7940hs-vulkan` | Radeon 780M iGPU, iGPU (Vulkan) mode | 32+ | UD-Q4_K_XL, llama.cpp Vulkan | 65536 | tested, opt-in only (`--qwen4-profile=7940hs-vulkan`) | — / 28 (23 creative) |
 
-Notes the image leaves out:
+Notes:
 
 - `24gb-ram32` was measured on a 24 GB card with system memory capped at 28 GiB:
   with the draft layer (MTP) at spec 4, decode at 30K context 204 tok/s (252 on code),
@@ -130,9 +129,8 @@ Row 3 stays on Qwen3.8-27B: IQ3_XXS (~12 GB) fits a 16 GB card with room for the
 cache, so there is no reason to fall back to a ternary quant. Row 4 is where Qwen has
 no 27B option left — a 12 GB card only fits the 9B model — which is exactly where
 PQ2_0 (7.21 GB) buys a real 27B instead. The bucket spans 12 to 15 GB in the detector but
-is labelled 12 GB because NVIDIA ships no 13 to 15 GB card. Row 5 uses PQ2_0 rather than the smaller PTQ1_0 because the iGPU is UMA: it addresses system RAM, so the extra ~1.3 GB of weights comes out of the same pool the model already uses, Row 0i takes the iGPU from 28 reported GiB when the iGPU (Vulkan) mode was picked at setup, so row 5 now covers smaller boxes. There the pick is still Bonsai, because the Qwen fallback needs ~20 GB and would not load; setup warns instead of downgrading. Without the Vulkan mode the box uses the CPU rows. Qwen is still selectable on the iGPU row (see below) — there it runs on the 780M through the Vulkan image, not on CPU.
-NVIDIA cards below 12 GB are not a supported inference target; those boxes stay on the
-Qwen row that matches their tier.
+is labelled 12 GB because NVIDIA ships no 13 to 15 GB card. Row 5 uses PQ2_0 rather than the smaller PTQ1_0 because the iGPU is UMA: it addresses system RAM, so the extra ~1.3 GB of weights comes out of the same pool the model already uses. Row 0i takes the iGPU from 28 reported GiB when the iGPU (Vulkan) mode was picked at setup, so row 5 now covers smaller boxes. There the pick is still Bonsai, because the Qwen fallback needs ~20 GB and would not load; setup warns instead of downgrading. Without the Vulkan mode the box uses the CPU rows. Qwen is still selectable on the iGPU row (see below) — there it runs on the 780M through the Vulkan image, not on CPU.
+An 8 GB card gets Qwen4 from 28 GiB and row 7 below that.
 
 Bonsai is still *selectable* on the Qwen rows — `--model=bonsai-pq2` works on any
 NVIDIA card from 8 GB up and takes that tier's context and KV settings. Auto-select
