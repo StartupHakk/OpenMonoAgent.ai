@@ -1384,26 +1384,28 @@ CFG
     rm -rf "$tdir"
     info "ok 3060-no-avx2 install plan (12gb-ram16, source build, Strata setup, shared models dir)"
 
-    # Brick (7940HS iGPU): opt-in only. Never auto-selected, native llama.cpp row.
+    # 7940HS iGPU: the IQ4_XS row is automatic with the Vulkan mode; the Q4_K_XL
+    # row is opt-in. Both run on the Docker Vulkan image (no native build).
     (
-        export QWEN4_MOCK_GPUS="" QWEN4_MOCK_RAM_GIB=29 QWEN4_MOCK_AMD_IGPU=1 QWEN4_MOCK_CPUFLAGS="avx avx2 fma f16c"
+        export QWEN4_MOCK_GPUS="" QWEN4_MOCK_RAM_GIB=33 QWEN4_MOCK_AMD_IGPU=1 QWEN4_MOCK_CPUFLAGS="avx avx2 fma f16c"
         local auto forced
         auto="$(AMD_IGPU_MODE=0 cmd_decide)"
         assert_eq "iGPU without Vulkan mode: no Qwen4" "$(jq -r '.use_qwen4' <<<"$auto")" "false"
         auto="$(AMD_IGPU_MODE=1 cmd_decide)"
         jq -e '.profile_id=="7940hs-vulkan-iq4" and .backend=="llama" and .quant=="UD-IQ4_XS" and .server.context==131072 and .server.kv=="q8_0" and .parallel_slots==1 and .server.parallel_slots==1 and .client.context_size==122880 and .client.max_output_tokens==8192 and .llama_native==null and (.docker.args|index("draft-mtp"))' <<<"$auto" >/dev/null \
             || die "FAIL iGPU Vulkan auto row: $(jq -c '{profile_id,backend,quant,server}' <<<"$auto")"
-        forced="$(OPENMONO_QWEN4_PROFILE=7940hs-vulkan cmd_decide)"
+        forced="$(AMD_IGPU_MODE=1 OPENMONO_QWEN4_PROFILE=7940hs-vulkan cmd_decide)"
         jq -e '.profile_id=="7940hs-vulkan" and .backend=="llama" and .use_qwen4==true and .quant=="UD-Q4_K_XL"
-            and .server.context==65536 and .server.parallel_slots==2 and .parallel_slots==2
-            and .package==null and (.argv|length==0)
-            and .llama_native.commit=="aa16847d7c49c1094d076dc8e1cdd2413b485a98"
-            and (.llama_native.args|index("draft-mtp")) and (.llama_native.args|index("--spec-draft-n-max"))
-            and (.reason|test("qwen4-brick.sh"))' <<<"$forced" >/dev/null \
-            || die "FAIL brick decision: $(jq -c '{profile_id,backend,quant,package,server}' <<<"$forced")"
-        assert_eq "brick native flag" "$(OPENMONO_QWEN4_PROFILE=7940hs-vulkan cmd_detect | sed -n 's/^QWEN4_LLAMA_NATIVE=//p')" "1"
-    ) || die "FAIL brick profile"
-    info "ok brick profiles (7940hs-vulkan-iq4 auto with Vulkan mode, 7940hs-vulkan opt-in native llama.cpp)"
+            and .server.context==65536 and .server.kv=="f16" and .server.parallel_slots==1 and .parallel_slots==1
+            and .client.context_size==57344 and .client.max_output_tokens==8192
+            and .package==null and (.argv|length==0) and .llama_native==null
+            and .docker.image_key=="llama_vulkan" and .docker.min_build==13119 and .docker.load_mode=="mmap"
+            and (.docker.args|index("draft-mtp")) and (.docker.args|index("--spec-draft-n-max"))
+            and (.reason|test("qwen4-brick")|not)' <<<"$forced" >/dev/null \
+            || die "FAIL Q4_K_XL iGPU decision: $(jq -c '{profile_id,backend,quant,package,server,docker}' <<<"$forced")"
+        assert_eq "Q4_K_XL iGPU load mode" "$(AMD_IGPU_MODE=1 OPENMONO_QWEN4_PROFILE=7940hs-vulkan cmd_detect | sed -n 's/^QWEN4_DOCKER_LOAD_MODE=//p')" "mmap"
+    ) || die "FAIL 7940HS iGPU profiles"
+    info "ok 7940HS iGPU profiles (7940hs-vulkan-iq4 auto with Vulkan mode, 7940hs-vulkan opt-in, both on the Docker Vulkan image)"
 
     info "self-test ok"
 }

@@ -569,14 +569,12 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
     package_file = None
     package_note = ""
     strata_unusable = ""
-    native_llama = str(chosen.get("backend") or "") == "llama" and bool(chosen.get("llama"))
-    # A Docker llama.cpp row (the iGPU Vulkan image): no Strata package, no CUDA either.
-    docker_llama = str(chosen.get("backend") or "") == "llama" and bool(chosen.get("docker")) and not native_llama
-    if native_llama or docker_llama:
-        # A native llama.cpp row (scripts/qwen4-brick.sh): no Strata package, no CUDA.
+    # A Docker llama.cpp row (the iGPU Vulkan image): no Strata package, no CUDA.
+    docker_llama = str(chosen.get("backend") or "") == "llama" and bool(chosen.get("docker"))
+    if docker_llama:
         force_source = False
         cmake = []
-        package_note = "native llama.cpp build" if native_llama else "llama.cpp Docker image"
+        package_note = "llama.cpp Docker image"
     elif force_source:
         package = "source"
         package_note = str(source.get("note") or "source build")
@@ -599,8 +597,7 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
     multi = table.get("strata_multigpu") or {}
     max_gpus = int(multi.get("max_gpus") or 2)
     strata_split = (
-        not native_llama
-        and len(rows) > 1
+        len(rows) > 1
         and bool(multi.get("supported"))
         and len(rows) <= max_gpus
         and not strata_unusable
@@ -615,7 +612,7 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
             f"Strata layer split {server['layer_split']} across {len(rows)} GPUs "
             f"({flag} {server['layer_split']})."
         )
-    elif len(rows) > 1 and backend == "strata" and not native_llama:
+    elif len(rows) > 1 and backend == "strata":
         backend = "llama"
         split = tensor_split(rows)
         llama_args = ["--split-mode", "layer", "--tensor-split", split]
@@ -634,15 +631,13 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
     if slow and overridden:
         bits.append("Warning: the disk looks slow for Strata expert streaming.")
     bits.append(str(chosen.get("summary") or ""))
-    if native_llama:
-        bits.append("Native llama.cpp row: build and serve with scripts/qwen4-brick.sh.")
     if package == "source":
         bits.append("Package: source build. Flags: " + " ".join(cmake))
     elif package:
         bits.append(f"Package: {package} ({package_file}).")
     if multi_note:
         bits.append(multi_note)
-    if missing and chosen.get("id") != "cpu-no-avx2" and not native_llama and not docker_llama:
+    if missing and chosen.get("id") != "cpu-no-avx2" and not docker_llama:
         bits.append(
             "AVX2 is missing, so the shipped binary is not used. "
             + str(source.get("note") or "")
@@ -681,8 +676,7 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
         "argv": server_argv(server) if backend == "strata" else [],
         "strata_setup_args": strata_setup_args(table, server, package, toolkit, rows) if backend == "strata" else [],
         "cuda_arch": cuda_arch(rows),
-        "llama_native": chosen.get("llama") if native_llama else None,
-        "docker": chosen.get("docker") if backend == "llama" and not native_llama else None,
+        "docker": chosen.get("docker") if backend == "llama" else None,
         "mtp_drafter": mtp_drafter(table, server) if backend == "strata" else None,
         "strata_version": table.get("strata_version"),
         "engine": table.get("engine"),
@@ -717,12 +711,12 @@ def shell_assignments(decision: dict) -> str:
         f"QWEN4_GPU_COUNT={int(decision.get('gpu_count') or 0)}",
         f"QWEN4_REASON={shlex.quote(str(decision.get('reason') or ''))}",
         f"QWEN4_CMAKE_FLAGS={shlex.quote(' '.join(decision.get('cmake_flags') or []))}",
-        f"QWEN4_LLAMA_NATIVE={'1' if decision.get('llama_native') else '0'}",
         f"QWEN4_KV={shlex.quote(str(server.get('kv') or ''))}",
         f"QWEN4_PARALLEL_SLOTS={int(decision.get('parallel_slots') or 1)}",
         f"QWEN4_DOCKER_ARGS={shlex.quote(' '.join(docker.get('args') or []))}",
         f"QWEN4_DOCKER_ENV={shlex.quote(' '.join(f'{k}={v}' for k, v in (docker.get('env') or {}).items()))}",
         f"QWEN4_DOCKER_MIN_BUILD={int(docker.get('min_build') or 0)}",
+        f"QWEN4_DOCKER_LOAD_MODE={shlex.quote(str(docker.get('load_mode') or ''))}",
         f"SLOW_DISK={slow}",
         f"QWEN4_FORCE_LLAMA={force_llama}",
         f"CAN_QWEN4={use}",

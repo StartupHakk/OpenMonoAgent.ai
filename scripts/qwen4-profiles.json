@@ -580,17 +580,25 @@
       "id": "7940hs-vulkan",
       "status": "tested",
       "auto": false,
-      "summary": "Ryzen 9 7940HS with the Radeon 780M iGPU and about 30 GB RAM (a brick). Opt-in only (--qwen4-profile=7940hs-vulkan): never auto-selected. Documented floor 32 reported GiB: at 28 GiB, UD-Q4_K_XL at 65536 with f16 KV ran the host out of memory on a 32K prefill (the iGPU's GTT memory is not counted by a container memory cap). The automatic iGPU row is 7940hs-vulkan-iq4. Tested 7 Dec 2026 on two 7940HS boxes with llama.cpp aa16847d7 (b13085) built natively with Vulkan, UD-Q4_K_XL, MTP draft depth 1 (the model's own MTP head), 2 slots of 32K (context 65536), f16 KV, flash attention on, per-layer token embeddings on the CPU, reasoning off. Decode 30 / 27 tok/s short / code, 26 after 4K, 21 after 16K, MTP acceptance 83 to 86%, HumanEval 19/20, tools 48/50. Depth 2 is faster on short and code prompts (34 to 35 / 32 to 33) but slower after 4K (21 to 26 vs 26 to 30), so depth 1 is the agent setting. No ghcr Vulkan image exists for this build, so scripts/qwen4-brick.sh builds and serves it.",
+      "summary": "Ryzen 9 7940HS with the Radeon 780M iGPU, the iGPU (Vulkan) mode picked at setup (AMD_IGPU_MODE=1), and 32 or more reported GiB. Opt-in only (--qwen4-profile=7940hs-vulkan): never auto-selected; the automatic iGPU row is 7940hs-vulkan-iq4. Served by the same Docker Vulkan path and image as that row (upstream llama.cpp ghcr.io/ggml-org/llama.cpp:server-vulkan-b13119, the llama_vulkan pin). UD-Q4_K_XL, context 65536 in one slot (-np 1), f16 KV, the model's own MTP head at draft depth 1 (--spec-type draft-mtp --spec-draft-n-max 1), flash attention on, per-layer token embeddings on the CPU, vision off, reasoning off, GGML_VK_ALLOW_GRAPHICS_QUEUE=1, model loaded with mmap (--load-mode mmap --lazy-mode on: b13119 no longer accepts --no-mmap). Tested 9 Dec 2026 on b13119 with 2 slots (-np 2) on the same 65536 context: every flag accepted, decode 28 tok/s code and 23 creative, tool calls valid. Documented floor 32 reported GiB: at 28 GiB a 32K prefill ran the host out of memory (the iGPU's GTT memory is not counted by a container memory cap). Earlier native-build numbers (llama.cpp b13085, 2 slots of 32K): decode 30 / 27 tok/s short / code, 26 after 4K, 21 after 16K, MTP acceptance 83 to 86%, HumanEval 19/20, tools 48/50; depth 2 was faster on short and code prompts but slower after 4K, so depth 1 is the agent setting.",
       "backend": "llama",
-      "match": {"amd_igpu": true, "ram_gib_min": 32},
-      "client": {"context_size": 24576, "max_output_tokens": 6144, "max_concurrent_requests": 2, "parallel_slots": 2},
+      "match": {"amd_igpu": true, "amd_igpu_mode": true, "ram_gib_min": 32},
+      "client": {"context_size": 57344, "max_output_tokens": 8192, "max_concurrent_requests": 1, "parallel_slots": 1},
       "server": {
         "quant": "UD-Q4_K_XL",
         "context": 65536,
         "kv": "f16",
-        "parallel_slots": 2
+        "parallel_slots": 1
       },
-      "llama": {
+      "docker": {
+        "image_key": "llama_vulkan",
+        "min_build": 13119,
+        "load_mode": "mmap",
+        "env": {"GGML_VK_ALLOW_GRAPHICS_QUEUE": "1"},
+        "args": ["--spec-type", "draft-mtp", "--spec-draft-n-max", "1", "--lazy-mode", "on", "-ot", "per_layer_token_embd=CPU", "--no-mmproj", "-cram", "2048", "--batch-size", "2048", "--ubatch-size", "512"]
+      },
+      "source_build": {
+        "note": "Legacy manual path, not used by install: scripts/qwen4-brick.sh builds this llama.cpp commit natively and serves the row with it.",
         "repo": "https://github.com/ggml-org/llama.cpp.git",
         "commit": "aa16847d7c49c1094d076dc8e1cdd2413b485a98",
         "tag": "b13085",

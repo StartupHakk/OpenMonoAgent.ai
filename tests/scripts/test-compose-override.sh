@@ -324,6 +324,17 @@ OM_LLAMA_VERSIONS_FILE="$T/versions-pinned.json" \
 check_eq "fork pinned b11800: --spec-type emitted" "1" "$(count_occurrences "$T/fork-pinned.txt" ':+--spec-type')"
 check_eq "fork pinned b11800: no warnings" "" "$(cat "$T/fork-pinned.err")"
 
+# ── (x) Vulkan model loading: --no-mmap before b10875, --load-mode from then ──
+# llama.cpp b10875 replaced --mmap/--no-mmap with --load-mode and rejects --no-mmap.
+vk() { om_llama_command_lines vulkan 65536 "$@" 2>/dev/null; }
+check_eq "vulkan, no image: --no-mmap kept" "1" "$(vk | grep -cx -- '      --no-mmap')"
+check_eq "vulkan b10874: --no-mmap" "1" "$(vk q8_0 q8_0 8 ghcr.io/ggml-org/llama.cpp:server-vulkan-b10874 | grep -cx -- '      --no-mmap')"
+check_eq "vulkan b10875: --load-mode none" "1" "$(vk q8_0 q8_0 8 ghcr.io/ggml-org/llama.cpp:server-vulkan-b10875 | grep -cxF -- '      --load-mode ${LLAMA_LOAD_MODE:-none}')"
+check_eq "vulkan b13119: no --no-mmap" "0" "$(vk q8_0 q8_0 8 ghcr.io/ggml-org/llama.cpp:server-vulkan-b13119 | grep -c -- '--no-mmap')"
+check_eq "vulkan b13119 mmap row: --load-mode mmap" "1" "$(vk f16 f16 8 ghcr.io/ggml-org/llama.cpp:server-vulkan-b13119 mmap | grep -cxF -- '      --load-mode ${LLAMA_LOAD_MODE:-mmap}')"
+check_eq "vulkan kv defaults follow the arguments" "2" "$(vk f16 f16 8 ghcr.io/ggml-org/llama.cpp:server-vulkan-b13119 | grep -cE -- '--cache-type-[kv] \$\{KV_CACHE_[KV]:-f16\}')"
+check_eq "vulkan prism (unknown build): --no-mmap" "1" "$(OM_LLAMA_VERSIONS_FILE="$T/versions-unknown.json" vk q8_0 q8_0 8 startuphakk/prism-llama.cpp_vulkan:latest | grep -cx -- '      --no-mmap')"
+
 # The shipped catalog carries the pin key.
 command -v jq >/dev/null 2>&1 && {
     jq -e 'has("prism_upstream_build")' "$REPO_DIR/versions.json" >/dev/null \

@@ -113,8 +113,8 @@ qwen4_apply_backend() {
         MODEL_ACCURACY="qwen4"
         _MODEL_LABEL="Qwen4-35B-A3B ${QWEN4_QUANT_LABEL:-${QWEN4_QUANT:-}}"
         QWEN4_LLAMA=1
-        if [ "${QWEN4_LLAMA_NATIVE:-0}" = "1" ]; then
-            info "Profile ${QWEN4_PROFILE:-} is a native llama.cpp row (MTP, 2 slots). Build and serve it with: bash scripts/qwen4-brick.sh fetch && bash scripts/qwen4-brick.sh build && bash scripts/qwen4-brick.sh serve"
+        if [ -n "${QWEN4_DOCKER_ARGS:-}" ] && [ "${AMD_IGPU_MODE:-0}" != "1" ]; then
+            warn "Profile ${QWEN4_PROFILE:-} runs on the iGPU (Vulkan) stack, but setup picked CPU only. Re-run setup and pick the iGPU (Vulkan) mode."
         fi
         STRATA_FLAVOR=""
         export QWEN4_LLAMA
@@ -877,7 +877,7 @@ if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" != "strata" ]; then
 
     if [ "${QWEN4_LLAMA:-0}" = "1" ]; then
         info "Qwen4 on llama.cpp (${QWEN4_PROFILE:-}, ${QWEN4_STATUS:-}). ${QWEN4_REASON:-}"
-        if ! QWEN4_MODEL_DIR="$MODEL_DIR" bash "$SCRIPT_DIR/qwen4.sh" prepare; then
+        if ! QWEN4_MODEL_DIR="$MODEL_DIR" OPENMONO_QWEN4_PROFILE="${OPENMONO_QWEN4_PROFILE:-}" bash "$SCRIPT_DIR/qwen4.sh" prepare; then
             die "Qwen4 weight download failed. Retry: bash scripts/qwen4.sh prepare"
         fi
     fi
@@ -1225,12 +1225,13 @@ elif [ "${AMD_IGPU_MODE:-0}" = "1" ]; then
     # draft (MTP) flags and environment go into this override; slots are set above.
     _QWEN4_VK_ARGS=""
     _QWEN4_VK_ENV=""
-    if [ "${QWEN4_LLAMA:-0}" = "1" ] && [ "${QWEN4_LLAMA_NATIVE:-0}" != "1" ] && [ -n "${QWEN4_DOCKER_ARGS:-}" ]; then
+    _VK_KV="q8_0"
+    _VK_LOAD_MODE="none"
+    if [ "${QWEN4_LLAMA:-0}" = "1" ] && [ -n "${QWEN4_DOCKER_ARGS:-}" ]; then
         [ "${QWEN4_CONTEXT:-0}" -gt 0 ] && _CTX="$QWEN4_CONTEXT"
         _QWEN4_VK_ARGS="$QWEN4_DOCKER_ARGS"
-        if [ -n "${QWEN4_KV:-}" ] && [ "$QWEN4_KV" != "q8_0" ]; then
-            _QWEN4_VK_ARGS="$_QWEN4_VK_ARGS --cache-type-k $QWEN4_KV --cache-type-v $QWEN4_KV"
-        fi
+        _VK_KV="${QWEN4_KV:-q8_0}"
+        _VK_LOAD_MODE="${QWEN4_DOCKER_LOAD_MODE:-none}"
         for _kv_pair in ${QWEN4_DOCKER_ENV:-}; do
             _QWEN4_VK_ENV="${_QWEN4_VK_ENV}      - ${_kv_pair}
 "
@@ -1250,7 +1251,7 @@ elif [ "${AMD_IGPU_MODE:-0}" = "1" ]; then
                 info "docker/.env LLAMA_IMAGE: $_env_img → $_VULKAN_IMAGE (Qwen4 needs b${QWEN4_DOCKER_MIN_BUILD}+)"
             fi
         fi
-        info "Qwen4 on the iGPU: ${QWEN4_PROFILE:-}, context $_CTX, ${QWEN4_PARALLEL_SLOTS:-1} slots, image $_VULKAN_IMAGE"
+        info "Qwen4 on the iGPU: ${QWEN4_PROFILE:-}, context $_CTX, ${QWEN4_PARALLEL_SLOTS:-1} slot(s), KV $_VK_KV, load mode $_VK_LOAD_MODE, image $_VULKAN_IMAGE"
     fi
 
     cat > "$OVERRIDE_FILE" <<EOF
@@ -1273,17 +1274,17 @@ $(om_llama_api_key_env_lines)
       - GGML_VULKAN_DEVICE=0
       - RADV_PERFTEST=compute
 ${_QWEN4_VK_ENV}    command: >
-$(om_llama_command_lines vulkan "$_CTX" q8_0 q8_0 8 "$_VULKAN_IMAGE")${_QWEN4_VK_ARGS:+
+$(om_llama_command_lines vulkan "$_CTX" "$_VK_KV" "$_VK_KV" 8 "$_VULKAN_IMAGE" "$_VK_LOAD_MODE")${_QWEN4_VK_ARGS:+
       ${_QWEN4_VK_ARGS}}
 EOF
     ok "AMD iGPU override written"
-    printf "     ${DIM}model: $MODEL_NAME  ·  ctx: $(( _CTX / 1024 ))k  ·  kv: q8_0  ·  gpu-layers: 99  ·  vision: ${MODEL_MMPROJ:-disabled}${NC}\n"
+    printf "     ${DIM}model: $MODEL_NAME  ·  ctx: $(( _CTX / 1024 ))k  ·  kv: $_VK_KV  ·  gpu-layers: 99  ·  vision: ${MODEL_MMPROJ:-disabled}${NC}\n"
     printf "     ${DIM}config: $OVERRIDE_FILE  (restart: docker compose up -d llama-server)${NC}\n"
 
     printf "\n  ${BOLD}${CYAN}Tuning knobs (docker/.env, then: docker compose up -d llama-server)${NC}\n"
     printf "     ${DIM}CTX_SIZE=N        up to 196608 (GTT limits: ~28GB system RAM as VRAM)${NC}\n"
     printf "     ${DIM}KV_CACHE_K/V      f16 (best) → q8_0 → q5_1 → q4_1 → q4_0 (least RAM)${NC}\n"
-    printf "     ${DIM}--no-mmap         prevents kernel double-mapping with GTT allocation${NC}\n"
+    printf "     ${DIM}LLAMA_LOAD_MODE   none (no mmap: no double-mapping with GTT) or mmap (b10875+ images)${NC}\n"
 
     printf "\n  ${BOLD}${CYAN}Swapping models${NC}\n"
     printf "     ${DIM}Any GGUF works — different family or a different quant of this model${NC}\n"

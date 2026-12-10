@@ -139,7 +139,10 @@ openmono setup --cpu     # force CPU
 > mode and 28 reported GiB or more, setup installs Qwen4-35B-A3B UD-IQ4_XS
 > (`7940hs-vulkan-iq4`) on the pinned upstream Vulkan image (`server-vulkan-b13119`)
 > with one 128k slot and the MTP draft flags; below 28 GiB it keeps Bonsai. The
-> UD-Q4_K_XL native build stays opt-in (`--qwen4-profile=7940hs-vulkan`, 32 GiB+).
+> UD-Q4_K_XL row stays opt-in (`--qwen4-profile=7940hs-vulkan`, 32 GiB+) and runs on
+> the same image: one 64k slot, f16 KV, MTP draft depth 1. On b10875+ images the
+> override uses `--load-mode` (`LLAMA_LOAD_MODE` in `docker/.env`: `none` by default,
+> `mmap` on the Q4_K_XL row) because those builds refuse `--no-mmap`.
 
 > [!NOTE]
 > You may see a `.NET SDK not installed` warning at the start of Phase 2 — safe to ignore. The SDK was just installed but the current shell session hasn't loaded it yet.

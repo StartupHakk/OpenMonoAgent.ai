@@ -114,7 +114,8 @@ A box running the Bonsai (Prism) backend is detected by the `MODEL_NAME` in
 the `prism_cuda` / `prism_vulkan` catalog keys (not the stock `llama_*` keys)
 and **never** replaces a live Prism image with a stock llama.cpp image — the
 stock image rejects the ternary packings and the `--no-mmap` flag that the
-override passes, which would crash-loop the box.
+Prism override passes, which would crash-loop the box. (Stock Vulkan overrides
+use `--load-mode` instead: llama.cpp b10875 and newer refuse `--no-mmap`.)
 
 **What `openmono upgrade` does (in order):**
 

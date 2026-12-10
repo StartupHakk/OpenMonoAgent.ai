@@ -57,6 +57,11 @@
 # Build numbers: stock images carry it in the tag (server-cuda-b12110). Fork
 # images (Prism) record their upstream base in versions.json as
 # "prism_upstream_build"; "unknown" (the default) skips every gated flag.
+# llama.cpp b10875 replaced --mmap / --no-mmap / --mlock with --load-mode and
+# rejects --no-mmap from then on ("invalid argument"), so the Vulkan command
+# uses --load-mode on those builds.
+OM_LLAMA_LOAD_MODE_BUILD=10875
+
 OM_LLAMA_FLAG_FLOORS=(
     "LLAMA_SPEC_TYPE:--spec-type:11723"
     "LLAMA_CACHE_RAM:--cache-ram:10969"
@@ -97,24 +102,28 @@ om_llama_flag_supported() {
     [[ "$build" =~ ^[0-9]+$ ]] && (( build >= floor ))
 }
 
-# om_llama_command_lines <variant> <ctx> [kv_k] [kv_v] [threads] [image]
+# om_llama_command_lines <variant> <ctx> [kv_k] [kv_v] [threads] [image] [load_mode]
 #
 #   variant  cuda | vulkan | cpu
 #   ctx      default --ctx-size (installer-computed context budget)
-#   kv_k     default --cache-type-k for cuda (others bake q8_0)
-#   kv_v     default --cache-type-v for cuda
+#   kv_k     default --cache-type-k for cuda and vulkan (cpu bakes q8_0)
+#   kv_v     default --cache-type-v for cuda and vulkan
 #   threads  default --threads for cuda/cpu (vulkan bakes 8; cpu callers pass
 #            the physical-core count)
 #   image    optional image ref; when given, flags the image's build does not
 #            support are omitted (see OM_LLAMA_FLAG_FLOORS). Without it every
 #            knob line is emitted, as before.
+#   load_mode vulkan only: default --load-mode (none|mmap|...) for images at
+#            or after b10875, where llama.cpp replaced --mmap/--no-mmap with
+#            --load-mode and refuses --no-mmap. "none" (the default) is the old
+#            --no-mmap behaviour. Older, unknown (Prism) or no image: --no-mmap.
 #
 # Prints the llama-server command: argument lines, one per line, 6-space
 # indented to match the `command: >` block shape. The optional-knob lines are
 # identical for every variant — that equality is asserted by the test.
 om_llama_command_lines() {
     local variant="$1" ctx="$2"
-    local kv_k="${3:-q8_0}" kv_v="${4:-q8_0}" threads="${5:-8}" image="${6:-}"
+    local kv_k="${3:-q8_0}" kv_v="${4:-q8_0}" threads="${5:-8}" image="${6:-}" load_mode="${7:-none}"
 
     cat <<EOF
       --model /models/\${MODEL_NAME}
@@ -139,17 +148,21 @@ EOF
         vulkan)
             # -ngl and --n-gpu-layers are both passed: harmless duplicate that
             # predates this lib — kept so regenerated overrides stay identical.
-            cat <<'EOF'
-      --no-mmap
-      --threads ${LLAMA_THREADS:-8}
-      --threads-batch ${LLAMA_THREADS:-8}
-      --batch-size ${LLAMA_BATCH:-512}
-      --ubatch-size ${LLAMA_UBATCH:-256}
-      -ngl ${N_GPU_LAYERS:-99}
-      --n-gpu-layers ${N_GPU_LAYERS:-99}
-      --flash-attn ${LLAMA_FLASH_ATTN:-on}
-      --cache-type-k ${KV_CACHE_K:-q8_0}
-      --cache-type-v ${KV_CACHE_V:-q8_0}
+            if [[ -n "$image" ]] && om_llama_flag_supported "$OM_LLAMA_LOAD_MODE_BUILD" "$(om_llama_image_build "$image")"; then
+                printf '      --load-mode ${LLAMA_LOAD_MODE:-%s}\n' "$load_mode"
+            else
+                printf '      --no-mmap\n'
+            fi
+            cat <<EOF
+      --threads \${LLAMA_THREADS:-8}
+      --threads-batch \${LLAMA_THREADS:-8}
+      --batch-size \${LLAMA_BATCH:-512}
+      --ubatch-size \${LLAMA_UBATCH:-256}
+      -ngl \${N_GPU_LAYERS:-99}
+      --n-gpu-layers \${N_GPU_LAYERS:-99}
+      --flash-attn \${LLAMA_FLASH_ATTN:-on}
+      --cache-type-k \${KV_CACHE_K:-${kv_k}}
+      --cache-type-v \${KV_CACHE_V:-${kv_v}}
 EOF
             ;;
         cpu)
