@@ -324,6 +324,12 @@ OM_LLAMA_VERSIONS_FILE="$T/versions-pinned.json" \
 check_eq "fork pinned b11800: --spec-type emitted" "1" "$(count_occurrences "$T/fork-pinned.txt" ':+--spec-type')"
 check_eq "fork pinned b11800: no warnings" "" "$(cat "$T/fork-pinned.err")"
 
+# ── (xi) install.sh override heredocs: no unescaped backquote (it would run
+# the hint as a command while the file is written) ─────────────────────────
+bq="$(awk '/cat > "\$OVERRIDE_FILE" <<EOF/{f=1; next} f && /^EOF$/{f=0} f && /(^|[^\\])`/{print FILENAME":"NR": "$0}' "$REPO_DIR/scripts/install.sh")"
+check_eq "install.sh override heredocs: no unescaped backquotes" "" "$bq"
+check_eq "install.sh: three override heredocs checked" "3" "$(grep -c 'cat > "$OVERRIDE_FILE" <<EOF' "$REPO_DIR/scripts/install.sh")"
+
 # ── (x) Vulkan model loading: --no-mmap before b10875, --load-mode from then ──
 # llama.cpp b10875 replaced --mmap/--no-mmap with --load-mode and rejects --no-mmap.
 vk() { om_llama_command_lines vulkan 65536 "$@" 2>/dev/null; }

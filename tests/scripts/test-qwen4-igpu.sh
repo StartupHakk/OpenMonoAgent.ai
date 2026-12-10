@@ -103,8 +103,8 @@ gen_override() { # <dir> qwen4|stock [profile]
     blk="$(awk '/_VULKAN_IMAGE="\$\(vp_effective_image llama_vulkan llama\)"/{f=1} f{print} /ok "AMD iGPU override written"/{if(f)exit}' "$REPO/scripts/install.sh")"
     (
         info(){ :; }; warn(){ echo "WARN $*" >&2; }; ok(){ :; }; detail(){ :; }; die(){ echo "DIE $*" >&2; exit 1; }
-        # The override header has a backquoted `docker compose` hint that the heredoc runs.
-        docker(){ :; }
+        # The override header's `docker compose` hint must stay text: record any call.
+        docker(){ echo "DOCKER_CALLED $*" >&2; }
         # shellcheck source=/dev/null
         source "$REPO/scripts/lib/llama-compose.sh"
         om_llama_api_key_env_lines() { printf '      - LLAMA_ARG_API_KEY_FILE=/run/secrets/llama_api_key\n'; }
@@ -137,6 +137,8 @@ grep -qx 'GGML_VK_ALLOW_GRAPHICS_QUEUE=1' <<<"$envs" && ok "override env has GGM
 grep -qx 'LLAMA_IMAGE=ghcr.io/ggml-org/llama.cpp:server-vulkan-b13119' "$tdir/.env" \
     && ok "an older LLAMA_IMAGE in docker/.env is moved to b13119" || bad "docker/.env LLAMA_IMAGE: $(grep LLAMA_IMAGE "$tdir/.env")"
 grep -q WARN "$tdir/err" && bad "unexpected warning: $(cat "$tdir/err")" || ok "no build warning with the pinned image"
+grep -q DOCKER_CALLED "$tdir/err" && bad "writing the override ran docker: $(grep DOCKER_CALLED "$tdir/err")" || ok "writing the override runs no docker command"
+grep -qxF '# `docker compose up -d llama-server`.' "$ov" && ok "override keeps the docker compose hint as text" || bad "override hint line missing"
 # b13119 refuses --no-mmap (llama.cpp b10875 replaced it with --load-mode); the row was measured with mmap + lazy on.
 [[ "$cmd" == *'--load-mode ${LLAMA_LOAD_MODE:-mmap}'* && "$cmd" == *'--lazy-mode on'* && "$cmd" != *--no-mmap* ]] \
     && ok "IQ4 override: --load-mode mmap --lazy-mode on, no --no-mmap" || bad "IQ4 override load mode: $cmd"
