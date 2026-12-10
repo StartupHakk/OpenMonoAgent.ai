@@ -425,8 +425,10 @@ def server_argv(server: dict | None) -> list[str]:
         "--max-context", str(server.get("context")),
         "--prefill", str(server.get("prefill")),
         "--spec", str(server.get("spec")),
-        "--spec-min-p", str(server.get("spec_min_p")),
     ]
+    # A row with the draft layer on may leave spec_min_p out: Strata forces 0.5 then.
+    if server.get("spec_min_p") is not None:
+        argv += ["--spec-min-p", str(server["spec_min_p"])]
     if server.get("expert_cache") is not None:
         argv += ["--expert-cache", str(server["expert_cache"])]
     if server.get("vram_reserve_mib") is not None:

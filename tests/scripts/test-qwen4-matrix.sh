@@ -77,8 +77,8 @@ got="$(jq -r '.args as $a | ($a|index("--resident-budget-gib")) as $i | ($a|inde
 rm -rf "$tdir"
 
 # Draft layer: Strata 0.2.28+ skips it for files already on disk unless asked by name,
-# so every row with a spec asks for --mtp on; 24gb-ram32 was measured with it off.
-for case in "24576:64:24gb-ram64:on" "24576:30:24gb-ram32:off" "24576:16:24gb-ram-low:on" "8192:30:8gb-ram32:on" "12288:16:12gb-ram16:on"; do
+# so every row with a spec asks for --mtp on (24gb-ram32 too, measured on at spec 4).
+for case in "24576:64:24gb-ram64:on" "24576:30:24gb-ram32:on" "24576:16:24gb-ram-low:on" "8192:30:8gb-ram32:on" "12288:16:12gb-ram16:on"; do
     IFS=: read -r v r want_id want_mtp <<<"$case"
     out="$(QWEN4_MOCK_GPUS="NVIDIA Test GPU,$v,8.6" QWEN4_MOCK_RAM_GIB="$r" QWEN4_MOCK_CUDA=13.0 bash "$REPO/scripts/qwen4.sh" decide 2>/dev/null)"
     got="$(jq -r '[.profile_id, ((.strata_setup_args|index("--mtp")) as $m | .strata_setup_args[$m+1])] | map(tostring) | join(",")' <<<"$out")"

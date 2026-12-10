@@ -1061,11 +1061,11 @@ cmd_self_test() {
 
     # 24 GB-class GPU below the tested 64 GB RAM bar. RAM is reported GiB (a 32 GB
     # box reports ~30). 28-55 is 24gb-ram32 (tested under a 28 GiB memory cap: the 64 GB
-    # block plus a resident budget from RAM, 16 across the band);
+    # block with MTP on at spec 4, plus a resident budget from RAM, 16 across the band);
     # under 28 is 24gb-ram-low with no RAM floor and a resident budget sized from RAM.
     export QWEN4_MOCK_RAM_GIB=44
     run_case "ram48" 24gb-ram32 tested UD-Q4_K_XL strata \
-        '.server.expert_cache=="auto" and .server.context==262144 and .server.prefill==8192 and .server.ple_io=="ram" and .server.spec==2 and .server.mtp_mode=="off" and (.strata_setup_args|index("--mtp")) as $m | .strata_setup_args[$m+1]=="off" and .server.stream_experts==true and .server.resident_budget_gib==16 and (.server|has("resident_budget_from_ram")|not)'
+        '.server.expert_cache=="auto" and .server.context==262144 and .server.prefill==8192 and .server.ple_io=="ram" and .server.spec==4 and (.server|has("mtp_mode")|not) and (.server.spec_min_p==null) and (.argv|index("--spec-min-p")|not) and (.strata_setup_args|index("--mtp")) as $m | .strata_setup_args[$m+1]=="on" and .server.stream_experts==true and .server.resident_budget_gib==16 and (.server|has("resident_budget_from_ram")|not)'
     export QWEN4_MOCK_RAM_GIB=30
     run_case "ram30" 24gb-ram32 tested UD-Q4_K_XL strata \
         '.server.context==262144 and .server.resident_budget_gib==16 and (.argv|index("--resident-budget-gib")) as $i | .argv[$i+1]=="16" and (.strata_setup_args|index("--resident-budget-gib")) as $j | .strata_setup_args[$j+1]=="16"'
