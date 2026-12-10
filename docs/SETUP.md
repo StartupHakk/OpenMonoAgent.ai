@@ -302,7 +302,7 @@ Intel Macs have no Metal GPU and no unified memory, so native inference is unsup
 
 ## Qwen4-35B-A3B
 
-OpenMonoAgent.ai installs Qwen4 when `scripts/qwen4.sh` matches a row in `scripts/qwen4-profiles.json`. The tested rows are one 24 GB-class GPU with 64 GB-class RAM, one 24 GB-class GPU with 32-48 GB-class RAM (`24gb-ram32`, the draft layer on at spec 4, measured under a 28 GiB memory cap: decode at 30K 204 tok/s (144 with the draft layer off), prefill 5155 tok/s at 30K, with resident budget 16 GiB), one 12 GB-class GPU with 16 GB-class RAM (`12gb-ram16`), one 8 GB-class GPU with 32 GB-class RAM, and two 32 GB-class GPUs (`2x32gb`, Strata `--layer-split auto`, cuda12 on V100 sm_70). Larger single-card RAM and VRAM tiers scale the expert cache, resident budget, context, and quant, and are marked `untested, estimated`. Force a row:
+OpenMonoAgent.ai installs Qwen4 when `scripts/qwen4.sh` matches a row in `scripts/qwen4-profiles.json`. The tested rows are one 24 GB-class GPU with 64 GB-class RAM, one 24 GB-class GPU with 32-48 GB-class RAM (`24gb-ram32`, the draft layer on at spec 4, measured under a 28 GiB memory cap: decode at 30K 204 tok/s (144 with the draft layer off), prefill about 5090 tok/s at 30K, with resident budget 16 GiB), one 12 GB-class GPU with 16 GB-class RAM (`12gb-ram16`), one 8 GB-class GPU with 32 GB-class RAM, and two 32 GB-class GPUs (`2x32gb`, Strata `--layer-split auto`, cuda12 on V100 sm_70). Larger single-card RAM and VRAM tiers scale the expert cache, resident budget, context, and quant, and are marked `untested, estimated`. Force a row:
 
 ```bash
 openmono setup --model=qwen4
