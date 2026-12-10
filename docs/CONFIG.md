@@ -56,12 +56,15 @@ overrides it for a single run.
 | Command | Description |
 |---------|-------------|
 | `openmono upgrade` | Reconcile all installable components to their pinned versions |
+| `openmono upgrade --check` | Report what would change (components and a new default model) without applying it |
+| `openmono upgrade --switch-model` | Switch to this hardware's new default model without asking |
 
 `openmono upgrade` is a **component-aware reconciler**. It checks the repo
 code for updates, then ensures every installable component on the box matches
 its pinned version. It only updates components that are actually installed;
-it never touches user state (settings.json, relay.json, frpc.toml, API keys,
-model GGUF files).
+it never touches relay.json, frpc.toml or API keys, and it changes the model
+(settings.json model choices, model GGUF files) only after you say yes (see
+"New default model" below).
 
 **Pinned components:**
 
@@ -121,20 +124,70 @@ for `--load-mode ${LLAMA_LOAD_MODE:-none}`, or the saved Qwen4 780M row's mode,
 after a timestamped `.bak` copy beside it; Prism and unknown builds are left
 alone.)
 
+**New default model:**
+
+A release can change what a fresh `openmono setup` installs on a machine (for
+example Qwen4-35B-A3B UD-IQ4_XS on a Radeon 780M iGPU with 28 GiB or more). An
+upgraded box keeps its model unless you agree to switch, because moving the
+llama.cpp image and config underneath the old model is what can break a box.
+Right after the code pull, before any component is touched, `openmono upgrade`
+asks the selector setup uses (`scripts/qwen4.sh decide` over
+`scripts/qwen4-profiles.json`) what it would install here, and compares that
+with the installed model or Qwen4 profile:
+
+- **Unchanged:** nothing new happens.
+- **Changed, on a terminal:** it shows the current model, the new one, the
+  download size and why, and asks `Switch to the new model now? [y/N]`
+  (default No). A Qwen4 Strata box on its row but without the draft layer
+  (MTP) is offered the draft layer the same way.
+- **Yes (or `--switch-model`):** the new model is downloaded first through
+  setup's own prepare path (for Qwen4 Strata rows including the draft layer)
+  while the current server keeps running. A failed download restores every
+  state file and leaves the box as it was. Then the image, model and config
+  switch together, with one restart, and the server is checked.
+- **No, or no terminal:** the model stays, the usual image + config refresh
+  (with the `--no-mmap` repair) runs, and one line names the command to switch
+  later: `openmono upgrade --switch-model`. A No is remembered for that model,
+  so the next upgrade does not ask again (`--switch-model` still works).
+  `OPENMONO_UPGRADE_INTERACTIVE=0` never asks; `=1` asks without a terminal.
+- **Locked:** a pinned `llama` (or `strata`) component in
+  `~/.openmono/versions.json` also locks its model. Upgrade says so and does
+  not offer the switch until it is unlocked.
+- **A different backend:** a switch that would move the box between
+  llama.cpp and Strata (or off the RTX 3060 Strata CLI profile) is left to
+  `openmono setup`; upgrade prints that command.
+
+If you upgrade from a version without this check, the upgrade that brings it
+in still runs the old code; run `openmono upgrade` once more to get the
+question.
+
+**Health check and rollback:**
+
+After any llama-server or Strata restart, upgrade waits for `/health`
+(`OPENMONO_UPGRADE_HEALTH_TIMEOUT`, default 600 s, for large models) and
+sends a one-token completion. On a failure it restores the previous image tag
+and the `.bak.<timestamp>` copies of `docker/.env`, the override and (after a
+model switch) `settings.json` and the Qwen4 state files, restarts once more,
+and reports the component as `rolled back` in the final report. The backups
+stay beside the files.
+
 **What `openmono upgrade` does (in order):**
 
 1. Pulls the latest code from the current branch (skipped if already current,
    but the reconciler still runs).
 2. Seeds the box lock file if missing.
-3. Reports which components are user-locked (skipped).
-4. Refreshes frpc to the pinned version (Homebrew on macOS, binary download on
+3. Checks for a new default model; asks, and on yes downloads it (see above).
+4. Reports which components are user-locked (skipped).
+5. Refreshes frpc to the pinned version (Homebrew on macOS, binary download on
    Linux).
-5. Refreshes the llama-server image to the pinned ref (pulls + force-recreates
-   the container).
-6. Refreshes caddy and searxng images (if installed).
-7. Re-applies inference config from settings.json to `docker/.env` (if drifted).
-8. Prints a component report: `updated`, `up to date`, `locked (skipped)`,
-   or `skipped (run manually)`.
+6. Refreshes the llama-server image to the pinned ref (pulls + force-recreates
+   the container, then the health check), or applies the accepted model switch
+   (image + model + config, one restart, then the health check).
+7. Refreshes caddy and searxng images (if installed).
+8. Applies an accepted Qwen4 Strata switch (one restart, then the health check).
+9. Re-applies inference config from settings.json to `docker/.env` (if drifted).
+10. Prints a component report: `updated`, `up to date`, `locked (skipped)`,
+    `skipped (run manually)` or `rolled back`.
 
 The agent Docker image is **rebuilt only when code has actually changed**; if
 the code is already at the upstream pin, no rebuild occurs.

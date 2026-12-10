@@ -244,7 +244,7 @@ openmono stop       # stop everything
 openmono restart    # restart the inference server
 openmono status     # container · model status
 openmono logs       # tail live inference logs
-openmono upgrade    # reconcile all components to pinned versions
+openmono upgrade    # reconcile all components to pinned versions (asks before a new default model)
 openmono help       # list all commands
 ```
 
