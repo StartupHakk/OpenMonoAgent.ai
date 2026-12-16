@@ -77,6 +77,23 @@ public sealed partial class WebFetchTool : ToolBase
         Timeout = TimeSpan.FromSeconds(90),
     };
 
+    // Test seam: stub the direct fetch so a non-blocked URL can fail fast
+    // without dialing it. Null in production — the guarded static client is used.
+    // The scrape client stays real; tests point it at a local gateway.
+    private readonly HttpClient? _directOverride;
+
+    public WebFetchTool()
+        : this(null)
+    {
+    }
+
+    internal WebFetchTool(HttpMessageHandler? directHandler)
+    {
+        _directOverride = directHandler is null
+            ? null
+            : new HttpClient(directHandler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(30) };
+    }
+
     public override IReadOnlyList<Capability> RequiredCapabilities(JsonElement input)
     {
         var url = input.TryGetProperty("url", out var u) ? u.GetString() : null;
@@ -100,6 +117,15 @@ public sealed partial class WebFetchTool : ToolBase
         // global web.gateway → legacy llm.endpoint), resolved per call.
         var routes = await GatewayCapabilities.EnabledRoutesAsync(context, GatewayCapabilities.WebService.Scrape, ct);
         var canScrape = routes.Count > 0;
+
+        // The scrape gateway fetches on our behalf. Apply the same address
+        // guard before any scrape route (render=true goes there first; a
+        // non-success direct fetch, including this guard's own refusal, would
+        // otherwise fall through to it). A blocked URL is never re-sent.
+        if (canScrape && await ResolvesToBlockedAddressAsync(uri, ct))
+            return ToolResult.Error(
+                $"Blocked: {url} resolves to a private, loopback, or link-local address — " +
+                "refusing to fetch (SSRF protection).");
 
         // Explicit render=true with a browser available: go straight to Scrapling
         // (the caller already asked for a browser) and fall back to plain HTTP on error.
@@ -214,7 +240,7 @@ public sealed partial class WebFetchTool : ToolBase
                     request.Headers.TryAddWithoutValidation(header.Name, header.Value.GetString());
             }
 
-            using var response = await Http.SendAsync(request, ct);
+            using var response = await (_directOverride ?? Http).SendAsync(request, ct);
             var statusCode = (int)response.StatusCode;
 
             if (!response.IsSuccessStatusCode)
@@ -241,6 +267,28 @@ public sealed partial class WebFetchTool : ToolBase
         catch (HttpRequestException ex)
         {
             return ToolResult.Error($"HTTP error fetching {url}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// True when <paramref name="uri"/> is a literal private/loopback/link-local
+    /// address, or DNS resolves it to one. A resolution failure is not a hit:
+    /// the direct fetch reports that, and a scrape route may still resolve a
+    /// public name this process cannot.
+    /// </summary>
+    private static async Task<bool> ResolvesToBlockedAddressAsync(Uri uri, CancellationToken ct)
+    {
+        if (IPAddress.TryParse(uri.Host.Trim('[', ']'), out var literal))
+            return IsBlockedAddress(literal);
+
+        try
+        {
+            var addresses = await Dns.GetHostAddressesAsync(uri.Host, ct);
+            return addresses.Length == 0 || addresses.Any(IsBlockedAddress);
+        }
+        catch (Exception ex) when (ex is SocketException or ArgumentException)
+        {
+            return false;
         }
     }
 

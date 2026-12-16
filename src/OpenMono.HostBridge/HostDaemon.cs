@@ -483,11 +483,18 @@ public sealed class HostDaemon : IAsyncDisposable
             {
                 auto = _config.PairAuto.Equals("this_session", StringComparison.OrdinalIgnoreCase) &&
                        _everPaired.Contains(req.SessionId);
-                // A silent self-heal (auto_only) must never steal a LIVE
-                // pairing: a session id that is currently paired under a
-                // different token was taken over by another gateway on
-                // purpose — fighting it back would ping-pong tokens.
-                if (autoOnly && auto && _sessions.ContainsKey(req.SessionId))
+                // Auto-approve is a reconnect of a session this daemon already
+                // paired and then dropped (idle expiry keeps the memory so a
+                // live agent can self-heal). It must not mint a new token
+                // while that session is still live: no secret, no invite, and
+                // no operator approval would rotate the real client's token.
+                // The live check applies to every auto-approve, not only
+                // auto_only. auto_only (the silent self-heal) fails closed
+                // below instead of queueing; an explicit pair falls through
+                // to the operator approval lane. A live session re-pairs
+                // through the secret or invite lane, or keeps the token it
+                // already holds.
+                if (auto && _sessions.ContainsKey(req.SessionId))
                     auto = false;
             }
             if (auto)
@@ -498,8 +505,9 @@ public sealed class HostDaemon : IAsyncDisposable
             else if (autoOnly)
             {
                 // Self-heal against a session this daemon will not auto-approve
-                // (never paired here, operator-revoked, cap-expired, or
-                // pair_auto=strict): fail fast, never queue a prompt.
+                // (never paired here, still live, client-revoked,
+                // operator-revoked, cap-expired, or pair_auto=strict): fail
+                // fast, never queue a prompt.
                 AuditLog.WriteNote($"pair auto-repair refused session={LogRedactor.Redact(req.SessionId)}");
                 WriteJson(ctx, 403, new PairResponse(false, Error: "pair_auto_unavailable"));
                 return;
@@ -712,10 +720,16 @@ public sealed class HostDaemon : IAsyncDisposable
         lock (_sessionsLock)
         {
             // Revoke must match the token (a stranger cannot revoke someone
-            // else's session), then drops it.
+            // else's session), then drops it. Client /host off is an explicit
+            // end of host consent, same as an operator revoke: also drop the
+            // auto-approve memory. Leaving the id in _everPaired let the same
+            // session pair again with no secret, invite, or approval after
+            // the user turned host off. Idle expiry does not come through
+            // here; it leaves the memory so a live agent can self-heal.
             if (_sessions.TryGetValue(req.SessionId, out var s) && HostDaemonRequestGuard.SecretEquals(req.Token, s.Token))
             {
                 _sessions.Remove(req.SessionId);
+                _everPaired.Remove(req.SessionId);
                 removed = true;
             }
             else

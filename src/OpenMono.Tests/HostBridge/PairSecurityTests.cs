@@ -213,23 +213,157 @@ public class PairSecurityTests
     }
 
     [Fact]
-    public async Task PairAuto_ThisSession_AutoApprovesSeenSessionOnReconnect()
+    public async Task PairAuto_ThisSession_AutoApprovesSeenSessionAfterIdleExpiry()
     {
+        // Idle expiry drops the live token and keeps the auto-approve memory.
+        // A later pair for that same session id, with no secret and no invite,
+        // is the legitimate reconnect: it must still be approved silently.
         var config = Config();
         config.PairAuto = "this_session";
+        config.PairRequestWaitSeconds = 2;
+        var work = TempWorkDir();
         await using var daemon = new HostDaemon(config, new HostIdentity("", SudoPolicy.Ask, null),
-            TempWorkDir(), GetFreePort());
+            work, GetFreePort(), idleTimeout: TimeSpan.FromMilliseconds(50));
+        daemon.Start();
+        using var client = new HostDaemonClient($"http://127.0.0.1:{daemon.Port}");
+
+        var first = await client.PairAsync(new PairRequest(Secret, "resumer", work), CancellationToken.None);
+        first.Ok.Should().BeTrue();
+        await ExpireIdleAsync(client, "resumer", first.Token!);
+
+        var gw = new HostGateway(client.BaseUrl, "resumer", work);
+        (await gw.PairAsync()).Should().BeNull();
+        gw.IsPaired.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task PairAuto_LiveSession_IsNotTakenOverWithoutCredential()
+    {
+        // The anti-steal check used to run only for auto_only. An explicit
+        // pair (auto_only=false, empty secret) of a session id in _everPaired
+        // auto-approved, rotated the live token, and killed the real client.
+        var config = Config();
+        config.PairAuto = "this_session";
+        config.PairRequestWaitSeconds = 1;
+        var work = TempWorkDir();
+        await using var daemon = new HostDaemon(config, new HostIdentity("", SudoPolicy.Ask, null),
+            work, GetFreePort());
+        daemon.Start();
+        using var client = new HostDaemonClient($"http://127.0.0.1:{daemon.Port}");
+
+        var first = await client.PairAsync(new PairRequest(Secret, "victim", work), CancellationToken.None);
+        first.Ok.Should().BeTrue();
+        var token = first.Token!;
+
+        var stolen = await client.PairAsync(
+            new PairRequest("", "victim", work, Invite: null, AutoOnly: false), CancellationToken.None);
+        stolen.Ok.Should().BeFalse();
+        stolen.Token.Should().BeNull();
+        stolen.Error.Should().Be("pair_timeout");
+        stolen.Reason.Should().BeNull();
+
+        var still = await client.ExecAsync(
+            new ExecRequest(token, "victim", new HostExecRequest("echo still-mine", null, false, false)),
+            CancellationToken.None);
+        still.Ok.Should().BeTrue(because: still.Error);
+        still.Output.Should().Contain("still-mine");
+
+        // The silent self-heal must also refuse while the pairing is live,
+        // or two gateways would ping-pong the token.
+        var heal = await client.PairAsync(
+            new PairRequest("", "victim", work, Invite: null, AutoOnly: true), CancellationToken.None);
+        heal.Ok.Should().BeFalse();
+        heal.Error.Should().Be("pair_auto_unavailable");
+
+        var stillAfterHeal = await client.ExecAsync(
+            new ExecRequest(token, "victim", new HostExecRequest("echo still-mine-2", null, false, false)),
+            CancellationToken.None);
+        stillAfterHeal.Ok.Should().BeTrue(because: stillAfterHeal.Error);
+        stillAfterHeal.Output.Should().Contain("still-mine-2");
+    }
+
+    [Fact]
+    public async Task PairAuto_LiveSession_InviteAndSecretStillRotate()
+    {
+        // Refusing credential-less auto-approve must not close the invite or
+        // secret lanes: a caller who holds one may still re-pair a live session.
+        var config = Config();
+        config.PairAuto = "this_session";
+        var work = TempWorkDir();
+        await using var daemon = new HostDaemon(config, new HostIdentity("", SudoPolicy.Ask, null),
+            work, GetFreePort());
+        daemon.Start();
+        using var client = new HostDaemonClient($"http://127.0.0.1:{daemon.Port}");
+
+        var first = await client.PairAsync(new PairRequest(Secret, "holder", work), CancellationToken.None);
+        first.Ok.Should().BeTrue();
+
+        var viaInvite = await client.PairAsync(
+            new PairRequest("", "holder", work, Invite: daemon.CreateInvite()), CancellationToken.None);
+        viaInvite.Ok.Should().BeTrue();
+        viaInvite.Token.Should().NotBe(first.Token);
+
+        var viaSecret = await client.PairAsync(new PairRequest(Secret, "holder", work), CancellationToken.None);
+        viaSecret.Ok.Should().BeTrue();
+        viaSecret.Token.Should().NotBe(viaInvite.Token);
+
+        var old = await client.ExecAsync(
+            new ExecRequest(viaInvite.Token!, "holder", new HostExecRequest("echo old", null, false, false)),
+            CancellationToken.None);
+        old.Ok.Should().BeFalse();
+        old.Error.Should().Be("unpaired_or_bad_token");
+
+        var current = await client.ExecAsync(
+            new ExecRequest(viaSecret.Token!, "holder", new HostExecRequest("echo current", null, false, false)),
+            CancellationToken.None);
+        current.Ok.Should().BeTrue(because: current.Error);
+        current.Output.Should().Contain("current");
+    }
+
+    [Fact]
+    public async Task ClientRevoke_DropsAutoApproveMemory()
+    {
+        // /host off removes the live session. It must also remove the id from
+        // the auto-approve set; otherwise the same session pairs again with
+        // no secret, invite, or operator approval. The operator revoke path
+        // already did this. A wrong token must not revoke anything.
+        var config = Config();
+        config.PairAuto = "this_session";
+        config.PairRequestWaitSeconds = 1;
+        var work = TempWorkDir();
+        await using var daemon = new HostDaemon(config, new HostIdentity("", SudoPolicy.Ask, null),
+            work, GetFreePort());
         daemon.Start();
 
-        // First pairing via secret registers the session id as "seen".
-        var gw = new HostGateway($"http://127.0.0.1:{daemon.Port}", "resumer", TempWorkDir(), Secret);
+        var gw = new HostGateway($"http://127.0.0.1:{daemon.Port}", "S1", work, Secret);
         (await gw.PairAsync()).Should().BeNull();
 
-        // Manual re-pair after the token went stale: no secret, no invite —
-        // auto-approved silently because this daemon has seen this session.
-        var gw2 = new HostGateway($"http://127.0.0.1:{daemon.Port}", "resumer", TempWorkDir());
-        (await gw2.PairAsync()).Should().BeNull();
-        gw2.IsPaired.Should().BeTrue();
+        using var client = new HostDaemonClient(gw.BaseUrl);
+        var stranger = await client.RevokeAsync(new RevokeRequest("not-the-token", "S1"), CancellationToken.None);
+        stranger.Ok.Should().BeFalse();
+        daemon.ListSessions().Should().Contain(s => s.SessionId == "S1");
+
+        await gw.UnpairAsync();
+        daemon.ListSessions().Should().NotContain(s => s.SessionId == "S1");
+
+        // Session is not live, so this is the auto-approve lane and not the
+        // live-session refusal. It must fail closed.
+        var heal = await client.PairAsync(
+            new PairRequest("", "S1", work, Invite: null, AutoOnly: true), CancellationToken.None);
+        heal.Ok.Should().BeFalse();
+        heal.Error.Should().Be("pair_auto_unavailable");
+
+        // What /host on sends when the sandbox has no credential.
+        var again = await client.PairAsync(
+            new PairRequest("", "S1", work, Invite: null, AutoOnly: false), CancellationToken.None);
+        again.Ok.Should().BeFalse();
+        again.Token.Should().BeNull();
+        again.Error.Should().Be("pair_timeout");
+        again.Reason.Should().BeNull();
+
+        var withSecret = await client.PairAsync(new PairRequest(Secret, "S1", work), CancellationToken.None);
+        withSecret.Ok.Should().BeTrue();
+        daemon.ListSessions().Should().Contain(s => s.SessionId == "S1");
     }
 
     [Fact]
@@ -306,18 +440,29 @@ public class PairSecurityTests
     {
         var config = Config();
         config.PairAuto = "this_session";
+        var work = TempWorkDir();
         await using var daemon = new HostDaemon(config, new HostIdentity("", SudoPolicy.Ask, null),
-            TempWorkDir(), GetFreePort());
+            work, GetFreePort(), idleTimeout: TimeSpan.FromMilliseconds(50));
         daemon.Start();
-        var client = new HostDaemonClient($"http://127.0.0.1:{daemon.Port}");
+        using var client = new HostDaemonClient($"http://127.0.0.1:{daemon.Port}");
 
-        (await client.PairAsync(new PairRequest(Secret, "seen-once", TempWorkDir()), CancellationToken.None)).Ok
-            .Should().BeTrue();
-        var again = await client.PairAsync(new PairRequest("", "seen-once", TempWorkDir()), CancellationToken.None);
+        var first = await client.PairAsync(new PairRequest(Secret, "seen-once", work), CancellationToken.None);
+        first.Ok.Should().BeTrue();
+        await ExpireIdleAsync(client, "seen-once", first.Token!);
+
+        var again = await client.PairAsync(new PairRequest("", "seen-once", work), CancellationToken.None);
         again.Ok.Should().BeTrue();
         again.Reason.Should().Contain("auto-approved");
+    }
 
-        client.Dispose();
+    private static async Task ExpireIdleAsync(HostDaemonClient client, string sessionId, string token)
+    {
+        await Task.Delay(200);
+        var expired = await client.ExecAsync(
+            new ExecRequest(token, sessionId, new HostExecRequest("echo expire", null, false, false)),
+            CancellationToken.None);
+        expired.Ok.Should().BeFalse();
+        expired.Error.Should().Be("unpaired_or_bad_token");
     }
 
     // ── Hard token lifetime (daemon-side cap) ───────────────────────

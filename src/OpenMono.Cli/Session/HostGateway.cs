@@ -47,9 +47,10 @@ public sealed record HostExecOutcome(
 /// Long-running sessions: while this process lives, a background keepalive
 /// heartbeat refreshes the daemon's idle clock, so idle-token expiry becomes
 /// an orphan-GC for dead agents rather than an ambush on live ones. A pairing
-/// that still goes stale (daemon restart, operator revoke, hard cap) is
-/// silently re-paired once through the daemon's pair_auto lane and the
-/// refused exec is retried once — safe because the refused exec never ran.
+/// that still goes stale (idle expiry) is silently re-paired once through
+/// the daemon's pair_auto lane and the refused exec is retried once — safe
+/// because the refused exec never ran. A daemon restart, a client /host off,
+/// an operator revoke, or the hard cap is not silently undone.
 /// Security is unchanged: the daemon restart still wipes every token, an
 /// unknown session still cannot pair without a credential or operator
 /// approval, and <c>pair_auto=strict</c> disables the silent re-pair.
@@ -375,11 +376,13 @@ public sealed class HostGateway : IDisposable
     /// <summary>
     /// Silent re-pair + one retry after the daemon refused a stale token.
     /// Credential-free auto_only lane: the daemon only re-approves a session
-    /// this run already paired (pair_auto=this_session), and fails fast —
-    /// never an operator prompt — otherwise. An idle expiry is therefore
-    /// self-healed invisibly; an operator revoke or a hard-cap expiry is
-    /// not (the daemon cleared its auto-approve memory for those), so the
-    /// exec comes back with the original fail-closed answer.
+    /// this run already paired (pair_auto=this_session) when that session is
+    /// not currently live, and fails fast — never an operator prompt —
+    /// otherwise. An idle expiry is therefore self-healed invisibly. A client
+    /// /host off, an operator revoke, or a hard-cap expiry is not (the daemon
+    /// cleared its auto-approve memory for those), and a still-live pairing
+    /// is not stolen, so the exec comes back with the original fail-closed
+    /// answer.
     /// Safe to retry because a refused exec never ran.
     /// </summary>
     private async Task<ExecResponse> RepairAndRetryAsync(string deadToken, HostExecRequest request, CancellationToken ct, string? sudoPassword = null)

@@ -43,9 +43,13 @@ public sealed class BridgeConfig
 
     /// <summary>
     /// How the daemon answers sandbox pairing that carries no secret/invite.
-    /// "this_session" (default): a session id that was previously paired with
-    /// this daemon run re-pairs automatically (logged); everything else needs
-    /// an explicit approval on the host (<c>openmono host approve</c>).
+    /// "this_session" (default): a session id this daemon already paired, and
+    /// that is not currently live, re-pairs automatically (logged). Idle
+    /// expiry keeps that memory so a live agent can self-heal. A session that
+    /// is still paired keeps its token — auto-approve will not rotate it. A
+    /// client revoke (<c>/host off</c>), an operator revoke, and the hard cap
+    /// clear the memory, so those need a secret, a live invite, or an
+    /// explicit approval on the host (<c>openmono host approve</c>).
     /// "strict": every approval-less pair request waits for the operator.
     /// </summary>
     [JsonPropertyName("pair_auto")]
