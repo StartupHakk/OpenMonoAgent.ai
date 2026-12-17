@@ -98,20 +98,20 @@ reports about 30 GiB). The full policy is in [MODELS.md](MODELS.md).
 
 | GPU / RAM | Model | Size | Accuracy | Context |
 |-----------|-------|------|----------|---------|
-| NVIDIA 8 GB, 28 GiB+ RAM | Qwen4-35B-A3B UD-IQ4_XS (Strata) | ~32 GB | - | 64k; 256k from 56 GiB |
-| NVIDIA 12 GB, 12 GiB+ RAM | Qwen4-35B-A3B UD-IQ4_XS (Strata) | ~32 GB | - | 32k at 12-27 GiB; 64k at 28-55 GiB; 256k from 56 GiB |
-| NVIDIA 16 GB, 12 GiB+ RAM | Qwen4-35B-A3B UD-IQ4_XS (Strata) | ~32 GB | - | 32k at 12-27 GiB; 64k at 28-55 GiB; 256k from 56 GiB |
-| NVIDIA 24 GB, any RAM | Qwen4-35B-A3B (Strata): UD-Q4_K_XL at 28-79 GiB, UD-IQ4_XS otherwise | ~36 GB / ~32 GB | - | 256k; 128k under 28 GiB |
-| NVIDIA 32 GB (one card), any RAM | Same as 24 GB | ~36 GB / ~32 GB | - | 256k; 128k under 28 GiB |
-| NVIDIA 48 GB (one card), any RAM | Qwen4-35B-A3B UD-Q4_K_XL (Strata) | ~36 GB | - | 256k |
-| NVIDIA 64 GB (one card), any RAM | Qwen4-35B-A3B UD-Q6_K (Strata) | ~51 GB | - | 256k |
-| NVIDIA 80 GB+ (one card), any RAM | Qwen4-35B-A3B Q8_0 (Strata) | ~60 GB | - | 256k |
-| Two NVIDIA 32 GB cards, any RAM | Qwen4-35B-A3B UD-Q4_K_XL (Strata, split across both) | ~36 GB | - | 256k |
-| No GPU, CPU without AVX2 | Qwen4-35B-A3B UD-IQ4_XS (Strata, built from source) | ~32 GB | - | 64k |
-| RTX 3060 12 GB, under 12 GiB or 28 GiB+ RAM | Inkling 2 Mini (Strata 0.2.22) | ~10.5 GB | - | 32k under 12 GiB; 64k from 28 GiB |
-| AMD 780M iGPU (iGPU mode), 28 GiB+ RAM | Qwen4-35B-A3B UD-IQ4_XS (llama.cpp Vulkan) | ~32 GB | - | 128k |
-| AMD 780M iGPU (iGPU mode), under 28 GiB RAM | Ternary-Bonsai-2-27B **PQ2_0** | ~7.2 GB | 27B (ternary) | 168k |
-| Opt-in: NVIDIA 24 GB+ and 48 GB-class RAM (`--model=flash-next`) | Qwen3.8-Flash-Next (Strata) | ~70 GB | Full | Set by Strata |
+| NVIDIA 8 GB, 28 GiB+ RAM | Qwen4-35B-A3B UD-IQ4_XS (Strata) | ~32 GB | IQ4_XS | 64k; 256k from 56 GiB |
+| NVIDIA 12 GB, 12 GiB+ RAM | Qwen4-35B-A3B UD-IQ4_XS (Strata) | ~32 GB | IQ4_XS | 32k at 12-27 GiB; 64k at 28-55 GiB; 256k from 56 GiB |
+| NVIDIA 16 GB, 12 GiB+ RAM | Qwen4-35B-A3B UD-IQ4_XS (Strata) | ~32 GB | IQ4_XS | 32k at 12-27 GiB; 64k at 28-55 GiB; 256k from 56 GiB |
+| NVIDIA 24 GB, any RAM | Qwen4-35B-A3B (Strata): UD-Q4_K_XL at 28-79 GiB, UD-IQ4_XS otherwise | ~36 GB / ~32 GB | Q4_K_XL or IQ4_XS | 256k; 128k under 28 GiB |
+| NVIDIA 32 GB (one card), any RAM | Same as 24 GB | ~36 GB / ~32 GB | Q4_K_XL or IQ4_XS | 256k; 128k under 28 GiB |
+| NVIDIA 48 GB (one card), any RAM | Qwen4-35B-A3B UD-Q4_K_XL (Strata) | ~36 GB | Q4_K_XL | 256k |
+| NVIDIA 64 GB (one card), any RAM | Qwen4-35B-A3B UD-Q6_K (Strata) | ~51 GB | Q6_K | 256k |
+| NVIDIA 80 GB+ (one card), any RAM | Qwen4-35B-A3B Q8_0 (Strata) | ~60 GB | Q8_0 | 256k |
+| Two NVIDIA 32 GB cards, any RAM | Qwen4-35B-A3B UD-Q4_K_XL (Strata, split across both) | ~36 GB | Q4_K_XL | 256k |
+| No GPU, CPU without AVX2 | Qwen4-35B-A3B UD-IQ4_XS (Strata, built from source) | ~32 GB | IQ4_XS | 64k |
+| RTX 3060 12 GB, under 12 GiB or 28 GiB+ RAM | Inkling 2 Mini (Strata 0.2.22) | ~10.5 GB | SQ-10 | 32k under 12 GiB; 64k from 28 GiB |
+| AMD 780M iGPU (iGPU mode), 28 GiB+ RAM | Qwen4-35B-A3B UD-IQ4_XS (llama.cpp Vulkan) | ~32 GB | IQ4_XS | 128k |
+| AMD 780M iGPU (iGPU mode), under 28 GiB RAM | Ternary-Bonsai-2-27B **PQ2_0** | ~7.2 GB | ternary PQ2_0 | 168k |
+| Opt-in: NVIDIA 24 GB+ and 48 GB-class RAM (`--model=flash-next`) | Qwen3.8-Flash-Next (Strata) | ~70 GB | Strata picks (IQ3_S on the measured boxes) | Set by Strata |
 | Fallback: NVIDIA 24 GB+, no Qwen4 | Qwen3.8-27B-UD-Q4_K_M | ~15.5 GB | Full | 168k |
 | Fallback: NVIDIA 16 GB, no Qwen4 | Qwen3.8-27B-UD-IQ3_XXS | ~12 GB | Lower | 96k |
 | Fallback: NVIDIA 12 GB, no Qwen4 | Ternary-Bonsai-2-27B **PQ2_0** | ~7.2 GB | 27B (ternary) | 96k |
@@ -296,12 +296,12 @@ The installer reads `hw.memsize` and picks the model for your memory tier:
 
 | Unified memory | Model | Accuracy | Context (vision on) | Status |
 |----------------|-------|----------|---------------------|--------|
-| 48 GB+ | Qwen3.6-35B-A3B-UD-Q4_K_XL | Full | 192k (168k) | ✅ Recommended / tested |
+| 48 GB+ | Qwen3.6-35B-A3B-UD-Q4_K_XL | Standard | 192k (168k) | ✅ Recommended / tested |
 | 24–47 GB | Ternary-Bonsai-2-27B **PQ2_0** | 27B (ternary) | 64k | Default; newer Metal path |
 | 16–23 GB | Ternary-Bonsai-2-27B **PTQ1_0** | 27B (ternary) | 16k | Default; ~8–10 tok/s on a 16 GB M4 mini (see [MODELS.md](MODELS.md)) |
 
 > [!IMPORTANT]
-> **48 GB+ unified memory is the recommended, tested configuration** — full-accuracy 35B model at the full 192k context. 24–47 GB and 16–23 GB Macs default to **Bonsai** (PQ2_0 / PTQ1_0), which replaced the old 9B fallback: at ~7.2 GB and ~5.9 GB of weights it leaves the headroom unified memory needs while still being a real 27B. Bonsai is the newer Metal path, so `--model=qwen` is the escape hatch if a Mac of that size misbehaves — on the Qwen tiers a 32 GB Mac gets 64k (48k with vision) and a 16 GB Mac gets 16k (12k). 16 GB is the hard floor: below it the full and inference roles refuse to install — use the **agent** role and point it at a separate inference server. Vision (mmproj) downloads automatically and trims the context on the Qwen tiers to keep the encoder within the memory budget; the Bonsai presets are already sized for it, so vision costs them nothing.
+> **48 GB+ unified memory is the recommended, tested configuration**: standard accuracy (UD-Q4_K_XL) at the 192k context preset (168k with vision on). 24–47 GB and 16–23 GB Macs default to **Bonsai** (PQ2_0 / PTQ1_0), which replaced the old 9B fallback: at ~7.2 GB and ~5.9 GB of weights it leaves the headroom unified memory needs while still being a real 27B. Bonsai is the newer Metal path, so `--model=qwen` is the escape hatch if a Mac of that size misbehaves — on the Qwen tiers a 32 GB Mac gets 64k (48k with vision) and a 16 GB Mac gets 16k (12k). 16 GB is the hard floor: below it the full and inference roles refuse to install — use the **agent** role and point it at a separate inference server. Vision (mmproj) downloads automatically and trims the context on the Qwen tiers to keep the encoder within the memory budget; the Bonsai presets are already sized for it, so vision costs them nothing.
 
 ### Intel Macs
 

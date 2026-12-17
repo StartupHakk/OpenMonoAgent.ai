@@ -90,7 +90,7 @@ Notes:
 - `12gb-ram16` was measured on an RTX 3060 12 GB; the other 12–19 GB rows are scaled
   from the 8 GB rows. The RTX 3060 12 GB is excluded from `12gb-ram32` and `12gb-ram64`
   and uses Inkling 2 Mini on Strata 0.2.22 under 12 GiB (32K context) and from 28 GiB
-  (64K start, 66 tok/s short decode measured), see [SETUP.md](SETUP.md#rtx-3060-12gb).
+  (64K start, 66 tok/s on a short prompt, 13 tok/s at 64K), see [SETUP.md](SETUP.md#rtx-3060-12gb).
 - The Radeon 780M rows need the iGPU (Vulkan) mode picked at setup; without it the box
   uses the CPU rows. Under 28 GiB the iGPU keeps Ternary-Bonsai-2-27B PQ2_0 (row 5 above,
   168k as installed with vision on; ~17 to 20 tok/s, see the benchmarks below).
@@ -99,7 +99,9 @@ Notes:
 - Fallback speeds, when no Qwen4 row matches: Qwen3.8-27B Q4_K_M on 24 GB ~45 to 70,
   Qwen3.8-27B IQ3_XXS on 16 GB ~20 to 42 (earlier published figure), Bonsai PQ2_0 on
   12 GB ~28 to 32; the 8 GB and CPU fallbacks are not measured here (see the CPU table
-  below for CPU bandwidth figures). Flash-Next (opt-in) ~80 to 160.
+  below for CPU bandwidth figures). Flash-Next (opt-in, IQ3_S on the measured boxes)
+  was ~86 code on the 24 GB row and ~101 code on 2x 32 GB. An earlier writeup gave
+  ~80 to 160 for drive speed and resident KV.
 
 The **Context / KV** column lists the tier preset, which is what setup writes when
 vision is turned off. As shipped — with vision on — the encoder's ~1–2 GB of VRAM is
@@ -206,10 +208,10 @@ Short version: **dense models are fast on GPU, MoE models are fast on CPU.**
 
 On macOS the model runs natively against the Metal GPU and unified memory — there's no separate "VRAM vs RAM" split. Bonsai is the default from 16 GB up (table above); the 35B-A3B MoE stays on 48 GB+ Macs.
 
-The 35B-A3B MoE activates only ~3B parameters per token, so on a high-bandwidth Apple Silicon chip it hits the same usable-to-fast range as a Linux GPU while keeping full accuracy.
+The 35B-A3B MoE activates only ~3B parameters per token, so on a high-bandwidth Apple Silicon chip it hits the same usable-to-fast range as a Linux GPU. The catalog marks that tier `standard` (UD-Q4_K_XL), not `full`. `full` is reserved for the 24 GB llama.cpp fallback, Qwen3.8-27B UD-Q4_K_M.
 
 > [!IMPORTANT]
-> The 48 GB+ tier (full-accuracy 35B MoE) is the validated reference configuration. Bonsai on 24–47 GB and 16–23 GB installs and runs by default, but it is the newer Metal path — if a Mac of that size misbehaves, `--model=qwen` puts it back on the older Qwen tiers. 16 GB is the hard floor for native inference; below that, use the agent role with a remote inference box.
+> The 48 GB+ tier (standard accuracy, UD-Q4_K_XL) is the validated reference configuration. Bonsai on 24–47 GB and 16–23 GB installs and runs by default, but it is the newer Metal path — if a Mac of that size misbehaves, `--model=qwen` puts it back on the older Qwen tiers. 16 GB is the hard floor for native inference; below that, use the agent role with a remote inference box.
 
 ---
 
@@ -239,24 +241,32 @@ Both models are designed for agentic workflows, not just benchmark numbers — t
 
 ## Hardware benchmarks
 
-### GPU — Qwen3.8-Flash-Next (Strata)
+The auto-selected speeds are the [Benchmarks](../README.md#benchmarks) table and the Qwen4 profile table above. The tables in this section are the opt-in and fallback paths.
+
+### GPU — Qwen3.8-Flash-Next (Strata, opt-in)
+
+Not auto-selected. `--model=flash-next` on a 24 GB+ NVIDIA GPU with 48 GB-class RAM. Strata picks the quant (`STRATA_MODEL`). The 8 Dec 2026 head to head against Qwen4 used IQ3_S.
 
 | Hardware | VRAM / RAM | tok/s | Notes |
 |----------|-----------|-------|-------|
-| 24 GB+ NVIDIA | on a 48 GB-class box | ~80–160 | Strata streams the ~70 GB weights from disk; the spread is drive speed and how much KV is resident |
+| RTX 3090 Ti | 24 GB / 64 GB class | ~86 code | Same box as `24gb-ram64`. Qwen4 on that row was 280 code |
+| 2x V100 32 GB | 64 GB VRAM | ~101 code | Same run as `2x32gb`. Qwen4 on that row was 190 code |
+| 24 GB+ NVIDIA | 48 GB-class RAM | ~80 to 160 | Earlier published spread: drive speed and how much KV is resident. The measured points above sit inside it |
 
-### GPU — Qwen3.8-27B-Q4_K_M (192K context)
+### GPU — Qwen3.8-27B-Q4_K_M (192K context, fallback)
+
+Used when no Qwen4 row matches (slow disk, driver older than CUDA 12, or an unsupported multi-GPU mix). Catalog accuracy is `full`. This is not the auto-default on a 24 GB card.
 
 | Hardware | VRAM | tok/s | Notes |
 |----------|------|-------|-------|
-| RTX 3090 | 24 GB | ~45–70 | Best price/performance used (~$700–800). Same as Qwen3.6-27B — bandwidth-bound on model size, not benchmark quality |
-| RTX 4090 | 24 GB | ~70–100 | ~40% faster, ~2× the cost. Same as Qwen3.6-27B — bandwidth-bound on model size, not benchmark quality |
+| RTX 3090 | 24 GB | ~45 to 70 | Best price/performance used (~$700 to $800). Bandwidth-bound on model size, same footprint as Qwen3.6-27B |
+| RTX 4090 | 24 GB | ~70 to 100 | Faster than the 3090 at the same quant. Bandwidth-bound on model size, same footprint as Qwen3.6-27B |
 
 ### GPU — Ternary-Bonsai-2-27B PQ2_0 (Prism)
 
 | Hardware | VRAM | tok/s | Notes |
 |----------|------|-------|-------|
-| NVIDIA 12 GB tier | 12 GB | ~28–32 | PQ2_0 is ~7.2 GB of weights, so it is bandwidth-comfortable on a 12 GB card — the same card on Qwen would have to run the 9B model |
+| NVIDIA 12 GB tier | 12 GB | ~28 to 32 | Fallback when no Qwen4 row matches (under 12 GiB of RAM on this tier). PQ2_0 is ~7.2 GB of weights. An RTX 3060 12 GB at 12 to 27 GiB runs Qwen4 instead |
 
 > [!NOTE]
 > The **macOS Bonsai** rows in the policy table above have no measured number yet — that
@@ -295,12 +305,12 @@ Apple Silicon's unified memory has far higher bandwidth than a desktop CPU's DDR
 
 | Hardware | Unified memory | Model | Context (vision on) | tok/s | Status |
 |----------|----------------|-------|---------------------|-------|--------|
-| M5 Pro | 64 GB | Qwen3.6-35B-A3B-UD-Q4_K_XL (full) | 192k (168k) | ~45–48 | ✅ Recommended / tested |
+| M5 Pro | 64 GB | Qwen3.6-35B-A3B-UD-Q4_K_XL (standard) | 192k (168k) | ~45 to 48 | ✅ Recommended / tested |
 | M-series | 24–47 GB | Ternary-Bonsai-2-27B PQ2_0 | 64k | not benched | Default; Metal path newer than 48 GB+ |
-| M-series | 16–23 GB | Ternary-Bonsai-2-27B PTQ1_0 | 16k | ~8–10 | ✅ Tested (16 GB Mac mini, measured at 32k); 16k is the shipped preset — sized for Metal's ~75% working-set cap, see below |
+| M-series | 16–23 GB | Ternary-Bonsai-2-27B PTQ1_0 | 16k | ~8 to 10 | ✅ Tested (16 GB Mac mini, measured at 32k); 16k is the shipped preset, sized for Metal's ~75% working-set cap, see below |
 
 > [!IMPORTANT]
-> 48 GB+ unified memory is the recommended, tested configuration — full-accuracy 35B model at the full 192k context. Below that, setup defaults to Bonsai (PQ2_0 from 24 GB, PTQ1_0 from 16 GB) instead of the old 9B fallback; it is the newer Metal path, so `--model=qwen` is the escape hatch if a smaller Mac misbehaves. Below 16 GB, native inference doesn't install at all — use the agent role with a remote inference box.
+> 48 GB+ unified memory is the recommended, tested configuration: standard accuracy (UD-Q4_K_XL) at the full 192k context preset (168k with vision on). Below that, setup defaults to Bonsai (PQ2_0 from 24 GB, PTQ1_0 from 16 GB) instead of the old 9B fallback; it is the newer Metal path, so `--model=qwen` is the escape hatch if a smaller Mac misbehaves. Below 16 GB, native inference doesn't install at all — use the agent role with a remote inference box.
 
 ### What the speeds feel like
 

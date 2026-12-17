@@ -38,7 +38,7 @@
   <text x="164" y="119" class="mono spec" fill="#ADFF8F">48 GB+</text>
   <text x="262" y="119" class="mono val">Qwen3.6-35B-A3B-UD-Q4_K_XL</text>
   <text x="560" y="119" class="mono val">168k</text>
-  <text x="662" y="119" class="mono val">~45–48 tok/s</text>
+  <text x="662" y="119" class="mono val">~45 to 48 tok/s</text>
   <line x1="22" y1="132" x2="778" y2="132" stroke="#141A12" stroke-width="1"/>
 
   <!-- row 2 · 32GB unified → Bonsai PQ2_0 -->
@@ -46,7 +46,7 @@
   <text x="164" y="155" class="mono val-dim">32 GB</text>
   <text x="262" y="155" class="mono val-dim">Ternary-Bonsai-2-27B PQ2_0</text>
   <text x="560" y="155" class="mono val-dim">64k</text>
-  <text x="662" y="155" class="mono val-dim">~14 tok/s</text>
+  <text x="662" y="155" class="mono val-dim">not benched</text>
   <line x1="22" y1="168" x2="778" y2="168" stroke="#141A12" stroke-width="1"/>
 
   <!-- row 3 · 24GB unified → Bonsai PQ2_0 -->
@@ -62,7 +62,7 @@
   <text x="164" y="227" class="mono val-dim">16 GB</text>
   <text x="262" y="227" class="mono val-dim">Ternary-Bonsai-2-27B PTQ1_0</text>
   <text x="560" y="227" class="mono val-dim">16k</text>
-  <text x="662" y="227" class="mono val-dim">~8–10 tok/s</text>
+  <text x="662" y="227" class="mono val-dim">~8 to 10 tok/s</text>
 
   <line x1="22" y1="240" x2="778" y2="240" stroke="#1C231A" stroke-width="1"/>
   <text x="34" y="256" class="mono foot">Apple Silicon has no discrete VRAM — weights, KV and macOS share one memory pool.</text>
