@@ -102,7 +102,7 @@ Most coding agents are cloud products wearing an open-source label. Your prompts
 </div>
 
 
-→ [Full architecture + diagram](docs/ARCHITECTURE.md) · [5 provider backends](docs/MODELS.md) · runs at **~280 to 374 tok/s on a 24 GB GPU**, ~33 tok/s code on the Radeon 780M
+→ [Full architecture + diagram](docs/ARCHITECTURE.md) · [5 provider backends](docs/MODELS.md) · runs at **250 to 280 tok/s on an RTX 3090 Ti with 64 GB RAM**, 27 to 32 tok/s on the Radeon 780M
 
 ---
 
@@ -115,8 +115,8 @@ Most coding agents are cloud products wearing an open-source label. Your prompts
 <strong style="color:#A3FF66;">01</strong> · **Bundled inference — zero config, zero cost**  
 llama.cpp ships inside Docker. Installer detects your hardware and picks the right model. After setup, every token is free.
 
-`GPU` Qwen4-35B-A3B UD-Q4_K_XL on Strata 0.2.29 · ~280 to 374 tok/s decode on a 24 GB card with 64 GB RAM  
-`iGPU` Qwen4-35B-A3B UD-IQ4_XS · Radeon 780M from 28 GiB · ~33 tok/s code  
+`GPU` Qwen4-35B-A3B Q4_K_XL on Strata 0.2.29 · 250 to 280 tok/s code and long-context decode on an RTX 3090 Ti with 64 GB RAM  
+`iGPU` Qwen4-35B-A3B IQ4_XS · Radeon 780M · 27 to 32 tok/s  
 `Mac` Qwen3.6-35B-A3B UD-Q4_K_XL · Metal, 48 GB+ · ~45 to 48 tok/s
 
 → [Models & reasoning mode](docs/MODELS.md)
@@ -256,7 +256,7 @@ Stand up a server, trace a crash from system logs, or install and configure soft
 ## Supported Hardware
 
 <div align="center">
-  <img src="docs/assets/table-hardware-linux.svg" alt="Linux. NVIDIA GPU and AMD iGPU (Ryzen 9 7940HS / Radeon 780M): the auto-selected model, context size, and speed for each VRAM and RAM configuration" width="800" />
+  <img src="docs/assets/table-hardware-linux.svg" alt="Linux code and long-context decode. RTX 5090 and RTX 4090 are estimates. RTX 3090 Ti, RTX 3070 8GB, and Ryzen 9 7940HS / 780M are measured." width="800" />
 </div>
 
 <br/>
@@ -265,44 +265,7 @@ Stand up a server, trace a crash from system logs, or install and configure soft
   <img src="docs/assets/table-hardware-macos.svg" alt="macOS, Apple Silicon (Metal): the auto-selected model, context size, and speed for each unified-memory size" width="800" />
 </div>
 
-<sub>Setup detects the GPU, iGPU and system RAM and picks the model without asking. On Linux the default is Qwen4-35B-A3B when a Qwen4 row matches: an 8 GB card from 28 GiB of RAM, a 12-19 GB card from 12 GiB, a 24 GB-class card at any RAM, single 48, 64 and 80 GB+ cards, two 32 GB cards, a CPU without AVX2, and the Radeon 780M iGPU from 28 GiB. The RTX 3060 12 GB gets Qwen4 at 12-27 GiB and Inkling 2 Mini otherwise. Every row, with its quant, context and fallback, is in <a href="docs/MODELS.md#qwen4-rows-in-detail">docs/MODELS.md</a>. Pass <code>--options</code> to choose yourself, or <code>--model=&lt;name&gt;</code> to pin a model (see <a href="#pick-your-model">Pick your model</a>). Linux setup is tested on Ubuntu 24.04 LTS. macOS needs Apple Silicon (M1+) and macOS 14+; 48 GB+ is the tested size, and Intel Macs run agent-only.</sub>
-
-### Benchmarks
-
-Auto-selected model for each tier setup actually installs. RAM is reported GiB (a 32 GB box reports about 30). tok/s is decode. `not benched` means the profiles and the docs have no measured figure for that row. Cards with 20 to 23 GB of VRAM use the 24 GB Qwen4 rows. Their llama.cpp fallback, if Qwen4 cannot run, is the 16 GB model.
-
-| Hardware | Memory | Model | Accuracy | tok/s |
-|---|---|---|---|---|
-| Ryzen 9 7940HS / Radeon 780M, iGPU mode | 28 GiB+ | Qwen4-35B-A3B UD-IQ4_XS | IQ4_XS | ~22 to 34 |
-| Ryzen 9 7940HS / Radeon 780M, iGPU mode | under 28 GiB | Ternary-Bonsai-2-27B PQ2_0 | ternary PQ2_0 | ~17 to 20 |
-| Ryzen 9 7940HS, CPU mode | DDR5-5600 dual-channel | Qwen3.6-35B-A3B UD-Q4_K_XL | standard | ~20 |
-| Apple M5 Pro (48 GB+ Apple Silicon), recommended | 64 GB unified (tier is 48 GB+) | Qwen3.6-35B-A3B UD-Q4_K_XL | standard | ~45 to 48 |
-| Apple Silicon | 24 to 47 GB unified | Ternary-Bonsai-2-27B PQ2_0 | ternary PQ2_0 | not benched |
-| Apple Silicon | 16 to 23 GB unified | Ternary-Bonsai-2-27B PTQ1_0 | ternary PTQ1_0 | ~8 to 10 |
-| NVIDIA 8 GB | 28 to 55 GiB RAM | Qwen4-35B-A3B UD-IQ4_XS | IQ4_XS | ~68 to 89 |
-| NVIDIA 8 GB | 56 GiB+ RAM | Qwen4-35B-A3B UD-IQ4_XS | IQ4_XS | not benched |
-| NVIDIA 8 GB | under 28 GiB RAM | Qwen3.6-35B-A3B UD-Q4_K_XL | standard | not benched |
-| NVIDIA 12 to 19 GB, not an RTX 3060 (RTX 4070, RTX 4060 Ti 16 GB, RTX 4080) | 12 to 27 GiB RAM | Qwen4-35B-A3B UD-IQ4_XS | IQ4_XS | not separately benched |
-| NVIDIA 12 to 19 GB, not an RTX 3060 | 28 GiB+ RAM | Qwen4-35B-A3B UD-IQ4_XS | IQ4_XS | not benched |
-| RTX 3060 12 GB | 12 to 27 GiB RAM | Qwen4-35B-A3B UD-IQ4_XS | IQ4_XS | ~17 to 44 |
-| RTX 3060 12 GB | under 12 GiB, or 28 GiB+ | Inkling 2 Mini SQ-10 | SQ-10 | ~66 short, ~13 at 64K |
-| NVIDIA 24 GB (RTX 3090, RTX 4090), recommended | 56 to 79 GiB RAM | Qwen4-35B-A3B UD-Q4_K_XL | Q4_K_XL | ~280 to 374 |
-| NVIDIA 24 GB (RTX 3090, RTX 4090) | 28 to 55 GiB RAM | Qwen4-35B-A3B UD-Q4_K_XL | Q4_K_XL | ~204 to 252 |
-| NVIDIA 24 GB | under 28 GiB, or 80 GiB+ | Qwen4-35B-A3B UD-IQ4_XS | IQ4_XS | not benched |
-| NVIDIA 32 GB (includes RTX 5090) | 28 to 79 GiB RAM | Qwen4-35B-A3B UD-Q4_K_XL | Q4_K_XL | not separately benched |
-| NVIDIA 32 GB (includes RTX 5090) | under 28 GiB, or 80 GiB+ | Qwen4-35B-A3B UD-IQ4_XS | IQ4_XS | not benched |
-| NVIDIA 48 GB, one card | any RAM | Qwen4-35B-A3B UD-Q4_K_XL | Q4_K_XL | not benched |
-| NVIDIA 64 GB, one card | any RAM | Qwen4-35B-A3B UD-Q6_K | Q6_K | not benched |
-| NVIDIA 80 GB+, one card | any RAM | Qwen4-35B-A3B Q8_0 | Q8_0 | not benched |
-| Two 32 GB GPUs | any RAM | Qwen4-35B-A3B UD-Q4_K_XL | Q4_K_XL | ~190 to 232 |
-| CPU with AVX2, no GPU | about 20 GB+ RAM | Qwen3.6-35B-A3B UD-Q4_K_XL | standard | ~17 to 20 |
-| CPU without AVX2 | any RAM | Qwen4-35B-A3B UD-IQ4_XS | IQ4_XS | not benched |
-| NVIDIA 24 GB+, Qwen4 cannot run | any RAM | Qwen3.8-27B UD-Q4_K_M | full | ~45 to 70 (RTX 3090), ~70 to 100 (RTX 4090) |
-| NVIDIA 16 GB, Qwen4 cannot run | any RAM | Qwen3.8-27B UD-IQ3_XXS | lower | ~20 to 42 |
-| NVIDIA 12 GB, Qwen4 cannot run | under 12 GiB RAM | Ternary-Bonsai-2-27B PQ2_0 | ternary PQ2_0 | ~28 to 32 |
-| Opt-in `--model=flash-next` | 24 GB+ VRAM, 48 GB-class RAM | Qwen3.8-Flash-Next | IQ3_S on the measured boxes | ~86 to 101 code |
-
-The Accuracy column is the quant `scripts/qwen4-profiles.json` selects, or the `accuracy` field in `scripts/models.json` (`full`, `standard`, `lower`, `bonsai-pq2`, `bonsai-ptq1`). Qwen4 does not set a full-accuracy flag. `full` is only the llama.cpp fallback on 24 GB+, Qwen3.8-27B UD-Q4_K_M, and that file is still a Q4 quant. The 24 GB speeds were measured on an RTX 3090 Ti. An RTX 4090 takes the same row and has no separate bench. The 56 to 79 GiB pair is short and code prompts (about 250 tok/s after 32K on that row). The 28 to 55 GiB pair is at 30K context. The ~17 to 44 figure is the RTX 3060 at 12 to 27 GiB. Other 12 to 19 GB cards share that profile and were not benched on their own. Inkling ~66 is a 512-token prompt on the 32 GB RAM box. That profile starts at 64K, where the same box measured ~13. The ~8 to 10 Mac figure was measured at 32k context on a 16 GB M4 mini. The shipped preset on that tier is 16k.
+<sub>Linux speeds are code and long-context decode on Strata 0.2.29 with MTP. The 780M row is llama.cpp Vulkan. Tested rows were measured on our hardware. The RTX 4090 and RTX 5090 rows are scaled from the RTX 3090 Ti. The RTX 5090 needs driver 580+. Setup still picks the model from VRAM and RAM. The full profile matrix, including every fallback, is in <a href="docs/MODELS.md#qwen4-rows-in-detail">docs/MODELS.md</a>. Pass <code>--options</code> to choose yourself, or <code>--model=&lt;name&gt;</code> to pin a model (see <a href="#pick-your-model">Pick your model</a>). Linux setup is tested on Ubuntu 24.04 LTS. macOS needs Apple Silicon (M1+) and macOS 14+; 48 GB+ is the tested size, and Intel Macs run agent-only.</sub>
 
 ### Pick your model
 
@@ -314,18 +277,18 @@ Linux context presets, before the vision trim: Bonsai 196,608 on 24 GB, 131,072 
 
 ### Qwen4-35B-A3B
 
-OpenMonoAgent.ai recommends Unsloth Qwen4-35B-A3B (UD-Q4_K_XL on the 24 GB rows at 28-79 GiB and the 2x 32 GB row, UD-IQ4_XS on the other 24 GB rows and the 8 GB and 12 GB rows) served by [Strata](https://github.com/Niko1221/Strata) v0.2.29 (engine strata-q4-lite 0.1.77). Setup detects the GPU, VRAM, GPU count, system RAM, CPU flags (AVX2, FMA, F16C), driver CUDA version, and disk speed, then writes the matching row from `scripts/qwen4-profiles.json`. The client settings from the 4 Dec 2026 bench are `max_output_tokens` 16384, temperature 1.0, top_p 0.95, top_k 20, presence_penalty 0, one slot, and `reasoning_effort` omitted. Pass `--qwen4-profile=ID` to force a row, or `--qwen4-profile=llama` to stay on llama.cpp.
+OpenMonoAgent.ai recommends Unsloth Qwen4-35B-A3B (UD-Q4_K_XL on the 24 GB rows at 28-79 GiB and the 2x 32 GB row, UD-IQ4_XS on the other 24 GB rows and the 8 GB and 12 GB rows) served by [Strata](https://github.com/Niko1221/Strata) v0.2.29 (engine strata-q4-lite 0.1.77). Setup detects the GPU, VRAM, GPU count, RAM, CPU flags (AVX2, FMA, F16C), driver CUDA version, and disk speed, then writes the matching row from `scripts/qwen4-profiles.json`. Client settings are `max_output_tokens` 16384, temperature 1.0, top_p 0.95, top_k 20, presence_penalty 0, one slot, and `reasoning_effort` omitted. Pass `--qwen4-profile=ID` to force a row, or `--qwen4-profile=llama` to stay on llama.cpp.
 
-Task scores below are the v1.9.0 run (commit e4b8eae). Decode speeds are the 8 Dec 2026 retest on Strata 0.2.29, from the matching row in `scripts/qwen4-profiles.json`.
+Code and long-context decode on Strata 0.2.29 with MTP, the same figures as the Linux graphic above:
 
 | Box | Result |
 |---|---|
-| 24 GB GPU, 64 GB RAM (RTX 3090 Ti) | SWE-style suite 8/10 in 797 s (v1.9.0). Decode 374 short / 280 code tok/s, prefill about 5200 tok/s at 4K (8 Dec 2026). Needles 40/40 up to 233K tokens. 1 hour of hard load, 0 errors. |
-| 8 GB GPU, 32 GB RAM (RTX 3070) | 4/4 tasks in 109 s (v1.9.0). Decode 89 short / 68 code tok/s, prefill about 1780 tok/s at 4K (8 Dec 2026). |
-| 2x 32 GB GPU (V100, sm_70), Strata cuda12 | SWE-style suite 10/10 in 442 s (v1.9.0). Decode 232 short / 190 code tok/s (Flash-Next 101 code on the same 8 Dec run). 16K prefill about 3260 tok/s. 4 concurrent requests 115 tok/s aggregate. GSM8K 98/100. Needles to about 240K tokens. |
-| 12 GB GPU, 16 GB RAM (RTX 3060, no AVX2) | 8 hour accountant app build: 46/46 hidden checks by hour 6, agent tests 73/73, decode about 30 tok/s during that run, peak GPU 54 C, no crashes. Later matched bench: 44 short / 17 code tok/s. Tasks on this box are prefill and SSD bound. |
+| RTX 3090 Ti, 24 GB VRAM, 64 GB RAM | 250 to 280 tok/s. Recommended. SWE-style suite 8/10 in 797 s (v1.9.0). Needles 40/40 up to 233K tokens. 1 hour of hard load, 0 errors. |
+| RTX 3090 Ti, 24 GB VRAM, 32 GB RAM | 204 to 252 tok/s. |
+| RTX 3070 8GB, 32 GB RAM | 66 to 76 tok/s. 4/4 tasks in 109 s (v1.9.0). |
+| Ryzen 9 7940HS / 780M, 32 GB RAM | 27 to 32 tok/s on llama.cpp Vulkan. |
 
-On the 8 Dec 2026 head to head, Qwen3.8-Flash-Next at IQ3_S tied Qwen4 on coding and decoded slower: about 86 tok/s code on the 24 GB row against 280, and about 101 tok/s code on 2x 32 GB against 190. Qwen4 is the recommended default. Flash-Next stays available with `--model=flash-next`, and `--model=qwen` stays on llama.cpp.
+Qwen3.8-Flash-Next stays opt-in (`--model=flash-next`). On the 64 GB 3090 Ti row it decoded slower than the 250 to 280 range above. `--model=qwen` stays on llama.cpp.
 
 Tiers use VRAM and RAM thresholds, not GPU names; the one exception is the RTX 3060 12 GB, which the 12 GB rows above 27 GiB exclude so it keeps its Inkling profile. A 24 GB-class card gets a row at any RAM size: at 28-55 GiB it keeps UD-Q4_K_XL at 262K with an explicit 16 GiB resident budget and the draft layer on at spec 4 (tested under a 28 GiB memory cap: decode at 30K 204 tok/s, 144 with the draft layer off; 30K prefill about 5090 tok/s), and under 28 GiB it uses UD-IQ4_XS at 131072 context with a smaller resident budget. At 56-79 GiB it keeps UD-Q4_K_XL at 262K. At 80 GiB and up (96, 128 and 256 GB-class boxes) it uses UD-IQ4_XS at 262K with a larger expert cache. A single card with 48 GB, 64 GB, or 80 GB or more of VRAM keeps the whole model resident and steps the quant up (UD-Q4_K_XL, then Q6_K, then Q8_0). Those single-card rows are marked `untested, estimated`. Two 32 GB-class GPUs are a tested Strata row: `--layer-split auto` across both cards, UD-Q4_K_XL, prefill 512, one slot. Volta and Turing cards, including V100 (sm_70), use the cuda12 package. More than two GPUs, or a driver older than CUDA 12, keeps llama.cpp tensor split and the install says so. A slow disk, or a box with no matching row, stays on llama.cpp. A CPU without AVX2 builds Strata from source with `-DSTRATA_ISA_FLOOR=avx` and `-DSTRATA_GEOMETRY=q4_lite`. Otherwise the cuda12 or cuda13 package follows the driver CUDA version from `nvidia-smi`.
 
