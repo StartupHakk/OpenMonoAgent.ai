@@ -176,13 +176,32 @@ public class LlmConfig
     public string? ApiKey { get; set; }
     public int ContextSize { get; set; } = ContextSizeDefault;
     public int MaxOutputTokens { get; set; } = 16384;
+
+    /// <summary>True when settings, env, or an active preset set <see cref="MaxOutputTokens"/>.</summary>
+    [JsonIgnore]
+    public bool MaxOutputTokensExplicit { get; set; }
+
+    /// <summary>
+    /// Main agent-loop turn cap (<c>llm.max_turns</c>). Null uses the model
+    /// profile (30 for Qwen4, otherwise the loop's own safety cap).
+    /// </summary>
+    public int? MaxTurns { get; set; }
     // Bounded retry attempts within one turn when the model stalls by burning the whole
     // output budget on reasoning and never emits a tool call (thinking-only truncation).
     // Set to 0 to disable recovery entirely.
     public int StallRecoveryRetries { get; set; } = 2;
     public int MaxConcurrentRequests { get; set; } = 2;
     public double Temperature { get; set; } = 0.7;
+
+    /// <summary>True when settings, env, or an active preset set <see cref="Temperature"/>, including an explicit 0.</summary>
+    [JsonIgnore]
+    public bool TemperatureExplicit { get; set; }
+
     public double TopP { get; set; } = 0.8;
+
+    /// <summary>True when settings, env, or an active preset set <see cref="TopP"/>.</summary>
+    [JsonIgnore]
+    public bool TopPExplicit { get; set; }
     public int TopK { get; set; } = 20;
     public double PresencePenalty { get; set; } = 1.5;
     public double MinP { get; set; } = 0.0;
@@ -200,6 +219,13 @@ public class LlmConfig
     /// model profile's own default.
     /// </summary>
     public string? ReasoningEffort { get; set; }
+
+    /// <summary>
+    /// Qwen4 profile option. Null means on for a Qwen4 model name and off for
+    /// every other model. False drops the repo-fix test-file rule. True does
+    /// not turn the rule on for a non-Qwen4 model.
+    /// </summary>
+    public bool? RepoTestFileRule { get; set; }
 
     [JsonIgnore]
     public bool ContextSizeExplicit { get; set; }
@@ -238,10 +264,26 @@ public class LlmConfig
         if (!string.IsNullOrEmpty(source.Model)) Model = source.Model;
         if (!string.IsNullOrEmpty(source.ApiKey)) ApiKey = source.ApiKey;
         if (source.ContextSize > 0) ContextSize = source.ContextSize;
-        if (source.MaxOutputTokens > 0) MaxOutputTokens = source.MaxOutputTokens;
+        if (source.MaxOutputTokensExplicit)
+        {
+            MaxOutputTokens = source.MaxOutputTokens;
+            MaxOutputTokensExplicit = true;
+        }
+        else if (source.MaxOutputTokens > 0) MaxOutputTokens = source.MaxOutputTokens;
+        if (source.MaxTurns is > 0) MaxTurns = source.MaxTurns;
         if (source.StallRecoveryRetries > 0) StallRecoveryRetries = source.StallRecoveryRetries;
-        if (source.Temperature > 0) Temperature = source.Temperature;
-        if (source.TopP > 0) TopP = source.TopP;
+        if (source.TemperatureExplicit)
+        {
+            Temperature = source.Temperature;
+            TemperatureExplicit = true;
+        }
+        else if (source.Temperature > 0) Temperature = source.Temperature;
+        if (source.TopPExplicit)
+        {
+            TopP = source.TopP;
+            TopPExplicit = true;
+        }
+        else if (source.TopP > 0) TopP = source.TopP;
         if (source.TopK > 0) TopK = source.TopK;
         // Settings files apply presence_penalty (including an explicit 0) by key
         // presence in ConfigLoader.MergeSamplingKeysFromJson; here 0 means unset.
@@ -251,6 +293,7 @@ public class LlmConfig
         if (source.RepetitionPenalty > 0) RepetitionPenalty = source.RepetitionPenalty;
         if (source.SamplingOverrides is not null) SamplingOverrides = source.SamplingOverrides;
         if (!string.IsNullOrWhiteSpace(source.ReasoningEffort)) ReasoningEffort = source.ReasoningEffort;
+        if (source.RepoTestFileRule.HasValue) RepoTestFileRule = source.RepoTestFileRule;
     }
 }
 

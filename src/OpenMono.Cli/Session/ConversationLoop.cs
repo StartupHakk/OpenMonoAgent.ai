@@ -112,7 +112,7 @@ public sealed class ConversationLoop : IDisposable
         IToolExecutor? executor = null,
         IReadOnlyList<ITool>? toolSubset = null,
         IAcpUserInteraction? interaction = null,
-        int maxIterations = 1000,
+        int maxIterations = Utils.ModelReasoningProfile.DefaultAgentMaxTurns,
         int agentDepth = 0,
         Func<string?>? dequeuePendingUserInput = null,
         Action<string>? onPendingUserInputInjected = null,
@@ -656,30 +656,34 @@ public sealed class ConversationLoop : IDisposable
             _config, _session.EffectiveContext?.Endpoint ?? _config.Llm.Endpoint, ActiveModel);
 
         // Optional per-mode sampling overrides (llm.sampling_overrides). Null
-        // fields keep today's values, so with no overrides configured every
-        // request is byte-identical to before this feature existed.
+        // fields keep the effective value: an explicit llm setting, else the
+        // Qwen4 profile, else the class default. A non-Qwen4 thinking sampler
+        // still replaces temperature and top_p while thinking is on.
         var samplingOverride = thinking
             ? _config.Llm.SamplingOverrides?.Thinking
             : _config.Llm.SamplingOverrides?.NonThinking;
-        var effort = Utils.ModelReasoningProfile.SelectRequestEffort(profile, _config.Llm.ReasoningEffort, thinkingLevel, thinking);
-        var requestEffort = effort.Effort;
+        var sampling = Utils.ModelReasoningProfile.EffectiveSampling(
+            _config.Llm, ActiveModel, profile, thinking, samplingOverride);
         // llm.reasoning_effort is sent even when the session thinking flag is off,
-        // so the 3060 profile can force "low" without the effort proxy. Sampler
-        // overrides stay tied to the session flag.
+        // so the 3060 profile can force "low" without the effort proxy. Qwen4
+        // passes its session level through (seeded high, or a later /think
+        // choice) so the field is sent without a server probe. Off sends nothing.
+        var configuredEffort = Utils.ModelReasoningProfile.RequestReasoningEffort(
+            _config.Llm, ActiveModel, _session.Meta.ThinkingLevel);
+        var effort = Utils.ModelReasoningProfile.SelectRequestEffort(profile, configuredEffort, thinkingLevel, thinking);
+        var requestEffort = effort.Effort;
         var enableThinking = thinking || Utils.ModelReasoningProfile.IsActiveEffort(requestEffort);
 
         var options = new LlmOptions
         {
             Model = ActiveModel,
-            MaxTokens = _config.Llm.MaxOutputTokens,
-            TopP = samplingOverride?.TopP
-                ?? (thinking && profile.ThinkingTopP is { } ttp ? ttp : _config.Llm.TopP),
+            MaxTokens = sampling.MaxOutputTokens,
+            TopP = sampling.TopP,
             TopK = samplingOverride?.TopK ?? _config.Llm.TopK,
             MinP = samplingOverride?.MinP ?? _config.Llm.MinP,
             RepetitionPenalty = samplingOverride?.RepetitionPenalty ?? _config.Llm.RepetitionPenalty,
 
-            Temperature = samplingOverride?.Temperature
-                ?? (thinking && profile.ThinkingTemperature is { } tt ? tt : _config.Llm.Temperature),
+            Temperature = sampling.Temperature,
             PresencePenalty = samplingOverride?.PresencePenalty
                 ?? (thinking ? 0.0 : _config.Llm.PresencePenalty),
             EnableThinking = profile.Kind == Utils.ReasoningKind.None && requestEffort is null ? null : enableThinking,
@@ -689,7 +693,7 @@ public sealed class ConversationLoop : IDisposable
             OnImagesDropped = NotifyImagesDroppedAsync,
         };
 
-        var maxIterations = _maxIterations;
+        var maxIterations = Utils.ModelReasoningProfile.EffectiveMaxTurns(_config.Llm, ActiveModel, _maxIterations);
         // Mid-turn folds restart the iteration counter (i = -1), so a pathological payload
         // could fold forever. Cap the folds per turn.
         const int MaxMidTurnFolds = 32;

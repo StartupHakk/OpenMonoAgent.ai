@@ -340,6 +340,8 @@ The block collapses automatically once the model starts its visible response. Th
 
 Qwen3.x uses a lower thinking temperature (0.6) for consistency; Qwen3.8 uses 1.0. Zero presence penalty lets the model repeat terms as needed without being penalised — important for logical chains that revisit the same concepts.
 
+Qwen4 does not switch sampler when thinking is on. Any model name containing `qwen4` or `qwen-4` (including GGUF filenames such as `Qwen4-35B-A3B-UD-Q4_K_XL` and `...-IQ4_XS`, on llama.cpp, Strata, or another OpenAI-compatible backend) defaults to temperature 0, top_p 1, `reasoning_effort` high, 8192 tokens per turn, and 30 agent turns. A quant string on its own does not match. A value you set in settings, the environment, or the CLI wins. There is no separate single-shot or hard-reasoning mode; `/think` stays inside this loop.
+
 ### When to use it
 
 | Task | Thinking? |

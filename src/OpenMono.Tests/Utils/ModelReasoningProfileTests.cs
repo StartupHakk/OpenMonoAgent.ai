@@ -28,16 +28,12 @@ public class ModelReasoningProfileTests
     }
 
     [Fact]
-    public void Qwen4_OmitsReasoningEffort()
+    public void Qwen4_SendsReasoningEffort_UntilTheServerRejectsIt()
     {
-        ModelReasoningProfile.OmitsReasoningEffort("Qwen4-35B-A3B").Should().BeTrue();
+        ModelReasoningProfile.OmitsReasoningEffort("Qwen4-35B-A3B").Should().BeFalse();
         ModelReasoningProfile.OmitsReasoningEffort("Qwen3.8-Flash-Next").Should().BeFalse();
-    }
-
-    [Fact]
-    public void OmitReasoningEffort_KnownRejectorNeverSends_UnknownKeepsTheFallback()
-    {
-        ModelReasoningProfile.OmitReasoningEffort("Qwen4-35B-A3B", rejectedByServer: false).Should().BeTrue();
+        ModelReasoningProfile.OmitReasoningEffort("Qwen4-35B-A3B", rejectedByServer: false).Should().BeFalse();
+        ModelReasoningProfile.OmitReasoningEffort("Qwen4-35B-A3B", rejectedByServer: true).Should().BeTrue();
         ModelReasoningProfile.OmitReasoningEffort("Qwen3.8-Flash-Next", rejectedByServer: false).Should().BeFalse();
         ModelReasoningProfile.OmitReasoningEffort("Qwen3.8-Flash-Next", rejectedByServer: true).Should().BeTrue();
         ModelReasoningProfile.OmitReasoningEffort("some-other-model", rejectedByServer: false).Should().BeFalse();
@@ -119,7 +115,7 @@ public class ModelReasoningProfileTests
         var profile = ModelReasoningProfile.Resolve("Qwen4-27B", info);
 
         profile.Levels.Should().Equal("off", "low", "high", "xhigh");
-        profile.DefaultLevel.Should().Be("low");
+        profile.DefaultLevel.Should().Be("high");
         profile.Probed.Should().BeTrue();
     }
 

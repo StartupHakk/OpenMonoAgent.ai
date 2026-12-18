@@ -650,15 +650,24 @@ public sealed class PlaybookExecutor : IDisposable
             }
         }
         var thinkingEnabled = profile.Kind != ReasoningKind.None && thinkLevel is not null && thinkLevel != "off";
-        var effort = ModelReasoningProfile.SelectRequestEffort(profile, _config.Llm.ReasoningEffort, thinkLevel, thinkingEnabled);
+        var sampling = ModelReasoningProfile.EffectiveSampling(
+            _config.Llm, stepModel, profile, thinkingEnabled, samplingOverride: null);
+        // A playbook temperature replaces the profile default. A non-Qwen4
+        // thinking sampler still replaces both, as it did before.
+        var stepTemperature = thinkingEnabled && profile.ThinkingTemperature is { } tt
+            ? tt
+            : (playbook.Temperature ?? sampling.Temperature);
+        var stepTopP = thinkingEnabled && profile.ThinkingTopP is { } ttp ? ttp : sampling.TopP;
+        var configuredEffort = ModelReasoningProfile.RequestReasoningEffort(_config.Llm, stepModel, thinkLevel);
+        var effort = ModelReasoningProfile.SelectRequestEffort(profile, configuredEffort, thinkLevel, thinkingEnabled);
         var requestEffort = effort.Effort;
         var enableThinking = thinkingEnabled || ModelReasoningProfile.IsActiveEffort(requestEffort);
         var options = new LlmOptions
         {
             Model = stepModel,
-            Temperature = thinkingEnabled && profile.ThinkingTemperature is { } tt ? tt : (playbook.Temperature ?? _config.Llm.Temperature),
-            TopP = thinkingEnabled && profile.ThinkingTopP is { } ttp ? ttp : _config.Llm.TopP,
-            MaxTokens = _config.Llm.MaxOutputTokens,
+            Temperature = stepTemperature,
+            TopP = stepTopP,
+            MaxTokens = sampling.MaxOutputTokens,
             EnableThinking = profile.Kind == ReasoningKind.None && !ModelReasoningProfile.IsActiveEffort(requestEffort)
                 ? null
                 : enableThinking,
