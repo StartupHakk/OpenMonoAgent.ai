@@ -118,7 +118,8 @@ public sealed class AcpSessionStore : IDisposable
         }
 
         var reasoningProfile = ResolveReasoning(state.Model, state.ActiveBackend);
-        var seeded = ModelReasoningProfile.SessionThinking(reasoningProfile, _config.Llm.ReasoningEffort);
+        var seeded = ModelReasoningProfile.SessionThinking(
+            reasoningProfile, ModelReasoningProfile.SeedReasoningEffort(_config.Llm, state.Model));
         state.Meta.ThinkingLevel = seeded.Level;
         state.Meta.ThinkingEnabled = seeded.Enabled;
 
@@ -150,7 +151,8 @@ public sealed class AcpSessionStore : IDisposable
         if (state.Meta.ThinkingLevel is null)
         {
             var legacyProfile = ResolveReasoning(state.Model, state.ActiveBackend);
-            var seeded = ModelReasoningProfile.SessionThinking(legacyProfile, _config.Llm.ReasoningEffort);
+            var seeded = ModelReasoningProfile.SessionThinking(
+                legacyProfile, ModelReasoningProfile.SeedReasoningEffort(_config.Llm, state.Model));
             state.Meta.ThinkingLevel = seeded.Level;
             state.Meta.ThinkingEnabled = seeded.Enabled;
         }
@@ -217,7 +219,8 @@ public sealed class AcpSessionStore : IDisposable
         var after = ResolveReasoning(session.State.Model, session.State.ActiveBackend);
         if (!before.Probed && after.Probed && session.State.TurnCount == 0)
         {
-            var seeded = ModelReasoningProfile.SessionThinking(after, _config.Llm.ReasoningEffort);
+            var seeded = ModelReasoningProfile.SessionThinking(
+                after, ModelReasoningProfile.SeedReasoningEffort(_config.Llm, session.State.Model));
             session.State.Meta.ThinkingLevel = seeded.Level;
             session.State.Meta.ThinkingEnabled = seeded.Enabled;
             Save(session);
