@@ -17,7 +17,26 @@ STATE_DIR="${OPENMONO_STATE_DIR:-$HOME/.openmono}"
 SRC_DIR="${GLIMMER_LLAMA_SRC:-$STATE_DIR/llama.cpp-glimmer-src}"
 BIN="${GLIMMER_LLAMA_BINARY:-$SRC_DIR/build/bin/llama-server}"
 MODEL_DIR="${OPENMONO_MODELS_DIR:-$REPO_DIR/models}"
-PORT="${INFERENCE_PORT:-7474}"
+# Port: INFERENCE_PORT from the environment, else the applied docker/.env value,
+# else settings.json inference.port, else the repo default 7474.
+glimmer_settings_file() {
+    printf '%s' "${OPENMONO_SETTINGS_FILE:-$(_omc="$HOME/.openmono-config"; [[ -f "$_omc/settings.json" ]] || _omc="$HOME/.openmono"; printf %s "$_omc")/settings.json}"
+}
+resolve_port() {
+    local p="${INFERENCE_PORT:-}" env_file="${OPENMONO_DOCKER_ENV:-$REPO_DIR/docker/.env}" settings
+    if [[ -z "$p" && -f "$env_file" ]]; then
+        p="$(sed -n 's/^INFERENCE_PORT=//p' "$env_file" | head -1 | tr -d '[:space:]' | tr -d '"' | tr -d "'" || true)"
+    fi
+    if [[ -z "$p" ]]; then
+        settings="$(glimmer_settings_file)"
+        if [[ -f "$settings" ]]; then
+            p="$(jq -r '.inference.port // empty' "$settings" 2>/dev/null || true)"
+        fi
+    fi
+    [[ "$p" =~ ^[0-9]+$ ]] || p=7474
+    printf '%s' "$p"
+}
+PORT="$(resolve_port)"
 HOST="${STRATA_HOST:-${INFERENCE_BIND:-127.0.0.1}}"
 PIDFILE="$STATE_DIR/glimmer.pid"
 PIDFILE2="$STATE_DIR/glimmer-gpu1.pid"
@@ -504,7 +523,7 @@ EOF
 }
 
 cmd_write_settings() {
-    local settings="${OPENMONO_SETTINGS_FILE:-$STATE_DIR/settings.json}"
+    local settings; settings="$(glimmer_settings_file)"
     mkdir -p "$(dirname "$settings")"
     [[ -f "$settings" ]] || echo '{}' > "$settings"
     local effort temp top_p top_k min_p ctx slots max_out
@@ -534,7 +553,7 @@ cmd_write_settings() {
         | .llm.min_p = $min_p
         | .llm.max_output_tokens = $max_out
         | .inference = (.inference // {})
-        | .inference.context_size = $ctx
+        | .inference.ctx_size = $ctx
         | .inference.parallel_slots = $slots
         ' "$settings" > "$tmp"
     mv "$tmp" "$settings"

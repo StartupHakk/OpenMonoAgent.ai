@@ -1469,14 +1469,27 @@ fi  # End of Step 6 (skipped on agent role)
 # when there is no default yet or the default is already a managed local server — a relay the
 # user configured stays the default. The API key is set by apply_settings, once, and never rotated.
 if [ "$OPENMONO_ROLE" != "agent" ]; then
-    _om_dir="$HOME/.openmono"
+    # backends.json lives beside the active settings.json (~/.openmono-config once in use).
+    _om_dir="$(dirname "$(_om_settings_file)")"
     mkdir -p "$_om_dir"
     if [ "${INFERENCE_BACKEND:-llama}" = "strata" ] || [ "${INFERENCE_BACKEND:-llama}" = "glimmer" ]; then
         _ep="http://127.0.0.1:${INFERENCE_PORT:-7474}/v1"
     else
         _ep="http://127.0.0.1:${INFERENCE_PORT:-7474}"
     fi
-    if om_bk_ensure_managed "$_om_dir" local "$_ep" "${MODEL_ALIAS:-}" "${_CTX:-${CTX_CPU:-}}" "" auto; then
+    # Glimmer skips the llama context selection, so $_CTX is unset: record the
+    # Glimmer profile's own context window instead of the CPU default.
+    _bk_ctx="${_CTX:-${CTX_CPU:-}}"
+    if [ "${INFERENCE_BACKEND:-llama}" = "glimmer" ]; then
+        _bk_ctx=""
+        if [ -n "${TIER_PROFILE:-}" ]; then
+            _bk_ctx="$(jq -r --arg id "$TIER_PROFILE" '.profiles[] | select(.id==$id) | .client.context_size // empty' "$SCRIPT_DIR/glimmer-profiles.json" 2>/dev/null || true)"
+        fi
+        if [ -z "$_bk_ctx" ]; then
+            _bk_ctx="$(jq -r '.inference.ctx_size // empty' "$(_om_settings_file)" 2>/dev/null || true)"
+        fi
+    fi
+    if om_bk_ensure_managed "$_om_dir" local "$_ep" "${MODEL_ALIAS:-}" "$_bk_ctx" "" auto; then
         ok "Local backend recorded in $_om_dir/backends.json ($_ep)"
     else
         warn "Could not record the local backend in $_om_dir/backends.json"

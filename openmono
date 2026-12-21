@@ -22,6 +22,7 @@ while [[ -L "$OPENMONO_SCRIPT" ]]; do
 done
 REPO_DIR="$(cd "$(dirname "$OPENMONO_SCRIPT")" && pwd)"
 DOCKER_DIR="$REPO_DIR/docker"
+_INFERENCE_PORT_PRESET="${INFERENCE_PORT:-}"
 INFERENCE_PORT="${INFERENCE_PORT:-7474}"
 OPENMONO_VERSION="$(cat "$REPO_DIR/VERSION" 2>/dev/null | tr -d '[:space:]' || echo "unknown")"
 
@@ -158,10 +159,19 @@ _env_get() {
 
 # Resolve the applied bind port once docker/.env helpers exist. INFERENCE_PORT is
 # the single applied key; LLAMA_PORT/STRATA_PORT are only read from old installs.
-INFERENCE_PORT="${INFERENCE_PORT:-$(_env_get INFERENCE_PORT)}"
-[[ -n "$INFERENCE_PORT" ]] || INFERENCE_PORT="$(_env_get LLAMA_PORT)"
-[[ -n "$INFERENCE_PORT" ]] || INFERENCE_PORT="$(_env_get STRATA_PORT)"
-INFERENCE_PORT="${INFERENCE_PORT:-7474}"
+_INFERENCE_PORT_ENV_FILE="$(_env_get INFERENCE_PORT)"
+[[ -n "$_INFERENCE_PORT_ENV_FILE" ]] || _INFERENCE_PORT_ENV_FILE="$(_env_get LLAMA_PORT)"
+[[ -n "$_INFERENCE_PORT_ENV_FILE" ]] || _INFERENCE_PORT_ENV_FILE="$(_env_get STRATA_PORT)"
+# An exported INFERENCE_PORT that still equals the built-in default may just be this
+# launcher (or an installer parent) exporting its own default, so the applied
+# docker/.env port wins over it. Any other explicit value wins.
+if [[ -n "$_INFERENCE_PORT_PRESET" && ( "$_INFERENCE_PORT_PRESET" != 7474 || -z "$_INFERENCE_PORT_ENV_FILE" ) ]]; then
+    INFERENCE_PORT="$_INFERENCE_PORT_PRESET"
+else
+    INFERENCE_PORT="${_INFERENCE_PORT_ENV_FILE:-7474}"
+fi
+# Export it so host-native backend scripts (glimmer.sh) bind the applied port.
+export INFERENCE_PORT
 
 # curl the local inference server with the shared bearer key. llama.cpp serves
 # /health and /v1/health without one, but /props and /v1/models are gated, and
