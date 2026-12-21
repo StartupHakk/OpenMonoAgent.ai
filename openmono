@@ -301,6 +301,8 @@ _stop_inference_backend_applied() {
         fi
     elif [[ "$(_inference_backend)" == "strata" ]]; then
         bash "$REPO_DIR/scripts/strata.sh" stop || true
+    elif [[ "$(_inference_backend)" == "glimmer" ]]; then
+        bash "$REPO_DIR/scripts/glimmer.sh" stop || true
     else
         if docker info &>/dev/null 2>&1; then
             (cd "$DOCKER_DIR" && docker compose stop llama-server) || true
@@ -389,6 +391,15 @@ _apply_llama_key_restart() {
             (cd "$DOCKER_DIR" && _compose up -d --force-recreate caddy) || \
                 warn "Restart gateway manually: openmono restart"
         fi
+    elif [[ "$(_inference_backend)" == "glimmer" ]]; then
+        _apply_inference_settings
+        bash "$REPO_DIR/scripts/glimmer.sh" stop || true
+        bash "$REPO_DIR/scripts/glimmer.sh" serve || \
+            warn "Restart Glimmer manually: openmono restart"
+        if (cd "$DOCKER_DIR" && _compose ps --services 2>/dev/null | grep -q '^caddy$'); then
+            (cd "$DOCKER_DIR" && _compose up -d --force-recreate caddy) || \
+                warn "Restart gateway manually: openmono restart"
+        fi
     else
         _apply_inference_settings
         if (cd "$DOCKER_DIR" && docker compose ps --services 2>/dev/null | grep -q '^llama-server$'); then
@@ -400,13 +411,15 @@ _apply_llama_key_restart() {
     fi
 }
 
-# docker compose wrapper: on the Strata backend, layer
-# docker-compose.strata.yml so the Caddy gateway fronts the host's Strata
+# docker compose wrapper: on a host-native backend (Strata or Glimmer), layer
+# docker-compose.strata.yml so the Caddy gateway fronts the host server
 # (host.docker.internal:7474) instead of the llama-server container.
 _compose() {
     _export_gateway_bind
     _llama_key_prepare
-    if [[ "$(_inference_backend)" == "strata" && -f "$DOCKER_DIR/docker-compose.strata.yml" ]]; then
+    local backend
+    backend="$(_inference_backend)"
+    if [[ ( "$backend" == "strata" || "$backend" == "glimmer" ) && -f "$DOCKER_DIR/docker-compose.strata.yml" ]]; then
         docker compose -f docker-compose.yml -f docker-compose.strata.yml "$@"
     else
         docker compose "$@"
@@ -1168,10 +1181,12 @@ _stop_inventory() {
     echo "Running OpenMono pieces:"
     if [[ "$(_inference_backend)" == "strata" ]]; then
         if pgrep -f 'strata' &>/dev/null; then
-            echo "  - Strata inference server (host-native) — stop with: openmono stop"
+            echo "  - Strata inference server (host-native). Stop with: openmono stop"
         else
             echo "  - Strata inference server: not running"
         fi
+    elif [[ "$(_inference_backend)" == "glimmer" ]]; then
+        bash "$REPO_DIR/scripts/glimmer.sh" status || true
     elif [[ "$NATIVE_INFERENCE" == "true" ]]; then
         # Show the applied port (not a freshly edited settings.json value).
         local nport; nport="$(_applied_inference_port)"
@@ -1309,7 +1324,7 @@ cmd_stop() {
         # Explicit service names bypass compose profile filtering, so every
         # selected service is stopped regardless of which profiles started it.
         local svcs=()
-        [[ "$sel_llama" == "true" && "$backend" != "strata" ]] && svcs+=(llama-server)
+        [[ "$sel_llama" == "true" && "$backend" != "strata" && "$backend" != "glimmer" ]] && svcs+=(llama-server)
         [[ "$sel_gateway" == "true" ]] && svcs+=(caddy)
         [[ "$sel_search" == "true" ]] && svcs+=(searxng)
         [[ "$sel_scraper" == "true" ]] && svcs+=(scrapling)
@@ -2121,11 +2136,11 @@ cmd_agent_sandbox() {
         # the agent container cannot reach by that name. Rewrite the HOST only,
         # preserving the port and any base path from the config, so a custom
         # custom inference.port or an endpoint like ...:8081/v1 keeps working:
-        #   - Strata serves host-native → reach it via the host gateway.
-        #   - Native Metal llama.cpp also runs on the HOST (not in compose) →
+        #   - Strata and Glimmer serve host-native, so reach them via the host gateway.
+        #   - Native Metal llama.cpp also runs on the HOST (not in compose),
         #     same host-gateway rewrite; leaving localhost in place makes the
         #     container dial itself and every chat request connection-refuses.
-        #   - llama.cpp runs in its own container → reach it by service name.
+        #   - llama.cpp runs in its own container, so reach it by service name.
         local _ep _host_port _port _path
         _ep="${cfg_endpoint#*://}"          # host[:port][/path]
         _host_port="${_ep%%/*}"
@@ -2133,8 +2148,8 @@ cmd_agent_sandbox() {
         [[ "$_ep" == */* ]] && _path="/${_ep#*/}"
         _port="${_host_port##*:}"
         [[ "$_port" == "$_host_port" ]] && _port=""   # no explicit port
-        if [[ "$(_inference_backend)" == "strata" ]]; then
-            _port="${_port:-$(_strata_port)}"
+        if [[ "$(_inference_backend)" == "strata" || "$(_inference_backend)" == "glimmer" ]]; then
+            _port="${_port:-$(_inference_port)}"
             export OPENMONO_ENDPOINT="http://host.docker.internal:${_port}${_path}"
         elif [[ "$NATIVE_INFERENCE" == "true" ]]; then
             # Apple-Silicon native Metal: llama-server is a host process bound
@@ -4591,16 +4606,29 @@ cmd_tunnel() {
                         info "Restarting Strata with the rotated API key..."
                         bash "$REPO_DIR/scripts/strata.sh" stop || true
                         bash "$REPO_DIR/scripts/strata.sh" start || \
-                            warn "Strata restart failed — run: openmono restart"
+                            warn "Strata restart failed. Run: openmono restart"
                     fi
                     # Recreate Caddy when present so it mounts the new key file.
                     if (cd "$REPO_DIR/docker" && _compose ps --services 2>/dev/null | grep -q '^caddy$'); then
                         info "Restarting Caddy gateway with new API key..."
                         (cd "$REPO_DIR/docker" && _compose up -d --force-recreate caddy) || \
-                            warn "Restart failed — run manually: openmono restart"
+                            warn "Restart failed. Run manually: openmono restart"
                         ok "Gateway restarted"
                     else
-                        warn "Gateway is not running — start it with: openmono setup gateway"
+                        warn "Gateway is not running. Start it with: openmono setup gateway"
+                    fi
+                elif [[ "$(_inference_backend)" == "glimmer" ]]; then
+                    info "Restarting Glimmer with the rotated API key..."
+                    bash "$REPO_DIR/scripts/glimmer.sh" stop || true
+                    bash "$REPO_DIR/scripts/glimmer.sh" serve || \
+                        warn "Glimmer restart failed. Run: openmono restart"
+                    if (cd "$REPO_DIR/docker" && _compose ps --services 2>/dev/null | grep -q '^caddy$'); then
+                        info "Restarting Caddy gateway with new API key..."
+                        (cd "$REPO_DIR/docker" && _compose up -d --force-recreate caddy) || \
+                            warn "Restart failed. Run manually: openmono restart"
+                        ok "Gateway restarted"
+                    else
+                        warn "Gateway is not running. Start it with: openmono setup gateway"
                     fi
                 elif command -v docker &>/dev/null && docker compose version &>/dev/null 2>&1; then
                     if (cd "$REPO_DIR/docker" && docker compose ps --services 2>/dev/null | grep -q '^llama-server$'); then

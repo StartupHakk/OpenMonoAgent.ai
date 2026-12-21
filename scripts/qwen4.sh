@@ -1027,11 +1027,17 @@ cmd_self_test() {
 
     # Tested 24 GB GPU + 64 GB RAM, CUDA 13.
     export QWEN4_MOCK_RAM_GIB=62
-    export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3090 Ti,24576"
+    export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3090 Ti,24576,8.6"
     auto="$(cmd_decide)"
     jq -e '.use_qwen4==false and (.reason|test("Muse Glimmer"))' <<<"$auto" >/dev/null \
         || die "FAIL 24 GB auto pick must route to Glimmer: $(jq -c '{use_qwen4,reason}' <<<"$auto")"
     info "ok 24 GB auto pick routes to Glimmer"
+    export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3090 Ti,24564,8.6"
+    auto="$(cmd_decide)"
+    jq -e '.use_qwen4==false and (.reason|test("Muse Glimmer"))' <<<"$auto" >/dev/null \
+        || die "FAIL 24564 MiB 3090 Ti auto pick must route to Glimmer: $(jq -c '{use_qwen4,reason}' <<<"$auto")"
+    info "ok 24564 MiB RTX 3090 Ti auto pick routes to Glimmer"
+    export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3090 Ti,24576,8.6"
     export OPENMONO_QWEN4_PROFILE=24gb-ram64
     run_case "3090-64-cuda13" 24gb-ram64 tested UD-Q4_K_XL strata \
         '.package=="cuda13" and .package_file=="strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda13.tar.gz" and .server.expert_cache=="auto" and .server.context==262144 and .server.prefill==8192 and .server.vram_reserve_mib==64 and .server.ple_io=="ram" and .server.spec==4 and .server.spec_min_p==0.35 and .server.lock_expert_arena==false and (.argv|index("--parallel")|not) and (.argv|index("--expert-cache")) and (.argv|index("--ple-io")) and .mtp_drafter.revision=="e45bb9529f2e6c3f4c2c91984926a3e1619f296d" and .mtp_drafter.experts=="q8_0" and (.model_shards|map(.sha256|length==64)|all) and (.model_shards[0].url|test("resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q4_K_XL/")) and .strata_version=="0.2.29" and .engine_version=="0.1.77"'

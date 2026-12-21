@@ -129,7 +129,7 @@ box under28 20 "$BONSAI" "$PRISM"
 om_um_plan llama prism_vulkan
 check "780M under 28 GiB on Bonsai: no Qwen4 row, unchanged" '[[ "$OM_UM_STATUS" == unchanged ]]'
 box flash 64 "" "" ; printf 'STRATA_FLAVOR=""\n' > "$STUB/state/strata.env"
-QWEN4_MOCK_AMD_IGPU=0 QWEN4_MOCK_GPUS='NVIDIA RTX,24576' QWEN4_MOCK_CUDA=13.0 om_um_plan strata ""
+QWEN4_MOCK_AMD_IGPU=0 QWEN4_MOCK_GPUS='NVIDIA RTX,24576,8.6' QWEN4_MOCK_CUDA=13.0 om_um_plan strata ""
 check "opt-in Flash-Next on Strata: never nagged (unchanged)" '[[ "$OM_UM_STATUS" == unchanged ]]'
 
 # ── 2. changed + terminal + yes: download, one-step swap, one restart ────────
@@ -305,7 +305,7 @@ check "Strata rollback: profile files restored" '[[ "$(om_um_file_get "$STUB/sta
 # ── 9. other changes: a hint, never a cross-backend switch ──────────────────
 box cuda 62 "Qwen3.8-27B-Q4_K_M.gguf" "ghcr.io/ggml-org/llama.cpp:server-cuda-b12110" "GPU_MODE=1"$'\n'
 sed -i 's/^AMD_IGPU_MODE=1/AMD_IGPU_MODE=0/' "$STUB/docker/.env"
-QWEN4_MOCK_AMD_IGPU=0 QWEN4_MOCK_GPUS='NVIDIA RTX,24576' QWEN4_MOCK_CUDA=13.0 om_um_plan llama cuda
+QWEN4_MOCK_AMD_IGPU=0 QWEN4_MOCK_GPUS='NVIDIA RTX,24576,8.6' QWEN4_MOCK_CUDA=13.0 om_um_plan llama cuda
 out="$(OPENMONO_UPGRADE_INTERACTIVE=1 om_um_choose false <<<"y")"; rc=$?
 check "llama.cpp CUDA 24 GB box, Glimmer now default: hint, no prompt" '[[ "$OM_UM_STATUS" == hint && $rc -eq 1 ]] && ! grep -q "\[y/N\]" <<<"$out" && grep -q "re-run: openmono setup" <<<"$out"'
 

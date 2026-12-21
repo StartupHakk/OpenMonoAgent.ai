@@ -34,6 +34,11 @@ ROUTE_FALLBACK = "FALLBACK"
 # treats 28 reported GiB as the 32 GB class floor.
 RAM_32GB_CLASS_GIB = 28
 
+# Live 24 GB cards report a little under 24576 MiB (an RTX 3090 Ti reports
+# 24564 MiB). The repo 24 GB class floor is 20000 MiB.
+VRAM_24GB_CLASS_MIB = 20000
+VRAM_8GB_CLASS_MIB = 7000
+
 # Profile ids reused from the existing Qwen4 table where the hardware class
 # already had a name, plus new Glimmer ids for the December 2026 recipes.
 PROFILE_FOR_ROUTE = {
@@ -52,6 +57,15 @@ def _float(value, default=0.0) -> float:
         return default
 
 
+def vram_mib(gpu: dict) -> int:
+    mib = gpu.get("vram_mib")
+    if mib not in (None, ""):
+        return int(_float(mib))
+    if gpu.get("vram_gb") not in (None, ""):
+        return int(round(_float(gpu.get("vram_gb")) * 1024.0))
+    return 0
+
+
 def vram_gb(gpu: dict) -> float:
     if gpu.get("vram_gb") not in (None, ""):
         return _float(gpu.get("vram_gb"))
@@ -59,6 +73,18 @@ def vram_gb(gpu: dict) -> float:
     if mib not in (None, ""):
         return _float(mib) / 1024.0
     return 0.0
+
+
+def cuda_arch_code(cap: float | None, fallback: str = "86") -> str:
+    """CMAKE_CUDA_ARCHITECTURES value from compute capability. 8.6 -> 86."""
+    if cap is None or cap < 0:
+        return fallback
+    major = int(cap)
+    minor = int(round((float(cap) - major) * 10.0))
+    if minor >= 10:
+        major += 1
+        minor = 0
+    return f"{major}{minor}"
 
 
 def compute_capability(gpu: dict) -> float | None:
@@ -104,6 +130,7 @@ def normalize_gpus(hw: dict) -> list[dict]:
     for index, gpu in enumerate(hw.get("gpus") or []):
         row = dict(gpu)
         row["index"] = int(gpu.get("index", index))
+        row["vram_mib"] = vram_mib(gpu)
         row["vram_gb"] = vram_gb(gpu)
         row["vendor"] = vendor_of(hw, gpu)
         cap = compute_capability(gpu)
@@ -177,18 +204,28 @@ def max_vram(gpus: list[dict]) -> float:
     return max(float(g.get("vram_gb") or 0) for g in gpus)
 
 
+def max_vram_mib(gpus: list[dict]) -> int:
+    if not gpus:
+        return 0
+    return max(int(g.get("vram_mib") or vram_mib(g)) for g in gpus)
+
+
+def is_24gb_class(gpus: list[dict]) -> bool:
+    return max_vram_mib(gpus) >= VRAM_24GB_CLASS_MIB
+
+
 def total_vram(gpus: list[dict]) -> float:
     return sum(float(g.get("vram_gb") or 0) for g in gpus)
 
 
 def muse_inference_allowed(hw: dict) -> bool:
-    """muse-inference needs SM80 or newer. Volta and any CC below 8.0 are refused."""
+    """muse-inference needs SM80 or newer. Volta, unknown CC, and CC below 8.0 are refused."""
     gpus = nvidia_gpus(normalize_gpus(hw))
     if not gpus:
         return True
     cap = min_compute(gpus)
     if cap is None:
-        return True
+        return False
     return cap >= 8.0
 
 
@@ -211,18 +248,20 @@ def detect(hw: dict) -> dict:
             status = "tested"
             measured = "directly measured"
             notes.append("Volta SM70: llama.cpp CUDA sm_70 only. muse-inference is refused (needs SM80).")
-        elif cap is not None and cap < 8.0 and len(nvidia) == 1:
+        elif cap is not None and cap < 7.5 and len(nvidia) == 1:
             notes.append("Single Volta GPU is untested. Fallback keeps the existing default.")
         elif cap is not None and 7.5 <= cap < 8.0:
             notes.append("Turing is untested on the Glimmer recipes.")
+        elif cap is None:
+            notes.append("NVIDIA compute capability is unknown. GLIMMER_24GB and muse-inference are refused.")
 
-    # Rule 2: 24 GB class NVIDIA, Ampere or newer.
+    # Rule 2: 24 GB class NVIDIA, Ampere or newer. Unknown CC is not Ampere.
     if route == ROUTE_FALLBACK and nvidia:
         cap = min_compute(nvidia)
-        if (cap is None or cap >= 8.0) and max_vram(nvidia) >= 24:
+        if cap is not None and cap >= 8.0 and is_24gb_class(nvidia):
             route = ROUTE_24GB
             # Only SM86 (RTX 3090 Ti class) was measured.
-            if cap is not None and abs(cap - 8.6) < 0.05:
+            if abs(cap - 8.6) < 0.05:
                 status = "tested"
                 measured = "directly measured"
             else:
@@ -247,7 +286,8 @@ def detect(hw: dict) -> dict:
     if route == ROUTE_FALLBACK and nvidia:
         cap = min_compute(nvidia)
         vmax = max_vram(nvidia)
-        if 8 <= vmax < 24 and (cap is None or cap >= 7.5):
+        vmax_mib = max_vram_mib(nvidia)
+        if vmax_mib >= VRAM_8GB_CLASS_MIB and vmax_mib < VRAM_24GB_CLASS_MIB and (cap is None or cap >= 7.5):
             route = ROUTE_QWEN4
             if abs(vmax - 8) < 0.6:
                 status = "tested"
@@ -267,6 +307,13 @@ def detect(hw: dict) -> dict:
 
     use_glimmer = route in (ROUTE_VOLTA, ROUTE_24GB, ROUTE_APU)
     use_qwen4 = route == ROUTE_QWEN4
+    cap = min_compute(nvidia) if nvidia else None
+    if route == ROUTE_VOLTA:
+        cuda_arch = "70"
+    elif route == ROUTE_24GB:
+        cuda_arch = cuda_arch_code(cap, fallback="86")
+    else:
+        cuda_arch = ""
     return {
         "route": route,
         "profile_id": profile_id,
@@ -278,9 +325,12 @@ def detect(hw: dict) -> dict:
         "gpu_count": len(gpus),
         "nvidia_count": len(nvidia),
         "max_vram_gb": max_vram(nvidia or gpus),
+        "max_vram_mib": max_vram_mib(nvidia or gpus),
         "total_vram_gb": total_vram(nvidia or gpus),
         "system_ram_gb": ram,
         "is_apu": apu,
+        "compute_capability": cap,
+        "cuda_arch": cuda_arch,
         "notes": notes,
         "hardware": hw,
         "gpus": gpus,
@@ -316,6 +366,7 @@ def shell_assignments(decision: dict) -> str:
         f"CAN_GLIMMER={'1' if decision.get('use_glimmer') else '0'}",
         f"TIER_USE_QWEN4={'1' if decision.get('use_qwen4') else '0'}",
         f"MUSE_INFERENCE_ALLOWED={'1' if decision.get('muse_inference_allowed') else '0'}",
+        f"TIER_CUDA_ARCH={shlex.quote(str(decision.get('cuda_arch') or ''))}",
         f"TIER_MODEL_NAME={shlex.quote(str(decision.get('model_name') or ''))}",
     ]
     return "\n".join(lines) + "\n"

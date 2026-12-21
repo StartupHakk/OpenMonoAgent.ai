@@ -108,6 +108,35 @@ cmake_flags_for() {
     jq -r --arg id "$id" '.profiles[] | select(.id==$id) | .cmake_flags[]' "$PROFILES"
 }
 
+cuda_arch_for_build() {
+    local arch
+    arch="$(decision | jq -r '.cuda_arch // empty')"
+    if [[ -z "$arch" || "$arch" == "null" ]]; then
+        arch="$(profile '.server.cuda_arch')"
+    fi
+    if [[ -z "$arch" || "$arch" == "null" ]]; then
+        arch="86"
+    fi
+    printf '%s' "$arch"
+}
+
+resolved_cmake_flags() {
+    local id="$1" arch f
+    id="${id:-$(profile_id)}"
+    arch="$(cuda_arch_for_build)"
+    while IFS= read -r f; do
+        if [[ "$f" == -DCMAKE_CUDA_ARCHITECTURES=* ]]; then
+            printf '%s\n' "-DCMAKE_CUDA_ARCHITECTURES=${arch}"
+        else
+            printf '%s\n' "$f"
+        fi
+    done < <(cmake_flags_for "$id")
+}
+
+cmd_print_cmake() {
+    resolved_cmake_flags "$(profile_id)"
+}
+
 cmd_build() {
     local repo commit id
     repo="$(jq -r '.llama_cpp_repo' "$PROFILES")"
@@ -127,8 +156,8 @@ cmd_build() {
     fi
     local -a flags=(-S "$SRC_DIR" -B "$SRC_DIR/build" -DCMAKE_BUILD_TYPE=Release)
     local f
-    while IFS= read -r f; do flags+=("$f"); done < <(cmake_flags_for "$id")
-    info "Building llama-server for profile $id"
+    while IFS= read -r f; do flags+=("$f"); done < <(resolved_cmake_flags "$id")
+    info "Building llama-server for profile $id (CUDA arch $(cuda_arch_for_build))"
     cmake "${flags[@]}"
     cmake --build "$SRC_DIR/build" -j "$(nproc 2>/dev/null || echo 4)" --target llama-server
     [[ -x "$BIN" ]] || die "Build finished but $BIN is missing"
@@ -152,6 +181,22 @@ mes_firmware_version() {
     printf '%s' ""
 }
 
+mes_firmware_decimal() {
+    local raw
+    raw="$(mes_firmware_version)"
+    raw="${raw//$'\r'/}"
+    raw="${raw//[[:space:]]/}"
+    if [[ -z "$raw" ]]; then
+        printf '%s' ""
+        return
+    fi
+    if [[ "$raw" =~ ^0[xX][0-9a-fA-F]+$ ]]; then
+        printf '%d' "$((raw))"
+        return
+    fi
+    printf '%s' "$raw" | tr -dc '0-9'
+}
+
 cwsr_enable_value() {
     if [[ -n "${GLIMMER_MOCK_CWSR:-}" ]]; then
         printf '%s' "$GLIMMER_MOCK_CWSR"
@@ -164,17 +209,62 @@ cwsr_enable_value() {
     printf '%s' ""
 }
 
-vulkan_server_running() {
-    if [[ -f "$PIDFILE" ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+pid_is_live() {
+    local f="$1"
+    [[ -f "$f" ]] && kill -0 "$(cat "$f")" 2>/dev/null
+}
+
+process_cmdline() {
+    local pid="$1"
+    if [[ -r "/proc/$pid/cmdline" ]]; then
+        tr '\0' ' ' < "/proc/$pid/cmdline"
+    fi
+}
+
+process_environ() {
+    local pid="$1"
+    if [[ -r "/proc/$pid/environ" ]]; then
+        tr '\0' '\n' < "/proc/$pid/environ"
+    fi
+}
+
+llama_server_pids() {
+    pgrep -f '[l]lama-server' 2>/dev/null || true
+}
+
+vulkan_llama_server_running() {
+    local pid cmd env
+    if pid_is_live "$PIDFILE"; then
         return 0
     fi
+    while IFS= read -r pid; do
+        [[ "$pid" =~ ^[0-9]+$ ]] || continue
+        cmd="$(process_cmdline "$pid")"
+        env="$(process_environ "$pid")"
+        if grep -qi 'vulkan' <<<"$cmd" || grep -q 'GGML_VK_ALLOW_GRAPHICS_QUEUE=' <<<"$env"; then
+            return 0
+        fi
+        if [[ -n "${BIN:-}" && "$cmd" == *"$BIN"* ]]; then
+            if grep -q 'GGML_VULKAN\|vulkan' <<<"$cmd$env" || [[ "$(profile_id 2>/dev/null || true)" == "7940hs-vulkan" ]]; then
+                return 0
+            fi
+        fi
+    done < <(llama_server_pids)
     return 1
+}
+
+vulkan_server_running() {
+    vulkan_llama_server_running
+}
+
+muse_inference_running() {
+    pgrep -f '[m]use-inference' >/dev/null 2>&1
 }
 
 cmd_rocm_guard() {
     local cwsr mes
     cwsr="$(cwsr_enable_value)"
-    mes="$(mes_firmware_version)"
+    mes="$(mes_firmware_decimal)"
     if vulkan_server_running; then
         die "Do not start the ROCm engine while llama.cpp Vulkan is serving on the same iGPU. An MES reset takes both down."
     fi
@@ -281,10 +371,59 @@ start_one() {
     echo $! > "$pidfile"
 }
 
+replica_count() {
+    local replicas
+    replicas="$(profile '.replicas')"
+    if [[ "$replicas" == "2" ]]; then
+        printf '2'
+    else
+        printf '1'
+    fi
+}
+
+replica_port() {
+    local index="$1"
+    if [[ "$index" == "1" ]]; then
+        printf '%s' "$((PORT + 10))"
+    else
+        printf '%s' "$PORT"
+    fi
+}
+
+health_ok() {
+    local port="$1"
+    curl -sf -m 3 "http://127.0.0.1:${port}/health" 2>/dev/null | grep -q '"ok"'
+}
+
+wait_replicas_healthy() {
+    local i port2
+    port2="$(replica_port 1)"
+    for i in $(seq 1 150); do
+        if health_ok "$PORT"; then
+            if [[ "$(replica_count)" != "2" ]] || health_ok "$port2"; then
+                info "Ready"
+                return 0
+            fi
+        fi
+        kill -0 "$(cat "$PIDFILE")" 2>/dev/null || { tail -n 20 "$LOG" >&2; die "llama-server exited. See $LOG"; }
+        if [[ "$(replica_count)" == "2" ]]; then
+            if [[ -f "$PIDFILE2" ]] && ! kill -0 "$(cat "$PIDFILE2")" 2>/dev/null; then
+                tail -n 20 "$STATE_DIR/logs/glimmer-gpu1.log" >&2
+                die "GPU 1 llama-server exited. See $STATE_DIR/logs/glimmer-gpu1.log"
+            fi
+        fi
+        sleep 2
+    done
+    die "llama-server did not become healthy in 5 minutes. See $LOG"
+}
+
 cmd_serve() {
     local foreground=0
     [[ "${1:-}" == "--foreground" ]] && foreground=1
     prepare_run
+    if muse_inference_running; then
+        die "Do not start llama.cpp Vulkan while muse-inference is running on the same iGPU. Stop muse-inference first."
+    fi
     [[ -x "$BIN" ]] || die "No llama-server at $BIN. Run: bash scripts/glimmer.sh build"
     [[ -f "$(model_path)" ]] || die "No model at $(model_path). Run: bash scripts/glimmer.sh fetch"
     [[ -f "$(drafter_path)" ]] || die "No drafter at $(drafter_path). Run: bash scripts/glimmer.sh fetch"
@@ -299,22 +438,16 @@ cmd_serve() {
         return 0
     fi
     local replicas
-    replicas="$(profile '.replicas')"
+    replicas="$(replica_count)"
     if [[ "$replicas" == "2" ]]; then
         start_one "$PIDFILE" "$LOG" 0 "$PORT"
         start_one "$PIDFILE2" "$STATE_DIR/logs/glimmer-gpu1.log" 1 "$((PORT + 10))"
-        info "Started Volta replicas on ports ${PORT} and $((PORT + 10))"
+        info "Started Volta replicas: GPU 0 on port ${PORT}, GPU 1 on port $((PORT + 10))"
     else
         start_one "$PIDFILE" "$LOG" "" "$PORT"
         info "Started llama-server (pid $(cat "$PIDFILE")) on ${HOST}:${PORT}. Log: $LOG"
     fi
-    local i
-    for i in $(seq 1 150); do
-        curl -sf -m 3 "http://127.0.0.1:${PORT}/health" 2>/dev/null | grep -q '"ok"' && { info "Ready"; return 0; }
-        kill -0 "$(cat "$PIDFILE")" 2>/dev/null || { tail -n 20 "$LOG" >&2; die "llama-server exited. See $LOG"; }
-        sleep 2
-    done
-    die "llama-server did not become healthy in 5 minutes. See $LOG"
+    wait_replicas_healthy
 }
 
 cmd_stop() {
@@ -329,10 +462,19 @@ cmd_stop() {
 }
 
 cmd_status() {
+    local port2
+    port2="$(replica_port 1)"
     if [[ -f "$PIDFILE" ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
-        info "running (pid $(cat "$PIDFILE")), $(curl -s -m 3 "http://127.0.0.1:${PORT}/health" 2>/dev/null || echo 'no health answer')"
+        info "GPU 0 running (pid $(cat "$PIDFILE")) on port ${PORT}, $(curl -s -m 3 "http://127.0.0.1:${PORT}/health" 2>/dev/null || echo 'no health answer')"
     else
-        info "not running"
+        info "GPU 0 not running on port ${PORT}"
+    fi
+    if [[ "$(replica_count)" == "2" ]] || pid_is_live "$PIDFILE2"; then
+        if pid_is_live "$PIDFILE2"; then
+            info "GPU 1 running (pid $(cat "$PIDFILE2")) on port ${port2}, $(curl -s -m 3 "http://127.0.0.1:${port2}/health" 2>/dev/null || echo 'no health answer')"
+        else
+            info "GPU 1 not running on port ${port2}"
+        fi
     fi
 }
 
@@ -405,6 +547,7 @@ case "${1:-help}" in
     build)      cmd_build ;;
     prepare)    cmd_prepare ;;
     print-cmd)  cmd_print_cmd ;;
+    print-cmake) cmd_print_cmake ;;
     serve|start) shift; cmd_serve "$@" ;;
     stop)       cmd_stop ;;
     status)     cmd_status ;;

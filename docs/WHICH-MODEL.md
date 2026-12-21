@@ -21,7 +21,7 @@ A Ryzen 9 7940HS brick has 32 GB RAM, unified with the Radeon 780M iGPU. Linux r
 
 Q4 is the weight ceiling. UD-Q4_K_XL is the top pick. `q8_0` in the recipes below is a KV cache type, not a model quant.
 
-Mistral 5 Nano is not in this lineup.
+Mistral 5 Nano is not in this lineup. It is held pending Strata v0.2.37 for the post-prefill `<unk>` bug, V100S peer IOMMU faults, and the 48 to 64 GB+ RAM floor for 8 to 16 GB cards.
 
 ## Why Glimmer is not used on 8 to 16 GB cards
 
@@ -70,6 +70,10 @@ Catalog variant native-int4, DFlash-2 draft 7. Print the same steps with `bash s
 ## Volta SM70
 
 muse-inference needs SM80 or newer. Dual V100S boxes use a llama.cpp CUDA build with `CMAKE_CUDA_ARCHITECTURES=70`. The quoted prefill needs `-ub 2048 -b 2048`. Single Volta cards are untested.
+
+Dual Volta starts one replica per GPU. GPU 0 listens on `INFERENCE_PORT` (default 7474). GPU 1 listens on `INFERENCE_PORT+10` (default 7484). Health, status, and `scripts/healthcheck.sh` check both ports. The agent and the Caddy gateway use GPU 0 on `INFERENCE_PORT`. Point a client at GPU 1 only when you want that replica.
+
+24 GB CUDA builds set `CMAKE_CUDA_ARCHITECTURES` from the detected compute capability. The fallback is 86 when the capability is unknown. Ada and Blackwell stay expected, unverified.
 
 ## December 2026 matrix
 

@@ -132,7 +132,7 @@
       "id": "2x32gb",
       "route": "GLIMMER_VOLTA_SM70",
       "status": "tested",
-      "summary": "Two Tesla V100S PCIe 32 GB GPUs, 64 GB VRAM, SM70. llama.cpp CUDA arch 70, UD-Q4_K_XL plus DFlash-2 Q4_K_M, draft n 3, 262144 context, 4 slots per GPU, kv-unified, ub 2048, b 2048, one replica per GPU, effort high. muse-inference is never selected below SM80. Single Volta cards are untested.",
+      "summary": "Two Tesla V100S PCIe 32 GB GPUs, 64 GB VRAM, SM70. llama.cpp CUDA arch 70, UD-Q4_K_XL plus DFlash-2 Q4_K_M, draft n 3, 262144 context, 4 slots per GPU, kv-unified, ub 2048, b 2048, one replica per GPU, effort high. GPU 0 listens on INFERENCE_PORT. GPU 1 listens on INFERENCE_PORT+10. Health and status check both ports. The agent and gateway use GPU 0. muse-inference is never selected below SM80. Single Volta cards are untested.",
       "engine": "llama.cpp-cuda-sm70",
       "min_sm": 70,
       "replicas": 2,

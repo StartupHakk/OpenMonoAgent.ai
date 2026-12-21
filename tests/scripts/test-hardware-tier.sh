@@ -28,6 +28,8 @@ expect "single V100S" FALLBACK \
 # Rule 2: 24 GB Ampere SM86.
 expect "3090 Ti 24 GB" GLIMMER_24GB \
     TIER_MOCK_GPUS="NVIDIA GeForce RTX 3090 Ti,24576,8.6" TIER_MOCK_RAM_GB=64
+expect "3090 Ti live 24564 MiB" GLIMMER_24GB \
+    TIER_MOCK_GPUS="NVIDIA GeForce RTX 3090 Ti,24564,8.6" TIER_MOCK_RAM_GB=64
 
 # Rule 2 edge: 24 GB Ada is expected, unverified, still Glimmer.
 got="$(TIER_MOCK=1 TIER_MOCK_GPUS="NVIDIA GeForce RTX 4090,24576,8.9" TIER_MOCK_RAM_GB=64 bash "$REPO/scripts/hardware-tier.sh" decide 2>/dev/null)"
@@ -60,6 +62,21 @@ expect "CPU only" FALLBACK TIER_MOCK_GPUS="" TIER_MOCK_RAM_GB=32
 allowed="$(TIER_MOCK=1 TIER_MOCK_GPUS=$'Tesla V100S,32768,7.0\nTesla V100S,32768,7.0' TIER_MOCK_RAM_GB=64 bash "$REPO/scripts/hardware-tier.sh" decide 2>/dev/null | jq -r '.muse_inference_allowed')"
 [[ "$allowed" == "false" ]] && ok "Volta refuses muse-inference" || bad "Volta muse-inference allowed=$allowed"
 
+# Unknown NVIDIA CC must not take Rule 2 or allow muse-inference.
+got="$(TIER_MOCK=1 TIER_MOCK_GPUS=$'Tesla V100S,32768\nTesla V100S,32768' TIER_MOCK_RAM_GB=64 bash "$REPO/scripts/hardware-tier.sh" decide 2>/dev/null)"
+[[ "$(jq -r '.route' <<<"$got")" != "GLIMMER_24GB" ]] && ok "dual V100S missing CC is not GLIMMER_24GB" || bad "dual V100S missing CC routed to $(jq -r .route <<<"$got")"
+[[ "$(jq -r '.muse_inference_allowed' <<<"$got")" == "false" ]] && ok "missing CC refuses muse-inference" || bad "missing CC muse-inference allowed=$(jq -r .muse_inference_allowed <<<"$got")"
+
+# Turing 16 GB must not get the single Volta note.
+got="$(TIER_MOCK=1 TIER_MOCK_GPUS="Tesla T4,16384,7.5" TIER_MOCK_RAM_GB=32 bash "$REPO/scripts/hardware-tier.sh" decide 2>/dev/null)"
+[[ "$(jq -r '.route' <<<"$got")" == "QWEN4_MOE_STRATA" ]] && ok "Turing 16 GB -> QWEN4_MOE_STRATA" || bad "Turing route: $(jq -r .route <<<"$got")"
+jq -e '.notes|map(test("Turing"))|any' <<<"$got" >/dev/null && ok "Turing note is present" || bad "Turing note missing: $(jq -c .notes <<<"$got")"
+jq -e '.notes|map(test("Single Volta"))|any' <<<"$got" >/dev/null && bad "Turing got the Single Volta note" || ok "Turing does not get the Single Volta note"
+
+# CUDA arch follows detected compute capability.
+arch="$(TIER_MOCK=1 TIER_MOCK_GPUS="NVIDIA GeForce RTX 4090,24576,8.9" TIER_MOCK_RAM_GB=64 bash "$REPO/scripts/hardware-tier.sh" decide 2>/dev/null | jq -r '.cuda_arch')"
+[[ "$arch" == "89" ]] && ok "Ada 24 GB CUDA arch 89" || bad "Ada CUDA arch: $arch"
+
 # ROCm guard: CWSR 1 and MES 139 refuses.
 if GLIMMER_MOCK_CWSR=1 GLIMMER_MOCK_MES=139 bash "$REPO/scripts/glimmer.sh" rocm-guard >/tmp/glimmer-rocm.out 2>/tmp/glimmer-rocm.err; then
     bad "ROCm guard accepted cwsr_enable=1 with MES 139"
@@ -68,6 +85,15 @@ else
 fi
 GLIMMER_MOCK_CWSR=0 GLIMMER_MOCK_MES=139 bash "$REPO/scripts/glimmer.sh" rocm-guard >/dev/null 2>&1 \
     && ok "ROCm guard accepts cwsr_enable=0" || bad "ROCm guard refused cwsr_enable=0"
+
+# Hex MES firmware is converted to decimal before the numeric compare.
+if GLIMMER_MOCK_CWSR=1 GLIMMER_MOCK_MES=0x8b bash "$REPO/scripts/glimmer.sh" rocm-guard >/tmp/glimmer-rocm-hex.out 2>/tmp/glimmer-rocm-hex.err; then
+    bad "ROCm guard accepted MES 0x8b"
+else
+    grep -q "MES firmware is 139" /tmp/glimmer-rocm-hex.err && ok "ROCm guard converts MES 0x8b to 139" || bad "MES hex message: $(cat /tmp/glimmer-rocm-hex.err)"
+fi
+GLIMMER_MOCK_CWSR=1 GLIMMER_MOCK_MES=0x96 bash "$REPO/scripts/glimmer.sh" rocm-guard >/dev/null 2>&1 \
+    && ok "ROCm guard accepts MES 0x96 (150)" || bad "ROCm guard refused MES 0x96"
 
 # Brick launcher prints the Glimmer Vulkan recipe, not Qwen4.
 T="$(mktemp -d)"

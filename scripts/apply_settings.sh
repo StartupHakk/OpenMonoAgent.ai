@@ -161,7 +161,7 @@ _backend() {
     local b
     b="$(_env_get INFERENCE_BACKEND "$DOCKER_ENV")"
     case "$b" in
-        strata|llama) printf '%s' "$b"; return ;;
+        strata|llama|glimmer) printf '%s' "$b"; return ;;
     esac
     if [[ -f "$STRATA_ENV" ]]; then
         printf 'strata'
@@ -198,10 +198,11 @@ _applied_port() {
     p="$(_env_get INFERENCE_PORT "$DOCKER_ENV")"
     if [[ -z "$p" ]]; then
         case "$(_backend)" in
-            strata)
+            strata|glimmer)
                 p="$(_env_get INFERENCE_PORT "$STRATA_ENV")"
                 [[ -n "$p" ]] || p="$(_env_get STRATA_PORT "$STRATA_ENV")"
                 [[ -n "$p" ]] || p="$(_env_get STRATA_PORT "$DOCKER_ENV")"
+                [[ -n "$p" ]] || p="$(_env_get LLAMA_PORT "$DOCKER_ENV")"
                 ;;
             native-metal)
                 p="$(_settings_get '.inference.port')"
@@ -367,8 +368,8 @@ _desired_endpoint() {
 _caddy_upstream() {
     local port="$1"
     case "$(_backend)" in
-        strata|native-metal) printf 'host.docker.internal:%s' "$port" ;;
-        *)                   printf 'llama-server:7474' ;;
+        strata|glimmer|native-metal) printf 'host.docker.internal:%s' "$port" ;;
+        *)                           printf 'llama-server:7474' ;;
     esac
 }
 
@@ -502,6 +503,11 @@ _check() {
     _check_env "$DOCKER_ENV" MODEL_MMPROJ "$proj"
     _check_env "$DOCKER_ENV" OPENMONO_VISION_ENABLED "$vision_env"
 
+    case "$backend" in
+        strata|llama|glimmer)
+            _check_env "$DOCKER_ENV" INFERENCE_BACKEND "$backend"
+            ;;
+    esac
     case "$backend" in
         strata)
             _check_env "$STRATA_ENV" INFERENCE_PORT "$port"
@@ -716,8 +722,9 @@ _apply() {
         false) _env_set OPENMONO_VISION_ENABLED 0 "$DOCKER_ENV" ;;
     esac
     case "$backend" in
-        strata) _env_set INFERENCE_BACKEND strata "$DOCKER_ENV" ;;
-        llama)  _env_set INFERENCE_BACKEND llama "$DOCKER_ENV" ;;
+        strata)  _env_set INFERENCE_BACKEND strata "$DOCKER_ENV" ;;
+        llama)   _env_set INFERENCE_BACKEND llama "$DOCKER_ENV" ;;
+        glimmer) _env_set INFERENCE_BACKEND glimmer "$DOCKER_ENV" ;;
     esac
 
     if [[ "$backend" == "strata" ]]; then

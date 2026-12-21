@@ -36,7 +36,7 @@ for v in 12282 16384; do
 done
 
 # 24 GB class and 48 GB class auto-route to Glimmer. Qwen4 rows stay opt-in.
-for v in 24576 32768 49152; do
+for v in 24564 24576 32768 49152; do
     for r in 4 30 62 128; do expect "$v" "$r" 13.0 llama; done
 done
 got="$(QWEN4_MOCK_GPUS="NVIDIA Test GPU,24576,8.6" QWEN4_MOCK_RAM_GIB=30 QWEN4_MOCK_CUDA=13.0 OPENMONO_QWEN4_PROFILE=24gb-ram32 bash "$REPO/scripts/qwen4.sh" decide 2>/dev/null | jq -r '.profile_id')"

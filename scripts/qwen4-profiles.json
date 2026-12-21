@@ -171,7 +171,7 @@
     {
       "id": "vram80plus",
       "status": "untested, estimated",
-      "summary": "Opt-in only after December 2026 routing. Auto pick on this hardware is Muse Glimmer 1.5 30B. One card with 80 GB or more VRAM (A100 80, H100, 96 GB). Q8_0 stays resident, full 262K context. Untested. Not used for multi-GPU. Quant ceiling is Q4: this row now uses UD-Q4_K_XL.",
+      "summary": "Opt-in only after December 2026 routing. Auto pick on this hardware is Muse Glimmer 1.5 30B. One card with 80 GB or more VRAM (A100 80, H100, 96 GB). UD-Q4_K_XL stays resident, full 262K context. Untested. Not used for multi-GPU. Quant ceiling is Q4.",
       "backend": "strata",
       "match": {
         "vram_total_mib_min": 76000,
@@ -197,7 +197,7 @@
     {
       "id": "vram64",
       "status": "untested, estimated",
-      "summary": "Opt-in only after December 2026 routing. Auto pick on this hardware is Muse Glimmer 1.5 30B. One card with 64 GB-class VRAM (about 59 to 74 GiB). Q6_K (Unsloth UD-Q6_K) stays resident, full 262K context. Untested. Two 32 GB cards use 2x32gb instead. Quant ceiling is Q4: this row now uses UD-Q4_K_XL.",
+      "summary": "Opt-in only after December 2026 routing. Auto pick on this hardware is Muse Glimmer 1.5 30B. One card with 64 GB-class VRAM (about 59 to 74 GiB). UD-Q4_K_XL stays resident, full 262K context. Untested. Two 32 GB cards use 2x32gb instead. Quant ceiling is Q4.",
       "backend": "strata",
       "match": {
         "vram_total_mib_min": 60000,
@@ -547,7 +547,7 @@
     {
       "id": "8gb-ram32",
       "status": "tested",
-      "summary": "One 8 GB-class GPU and 32 GB-class RAM. December 2026 default: UD-Q4_K_XL on Strata, 64K context, int8 KV, MTP spec 3, 1 slot, effort high. Directly measured on RTX 3070 8 GB. UD-IQ4_XS remains the constrained-RAM fallback when the host cannot hold the Q4_K_XL working set. One 8 GB-class GPU and 32 GB-class RAM. Tested 4 Dec 2026 on an RTX 3070 with 32 GB RAM: UD-IQ4_XS, context 65536, int8 KV, MTP spec 3 (spec 4 fails to load on 8 GB), prefill 2048, expert cache auto, resident budget 18 GiB, expert arena not locked. Retested 7 Dec 2026 (Strata 0.2.28, Dec 7 MTP drafter): UD-IQ4_XS, spec 3, ple-io direct, mmap experts, vram reserve 512, decode 90 / 67 tok/s short / code, HumanEval 18/20, GSM8K 20/20, tools 49/50. Retested 8 Dec 2026 on Strata 0.2.29 (engine 0.1.77), same box and settings, matched benchmark (HumanEval 20, GSM8K 20, tools 50, 10 minute soak): MTP 0.2.28 / MTP 0.2.29 decode 85 / 89 tok/s short, 66 / 68 code, 67 / 76 after 4K; prefill 4K 1673 / 1784 tok/s; soak 152 / 159 GSM8K items, 0 errors; HumanEval 20/20, 18/20; GSM8K 20/20; tools 49/50 on both.",
+      "summary": "One 8 GB-class GPU and 32 GB-class RAM. December 2026 default: UD-Q4_K_XL on Strata, 64K context, int8 KV, MTP spec 3, 1 slot, effort high. Tested and directly measured on RTX 3070 8 GB with 32 GB RAM. Headline decode is 77 to 80 tok/s. UD-IQ4_XS remains the constrained-RAM fallback when the host cannot hold the Q4_K_XL working set.",
       "backend": "strata",
       "match": {
         "gpu_count": 1,
@@ -577,7 +577,7 @@
     {
       "id": "12gb-ram32",
       "status": "untested, estimated",
-      "summary": "RTX 3060 12 GB excluded (exclude_gpu): that card keeps its Inkling 2 Mini profile at this RAM size. One 12 GB-class GPU (12-19 GB VRAM, for example a 12 GB card other than the RTX 3060 12 GB, or a 16 GB card) and 32-48 GB-class system RAM (reported 28-55 GiB). Scaled from the tested 8gb-ram32 row (same server settings, more VRAM headroom): the UD-IQ4_XS weights stream from disk beside the engine, context 65536, spec 3, mmap experts, expert cache auto, resident budget 18 GiB. Untested on a 12 GB card with this much RAM \u2014 first load is slow while the weights stream; if the KV cache does not fit, drop --max-context.",
+      "summary": "RTX 3060 12 GB excluded (exclude_gpu): that card keeps its Inkling 2 Mini profile at this RAM size. One 12 GB-class GPU (12-19 GB VRAM, for example a 12 GB card other than the RTX 3060 12 GB, or a 16 GB card) and 32-48 GB-class system RAM (reported 28-55 GiB). Scaled from the tested 8gb-ram32 row (same server settings, more VRAM headroom): UD-Q4_K_XL, context 65536, spec 3, mmap experts, expert cache auto, resident budget 18 GiB. Untested on a 12 GB card with this much RAM. First load is slow while the weights stream; if the KV cache does not fit, drop --max-context.",
       "backend": "strata",
       "match": {
         "gpu_count": 1,
@@ -610,7 +610,7 @@
     {
       "id": "12gb-ram64",
       "status": "untested, estimated",
-      "summary": "RTX 3060 12 GB excluded (exclude_gpu): that card keeps its Inkling 2 Mini profile at this RAM size. One 12 GB-class GPU (12-19 GB VRAM, not an RTX 3060 12 GB) and 64 GB-class or larger system RAM (reported 56+ GiB). Scaled from the estimated 8gb-ram64 row: full 262K context, resident budget 40 GiB, prefill 2048, expert cache default, arena not locked. Untested \u2014 first load is slow while the weights stream.",
+      "summary": "RTX 3060 12 GB excluded (exclude_gpu): that card keeps its Inkling 2 Mini profile at this RAM size. One 12 GB-class GPU (12-19 GB VRAM, not an RTX 3060 12 GB) and 64 GB-class or larger system RAM (reported 56+ GiB). Scaled from the estimated 8gb-ram64 row: full 262K context, resident budget 40 GiB, prefill 2048, expert cache default, arena not locked. Untested. First load is slow while the weights stream.",
       "backend": "strata",
       "match": {
         "gpu_count": 1,
@@ -757,7 +757,7 @@
       "id": "7940hs-vulkan",
       "status": "tested",
       "auto": false,
-      "summary": "Opt-in only. The December 2026 default on a Ryzen 9 7940HS brick with 32 GB RAM is Muse Glimmer 1.5 30B plus DFlash-2 on llama.cpp Vulkan. Ryzen 9 7940HS with the Radeon 780M iGPU, the iGPU (Vulkan) mode picked at setup (AMD_IGPU_MODE=1), and 32 or more reported GiB. Opt-in only (--qwen4-profile=7940hs-vulkan): never auto-selected; the automatic iGPU row is 7940hs-vulkan-iq4. Served by the same Docker Vulkan path and image as that row (upstream llama.cpp ghcr.io/ggml-org/llama.cpp:server-vulkan-b13119, the llama_vulkan pin). UD-Q4_K_XL, context 65536 in one slot (-np 1), f16 KV, the model's own MTP head at draft depth 1 (--spec-type draft-mtp --spec-draft-n-max 1), flash attention on, per-layer token embeddings on the CPU, vision off, reasoning off, GGML_VK_ALLOW_GRAPHICS_QUEUE=1, model loaded with mmap (--load-mode mmap --lazy-mode on: b13119 no longer accepts --no-mmap). Tested 9 Dec 2026 on b13119 with 2 slots (-np 2) on the same 65536 context: every flag accepted, decode 28 tok/s code and 23 creative, tool calls valid. Documented floor 32 reported GiB: at 28 GiB a 32K prefill ran the host out of memory (the iGPU's GTT memory is not counted by a container memory cap). Earlier native-build numbers (llama.cpp b13085, 2 slots of 32K): decode 30 / 27 tok/s short / code, 26 after 4K, 21 after 16K, MTP acceptance 83 to 86%, HumanEval 19/20, tools 48/50; depth 2 was faster on short and code prompts but slower after 4K, so depth 1 is the agent setting.",
+      "summary": "Opt-in only. The December 2026 default on a Ryzen 9 7940HS brick with 32 GB RAM is Muse Glimmer 1.5 30B plus DFlash-2 on llama.cpp Vulkan. Ryzen 9 7940HS with the Radeon 780M iGPU, the iGPU (Vulkan) mode picked at setup (AMD_IGPU_MODE=1), and 32 or more reported GiB. Opt-in only (--qwen4-profile=7940hs-vulkan): never auto-selected. Served by the Docker Vulkan path and image (upstream llama.cpp ghcr.io/ggml-org/llama.cpp:server-vulkan-b13119, the llama_vulkan pin). UD-Q4_K_XL, context 65536 in one slot (-np 1), f16 KV, the model's own MTP head at draft depth 1 (--spec-type draft-mtp --spec-draft-n-max 1), flash attention on, per-layer token embeddings on the CPU, vision off, reasoning off, GGML_VK_ALLOW_GRAPHICS_QUEUE=1, model loaded with mmap (--load-mode mmap --lazy-mode on: b13119 no longer accepts --no-mmap). Tested 9 Dec 2026 on b13119 with 2 slots (-np 2) on the same 65536 context: every flag accepted, decode 28 tok/s code and 23 creative, tool calls valid. Documented floor 32 reported GiB: at 28 GiB a 32K prefill ran the host out of memory (the iGPU's GTT memory is not counted by a container memory cap). Earlier native-build numbers (llama.cpp b13085, 2 slots of 32K): decode 30 / 27 tok/s short / code, 26 after 4K, 21 after 16K, MTP acceptance 83 to 86%, HumanEval 19/20, tools 48/50; depth 2 was faster on short and code prompts but slower after 4K, so depth 1 is the agent setting.",
       "backend": "llama",
       "match": {
         "amd_igpu": true,
@@ -802,7 +802,7 @@
         ]
       },
       "source_build": {
-        "note": "Legacy manual path, not used by install: scripts/qwen4-brick.sh builds this llama.cpp commit natively and serves the row with it.",
+        "note": "Opt-in Qwen4 Vulkan row, not used by the December 2026 brick default. scripts/qwen4-brick.sh is the Glimmer Vulkan launcher. This row is served by the Docker Vulkan path.",
         "repo": "https://github.com/ggml-org/llama.cpp.git",
         "commit": "aa16847d7c49c1094d076dc8e1cdd2413b485a98",
         "tag": "b13085",

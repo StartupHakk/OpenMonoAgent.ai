@@ -69,7 +69,7 @@ tok/s, short / code prompts, from the latest run in the profile summary; — = n
 | `24gb-ram32` | 20 to 43 GB | 28 to 55 | UD-Q4_K_XL | 262144 | tested (memory cap), opt-in only | 252 code; 204 at 30K |
 | `24gb-ram-low` | 20 to 43 GB | under 28 | UD-IQ4_XS | 131072 | untested, estimated, opt-in only | not measured |
 | `8gb-ram256` / `128` / `96` / `64` | 7 to 11 GB | 56+ (four bands) | UD-Q4_K_XL | 262144 | untested, estimated | not measured |
-| `8gb-ram32` | 7 to 11 GB | 28 to 55 | UD-Q4_K_XL | 65536 | tested | 89 / 68 |
+| `8gb-ram32` | 7 to 11 GB | 28 to 55 | UD-Q4_K_XL | 65536 | tested | 77 to 80 |
 | `12gb-ram32` | 12 to 19 GB, not an RTX 3060 12 GB | 28 to 55 | UD-Q4_K_XL | 65536 | untested, estimated | not measured |
 | `12gb-ram64` | 12 to 19 GB, not an RTX 3060 12 GB | 56+ | UD-Q4_K_XL | 262144 | untested, estimated | not measured |
 | `12gb-ram16` | 12 to 19 GB | 12 to 27 | UD-IQ4_XS | 32768 | tested (RTX 3060 12 GB) | 44 / 17 |

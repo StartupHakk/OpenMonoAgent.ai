@@ -54,6 +54,15 @@ if hc_curl -sf "http://localhost:$PORT/health" &>/dev/null; then
 else
     echo -e "${RED}UNREACHABLE${NC}"
 fi
+if [[ "$BACKEND" == "glimmer" && -f "$HOME/.openmono/glimmer-gpu1.pid" ]]; then
+    PORT2=$((PORT + 10))
+    echo -n "$LABEL GPU 1 (localhost:$PORT2): "
+    if hc_curl -sf "http://localhost:$PORT2/health" &>/dev/null; then
+        echo -e "${GREEN}HEALTHY${NC}"
+    else
+        echo -e "${RED}UNREACHABLE${NC}"
+    fi
+fi
 
 # Check Docker containers
 echo ""
