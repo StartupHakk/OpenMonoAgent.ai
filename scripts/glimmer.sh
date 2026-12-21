@@ -156,6 +156,48 @@ cmd_print_cmake() {
     resolved_cmake_flags "$(profile_id)"
 }
 
+# CUDA 12.x with GCC 13+ on x86_64 Linux: ggml-cuda includes the host AMX
+# intrinsics header, whose tile builtins GCC 13 only declares when AMX-TILE is
+# enabled, so nvcc fails in amxtileintrin.h. Defining the include guard skips
+# that header. Prints the CUDAFLAGS value to use; keeps user flags and never
+# duplicates the define. GLIMMER_BUILD_* / GLIMMER_NVCC_VERSION /
+# GLIMMER_GCC_VERSION / GLIMMER_AMX_HEADER override detection for tests.
+amx_guard_flag="-D_AMXTILEINTRIN_H_INCLUDED"
+cuda_amx_guard_needed() {
+    local cuda="$1" os arch nvcc_ver gcc_ver major
+    [[ "$cuda" == "1" ]] || return 1
+    os="${GLIMMER_BUILD_OS:-$(uname -s 2>/dev/null || true)}"
+    arch="${GLIMMER_BUILD_ARCH:-$(uname -m 2>/dev/null || true)}"
+    [[ "$os" == "Linux" && "$arch" == "x86_64" ]] || return 1
+    if [[ -n "${GLIMMER_NVCC_VERSION:-}" ]]; then
+        nvcc_ver="${GLIMMER_NVCC_VERSION%%.*}"
+    else
+        command -v nvcc >/dev/null 2>&1 || return 1
+        nvcc_ver="$(nvcc --version 2>/dev/null | sed -n 's/.*release \([0-9][0-9]*\)\..*/\1/p' | head -1)"
+    fi
+    [[ "$nvcc_ver" == "12" ]] || return 1
+    gcc_ver="${GLIMMER_GCC_VERSION:-$(gcc -dumpfullversion -dumpversion 2>/dev/null || true)}"
+    major="${gcc_ver%%.*}"
+    if [[ "$major" =~ ^[0-9]+$ ]] && (( major >= 13 )); then return 0; fi
+    [[ "${GLIMMER_AMX_HEADER:-auto}" == "1" ]] && return 0
+    [[ "${GLIMMER_AMX_HEADER:-auto}" == "0" ]] && return 1
+    local h
+    for h in /usr/lib/gcc/*/*/include/amxtileintrin.h; do
+        [[ -f "$h" ]] && return 0
+    done
+    return 1
+}
+cuda_flags_with_amx_guard() {
+    local cuda="$1" flags="${CUDAFLAGS:-}"
+    if cuda_amx_guard_needed "$cuda"; then
+        case " $flags " in
+            *" $amx_guard_flag "*) ;;
+            *) flags="${flags:+$flags }$amx_guard_flag" ;;
+        esac
+    fi
+    printf '%s' "$flags"
+}
+
 cmd_build() {
     local repo commit id
     repo="$(jq -r '.llama_cpp_repo' "$PROFILES")"
@@ -177,7 +219,9 @@ cmd_build() {
     local f
     while IFS= read -r f; do flags+=("$f"); done < <(resolved_cmake_flags "$id")
     info "Building llama-server for profile $id (CUDA arch $(cuda_arch_for_build))"
-    cmake "${flags[@]}"
+    local cuda=0
+    for f in "${flags[@]}"; do [[ "$f" == "-DGGML_CUDA=ON" ]] && cuda=1; done
+    CUDAFLAGS="$(cuda_flags_with_amx_guard "$cuda")" cmake "${flags[@]}"
     cmake --build "$SRC_DIR/build" -j "$(nproc 2>/dev/null || echo 4)" --target llama-server
     [[ -x "$BIN" ]] || die "Build finished but $BIN is missing"
     if ! "$BIN" --help 2>&1 | grep -q 'draft-dflash2'; then
@@ -567,6 +611,7 @@ case "${1:-help}" in
     prepare)    cmd_prepare ;;
     print-cmd)  cmd_print_cmd ;;
     print-cmake) cmd_print_cmake ;;
+    print-cudaflags) shift; cuda_flags_with_amx_guard "${1:-0}"; printf "\n" ;;
     serve|start) shift; cmd_serve "$@" ;;
     stop)       cmd_stop ;;
     status)     cmd_status ;;

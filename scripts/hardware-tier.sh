@@ -53,6 +53,25 @@ probe_gpus_from_lines() {
     printf '%s' "$gpus"
 }
 
+# KFD node properties: an explicit gfxNNNN token if present, else decode the
+# decimal gfx_target_version (major*10000 + minor*100 + stepping; minor and
+# stepping are printed in hex, e.g. 110003 -> gfx1103, 90010 -> gfx90a,
+# 100300 -> gfx1030). CPU nodes report 0 and are skipped.
+KFD_NODES="${TIER_KFD_NODES:-/sys/class/kfd/kfd/topology/nodes}"
+kfd_gfx() {
+    local f v
+    v="$(grep -h -o -E '\bgfx[0-9a-f]+\b' "$KFD_NODES"/*/properties 2>/dev/null | head -1 || true)"
+    if [[ -n "$v" ]]; then printf '%s' "$v"; return; fi
+    for f in "$KFD_NODES"/*/properties; do
+        [[ -r "$f" ]] || continue
+        v="$(awk '$1=="gfx_target_version" && $2+0>0 {print $2+0; exit}' "$f" 2>/dev/null || true)"
+        if [[ -n "$v" ]]; then
+            printf 'gfx%d%x%x' "$((v / 10000))" "$(((v / 100) % 100))" "$((v % 100))"
+            return
+        fi
+    done
+}
+
 detect_gfx() {
     if [[ -n "${TIER_MOCK_GFX:-}" ]]; then
         printf '%s' "$TIER_MOCK_GFX"
@@ -68,9 +87,11 @@ detect_gfx() {
     if command -v rocminfo >/dev/null 2>&1; then
         gfx="$(rocminfo 2>/dev/null | awk '/Name: *gfx/{print $2; exit}')"
     fi
-    if [[ -z "$gfx" && -d /sys/class/kfd/kfd/topology/nodes ]]; then
-        gfx="$(grep -h -o 'gfx[0-9a-f]*' /sys/class/kfd/kfd/topology/nodes/*/properties 2>/dev/null | head -1 || true)"
+    if [[ -z "$gfx" && -d "$KFD_NODES" ]]; then
+        gfx="$(kfd_gfx)"
     fi
+    # Only a real target such as gfx1103 counts; never the bare key name "gfx".
+    [[ "$gfx" =~ ^gfx[0-9a-f]+$ ]] || gfx=""
     printf '%s' "$gfx"
 }
 

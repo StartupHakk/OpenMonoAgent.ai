@@ -119,5 +119,38 @@ grep -q 'not running on port 7599' <<<"$out" \
     && ok "B3 openmono passes docker/.env INFERENCE_PORT=7599 to glimmer.sh" \
     || bad "B3 openmono status: $(grep -i 'port' <<<"$out" | head -3 | tr '\n' ' ')"
 
+# ── KFD gfx detection (rocminfo absent, KFD fallback) ───────────────────────
+mkdir -p "$T/kfd-apu/0" "$T/kfd-apu/1" "$T/kfd-cpu/0" "$T/kfd-cpu/1" "$T/nopath"
+printf 'cpu_cores_count 16\nsimd_count 0\ngfx_target_version 0\n' > "$T/kfd-apu/0/properties"
+printf 'simd_count 24\ngfx_target_version 110003\n' > "$T/kfd-apu/1/properties"
+printf 'cpu_cores_count 16\ngfx_target_version 0\n' > "$T/kfd-cpu/0/properties"
+printf 'simd_count 0\ngfx_target_version 0\n' > "$T/kfd-cpu/1/properties"
+for b in bash jq grep head awk sed cat dirname basename tr python3 uname; do src="$(command -v $b)" && ln -sf "$src" "$T/nopath/$b"; done
+probe_gfx() { env -u TIER_MOCK -u QWEN4_MOCK -u TIER_MOCK_GFX PATH="$T/nopath" TIER_KFD_NODES="$1" bash "$REPO/scripts/hardware-tier.sh" probe; }
+got="$(probe_gfx "$T/kfd-apu" | jq -r '.gfx // empty')"
+[[ "$got" == "gfx1103" ]] && ok "KFD gfx_target_version 0 + 110003 detects gfx1103" || bad "KFD APU gfx=$got"
+# This host is not the APU, so feed the detected gfx into the decision with APU facts.
+dec="$(probe_gfx "$T/kfd-apu" | jq '.amd_igpu=true | .is_apu=true | .amd_igpu_mode=true | .ram_gib=30 | .system_ram_gb=32 | .gpus=[]' \
+    | python3 "$REPO/scripts/hardware_tier.py" --profiles "$REPO/scripts/glimmer-profiles.json")"
+route="$(jq -r '.route' <<<"$dec")"; prof="$(jq -r '.profile_id' <<<"$dec")"
+[[ "$route" == "GLIMMER_APU_VULKAN" && "$prof" == "7940hs-vulkan" ]] \
+    && ok "detected gfx1103 routes to GLIMMER_APU_VULKAN / 7940hs-vulkan" || bad "route=$route profile=$prof"
+got="$(probe_gfx "$T/kfd-cpu" | jq -c '.gfx')"
+[[ "$got" == "null" ]] && ok "KFD nodes with only gfx_target_version 0 give empty gfx (never \"gfx\")" || bad "CPU-only gfx=$got"
+
+# ── CUDA 12.x + GCC 13 AMX header guard ─────────────────────────────────────
+AMXENV=(GLIMMER_BUILD_OS=Linux GLIMMER_BUILD_ARCH=x86_64 GLIMMER_NVCC_VERSION=12.4 GLIMMER_GCC_VERSION=13.2)
+got="$(env "${AMXENV[@]}" CUDAFLAGS="-Xcompiler -O2" bash "$REPO/scripts/glimmer.sh" print-cudaflags 1)"
+[[ "$got" == "-Xcompiler -O2 -D_AMXTILEINTRIN_H_INCLUDED" ]] \
+    && ok "CUDA 12.x x86_64 GCC 13 adds AMX guard and keeps existing CUDAFLAGS" || bad "cudaflags=$got"
+got="$(env "${AMXENV[@]}" CUDAFLAGS="-D_AMXTILEINTRIN_H_INCLUDED" bash "$REPO/scripts/glimmer.sh" print-cudaflags 1)"
+[[ "$got" == "-D_AMXTILEINTRIN_H_INCLUDED" ]] && ok "AMX guard is not duplicated" || bad "dup cudaflags=$got"
+got="$(env "${AMXENV[@]}" CUDAFLAGS="-Xcompiler -O2" bash "$REPO/scripts/glimmer.sh" print-cudaflags 0)"
+[[ "$got" == "-Xcompiler -O2" ]] && ok "non-CUDA (Vulkan) build leaves CUDAFLAGS unchanged" || bad "vulkan cudaflags=$got"
+got="$(env GLIMMER_BUILD_OS=Linux GLIMMER_BUILD_ARCH=x86_64 GLIMMER_NVCC_VERSION=11.8 GLIMMER_GCC_VERSION=13.2 bash "$REPO/scripts/glimmer.sh" print-cudaflags 1)"
+[[ -z "$got" ]] && ok "CUDA 11.x does not add the AMX guard" || bad "cuda11 cudaflags=$got"
+grep -q 'CUDAFLAGS="$(cuda_flags_with_amx_guard "$cuda")" cmake' "$REPO/scripts/glimmer.sh" \
+    && ok "cmd_build passes the guarded CUDAFLAGS to cmake" || bad "cmd_build does not use cuda_flags_with_amx_guard"
+
 echo "passed=$pass failed=$fail"
 [[ "$fail" == "0" ]]
