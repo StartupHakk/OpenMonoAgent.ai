@@ -483,17 +483,28 @@ public sealed record ModelReasoningProfile
     public sealed record RequestEffort(string? Effort, bool Verified);
 
     /// <summary>
-    /// Which effort to put on the request. When the profile was probed and
-    /// advertises effort levels, the candidate (configured effort, else the
-    /// session level when thinking is on) is mapped onto the real levels and
-    /// the result is Verified. Otherwise the configured value passes through
-    /// unverified.
+    /// Which effort to put on the request. The session's live thinking state
+    /// wins: when thinking is off no effort is sent, and when thinking is on
+    /// the session level is used. <paramref name="configured"/>
+    /// (llm.reasoning_effort) is only the default that seeds a new session
+    /// (<see cref="SessionThinking"/>) and the fallback when the session has
+    /// no level of its own. When the profile was probed and advertises effort
+    /// levels, the chosen value is mapped onto the real levels and the result
+    /// is Verified. Otherwise the configured value (or the session level that
+    /// replaces it) passes through unverified, and with nothing configured no
+    /// effort is sent.
     /// </summary>
     public static RequestEffort SelectRequestEffort(ModelReasoningProfile profile, string? configured, string? level, bool thinking)
     {
-        if (profile.Kind == ReasoningKind.EffortLevels && profile.Probed)
+        var probed = profile.Kind == ReasoningKind.EffortLevels && profile.Probed;
+        // /think off: the user turned thinking off for this session, so the
+        // configured default must not turn it back on.
+        if (!thinking)
+            return new RequestEffort(null, probed);
+
+        if (probed)
         {
-            var candidate = !string.IsNullOrWhiteSpace(configured) ? configured : (thinking ? level : null);
+            var candidate = IsActiveEffort(level) ? level : configured;
             if (string.IsNullOrWhiteSpace(candidate) || IsOff(candidate.Trim()))
                 return new RequestEffort(null, true);
             var mapped = NearestLevel(candidate, profile.Levels, profile.DefaultLevel);
@@ -504,6 +515,10 @@ public sealed record ModelReasoningProfile
         if (!string.IsNullOrWhiteSpace(configured))
         {
             var chosen = configured.Trim();
+            // A named effort level picked in the session replaces the default.
+            // Binary "on" is not an effort value, so it keeps the configured one.
+            if (IsActiveEffort(level) && EffortRank(level!.Trim()) > 0)
+                chosen = level.Trim();
             if (!IsOff(chosen))
                 return new RequestEffort(chosen, false);
         }

@@ -663,9 +663,10 @@ public sealed class ConversationLoop : IDisposable
             : _config.Llm.SamplingOverrides?.NonThinking;
         var effort = Utils.ModelReasoningProfile.SelectRequestEffort(profile, _config.Llm.ReasoningEffort, thinkingLevel, thinking);
         var requestEffort = effort.Effort;
-        // llm.reasoning_effort is sent even when the session thinking flag is off,
-        // so the 3060 profile can force "low" without the effort proxy. Sampler
-        // overrides stay tied to the session flag.
+        // llm.reasoning_effort only seeds the session default (SessionThinking);
+        // the session's live /think toggle and level decide the request, so
+        // enableThinking follows the session flag once the effort is resolved.
+        // Sampler overrides stay tied to the session flag.
         var enableThinking = thinking || Utils.ModelReasoningProfile.IsActiveEffort(requestEffort);
 
         var options = new LlmOptions
@@ -682,7 +683,14 @@ public sealed class ConversationLoop : IDisposable
                 ?? (thinking && profile.ThinkingTemperature is { } tt ? tt : _config.Llm.Temperature),
             PresencePenalty = samplingOverride?.PresencePenalty
                 ?? (thinking ? 0.0 : _config.Llm.PresencePenalty),
-            EnableThinking = profile.Kind == Utils.ReasoningKind.None && requestEffort is null ? null : enableThinking,
+            // Unprobed (Kind None) normally sends no reasoning params. When
+            // llm.reasoning_effort is configured and the session turned thinking
+            // off, send enable_thinking=false explicitly so the client also sends
+            // reasoning_effort "none"; otherwise the server falls back to its own
+            // --reasoning-effort default.
+            EnableThinking = profile.Kind == Utils.ReasoningKind.None && requestEffort is null
+                ? (!thinking && !string.IsNullOrWhiteSpace(_config.Llm.ReasoningEffort) ? false : (bool?)null)
+                : enableThinking,
             ReasoningEffort = requestEffort,
             ReasoningEffortVerified = effort.Verified,
             PreserveThinking = profile.PreserveThinking && thinking,
