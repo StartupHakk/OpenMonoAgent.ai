@@ -28,6 +28,13 @@
       "sha256": "06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9",
       "quant": "Q4_K_M"
     },
+    "mmproj": {
+      "name": "mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+      "bytes": 1664293824,
+      "sha256": "117d56155de6e58119cc05d29ec1a7a9870c27430ec519648c3323bd3179a629",
+      "quant": "Q4_K_M",
+      "projector_type": "muse-glimmer-1.5"
+    },
     "muse_inference": {
       "pypi_version": "0.1.0rc7",
       "model": "glimmer_1_5",

@@ -152,5 +152,105 @@ got="$(env GLIMMER_BUILD_OS=Linux GLIMMER_BUILD_ARCH=x86_64 GLIMMER_NVCC_VERSION
 grep -q 'CUDAFLAGS="$(cuda_flags_with_amx_guard "$cuda")" cmake' "$REPO/scripts/glimmer.sh" \
     && ok "cmd_build passes the guarded CUDAFLAGS to cmake" || bad "cmd_build does not use cuda_flags_with_amx_guard"
 
+# ── Glimmer vision (mmproj) ────────────────────────────────────────────────
+MMPROJ="$(jq -r '.artifacts.mmproj.name' "$REPO/scripts/glimmer-profiles.json")"
+MMPROJ_SHA="$(jq -r '.artifacts.mmproj.sha256' "$REPO/scripts/glimmer-profiles.json")"
+[[ "$MMPROJ" == "mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf" && "$MMPROJ_SHA" == "117d56155de6e58119cc05d29ec1a7a9870c27430ec519648c3323bd3179a629" ]] \
+    && ok "vision: profiles pin the Q4_K_M mmproj and its sha256" || bad "vision: mmproj=$MMPROJ sha=$MMPROJ_SHA"
+HV="$T/hv"; mkdir -p "$HV/.openmono" "$T/mv" "$T/sv" "$T/fakebin"
+# curl stub: writes a small file and records the requested URL.
+cat > "$T/fakebin/curl" <<'EOF'
+#!/usr/bin/env bash
+out=""; url=""
+while [[ $# -gt 0 ]]; do case "$1" in -o) out="$2"; shift 2 ;; -*) shift ;; *) url="$1"; shift ;; esac; done
+echo "$url" >> "$CURL_LOG"
+printf 'stub:%s' "$(basename "$url")" > "$out"
+EOF
+chmod +x "$T/fakebin/curl"
+vrun() { # env overrides... -- args
+    env -u OPENMONO_VISION_ENABLED -u OPENMONO_VISION HOME="$HV" OPENMONO_STATE_DIR="$T/sv" \
+        OPENMONO_MODELS_DIR="$T/mv" OPENMONO_DOCKER_ENV="$T/none.env" GLIMMER_DECISION_FILE="$DEC" "$@"
+}
+for prof in 24gb-glimmer 7940hs-vulkan 2x32gb; do
+    echo "{\"profile_id\":\"$prof\"}" > "$T/dec-$prof.json"
+    out="$(vrun GLIMMER_DECISION_FILE="$T/dec-$prof.json" bash "$REPO/scripts/glimmer.sh" print-cmd 2>/dev/null)"
+    grep -q -- "--mmproj $T/mv/$MMPROJ" <<<"$out" && ok "vision: print-cmd adds --mmproj for $prof by default" \
+        || bad "vision: $prof print-cmd: $out"
+done
+out="$(vrun bash "$REPO/scripts/glimmer.sh" print-cmd --no-vision 2>/dev/null)"
+grep -q -- '--mmproj' <<<"$out" && bad "vision: --no-vision still printed --mmproj" || ok "vision: --no-vision drops --mmproj"
+out="$(vrun OPENMONO_VISION_ENABLED=0 bash "$REPO/scripts/glimmer.sh" print-cmd 2>/dev/null)"
+grep -q -- '--mmproj' <<<"$out" && bad "vision: OPENMONO_VISION_ENABLED=0 still printed --mmproj" || ok "vision: OPENMONO_VISION_ENABLED=0 drops --mmproj"
+out="$(vrun OPENMONO_VISION=off bash "$REPO/scripts/glimmer.sh" print-cmd 2>/dev/null)"
+grep -q -- '--mmproj' <<<"$out" && bad "vision: OPENMONO_VISION=off still printed --mmproj" || ok "vision: OPENMONO_VISION=off (--vision=off) drops --mmproj"
+printf 'OPENMONO_VISION_ENABLED=0\n' > "$T/vision-off.env"
+out="$(vrun OPENMONO_DOCKER_ENV="$T/vision-off.env" bash "$REPO/scripts/glimmer.sh" print-cmd 2>/dev/null)"
+grep -q -- '--mmproj' <<<"$out" && bad "vision: docker/.env OPENMONO_VISION_ENABLED=0 ignored" || ok "vision: docker/.env OPENMONO_VISION_ENABLED=0 drops --mmproj"
+out="$(vrun OPENMONO_DOCKER_ENV="$T/vision-off.env" OPENMONO_VISION_ENABLED=1 bash "$REPO/scripts/glimmer.sh" print-cmd 2>/dev/null)"
+grep -q -- '--mmproj' <<<"$out" && ok "vision: OPENMONO_VISION_ENABLED=1 in the environment wins over docker/.env 0" \
+    || bad "vision: env 1 did not override docker/.env 0: $out"
+
+# serve: --mmproj only when the projector file is present; missing file warns and starts without it.
+# A stub llama-server records its argv; the sha256 check is stubbed so tiny placeholder files count as present.
+printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "$GLIMMER_ARGV_LOG"\n' > "$T/llama-server"; chmod +x "$T/llama-server"
+REAL_SHA="$(command -v sha256sum)"
+cat > "$T/fakebin/sha256sum" <<EOF
+#!/usr/bin/env bash
+case "\$(cat "\$1")" in
+    stub-ok-*) f="\$(cat "\$1")"; jq -r --arg n "\${f#stub-ok-}" '.artifacts[] | objects | select(.name==\$n) | .sha256' "$REPO/scripts/glimmer-profiles.json"; exit 0 ;;
+esac
+exec "$REAL_SHA" "\$@"
+EOF
+chmod +x "$T/fakebin/sha256sum"
+W="$(jq -r '.artifacts.weights.name' "$REPO/scripts/glimmer-profiles.json")"; DR="$(jq -r '.artifacts.drafter.name' "$REPO/scripts/glimmer-profiles.json")"
+touch "$T/mv/$W" "$T/mv/$DR"
+serve_once() { rm -f "$T/argv.log"; vrun "$@" GLIMMER_ARGV_LOG="$T/argv.log" GLIMMER_LLAMA_BINARY="$T/llama-server" \
+    timeout 60 bash "$REPO/scripts/glimmer.sh" serve --foreground >"$T/serve.out" 2>"$T/serve.err"; tr '\n' ' ' < "$T/argv.log" 2>/dev/null; }
+rm -f "$T/mv/$MMPROJ"
+got="$(serve_once)"
+if grep -q -- '--mmproj' <<<"$got"; then bad "vision: serve passed --mmproj with no projector file: $got"
+elif [[ -z "$got" ]]; then bad "vision: stub server did not run: $(cat "$T/serve.err")"
+elif grep -q 'Vision projector missing' "$T/serve.err"; then ok "vision: serve without the projector file warns and omits --mmproj"
+else bad "vision: no missing-projector warning: $(cat "$T/serve.err")"; fi
+touch "$T/mv/$MMPROJ"
+got="$(serve_once)"
+grep -q -- "--mmproj $T/mv/$MMPROJ" <<<"$got" && ok "vision: serve passes --mmproj when the projector file is present" || bad "vision: serve args: $got"
+got="$(serve_once OPENMONO_VISION_ENABLED=0)"
+grep -q -- '--mmproj' <<<"$got" && bad "vision: serve passed --mmproj with vision off" || ok "vision: serve omits --mmproj with OPENMONO_VISION_ENABLED=0"
+
+# fetch: downloads the projector when vision is on, skips it when off; sha mismatch is rejected.
+rm -f "$T"/mv/*; : > "$T/curl.log"
+vrun PATH="$T/fakebin:$PATH" CURL_LOG="$T/curl.log" bash "$REPO/scripts/glimmer.sh" fetch >/dev/null 2>&1
+grep -q "/resolve/.*/$W$" "$T/curl.log" && ok "vision: fetch stub reached the weights download" || bad "vision: fetch URLs: $(cat "$T/curl.log")"
+# Placeholder files named so the stub sha256sum reports the pinned hash.
+for n in "$W" "$DR" "$MMPROJ"; do printf 'stub-ok-%s' "$n" > "$T/mv/$n"; done
+: > "$T/curl.log"
+vrun PATH="$T/fakebin:$PATH" CURL_LOG="$T/curl.log" bash "$REPO/scripts/glimmer.sh" fetch >/dev/null 2>&1
+[[ ! -s "$T/curl.log" ]] && ok "vision: fetch keeps files whose sha256 matches (weights, drafter, mmproj)" || bad "vision: refetch: $(cat "$T/curl.log")"
+printf 'corrupt' > "$T/mv/$MMPROJ"; : > "$T/curl.log"
+vrun PATH="$T/fakebin:$PATH" CURL_LOG="$T/curl.log" bash "$REPO/scripts/glimmer.sh" fetch >/dev/null 2>&1
+grep -q "/$MMPROJ$" "$T/curl.log" && ok "vision: fetch re-downloads an mmproj whose sha256 does not match" || bad "vision: corrupt mmproj kept: $(cat "$T/curl.log")"
+[[ -f "$T/mv/$MMPROJ" ]] && bad "vision: stub mmproj with wrong sha256 was kept" || ok "vision: fetch rejects an mmproj whose sha256 does not match"
+rm -f "$T/mv/$MMPROJ"; : > "$T/curl.log"
+vrun OPENMONO_VISION_ENABLED=0 PATH="$T/fakebin:$PATH" CURL_LOG="$T/curl.log" bash "$REPO/scripts/glimmer.sh" fetch >/dev/null 2>&1
+grep -q "/$MMPROJ$" "$T/curl.log" && bad "vision: fetch downloaded mmproj with vision off" || ok "vision: fetch skips the mmproj when vision is off"
+
+# install.sh records the Glimmer vision choice (default on, explicit off honored).
+grep -q 'OPENMONO_VISION_ENABLED=%s\\n" "${INFERENCE_PORT:-7474}" "${PARALLEL_SLOTS:-1}" "${INFERENCE_PORT:-7474}" "${_glimmer_vision:-1}"' "$REPO/scripts/install.sh" \
+    && ok "vision: install.sh writes the Glimmer OPENMONO_VISION_ENABLED choice (default 1)" \
+    || bad "vision: install.sh Glimmer docker/.env vision line not updated"
+grep -q 'OPENMONO_VISION_ENABLED=0\\n" "${INFERENCE_PORT:-7474}"' "$REPO/scripts/install.sh" \
+    && bad "vision: install.sh still hardcodes Glimmer OPENMONO_VISION_ENABLED=0" \
+    || ok "vision: install.sh no longer hardcodes Glimmer vision off"
+VB="$T/vision-block.sh"
+awk '/^    _glimmer_vision=1$/{f=1} f{print} f && /Vision: off/{c=1} c && /^    fi$/{exit}' "$REPO/scripts/install.sh" > "$VB"
+vchoice() { bash -c 'info(){ :; }; source "$1"; printf "%s" "$_glimmer_vision"' _ "$VB" 2>/dev/null; }
+got="$( (unset OPENMONO_VISION_ENABLED OPENMONO_VISION; vchoice) )"
+[[ "$got" == "1" ]] && ok "vision: install.sh defaults Glimmer vision on" || bad "vision: default choice=$got"
+got="$(OPENMONO_VISION_ENABLED=0 vchoice)"
+[[ "$got" == "0" ]] && ok "vision: install.sh honors OPENMONO_VISION_ENABLED=0 for Glimmer" || bad "vision: env0 choice=$got"
+got="$( (unset OPENMONO_VISION_ENABLED; OPENMONO_VISION=off vchoice) )"
+[[ "$got" == "0" ]] && ok "vision: install.sh honors --vision=off for Glimmer" || bad "vision: vision=off choice=$got"
+
 echo "passed=$pass failed=$fail"
 [[ "$fail" == "0" ]]

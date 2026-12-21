@@ -58,6 +58,42 @@ public class FileReadToolTests : IDisposable
     }
 
     [Fact]
+    public async Task ReadImage_UsesSessionActiveBackendEndpoint_NotConfiguredDefault()
+    {
+        var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=");
+        var filePath = Path.Combine(_tempDir, "switched.png");
+        await File.WriteAllBytesAsync(filePath, png);
+        var input = JsonDocument.Parse($$"""{"file_path": "{{filePath}}"}""").RootElement;
+        var model = _context.Session.Model ?? _context.Config.Llm.Model;
+        const string activeEndpoint = "http://127.0.0.1:17475/v1";
+
+        // Default endpoint can't see images; the session's active backend can.
+        OpenMono.Utils.ModelVision.Record(_context.Config.Llm.Endpoint, model, false);
+        OpenMono.Utils.ModelVision.Record(activeEndpoint, model, true);
+        _context.Session.EffectiveContext = new EffectiveContext(
+            32768, ContextSizeSource.Server, activeEndpoint, model, 1, null, DateTime.UtcNow);
+        try
+        {
+            var result = await _tool.ExecuteAsync(input, _context, CancellationToken.None);
+            result.IsError.Should().BeFalse();
+            result.Images.Should().NotBeNullOrEmpty("the active backend reports vision support");
+
+            // And the reverse: active backend has no projector, default endpoint does.
+            OpenMono.Utils.ModelVision.Reset();
+            OpenMono.Utils.ModelVision.Record(_context.Config.Llm.Endpoint, model, true);
+            OpenMono.Utils.ModelVision.Record(activeEndpoint, model, false);
+            result = await _tool.ExecuteAsync(input, _context, CancellationToken.None);
+            result.Images.Should().BeNull();
+            result.Content.Should().Contain("can't see images");
+        }
+        finally
+        {
+            OpenMono.Utils.ModelVision.Reset();
+            _context.Session.EffectiveContext = null;
+        }
+    }
+
+    [Fact]
     public async Task ReadNonExistentFile_ReturnsError()
     {
         var input = JsonDocument.Parse("""{"file_path": "nonexistent.txt"}""").RootElement;

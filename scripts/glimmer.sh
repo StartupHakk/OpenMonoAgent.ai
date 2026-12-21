@@ -7,6 +7,11 @@
 #   glimmer.sh decide|detect|fetch|build|print-cmd|serve|stop|status|logs
 #   glimmer.sh rocm-guard     refuse ROCm when CWSR is on and MES is below 150
 #   glimmer.sh prepare        fetch weights and build llama-server
+#
+# Vision: the mmproj projector is downloaded and loaded with --mmproj by default.
+# Turn it off with --no-vision, OPENMONO_VISION_ENABLED=0, or --vision=off at setup
+# (OPENMONO_VISION=off). An install that recorded OPENMONO_VISION_ENABLED=0 in
+# docker/.env stays off until setup runs again or the variable is set to 1.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -70,11 +75,30 @@ weights_name() { jq -r '.artifacts.weights.name' "$PROFILES"; }
 drafter_name() { jq -r '.artifacts.drafter.name' "$PROFILES"; }
 weights_sha() { jq -r '.artifacts.weights.sha256' "$PROFILES"; }
 drafter_sha() { jq -r '.artifacts.drafter.sha256' "$PROFILES"; }
+mmproj_name() { jq -r '.artifacts.mmproj.name // empty' "$PROFILES"; }
+mmproj_sha() { jq -r '.artifacts.mmproj.sha256 // empty' "$PROFILES"; }
 hf_repo() { jq -r '.artifacts.hf_repo' "$PROFILES"; }
 hf_rev() { jq -r '.artifacts.hf_revision' "$PROFILES"; }
 
 model_path() { printf '%s/%s' "$MODEL_DIR" "$(weights_name)"; }
 drafter_path() { printf '%s/%s' "$MODEL_DIR" "$(drafter_name)"; }
+mmproj_path() { printf '%s/%s' "$MODEL_DIR" "$(mmproj_name)"; }
+
+# Vision is on unless --no-vision was passed, OPENMONO_VISION_ENABLED (environment,
+# else docker/.env) is 0/false/no/off, or OPENMONO_VISION (--vision=off at setup) is
+# no/off. Reading docker/.env keeps a recorded choice across plain restarts.
+is_off() { case "${1,,}" in 0|false|no|off) return 0 ;; *) return 1 ;; esac; }
+vision_enabled() {
+    [[ "${GLIMMER_NO_VISION:-0}" == "1" ]] && return 1
+    [[ -n "$(mmproj_name)" ]] || return 1
+    local v="${OPENMONO_VISION_ENABLED:-}" env_file="${OPENMONO_DOCKER_ENV:-$REPO_DIR/docker/.env}"
+    if [[ -z "$v" && -f "$env_file" ]]; then
+        v="$(sed -n 's/^OPENMONO_VISION_ENABLED=//p' "$env_file" | head -1 | tr -d '[:space:]' | tr -d '"' | tr -d "'" || true)"
+    fi
+    if [[ -n "$v" ]] && is_off "$v"; then return 1; fi
+    if [[ -n "${OPENMONO_VISION:-}" ]] && is_off "$OPENMONO_VISION"; then return 1; fi
+    return 0
+}
 
 key_file() {
     if [[ -n "${GLIMMER_API_KEY_FILE:-${QWEN4_API_KEY_FILE:-}}" ]]; then
@@ -120,6 +144,11 @@ cmd_fetch() {
     local base="https://huggingface.co/$(hf_repo)/resolve/$(hf_rev)"
     fetch_one "$base/$(weights_name)" "$(model_path)" "$(weights_sha)"
     fetch_one "$base/$(drafter_name)" "$(drafter_path)" "$(drafter_sha)"
+    if vision_enabled; then
+        fetch_one "$base/$(mmproj_name)" "$(mmproj_path)" "$(mmproj_sha)"
+    else
+        info "Vision disabled: skipping the mmproj projector"
+    fi
 }
 
 cmake_flags_for() {
@@ -380,6 +409,13 @@ build_args() {
     fi
     [[ -n "$effort" && "$effort" != "null" ]] && printf '%s\n' --reasoning-effort "$effort"
     [[ -n "$kf" ]] && printf '%s\n' --api-key-file "$kf"
+    if vision_enabled; then
+        if [[ "${GLIMMER_PRINT_ONLY:-0}" == "1" || -f "$(mmproj_path)" ]]; then
+            printf '%s\n' --mmproj "$(mmproj_path)"
+        else
+            warn "Vision projector missing at $(mmproj_path); starting without --mmproj. Run: bash scripts/glimmer.sh fetch"
+        fi
+    fi
     return 0
 }
 
@@ -412,6 +448,7 @@ export_profile_env() {
 
 cmd_print_cmd() {
     prepare_run
+    GLIMMER_PRINT_ONLY=1
     local -a argv=()
     while IFS= read -r a; do argv+=("$a"); done < <(build_args "$KEY_PATH")
     profile_env_prefix
@@ -603,6 +640,13 @@ cmd_write_settings() {
     mv "$tmp" "$settings"
 }
 
+# --no-vision may appear anywhere on the command line.
+_glimmer_args=()
+for _a in "$@"; do
+    if [[ "$_a" == "--no-vision" ]]; then GLIMMER_NO_VISION=1; else _glimmer_args+=("$_a"); fi
+done
+set -- ${_glimmer_args[@]+"${_glimmer_args[@]}"}
+
 case "${1:-help}" in
     decide)     shift; bash "$TIER_SH" decide "$@" ;;
     detect)     shift; bash "$TIER_SH" detect "$@" ;;
@@ -620,5 +664,5 @@ case "${1:-help}" in
     rocm-recipe) cmd_rocm_recipe ;;
     muse-guard) cmd_muse_inference_guard ;;
     write-settings) cmd_write_settings ;;
-    help|--help|-h|*) sed -n '2,12p' "$0" | sed 's/^# \?//' ;;
+    help|--help|-h|*) sed -n '2,14p' "$0" | sed 's/^# \?//' ;;
 esac

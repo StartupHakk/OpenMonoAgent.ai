@@ -38,8 +38,8 @@ December 2026 routing is in [WHICH-MODEL.md](WHICH-MODEL.md). Muse Glimmer 1.5 3
 | # | VRAM | System RAM | Model | Engine | Context / KV | Vision |
 |---|------|------------|-------|--------|--------------|--------|
 | 0 | NVIDIA **8 to 16 GB**, or a CPU without AVX2 | see [Qwen4 rows in detail](#qwen4-rows-in-detail) | **Qwen4-35B-A3B** | Strata 0.2.29 | 32768 to 262144, see below | off |
-| 0g | NVIDIA **24 GB+**, or two 32 GB Volta GPUs | any | **Muse Glimmer 1.5 30B UD-Q4_K_XL** plus DFlash-2 | llama.cpp CUDA | 131072 on 24 GB, 262144 on dual Volta | off |
-| 0i | AMD **iGPU** (Ryzen 9 7940HS / Radeon 780M), 32 GB RAM | **32 GB** | **Muse Glimmer 1.5 30B UD-Q4_K_XL** plus DFlash-2 | llama.cpp Vulkan RADV | 32768, one slot, effort medium | off |
+| 0g | NVIDIA **24 GB+**, or two 32 GB Volta GPUs | any | **Muse Glimmer 1.5 30B UD-Q4_K_XL** plus DFlash-2 | llama.cpp CUDA | 131072 on 24 GB, 262144 on dual Volta | on |
+| 0i | AMD **iGPU** (Ryzen 9 7940HS / Radeon 780M), 32 GB RAM | **32 GB** | **Muse Glimmer 1.5 30B UD-Q4_K_XL** plus DFlash-2 | llama.cpp Vulkan RADV | 32768, one slot, effort medium | on |
 | 1 | NVIDIA **24 GB+** | **44 GB+** (48 GB-class) | Qwen3.8-Flash-Next (opt-in: `--model=flash-next`) | Strata (CUDA 13) | sized by Strata | on |
 | 2 | NVIDIA **24 GB+** | any | Qwen3.8-27B-UD-Q4_K_M | llama.cpp (CUDA) | 196608 / q8_0 | on |
 | 3 | NVIDIA **16 GB** | any | Qwen3.8-27B-UD-IQ3_XXS | llama.cpp (CUDA) | 180224 / q4_0 | on |
@@ -48,7 +48,7 @@ December 2026 routing is in [WHICH-MODEL.md](WHICH-MODEL.md). Muse Glimmer 1.5 3
 | 6 | **none** (CPU with AVX2) | 24 GB+ | Qwen3.6-35B-A3B-UD-Q4_K_XL | llama.cpp (CPU) | 196608 / q8_0 | on |
 | 7 | NVIDIA **8 GB** | under 28 GiB | Qwen3.6-35B-A3B-UD-Q4_K_XL (the `cpu` tier key) | llama.cpp (CUDA) | 196608 / q4_0 | on |
 
-Row 0 is the Qwen4 ladder in `scripts/qwen4-profiles.json` for 8 to 16 GB NVIDIA cards. RAM bands are reported GiB (a 32 GB box reports about 30). A 12-19 GB card gets a row from 12 GiB, except an RTX 3060 12 GB, which uses Qwen4 only at 12-27 GiB and Inkling 2 Mini otherwise (see below). An 8 GB-class card gets a row from 28 GiB. The 24 GB, 48 GB, 64 GB, 80 GB, two 32 GB GPU, and Radeon 780M Qwen4 rows remain opt-in with `--qwen4-profile`. Rows 0g and 0i are the December 2026 Glimmer defaults. The rows below are what a box gets when no Glimmer or Qwen4 row matches (or the disk is slow, or the driver is older than CUDA 12).
+Row 0 is the Qwen4 ladder in `scripts/qwen4-profiles.json` for 8 to 16 GB NVIDIA cards. RAM bands are reported GiB (a 32 GB box reports about 30). A 12-19 GB card gets a row from 12 GiB, except an RTX 3060 12 GB, which uses Qwen4 only at 12-27 GiB and Inkling 2 Mini otherwise (see below). An 8 GB-class card gets a row from 28 GiB. The 24 GB, 48 GB, 64 GB, 80 GB, two 32 GB GPU, and Radeon 780M Qwen4 rows remain opt-in with `--qwen4-profile`. Rows 0g and 0i are the December 2026 Glimmer defaults. Glimmer loads the `muse-glimmer-1.5` vision projector (`mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`, about 1.66 GB) with `--mmproj` by default; turn it off with `OPENMONO_VISION_ENABLED=0 openmono setup` or `--vision=off` (see [WHICH-MODEL.md](WHICH-MODEL.md#glimmer-vision)). The rows below are what a box gets when no Glimmer or Qwen4 row matches (or the disk is slow, or the driver is older than CUDA 12).
 
 #### Qwen4 rows in detail
 

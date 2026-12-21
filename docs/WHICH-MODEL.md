@@ -23,6 +23,12 @@ Q4 is the weight ceiling. UD-Q4_K_XL is the top pick. `q8_0` in the recipes belo
 
 Mistral 5 Nano is not in this lineup. It is held pending Strata v0.2.37 for the post-prefill `<unk>` bug, V100S peer IOMMU faults, and the 48 to 64 GB+ RAM floor for 8 to 16 GB cards.
 
+## Glimmer vision
+
+Muse Glimmer 1.5 30B takes image input. Setup downloads `mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (1,664,293,824 bytes, sha256 checked) from the same pinned Hugging Face revision as the weights, and `scripts/glimmer.sh` starts `llama-server` with `--mmproj <models>/mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`. The pinned llama.cpp commit `f8de65784` includes the Glimmer 1.5 projector support (projector type `muse-glimmer-1.5`). The agent detects image support from the server's `/props` (`modalities.vision`).
+
+Vision is on by default on every Glimmer profile. The projector adds about 1.6 GB of VRAM or shared memory, and each image adds visual tokens (up to 4,096 per image) to the KV cache. Turn it off with `OPENMONO_VISION_ENABLED=0 openmono setup --model=glimmer` or `openmono setup --model=glimmer --vision=off`: setup then skips the projector download, starts the server without `--mmproj`, and writes `OPENMONO_VISION_ENABLED=0` to `docker/.env` and `inference.vision_enabled: false` to `settings.json`. For a one-off start without the projector, run `bash scripts/glimmer.sh serve --no-vision` (or `print-cmd --no-vision`). A Glimmer install made before vision was added recorded `OPENMONO_VISION_ENABLED=0`; it stays text-only until setup runs again or `OPENMONO_VISION_ENABLED=1` is set and the projector is fetched with `bash scripts/glimmer.sh fetch`.
+
 ## Why Glimmer is not used on 8 to 16 GB cards
 
 Muse Glimmer 1.5 is a dense model. llama.cpp reports `n_expert = 0`. Every layer has to run on the GPU. The UD-Q4_K_XL weights are 15,686,273,120 bytes. With the DFlash-2 drafter and a 131K q8_0 KV cache, the 24 GB sweep measured 18,037 MiB idle VRAM, which is above a 16 GB card.

@@ -113,7 +113,7 @@ reports about 30 GiB). The full policy is in [MODELS.md](MODELS.md).
 
 - Size is the model download. Strata rows also download the draft layer (~1.7 GB), and
   Strata's setup writes about 30-34 GB more next to the model.
-- Qwen4 and Inkling run with vision off. The other rows ship with vision on.
+- Qwen4 and Inkling run with vision off. The other rows ship with vision on, including the Muse Glimmer 1.5 30B rows (about 1.66 GB `mmproj` projector; opt out with `OPENMONO_VISION_ENABLED=0` or `--vision=off`).
 - A 32 GB card counts as a 24 GB-class card. Cards with 20-23 GB use the 24 GB rows for
   Qwen4 and the 16 GB fallback.
 - The RTX 3060 12 GB gets Qwen4 at 12-27 GiB and Inkling 2 Mini otherwise. See
@@ -565,7 +565,10 @@ The `OPENMONO_VISION_ENABLED=1` environment variable still works as a one-off
 override when the setting is unset. Non-interactive installs take the default:
 vision **on** for Strata (it needs ~1–2 GB extra headroom — opt out with
 `STRATA_VISION=no`) and the catalog default on llama.cpp (on when the model
-ships a projector). To toggle
+ships a projector). Host-native Muse Glimmer 1.5 30B also
+enables vision by default: setup downloads the 1.66 GB `mmproj` projector and
+`scripts/glimmer.sh` passes `--mmproj`. Opt out with `OPENMONO_VISION_ENABLED=0`
+or `--vision=off`, or start once without it with `bash scripts/glimmer.sh serve --no-vision`. To toggle
 the projector weights themselves, re-run `openmono setup` — or on an existing
 Strata install: `STRATA_VISION=yes bash scripts/strata.sh install` (reconfigures
 without re-downloading the base model).

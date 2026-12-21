@@ -924,7 +924,18 @@ if [ "$INFERENCE_BACKEND" = "glimmer" ] && [ "$OPENMONO_ROLE" != "agent" ]; then
         info "Ryzen 9 7940HS brick, 32 GB RAM: Vulkan RADV, draft depth 7, 32K context, flash attention on, effort medium."
         info "ROCm muse-inference is the second engine. It needs amdgpu.cwsr_enable=0 when MES firmware is below 150, and it must not run while Vulkan is serving."
     fi
-    if ! OPENMONO_MODELS_DIR="$INSTALL_DIR/models" bash "$SCRIPT_DIR/glimmer.sh" prepare; then
+    # Vision (mmproj) is on by default. OPENMONO_VISION_ENABLED=0 or --vision=off
+    # (OPENMONO_VISION=off) turns it off; the choice is recorded in docker/.env below
+    # and glimmer.sh reads it back on later starts.
+    _glimmer_vision=1
+    case "${OPENMONO_VISION_ENABLED:-}" in 0|false|no|off|FALSE|NO|OFF) _glimmer_vision=0 ;; esac
+    case "${OPENMONO_VISION:-}" in 0|false|no|off|FALSE|NO|OFF) _glimmer_vision=0 ;; esac
+    if [ "$_glimmer_vision" = "1" ]; then
+        info "Vision: on (mmproj projector, sha256 checked). Disable with OPENMONO_VISION_ENABLED=0 or --vision=off."
+    else
+        info "Vision: off (no mmproj projector)."
+    fi
+    if ! OPENMONO_VISION_ENABLED="$_glimmer_vision" OPENMONO_MODELS_DIR="$INSTALL_DIR/models" bash "$SCRIPT_DIR/glimmer.sh" prepare; then
         die "Glimmer install failed. Retry: bash scripts/glimmer.sh prepare"
     fi
     bash "$SCRIPT_DIR/glimmer.sh" write-settings || warn "Could not write Glimmer client settings."
@@ -1127,8 +1138,9 @@ if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" = "glimmer" ]; then
         grep -v -E "^INFERENCE_BACKEND=|^INFERENCE_PORT=|^LLAMA_PORT=|^STRATA_PORT=|^INFERENCE_PARALLEL=|^STRATA_PARALLEL=|^LLAMA_PARALLEL=|^LLAMA_UPSTREAM=|^OPENMONO_VISION_ENABLED=" "$DOCKER_ENV_FILE" > "${DOCKER_ENV_FILE}.tmp" || true
         mv "${DOCKER_ENV_FILE}.tmp" "$DOCKER_ENV_FILE"
     fi
-    printf "INFERENCE_BACKEND=glimmer\nINFERENCE_PORT=%s\nINFERENCE_PARALLEL=%s\nLLAMA_UPSTREAM=host.docker.internal:%s\nOPENMONO_VISION_ENABLED=0\n" "${INFERENCE_PORT:-7474}" "${PARALLEL_SLOTS:-1}" "${INFERENCE_PORT:-7474}" >> "$DOCKER_ENV_FILE"
-    om_persist_vision false
+    printf "INFERENCE_BACKEND=glimmer\nINFERENCE_PORT=%s\nINFERENCE_PARALLEL=%s\nLLAMA_UPSTREAM=host.docker.internal:%s\nOPENMONO_VISION_ENABLED=%s\n" "${INFERENCE_PORT:-7474}" "${PARALLEL_SLOTS:-1}" "${INFERENCE_PORT:-7474}" "${_glimmer_vision:-1}" >> "$DOCKER_ENV_FILE"
+    if [ "${_glimmer_vision:-1}" = "1" ]; then om_persist_vision true; else om_persist_vision false; fi
+    detail "Vision: $([ "${_glimmer_vision:-1}" = "1" ] && echo on || echo off) (mirrored to inference.vision_enabled)"
     detail "Glimmer endpoint: http://127.0.0.1:${INFERENCE_PORT:-7474}/v1 (host-native llama.cpp, OpenAI-compatible)"
 fi
 
@@ -1672,7 +1684,7 @@ ok "Docker images built"
 if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" = "glimmer" ]; then
     next_step "Starting Muse Glimmer inference server"
     export INFERENCE_PORT="${INFERENCE_PORT:-7474}"
-    if ! bash "$SCRIPT_DIR/glimmer.sh" serve; then
+    if ! OPENMONO_VISION_ENABLED="${_glimmer_vision:-1}" bash "$SCRIPT_DIR/glimmer.sh" serve; then
         warn "Glimmer did not become healthy yet. First boot can take several minutes."
         warn "Check: bash scripts/glimmer.sh logs"
     fi
