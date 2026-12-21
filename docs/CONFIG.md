@@ -124,15 +124,12 @@ for `--load-mode ${LLAMA_LOAD_MODE:-none}`, or the saved Qwen4 780M row's mode,
 after a timestamped `.bak` copy beside it; Prism and unknown builds are left
 alone.)
 
-On the Radeon 780M, both Qwen4 rows load the model with `--load-mode mmap
---lazy-mode on`, as measured. Stock Qwen on the iGPU uses `none` (the old
-`--no-mmap`). To change it, set `LLAMA_LOAD_MODE` in `docker/.env` (`none` or
-`mmap`; llama.cpp b10875 and newer).
+On the Radeon 780M, the December 2026 default on a Ryzen 9 7940HS brick with 32 GB RAM is Muse Glimmer 1.5 30B on native llama.cpp Vulkan RADV. The opt-in Qwen4 780M rows load the model with `--load-mode mmap --lazy-mode on`, as measured. Stock Qwen on the iGPU uses `none` (the old `--no-mmap`). To change it, set `LLAMA_LOAD_MODE` in `docker/.env` (`none` or `mmap`; llama.cpp b10875 and newer).
 
 **New default model:**
 
 A release can change what a fresh `openmono setup` installs on a machine (for
-example Qwen4-35B-A3B UD-IQ4_XS on a Radeon 780M iGPU with 28 GiB or more). An
+example Muse Glimmer 1.5 30B on a Ryzen 9 7940HS brick with 32 GB RAM). An
 upgraded box keeps its model unless you agree to switch, because moving the
 llama.cpp image and config underneath the old model is what can break a box.
 Right after the code pull, before any component is touched, `openmono upgrade`

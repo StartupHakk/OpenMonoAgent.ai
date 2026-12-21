@@ -328,7 +328,7 @@ _inference_backend() {
     fi
     local b
     b="$(_env_get INFERENCE_BACKEND)"
-    if [[ "$b" == "strata" || "$b" == "llama" ]]; then
+    if [[ "$b" == "strata" || "$b" == "llama" || "$b" == "glimmer" ]]; then
         printf '%s' "$b"
     elif [[ -f "$HOME/.openmono/strata.env" ]]; then
         printf 'strata'
@@ -814,14 +814,16 @@ cmd_setup() {
                 echo "                Use on the laptop in dual-box mode. Point at a remote"
                 echo "                inference server via 'openmono config set llm.endpoint …'."
                 echo ""
-                echo "Model engine — by default setup picks the BEST model your hardware can run and does not ask:"
-                echo "  Qwen4-35B-A3B (Strata 0.2.29) when a row in scripts/qwen4-profiles.json matches."
+                echo "Model engine: by default setup picks the best model your hardware can run and does not ask:"
+                echo "  Muse Glimmer 1.5 30B on a 24 GB or larger NVIDIA card, two 32 GB Volta GPUs, and a Ryzen 9 7940HS brick with 32 GB RAM."
+                echo "  Qwen4-35B-A3B (Strata 0.2.29) on 8 to 16 GB NVIDIA cards that match an auto row."
                 echo "  Otherwise: 24GB+ VRAM + 48GB-class RAM can still use --model=flash-next."
-                echo "  16GB VRAM → Qwen3.8-27B IQ3_XXS          12GB VRAM / AMD iGPU (32GB+ RAM) → Bonsai PQ2_0"
-                echo "  CPU only → Qwen3.6-35B-A3B              macOS 48GB+ → Qwen3.6-35B-A3B · 24-47GB → PQ2_0 · 16-23GB → PTQ1_0"
-                echo "  (full table: docs/MODELS.md). Pass --options to choose model, vision and parallel slots yourself."
+                echo "  16GB VRAM: Qwen3.8-27B IQ3_XXS          12GB VRAM / AMD iGPU under 28 GiB: Bonsai PQ2_0"
+                echo "  CPU only: Qwen3.6-35B-A3B              macOS 48GB+: Qwen3.6-35B-A3B, 24-47GB: PQ2_0, 16-23GB: PTQ1_0"
+                echo "  (full table: docs/MODELS.md and docs/WHICH-MODEL.md). Pass --options to choose model, vision and parallel slots yourself."
                 echo ""
                 echo "Override the pick with any of:"
+                echo "  --model=glimmer      Muse Glimmer 1.5 30B with DFlash-2"
                 echo "  --model=qwen         Stock Qwen on standard llama.cpp"
                 echo "  --model=bonsai-pq2   Ternary-Bonsai-2-27B PQ2_0 (~7.2GB) [NVIDIA CUDA / AMD iGPU Vulkan / Apple Silicon]"
                 echo "  --model=bonsai-ptq1  Ternary-Bonsai-2-27B PTQ1_0 (~5.9GB, tightest memory)"
@@ -1101,7 +1103,14 @@ cmd_start() {
         return 0
     fi
 
-    # Strata backend: host-native server via scripts/strata.sh (no Docker).
+    # Host-native backends: Strata, or Muse Glimmer on llama.cpp.
+    if [[ "$(_inference_backend)" == "glimmer" ]]; then
+        bash "$REPO_DIR/scripts/glimmer.sh" serve || return $?
+        _start_web_services || true
+        echo ""
+        echo "  Run the agent: openmono agent"
+        return 0
+    fi
     if [[ "$(_inference_backend)" == "strata" ]]; then
         bash "$REPO_DIR/scripts/strata.sh" start || return $?
         _start_web_services || true
@@ -1274,6 +1283,10 @@ cmd_stop() {
     if [[ "$NATIVE_INFERENCE" == "true" ]]; then
         if [[ "$sel_llama" == "true" ]]; then
             OPENMONO_APPLIED_PORT="$(_applied_inference_port)" native_cmd_stop || { warn "native llama-server stop failed — continuing with containers."; rc=1; }
+        fi
+    elif [[ "$backend" == "glimmer" ]]; then
+        if [[ "$sel_llama" == "true" ]]; then
+            bash "$REPO_DIR/scripts/glimmer.sh" stop || { warn "Glimmer stop failed. Continuing with containers."; rc=1; }
         fi
     elif [[ "$backend" == "strata" ]]; then
         # Strata serves host-native (it is not a compose service): stop it via its
@@ -2062,9 +2075,8 @@ cmd_agent_sandbox() {
             source "$REPO_DIR/scripts/macos/inference.sh" 2>/dev/null || true
             native_load_config || exit 1
             native_ensure_running || exit 1
-        elif [[ "$(_inference_backend)" == "strata" ]]; then
-            # Strata backend: the first auto-start block above (via cmd_start →
-            # scripts/strata.sh) already handled this. Nothing llama to do here.
+        elif [[ "$(_inference_backend)" == "strata" || "$(_inference_backend)" == "glimmer" ]]; then
+            # Host-native backend: cmd_start already handled this.
             true
         else
             # Probe the port compose actually binds (resolved from docker/.env
@@ -2280,6 +2292,8 @@ cmd_logs() {
     if [[ "$NATIVE_INFERENCE" == "true" ]]; then
 
         native_cmd_logs || return $?
+    elif [[ "$(_inference_backend)" == "glimmer" ]]; then
+        bash "$REPO_DIR/scripts/glimmer.sh" logs "$@"
     elif [[ "$(_inference_backend)" == "strata" ]]; then
         bash "$REPO_DIR/scripts/strata.sh" logs "$@"
     else
@@ -2328,6 +2342,8 @@ cmd_status() {
 
     if [[ "$NATIVE_INFERENCE" == "true" ]]; then
         native_cmd_status
+    elif [[ "$(_inference_backend)" == "glimmer" ]]; then
+        bash "$REPO_DIR/scripts/glimmer.sh" status || true
     elif [[ "$(_inference_backend)" == "strata" ]]; then
         # Strata backend: host-native server + optional gateway containers.
         bash "$REPO_DIR/scripts/strata.sh" status || true

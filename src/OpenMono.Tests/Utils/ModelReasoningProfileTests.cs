@@ -35,6 +35,13 @@ public class ModelReasoningProfileTests
     }
 
     [Fact]
+    public void Glimmer_SendsReasoningEffort()
+    {
+        ModelReasoningProfile.OmitsReasoningEffort("Muse Glimmer 1.5 30B").Should().BeFalse();
+        ModelReasoningProfile.OmitsReasoningEffort("muse-glimmer-1.5-ud-q4kxl").Should().BeFalse();
+    }
+
+    [Fact]
     public void OmitReasoningEffort_KnownRejectorNeverSends_UnknownKeepsTheFallback()
     {
         ModelReasoningProfile.OmitReasoningEffort("Qwen4-35B-A3B", rejectedByServer: false).Should().BeTrue();

@@ -229,6 +229,18 @@ public sealed record ModelReasoningProfile
         ThinkingTopP = 0.95,
     };
 
+    // Muse Glimmer 1.5 sends reasoning_effort. Brick default is medium; 24 GB
+    // and Volta defaults are high. The named profile prefers high and the
+    // install writes the tier default into settings.
+    private static readonly ModelReasoningProfile _glimmer = new()
+    {
+        Kind = ReasoningKind.EffortLevels,
+        DefaultEnabled = true,
+        DefaultLevel = "high",
+        ThinkingTemperature = 1.0,
+        ThinkingTopP = 0.95,
+    };
+
     private static readonly ModelReasoningProfile _qwen38 = new()
     {
         Kind = ReasoningKind.EffortLevels,
@@ -355,6 +367,8 @@ public sealed record ModelReasoningProfile
             return _inkling;
         if (lower.Contains("qwen4") || lower.Contains("qwen-4"))
             return _qwen4;
+        if (lower.Contains("glimmer") || lower.Contains("muse-glimmer"))
+            return _glimmer;
         if (lower.Contains("qwen-3.8") || lower.Contains("qwen3.8") || lower.StartsWith("qwen38-"))
             return _qwen38;
         if (lower.StartsWith("qwen"))

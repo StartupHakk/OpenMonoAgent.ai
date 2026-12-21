@@ -33,12 +33,13 @@ runtime preset-switch command yet.
 
 ### Linux
 
-Qwen4-35B-A3B is chosen first when `scripts/qwen4-profiles.json` matches this machine. Rows 2-7 below are the fallback when no Qwen4 row matches (Qwen, Bonsai); row 1 (Flash-Next) is opt-in only. A slow disk skips both Qwen4 and Flash-Next and stays on llama.cpp. Details and the 4 Dec 2026 bench numbers: [Qwen4-35B-A3B](../README.md#qwen4-35b-a3b).
+December 2026 routing is in [WHICH-MODEL.md](WHICH-MODEL.md). Muse Glimmer 1.5 30B is chosen first on a 24 GB or larger NVIDIA card, two 32 GB Volta GPUs, and a Ryzen 9 7940HS brick with 32 GB RAM. Qwen4-35B-A3B is chosen on 8 to 16 GB NVIDIA cards that match an auto row in `scripts/qwen4-profiles.json`. Rows 2-7 below are the fallback when no Glimmer or Qwen4 row matches (Qwen, Bonsai); row 1 (Flash-Next) is opt-in only. A slow disk skips both Qwen4 and Flash-Next and stays on llama.cpp. Details and the 4 Dec 2026 bench numbers: [Qwen4-35B-A3B](../README.md#qwen4-35b-a3b).
 
 | # | VRAM | System RAM | Model | Engine | Context / KV | Vision |
 |---|------|------------|-------|--------|--------------|--------|
-| 0 | NVIDIA **8 GB+** (one card, or two 32 GB cards), or a CPU without AVX2 | see [Qwen4 rows in detail](#qwen4-rows-in-detail) | **Qwen4-35B-A3B** | Strata 0.2.29 | 32768–262144, see below | off |
-| 0i | AMD **iGPU** (Ryzen 9 7940HS / Radeon 780M), iGPU (Vulkan) mode | **28 GiB+** | **Qwen4-35B-A3B UD-IQ4_XS** (`7940hs-vulkan-iq4`) | llama.cpp (Vulkan, b13119) | 131072, one slot / q8_0 | off |
+| 0 | NVIDIA **8 to 16 GB**, or a CPU without AVX2 | see [Qwen4 rows in detail](#qwen4-rows-in-detail) | **Qwen4-35B-A3B** | Strata 0.2.29 | 32768 to 262144, see below | off |
+| 0g | NVIDIA **24 GB+**, or two 32 GB Volta GPUs | any | **Muse Glimmer 1.5 30B UD-Q4_K_XL** plus DFlash-2 | llama.cpp CUDA | 131072 on 24 GB, 262144 on dual Volta | off |
+| 0i | AMD **iGPU** (Ryzen 9 7940HS / Radeon 780M), 32 GB RAM | **32 GB** | **Muse Glimmer 1.5 30B UD-Q4_K_XL** plus DFlash-2 | llama.cpp Vulkan RADV | 32768, one slot, effort medium | off |
 | 1 | NVIDIA **24 GB+** | **44 GB+** (48 GB-class) | Qwen3.8-Flash-Next (opt-in: `--model=flash-next`) | Strata (CUDA 13) | sized by Strata | on |
 | 2 | NVIDIA **24 GB+** | any | Qwen3.8-27B-UD-Q4_K_M | llama.cpp (CUDA) | 196608 / q8_0 | on |
 | 3 | NVIDIA **16 GB** | any | Qwen3.8-27B-UD-IQ3_XXS | llama.cpp (CUDA) | 180224 / q4_0 | on |
@@ -47,13 +48,7 @@ Qwen4-35B-A3B is chosen first when `scripts/qwen4-profiles.json` matches this ma
 | 6 | **none** (CPU with AVX2) | 24 GB+ | Qwen3.6-35B-A3B-UD-Q4_K_XL | llama.cpp (CPU) | 196608 / q8_0 | on |
 | 7 | NVIDIA **8 GB** | under 28 GiB | Qwen3.6-35B-A3B-UD-Q4_K_XL (the `cpu` tier key) | llama.cpp (CUDA) | 196608 / q4_0 | on |
 
-Row 0 is the Qwen4 ladder in `scripts/qwen4-profiles.json`. RAM bands are reported GiB
-(a 32 GB box reports ~30). A 24 GB-class card gets a row at any RAM size (no RAM floor;
-under 28 GiB the weights stream from disk and the resident budget shrinks with RAM). A
-12-19 GB card gets a row from 12 GiB, except an RTX 3060 12 GB, which uses Qwen4 only at
-12-27 GiB and Inkling 2 Mini otherwise (see below). An 8 GB-class card gets a row from
-28 GiB. There are also single 48, 64 and 80 GB+ card rows, a two-32 GB-GPU row and a no-AVX2-CPU row. The rows below row 0 are what a
-box gets when no Qwen4 row matches (or the disk is slow, or the driver is older than CUDA 12).
+Row 0 is the Qwen4 ladder in `scripts/qwen4-profiles.json` for 8 to 16 GB NVIDIA cards. RAM bands are reported GiB (a 32 GB box reports about 30). A 12-19 GB card gets a row from 12 GiB, except an RTX 3060 12 GB, which uses Qwen4 only at 12-27 GiB and Inkling 2 Mini otherwise (see below). An 8 GB-class card gets a row from 28 GiB. The 24 GB, 48 GB, 64 GB, 80 GB, two 32 GB GPU, and Radeon 780M Qwen4 rows remain opt-in with `--qwen4-profile`. Rows 0g and 0i are the December 2026 Glimmer defaults. The rows below are what a box gets when no Glimmer or Qwen4 row matches (or the disk is slow, or the driver is older than CUDA 12).
 
 #### Qwen4 rows in detail
 
@@ -63,24 +58,24 @@ tok/s, short / code prompts, from the latest run in the profile summary; — = n
 
 | Profile | GPU (VRAM) | RAM GiB | Quant | Server context | Status | Decode tok/s |
 |---|---|---|---|---|---|---|
-| `2x32gb` | two GPUs, 30–36 GB each | any | UD-Q4_K_XL, layer split | 262144 | tested | 232 / 190 |
-| `vram80plus` | one, 76 GB+ | any | Q8_0 | 262144 | untested, estimated | — |
-| `vram64` | one, 60–75 GB | any | UD-Q6_K | 262144 | untested, estimated | — |
-| `vram48` | one, 44–59 GB | any | UD-Q4_K_XL | 262144 | untested, estimated | — |
-| `24gb-ram256` | 20–43 GB | 192+ | UD-IQ4_XS | 262144 | untested, estimated | — |
-| `24gb-ram128` | 20–43 GB | 112–191 | UD-IQ4_XS | 262144 | untested, estimated | — |
-| `24gb-ram96` | 20–43 GB | 80–111 | UD-IQ4_XS | 262144 | untested, estimated | — |
-| `24gb-ram64` | 20–43 GB | 56–79 | UD-Q4_K_XL | 262144 | tested | 374 / 280 |
-| `24gb-ram32` | 20–43 GB | 28–55 | UD-Q4_K_XL | 262144 | tested (memory cap) | — / 252; 204 at 30K |
-| `24gb-ram-low` | 20–43 GB | under 28 | UD-IQ4_XS | 131072 | untested, estimated | — |
-| `8gb-ram256` / `128` / `96` / `64` | 7–11 GB | 56+ (four bands) | UD-IQ4_XS | 262144 | untested, estimated | — |
-| `8gb-ram32` | 7–11 GB | 28–55 | UD-IQ4_XS | 65536 | tested | 89 / 68 |
-| `12gb-ram32` | 12–19 GB, not an RTX 3060 12 GB | 28–55 | UD-IQ4_XS | 65536 | untested, estimated | — |
-| `12gb-ram64` | 12–19 GB, not an RTX 3060 12 GB | 56+ | UD-IQ4_XS | 262144 | untested, estimated | — |
-| `12gb-ram16` | 12–19 GB | 12–27 | UD-IQ4_XS | 32768 | tested (RTX 3060 12 GB) | 44 / 17 |
-| `cpu-no-avx2` | none, CPU without AVX2 | any | UD-IQ4_XS (Strata source build) | 65536 | specified | — |
-| `7940hs-vulkan-iq4` | Radeon 780M iGPU, iGPU (Vulkan) mode | 28+ | UD-IQ4_XS, llama.cpp Vulkan | 131072 | tested | — / 33 (22 creative) |
-| `7940hs-vulkan` | Radeon 780M iGPU, iGPU (Vulkan) mode | 32+ | UD-Q4_K_XL, llama.cpp Vulkan | 65536 | tested, opt-in only (`--qwen4-profile=7940hs-vulkan`) | — / 28 (23 creative) |
+| `2x32gb` | two GPUs, 30 to 36 GB each | any | UD-Q4_K_XL, layer split | 262144 | tested, opt-in only | 232 / 190 |
+| `vram80plus` | one, 76 GB+ | any | UD-Q4_K_XL | 262144 | untested, estimated, opt-in only | not measured |
+| `vram64` | one, 60 to 75 GB | any | UD-Q4_K_XL | 262144 | untested, estimated, opt-in only | not measured |
+| `vram48` | one, 44 to 59 GB | any | UD-Q4_K_XL | 262144 | untested, estimated, opt-in only | not measured |
+| `24gb-ram256` | 20 to 43 GB | 192+ | UD-IQ4_XS | 262144 | untested, estimated, opt-in only | not measured |
+| `24gb-ram128` | 20 to 43 GB | 112 to 191 | UD-IQ4_XS | 262144 | untested, estimated, opt-in only | not measured |
+| `24gb-ram96` | 20 to 43 GB | 80 to 111 | UD-IQ4_XS | 262144 | untested, estimated, opt-in only | not measured |
+| `24gb-ram64` | 20 to 43 GB | 56 to 79 | UD-Q4_K_XL | 262144 | tested, opt-in only | 374 / 280 |
+| `24gb-ram32` | 20 to 43 GB | 28 to 55 | UD-Q4_K_XL | 262144 | tested (memory cap), opt-in only | 252 code; 204 at 30K |
+| `24gb-ram-low` | 20 to 43 GB | under 28 | UD-IQ4_XS | 131072 | untested, estimated, opt-in only | not measured |
+| `8gb-ram256` / `128` / `96` / `64` | 7 to 11 GB | 56+ (four bands) | UD-Q4_K_XL | 262144 | untested, estimated | not measured |
+| `8gb-ram32` | 7 to 11 GB | 28 to 55 | UD-Q4_K_XL | 65536 | tested | 89 / 68 |
+| `12gb-ram32` | 12 to 19 GB, not an RTX 3060 12 GB | 28 to 55 | UD-Q4_K_XL | 65536 | untested, estimated | not measured |
+| `12gb-ram64` | 12 to 19 GB, not an RTX 3060 12 GB | 56+ | UD-Q4_K_XL | 262144 | untested, estimated | not measured |
+| `12gb-ram16` | 12 to 19 GB | 12 to 27 | UD-IQ4_XS | 32768 | tested (RTX 3060 12 GB) | 44 / 17 |
+| `cpu-no-avx2` | none, CPU without AVX2 | any | UD-IQ4_XS (Strata source build) | 65536 | specified | not measured |
+| `7940hs-vulkan-iq4` | Radeon 780M iGPU, iGPU (Vulkan) mode | 28+ | UD-IQ4_XS, llama.cpp Vulkan | 131072 | tested, opt-in only (`--qwen4-profile=7940hs-vulkan-iq4`) | 33 code (22 creative) |
+| `7940hs-vulkan` | Radeon 780M iGPU, iGPU (Vulkan) mode | 32+ | UD-Q4_K_XL, llama.cpp Vulkan | 65536 | tested, opt-in only (`--qwen4-profile=7940hs-vulkan`) | 28 code (23 creative) |
 
 Notes:
 
@@ -91,9 +86,7 @@ Notes:
   from the 8 GB rows. The RTX 3060 12 GB is excluded from `12gb-ram32` and `12gb-ram64`
   and uses Inkling 2 Mini on Strata 0.2.22 under 12 GiB (32K context) and from 28 GiB
   (64K start, 66 tok/s short decode measured), see [SETUP.md](SETUP.md#rtx-3060-12gb).
-- The Radeon 780M rows need the iGPU (Vulkan) mode picked at setup; without it the box
-  uses the CPU rows. Under 28 GiB the iGPU keeps Ternary-Bonsai-2-27B PQ2_0 (row 5 above,
-  168k as installed with vision on; ~17 to 20 tok/s, see the benchmarks below).
+- The Radeon 780M Qwen4 rows are opt-in and need the iGPU (Vulkan) mode picked at setup. The December 2026 default on a Ryzen 9 7940HS brick with 32 GB RAM is Muse Glimmer 1.5 30B. Under 28 GiB the iGPU keeps Ternary-Bonsai-2-27B PQ2_0 (row 5 above, 168k as installed with vision on; about 17 to 20 tok/s, see the benchmarks below).
 - Cards with 20–23.9 GB use the 24 GB-class Qwen4 rows, but their llama.cpp fallback is
   the 16 GB model (row 3).
 - Fallback speeds, when no Qwen4 row matches: Qwen3.8-27B Q4_K_M on 24 GB ~45 to 70,
@@ -276,12 +269,22 @@ Token generation is memory-bandwidth bound — **RAM channel count matters as mu
 
 > Halving RAM channels halves throughput. Always fill both DIMM slots.
 
-### AMD iGPU (Vulkan): Qwen4-35B-A3B
+### AMD iGPU (Vulkan): Muse Glimmer 1.5 30B
+
+Harness: OpenMonoAgent.ai
+
+The December 2026 default on a Ryzen 9 7940HS brick with 32 GB RAM is Muse Glimmer 1.5 30B UD-Q4_K_XL plus the DFlash-2 Q4_K_M drafter on llama.cpp Vulkan RADV, draft depth 7, 32K context, flash attention on, effort medium. LiveCodeBench 4 of 4 and Other Accuracy 12 of 12. Decode 15.2 tok/s on real tasks. Caveat: one run per configuration, 32K context only, and the 24-task gauntlet was not run on this hardware.
+
+The previous Qwen4 Vulkan rows remain available with `--qwen4-profile=7940hs-vulkan-iq4` or `--qwen4-profile=7940hs-vulkan`.
+
+ROCm muse-inference is the second engine. See [Which model for my hardware](WHICH-MODEL.md).
+
+### AMD iGPU (Vulkan): Qwen4-35B-A3B (opt-in)
 
 | Hardware | Memory | tok/s | Notes |
 |----------|--------|-------|-------|
 | Radeon 780M (Ryzen 9 7940HS) | 28 GiB reported | 33–34 code, 22–23 creative; prefill 352 / 310 / 269 at 16K / 32K / 59K | Row `7940hs-vulkan-iq4`: upstream llama.cpp `server-vulkan-b13119`, one slot of 131072 (measured as 2 slots of 65536, the same total KV), q8_0 KV, MTP draft (`--spec-type draft-mtp --spec-draft-n-max 2`), vision off. With the measured 2 slots, 2 concurrent requests ran about 13 tok/s each; minimum MemAvailable 5.85 GiB. Measured and shipped with `--load-mode mmap --lazy-mode on` (this build no longer accepts `--no-mmap`) |
-| Radeon 780M (Ryzen 9 7940HS) | 32 GiB+ reported (opt-in) | 28 code, 23 creative | Row `7940hs-vulkan` (`--qwen4-profile=7940hs-vulkan`), UD-Q4_K_XL on the same Docker path and image (`server-vulkan-b13119`): one slot of 65536 (measured as 2 slots on the same 65536 context), f16 KV, MTP draft depth 1 (`--spec-draft-n-max 1`), `--load-mode mmap --lazy-mode on`, vision off; tool calls valid. It needs 32 GiB: at 28 GiB a 32K prefill ran the host out of memory, because the iGPU's GTT memory is not counted by a container memory cap. `scripts/qwen4-brick.sh` (a native llama.cpp build of the row) is kept for manual use only; setup does not use it |
+| Radeon 780M (Ryzen 9 7940HS) | 32 GiB+ reported (opt-in) | 28 code, 23 creative | Row `7940hs-vulkan` (`--qwen4-profile=7940hs-vulkan`), UD-Q4_K_XL on the same Docker path and image (`server-vulkan-b13119`): one slot of 65536 (measured as 2 slots on the same 65536 context), f16 KV, MTP draft depth 1 (`--spec-draft-n-max 1`), `--load-mode mmap --lazy-mode on`, vision off; tool calls valid. It needs 32 GiB: at 28 GiB a 32K prefill ran the host out of memory, because the iGPU's GTT memory is not counted by a container memory cap. `scripts/qwen4-brick.sh` is now the Glimmer Vulkan launcher for the 32 GB brick default. |
 
 ### AMD iGPU (Vulkan): Ternary-Bonsai-2-27B PQ2_0
 

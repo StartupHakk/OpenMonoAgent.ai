@@ -4,7 +4,7 @@
 # and the post-restart health check with automatic rollback.
 #
 # A release can change what a fresh `openmono setup` installs on a given
-# machine (for example Qwen4 IQ4_XS on a Radeon 780M iGPU from 28 GiB). The
+# machine (for example Muse Glimmer 1.5 30B on a Ryzen 9 7940HS brick with 32 GB RAM). The
 # upgrade never changes the model on its own; it runs in this order:
 #
 #   1. selection  om_um_plan     what fresh setup would pick here, from the same
@@ -42,6 +42,7 @@ OM_UM_DRAFT_SIZE="1.7 GB"
 
 om_um_state_dir() { printf '%s' "${OPENMONO_STATE_DIR:-$HOME/.openmono}"; }
 om_um_qwen4_sh()  { printf '%s' "${OM_UM_QWEN4_SH:-$REPO_DIR/scripts/qwen4.sh}"; }
+om_um_tier_sh()   { printf '%s' "${OM_UM_TIER_SH:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/hardware-tier.sh}"; }
 om_um_override()  { printf '%s' "$DOCKER_DIR/docker-compose.override.yml"; }
 
 # The applied inference port (docker/.env), as the server publishes it.
@@ -189,6 +190,34 @@ om_um_plan() {
     # The same inputs setup gives the selector: the iGPU (Vulkan) mode chosen at
     # setup is recorded in docker/.env.
     amd="$(_env_get AMD_IGPU_MODE)"
+    local tier
+    tier="$(AMD_IGPU_MODE="${amd:-0}" bash "$(om_um_tier_sh)" decide 2>/dev/null || true)"
+    local sflavor=""
+    [[ "$backend" == "strata" ]] && sflavor="$(om_um_file_get "$state/strata.env" STRATA_FLAVOR)"
+    if [[ "$backend" == "strata" && "$sflavor" != qwen4-* ]]; then
+        : # Flash-Next and other opt-in Strata flavors stay unchanged.
+    elif [[ -z "${OPENMONO_QWEN4_PROFILE:-}" ]] && jq -e '.use_glimmer == true' >/dev/null 2>&1 <<<"$tier"; then
+        local cur weights
+        weights="Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
+        OM_UM_TARGET_BACKEND="glimmer"
+        OM_UM_TARGET_PROFILE="$(jq -r '.profile_id' <<<"$tier")"
+        OM_UM_TARGET_LABEL="Muse Glimmer 1.5 30B UD-Q4_K_XL (profile ${OM_UM_TARGET_PROFILE})"
+        OM_UM_KEY="${OM_UM_TARGET_PROFILE}|$weights"
+        OM_UM_DOWNLOAD_SIZE="17.6 GiB"
+        if [[ "$backend" == "llama" ]]; then
+            cur="$(_env_get MODEL_NAME)"
+            OM_UM_CURRENT_LABEL="${cur:-unknown model}"
+            [[ "$cur" == "$weights" ]] && return 0
+        elif [[ "$backend" == "glimmer" ]]; then
+            OM_UM_CURRENT_LABEL="Muse Glimmer 1.5 30B"
+            return 0
+        else
+            OM_UM_CURRENT_LABEL="${backend:-unknown backend}"
+        fi
+        # Host-native Glimmer is a different backend from llama.cpp Docker or Strata.
+        OM_UM_STATUS="hint"
+        return 0
+    fi
     decision="$(AMD_IGPU_MODE="${amd:-0}" bash "$(om_um_qwen4_sh)" decide 2>/dev/null)" || return 0
     jq -e . >/dev/null 2>&1 <<<"$decision" || return 0
     OM_UM_DECISION="$decision"

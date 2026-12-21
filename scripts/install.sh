@@ -27,11 +27,13 @@ set -euo pipefail
 #   OPENMONO_VERBOSE=1    Show detailed command output
 #   INFERENCE_PORT=7474   shared inference port for every backend (default 7474)
 #   OPENMONO_PARALLEL_SLOTS=N  Parallel slots (default 1; asked with --options)
-#   OPENMONO_MODEL        Model engine: auto (default), qwen, qwen4, bonsai-pq2, bonsai-ptq1, flash-next
+#   OPENMONO_MODEL        Model engine: auto (default), glimmer, qwen, qwen4, bonsai-pq2, bonsai-ptq1, flash-next
 #                         auto = analyze hardware, then pick the best model this box
-#                                can run. Qwen4-35B-A3B (Strata 0.2.29) is the
-#                                recommended local model when scripts/qwen4.sh
-#                                matches a profile. Flash-Next remains
+#                                can run. Muse Glimmer 1.5 30B is the default on a
+#                                24 GB or larger NVIDIA card, two 32 GB Volta GPUs,
+#                                and a Ryzen 9 7940HS brick with 32 GB RAM.
+#                                Qwen4-35B-A3B (Strata 0.2.29) stays the default on
+#                                8 to 16 GB NVIDIA cards. Flash-Next remains
 #                                --model=flash-next. Pass --options to choose.
 #   OPENMONO_QWEN4_PROFILE  Force a row from scripts/qwen4-profiles.json
 #                         (24gb-ram64, 12gb-ram16, 8gb-ram32, 2x32gb, vram48, vram64, vram80plus,
@@ -101,6 +103,22 @@ select_model() {
 # Apply the Qwen4 decision install.sh already exported (CAN_QWEN4, QWEN4_BACKEND,
 # QWEN4_MODEL_FILE, ...). Strata rows use scripts/qwen4.sh. Multi-GPU rows that
 # Strata cannot split stay on llama.cpp and keep the Qwen4 GGUF.
+glimmer_apply_backend() {
+    INFERENCE_BACKEND=glimmer
+    IS_BONSAI=0
+    MODEL_NAME="Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
+    MODEL_URL="https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/ed6648bec6218743a833b54606b4ab8a6fce0d87/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
+    MODEL_ALIAS="muse-glimmer-1.5-ud-q4kxl"
+    MODEL_MMPROJ=""
+    MODEL_MMPROJ_URL=""
+    MODEL_ACCURACY="glimmer"
+    _MODEL_LABEL="Muse Glimmer 1.5 30B UD-Q4_K_XL"
+    QWEN4_LLAMA=0
+    STRATA_FLAVOR=""
+    export INFERENCE_BACKEND MODEL_NAME MODEL_ALIAS
+    unset STRATA_FLAVOR
+}
+
 qwen4_apply_backend() {
     if [ "${QWEN4_BACKEND:-strata}" = "llama" ]; then
         INFERENCE_BACKEND=llama
@@ -144,6 +162,15 @@ prompt_model_choice() {
     local _resolved=""
     _resolved="$(mc_id_for "$choice" 2>/dev/null || true)"
 
+    if [ "$choice" = "glimmer" ] || [ "$_resolved" = "glimmer" ]; then
+        if [ "$(mc_flag CAN_GLIMMER)" != "1" ]; then
+            die "$(mc_deny glimmer) ${TIER_REASON:-}"
+        fi
+        glimmer_apply_backend
+        info "Muse Glimmer 1.5 30B profile ${TIER_PROFILE:-} (${TIER_STATUS:-})."
+        return 0
+    fi
+
     # Qwen4 before the generic Strata opt-in, so --model=qwen4 is not Flash-Next.
     if [ "$choice" = "qwen4" ] || [ "$_resolved" = "qwen4" ]; then
         if [ "$(mc_flag CAN_QWEN4)" != "1" ]; then
@@ -181,6 +208,10 @@ prompt_model_choice() {
         _ni_id="$(mc_auto_pick)"
         _ni_key="${_GPU_TIER:-0}"; case "$_ni_key" in 24|16|12) ;; *) _ni_key=cpu ;; esac
         case "$_ni_id" in
+            glimmer)
+                glimmer_apply_backend
+                info "Model: $(mc_menu glimmer line) (hardware auto-pick: $(mc_auto_reason))."
+                ;;
             qwen4)
                 qwen4_apply_backend
                 info "Model: $(mc_menu qwen4 line) (hardware auto-pick: $(mc_auto_reason))."
@@ -290,6 +321,7 @@ prompt_model_choice() {
     # Row 1 or anything else (incl. bare Enter) → exactly what the no-options
     # hardware gate would have picked.
     case "$_auto_id" in
+        glimmer) glimmer_apply_backend; return 0 ;;
         qwen4) qwen4_apply_backend; return 0 ;;
         flash-next) STRATA_FLAVOR=""; unset STRATA_FLAVOR; INFERENCE_BACKEND=strata; return 0 ;;
         bonsai-pq2) select_bonsai_model pq2;  INFERENCE_BACKEND=llama; return 0 ;;
@@ -375,8 +407,8 @@ else
     INFERENCE_BACKEND="${OPENMONO_INFERENCE_BACKEND:-none}"
 fi
 case "$INFERENCE_BACKEND" in
-    strata|llama|none) ;;
-    *) err "Invalid OPENMONO_INFERENCE_BACKEND='$INFERENCE_BACKEND' (expected: strata, llama)"; exit 1 ;;
+    strata|llama|glimmer|none) ;;
+    *) err "Invalid OPENMONO_INFERENCE_BACKEND='$INFERENCE_BACKEND' (expected: strata, llama, glimmer)"; exit 1 ;;
 esac
 if [ "${OPENMONO_INFERENCE_BACKEND:-}" = "strata" ]; then
     info "Inference backend: Strata — explicitly selected via OPENMONO_INFERENCE_BACKEND"
@@ -625,6 +657,15 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
     # Probe Qwen4 before the 3060 Inkling shortcut. A 12 GB card with 16 GB-class
     # RAM matches the tested 12gb-ram16 row and must not be replaced by Inkling.
     if [ "${OPENMONO_MODEL:-auto}" != "inkling-2-mini" ]; then
+        _tier_detect="$(AMD_IGPU_MODE="${AMD_IGPU_MODE:-0}" bash "$SCRIPT_DIR/hardware-tier.sh" detect 2>/dev/null || true)"
+        if [ -n "$_tier_detect" ] && printf '%s\n' "$_tier_detect" | grep -Eqv '^[A-Z_][A-Z0-9_]*='; then
+            warn "Hardware tier detector returned unexpected output. Keeping the existing model pick."
+            _tier_detect=""
+        elif [ -n "$_tier_detect" ]; then
+            # shellcheck disable=SC2086
+            eval "$_tier_detect"
+            info "Hardware tier: ${TIER_ROUTE:-unknown} (${TIER_MEASURED:-})"
+        fi
         _qwen4_detect="$(AMD_IGPU_MODE="${AMD_IGPU_MODE:-0}" OPENMONO_QWEN4_PROFILE="${OPENMONO_QWEN4_PROFILE:-}" bash "$SCRIPT_DIR/qwen4.sh" detect 2>/dev/null || true)"
         if [ -n "$_qwen4_detect" ] && printf '%s\n' "$_qwen4_detect" | grep -Eqv '^[A-Z_][A-Z0-9_]*='; then
             warn "Qwen4 detector returned unexpected output. Keeping the existing model pick."
@@ -663,6 +704,10 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
     # Without --options, hardware decides the model: export the policy pick so the
     # explicit-selection path in prompt_model_choice runs with no menu. An
     # explicit OPENMONO_MODEL= (i.e. --model=) always wins over the hardware gate.
+    if [ -n "${OPENMONO_QWEN4_PROFILE:-}" ] && [ "${OPENMONO_MODEL:-auto}" = "auto" ]; then
+        OPENMONO_MODEL=qwen4
+        export OPENMONO_MODEL
+    fi
     if [ "${OPENMONO_SETUP_OPTIONS:-0}" != "1" ] && [ "${OPENMONO_MODEL:-auto}" = "auto" ]; then
         OPENMONO_MODEL="$(mc_auto_pick)"; export OPENMONO_MODEL
         info "Auto-selected model '$OPENMONO_MODEL' — $(mc_auto_reason)"
@@ -683,7 +728,7 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
     # keystroke or a stuck `read` can never swallow the vision prompt.
     # OPENMONO_VISION=yes|no presets it non-interactively; the catalog's mmproj
     # availability still gates whether the question is even possible.
-    if [ "$INFERENCE_BACKEND" != "strata" ] && [ -n "${MODEL_MMPROJ:-}" ]; then
+    if [ "$INFERENCE_BACKEND" != "strata" ] && [ "$INFERENCE_BACKEND" != "glimmer" ] && [ -n "${MODEL_MMPROJ:-}" ]; then
         _vision_choice="${OPENMONO_VISION:-}"
         if [ -z "$_vision_choice" ]; then
             _vision_choice="$(mc_vision_default)"
@@ -745,7 +790,7 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
     export INFERENCE_PARALLEL="$PARALLEL_SLOTS"
     # Bonsai / Prism model plumbing below applies only to the llama.cpp backend;
     # Strata owns its own weights and engine, so skip it entirely for strata.
-    if [ "$INFERENCE_BACKEND" != "strata" ]; then
+    if [ "$INFERENCE_BACKEND" != "strata" ] && [ "$INFERENCE_BACKEND" != "glimmer" ]; then
     # Bonsai gate: needs an accelerated backend (NVIDIA/CUDA or 7940HS/Vulkan).
     # Fail BEFORE the multi-GB model download, not after it.
     if [ "${IS_BONSAI:-0}" = "1" ] && [ "${GPU_MODE:-0}" != "1" ] && [ "${AMD_IGPU_MODE:-0}" != "1" ]; then
@@ -872,7 +917,21 @@ if [ "$INFERENCE_BACKEND" = "strata" ] && [ "$OPENMONO_ROLE" != "agent" ]; then
     ok "Strata model ready (server starts in the final step)"
 fi
 
-if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" != "strata" ]; then
+if [ "$INFERENCE_BACKEND" = "glimmer" ] && [ "$OPENMONO_ROLE" != "agent" ]; then
+    next_step "Muse Glimmer 1.5 30B setup"
+    info "Profile ${TIER_PROFILE:-} on llama.cpp with DFlash-2. Weights and drafter are sha256 checked."
+    if [ "${TIER_PROFILE:-}" = "7940hs-vulkan" ]; then
+        info "Ryzen 9 7940HS brick, 32 GB RAM: Vulkan RADV, draft depth 7, 32K context, flash attention on, effort medium."
+        info "ROCm muse-inference is the second engine. It needs amdgpu.cwsr_enable=0 when MES firmware is below 150, and it must not run while Vulkan is serving."
+    fi
+    if ! OPENMONO_MODELS_DIR="$INSTALL_DIR/models" bash "$SCRIPT_DIR/glimmer.sh" prepare; then
+        die "Glimmer install failed. Retry: bash scripts/glimmer.sh prepare"
+    fi
+    bash "$SCRIPT_DIR/glimmer.sh" write-settings || warn "Could not write Glimmer client settings."
+    ok "Glimmer model ready (server starts in the final step)"
+fi
+
+if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" != "strata" ] && [ "$INFERENCE_BACKEND" != "glimmer" ]; then
     MODEL_DIR="$INSTALL_DIR/models"
 
     if [ "${QWEN4_LLAMA:-0}" = "1" ]; then
@@ -1057,7 +1116,23 @@ if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" = "strata" ]; then
     detail "Caddy gateway (optional) can front it via docker/docker-compose.strata.yml"
 fi
 
-if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" != "strata" ]; then
+if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" = "glimmer" ]; then
+    next_step "Recording Glimmer backend configuration"
+    OVERRIDE_FILE="$INSTALL_DIR/docker/docker-compose.override.yml"
+    if [ -f "$OVERRIDE_FILE" ]; then
+        info "Removing stale llama-server override ($OVERRIDE_FILE). Glimmer serves on the host."
+        rm -f "$OVERRIDE_FILE"
+    fi
+    if [ -f "$DOCKER_ENV_FILE" ]; then
+        grep -v -E "^INFERENCE_BACKEND=|^INFERENCE_PORT=|^LLAMA_PORT=|^STRATA_PORT=|^INFERENCE_PARALLEL=|^STRATA_PARALLEL=|^LLAMA_PARALLEL=|^LLAMA_UPSTREAM=|^OPENMONO_VISION_ENABLED=" "$DOCKER_ENV_FILE" > "${DOCKER_ENV_FILE}.tmp" || true
+        mv "${DOCKER_ENV_FILE}.tmp" "$DOCKER_ENV_FILE"
+    fi
+    printf "INFERENCE_BACKEND=glimmer\nINFERENCE_PORT=%s\nINFERENCE_PARALLEL=%s\nLLAMA_UPSTREAM=host.docker.internal:%s\nOPENMONO_VISION_ENABLED=0\n" "${INFERENCE_PORT:-7474}" "${PARALLEL_SLOTS:-1}" "${INFERENCE_PORT:-7474}" >> "$DOCKER_ENV_FILE"
+    om_persist_vision false
+    detail "Glimmer endpoint: http://127.0.0.1:${INFERENCE_PORT:-7474}/v1 (host-native llama.cpp, OpenAI-compatible)"
+fi
+
+if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" != "strata" ] && [ "$INFERENCE_BACKEND" != "glimmer" ]; then
     next_step "Configuring GPU / CPU mode"
 
     if [ "${GPU_MODE:-0}" = "1" ]; then
@@ -1396,7 +1471,7 @@ fi  # End of Step 6 (skipped on agent role)
 if [ "$OPENMONO_ROLE" != "agent" ]; then
     _om_dir="$HOME/.openmono"
     mkdir -p "$_om_dir"
-    if [ "${INFERENCE_BACKEND:-llama}" = "strata" ]; then
+    if [ "${INFERENCE_BACKEND:-llama}" = "strata" ] || [ "${INFERENCE_BACKEND:-llama}" = "glimmer" ]; then
         _ep="http://127.0.0.1:${INFERENCE_PORT:-7474}/v1"
     else
         _ep="http://127.0.0.1:${INFERENCE_PORT:-7474}"
@@ -1420,7 +1495,7 @@ run docker compose down || true
 
 # Only build the images this role actually needs. Skip the llama-server build for
 # the agent role, the host-native Strata backend, and Bonsai (prebuilt Prism image).
-if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" != "strata" ]; then
+if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" != "strata" ] && [ "$INFERENCE_BACKEND" != "glimmer" ]; then
     if [ "${IS_BONSAI:-0}" = "1" ]; then
         _PRISM_BACKEND="$(prism_backend)"
         info "Bonsai selected — using prebuilt Prism image from Docker Hub (no llama-server build)"
@@ -1581,6 +1656,15 @@ ok "Docker images built"
 
 # ── Step 8: Start inference backend (inference + full only) ──────────────────
 
+if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" = "glimmer" ]; then
+    next_step "Starting Muse Glimmer inference server"
+    export INFERENCE_PORT="${INFERENCE_PORT:-7474}"
+    if ! bash "$SCRIPT_DIR/glimmer.sh" serve; then
+        warn "Glimmer did not become healthy yet. First boot can take several minutes."
+        warn "Check: bash scripts/glimmer.sh logs"
+    fi
+fi
+
 if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" = "strata" ]; then
     next_step "Starting Strata inference server"
 
@@ -1605,7 +1689,7 @@ if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" = "strata" ]; then
     fi
 fi
 
-if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" != "strata" ]; then
+if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" != "strata" ] && [ "$INFERENCE_BACKEND" != "glimmer" ]; then
     next_step "Starting llama-server"
 
     INFERENCE_PORT="${INFERENCE_PORT:-7474}"
@@ -1729,7 +1813,7 @@ if command -v vp_box_record_installed &>/dev/null && command -v vp_box_ensure &>
         case "$_comp" in
             frp)      _om_present=false; command -v frpc &>/dev/null && _om_present=true ;;
             llama)    _om_present=false
-                      if [ "${OPENMONO_INFERENCE_BACKEND:-}" != "strata" ]; then
+                      if [ "${OPENMONO_INFERENCE_BACKEND:-}" != "strata" ] && [ "${OPENMONO_INFERENCE_BACKEND:-}" != "glimmer" ]; then
                           command -v docker &>/dev/null \
                               && docker ps -a --filter "name=llama-server" --format '{{.Image}}' 2>/dev/null | grep -q . \
                               && _om_present=true

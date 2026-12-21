@@ -1,0 +1,417 @@
+#!/usr/bin/env bash
+# OpenMonoAgent.ai Muse Glimmer 1.5 30B serve path.
+# Native llama-server at the pinned commit, because DFlash-2 needs
+# --spec-type draft-dflash2. Production bind is loopback and a key is required
+# for a non-loopback bind, matching the rest of the repo.
+#
+#   glimmer.sh decide|detect|fetch|build|print-cmd|serve|stop|status|logs
+#   glimmer.sh rocm-guard     refuse ROCm when CWSR is on and MES is below 150
+#   glimmer.sh prepare        fetch weights and build llama-server
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(dirname "$SCRIPT_DIR")"
+PROFILES="$SCRIPT_DIR/glimmer-profiles.json"
+TIER_SH="$SCRIPT_DIR/hardware-tier.sh"
+STATE_DIR="${OPENMONO_STATE_DIR:-$HOME/.openmono}"
+SRC_DIR="${GLIMMER_LLAMA_SRC:-$STATE_DIR/llama.cpp-glimmer-src}"
+BIN="${GLIMMER_LLAMA_BINARY:-$SRC_DIR/build/bin/llama-server}"
+MODEL_DIR="${OPENMONO_MODELS_DIR:-$REPO_DIR/models}"
+PORT="${INFERENCE_PORT:-7474}"
+HOST="${STRATA_HOST:-${INFERENCE_BIND:-127.0.0.1}}"
+PIDFILE="$STATE_DIR/glimmer.pid"
+PIDFILE2="$STATE_DIR/glimmer-gpu1.pid"
+LOG="$STATE_DIR/logs/glimmer.log"
+
+info() { printf '[glimmer] %s\n' "$*"; }
+warn() { printf '[glimmer] %s\n' "$*" >&2; }
+die()  { printf '[glimmer] %s\n' "$*" >&2; exit 1; }
+command -v jq >/dev/null 2>&1 || die "jq is required"
+command -v python3 >/dev/null 2>&1 || die "python3 is required"
+
+is_loopback() { case "${1:-}" in 127.*|localhost|::1) return 0 ;; *) return 1 ;; esac; }
+
+decision() {
+    if [[ -n "${GLIMMER_DECISION_FILE:-}" && -f "$GLIMMER_DECISION_FILE" ]]; then
+        cat "$GLIMMER_DECISION_FILE"
+        return
+    fi
+    bash "$TIER_SH" decide
+}
+
+profile_id() { decision | jq -r '.profile_id'; }
+
+profile() {
+    local id
+    id="$(profile_id)"
+    jq -r --arg id "$id" ".profiles[] | select(.id==\$id) | $1" "$PROFILES"
+}
+
+weights_name() { jq -r '.artifacts.weights.name' "$PROFILES"; }
+drafter_name() { jq -r '.artifacts.drafter.name' "$PROFILES"; }
+weights_sha() { jq -r '.artifacts.weights.sha256' "$PROFILES"; }
+drafter_sha() { jq -r '.artifacts.drafter.sha256' "$PROFILES"; }
+hf_repo() { jq -r '.artifacts.hf_repo' "$PROFILES"; }
+hf_rev() { jq -r '.artifacts.hf_revision' "$PROFILES"; }
+
+model_path() { printf '%s/%s' "$MODEL_DIR" "$(weights_name)"; }
+drafter_path() { printf '%s/%s' "$MODEL_DIR" "$(drafter_name)"; }
+
+key_file() {
+    if [[ -n "${GLIMMER_API_KEY_FILE:-${QWEN4_API_KEY_FILE:-}}" ]]; then
+        local kf="${GLIMMER_API_KEY_FILE:-$QWEN4_API_KEY_FILE}"
+        [[ -s "$kf" ]] || die "API key file is empty or missing"
+        printf '%s' "$kf"
+        return 0
+    fi
+    local key="" env_file="$REPO_DIR/docker/.env" out="$STATE_DIR/glimmer.key"
+    [[ -f "$env_file" ]] && key="$(sed -n 's/^LLAMA_API_KEY=//p' "$env_file" | head -1 || true)"
+    if [[ -z "$key" ]]; then
+        [[ -s "$out" ]] && { printf '%s' "$out"; return 0; }
+        return 0
+    fi
+    mkdir -p "$STATE_DIR"
+    ( umask 077; printf '%s\n' "$key" > "$out" )
+    chmod 0600 "$out"
+    printf '%s' "$out"
+}
+
+sha_ok() {
+    local file="$1" expect="$2"
+    [[ -f "$file" ]] || return 1
+    local got
+    got="$(sha256sum "$file" | awk '{print $1}')"
+    [[ "$got" == "$expect" ]]
+}
+
+fetch_one() {
+    local url="$1" dest="$2" sha="$3"
+    mkdir -p "$(dirname "$dest")"
+    if [[ -f "$dest" ]] && sha_ok "$dest" "$sha"; then
+        info "Already present: $(basename "$dest")"
+        return 0
+    fi
+    info "Downloading $(basename "$dest")"
+    curl -fL --retry 4 --retry-delay 4 -o "$dest.partial" "$url"
+    mv "$dest.partial" "$dest"
+    sha_ok "$dest" "$sha" || { rm -f "$dest"; die "sha256 mismatch for $(basename "$dest")"; }
+}
+
+cmd_fetch() {
+    local base="https://huggingface.co/$(hf_repo)/resolve/$(hf_rev)"
+    fetch_one "$base/$(weights_name)" "$(model_path)" "$(weights_sha)"
+    fetch_one "$base/$(drafter_name)" "$(drafter_path)" "$(drafter_sha)"
+}
+
+cmake_flags_for() {
+    local id="$1"
+    jq -r --arg id "$id" '.profiles[] | select(.id==$id) | .cmake_flags[]' "$PROFILES"
+}
+
+cmd_build() {
+    local repo commit id
+    repo="$(jq -r '.llama_cpp_repo' "$PROFILES")"
+    commit="$(jq -r '.llama_cpp_commit' "$PROFILES")"
+    id="$(profile_id)"
+    command -v cmake >/dev/null 2>&1 || die "cmake is required"
+    command -v git >/dev/null 2>&1 || die "git is required"
+    if [[ ! -d "$SRC_DIR/.git" ]]; then
+        mkdir -p "$SRC_DIR"
+        git -C "$SRC_DIR" init -q
+        git -C "$SRC_DIR" remote add origin "$repo"
+    fi
+    if [[ "$(git -C "$SRC_DIR" rev-parse HEAD 2>/dev/null || true)" != "$commit" ]]; then
+        info "Fetching llama.cpp $commit"
+        git -C "$SRC_DIR" fetch --depth 1 origin "$commit"
+        git -C "$SRC_DIR" checkout -q "$commit"
+    fi
+    local -a flags=(-S "$SRC_DIR" -B "$SRC_DIR/build" -DCMAKE_BUILD_TYPE=Release)
+    local f
+    while IFS= read -r f; do flags+=("$f"); done < <(cmake_flags_for "$id")
+    info "Building llama-server for profile $id"
+    cmake "${flags[@]}"
+    cmake --build "$SRC_DIR/build" -j "$(nproc 2>/dev/null || echo 4)" --target llama-server
+    [[ -x "$BIN" ]] || die "Build finished but $BIN is missing"
+    if ! "$BIN" --help 2>&1 | grep -q 'draft-dflash2'; then
+        die "llama-server at $BIN does not list draft-dflash2. Rebuild at $commit."
+    fi
+    info "Built $BIN"
+}
+
+mes_firmware_version() {
+    if [[ -n "${GLIMMER_MOCK_MES:-}" ]]; then
+        printf '%s' "$GLIMMER_MOCK_MES"
+        return
+    fi
+    local f
+    for f in /sys/kernel/debug/dri/0/amdgpu_firmware_info /sys/kernel/debug/dri/1/amdgpu_firmware_info; do
+        if [[ -r "$f" ]]; then
+            awk '/MES feature version|MES FEATURE/{print $NF; exit}' "$f" && return
+        fi
+    done
+    printf '%s' ""
+}
+
+cwsr_enable_value() {
+    if [[ -n "${GLIMMER_MOCK_CWSR:-}" ]]; then
+        printf '%s' "$GLIMMER_MOCK_CWSR"
+        return
+    fi
+    if [[ -r /sys/module/amdgpu/parameters/cwsr_enable ]]; then
+        tr -dc '0-9' < /sys/module/amdgpu/parameters/cwsr_enable
+        return
+    fi
+    printf '%s' ""
+}
+
+vulkan_server_running() {
+    if [[ -f "$PIDFILE" ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
+cmd_rocm_guard() {
+    local cwsr mes
+    cwsr="$(cwsr_enable_value)"
+    mes="$(mes_firmware_version)"
+    if vulkan_server_running; then
+        die "Do not start the ROCm engine while llama.cpp Vulkan is serving on the same iGPU. An MES reset takes both down."
+    fi
+    if [[ "$cwsr" == "1" ]]; then
+        if [[ -z "$mes" || "$mes" -lt 150 ]]; then
+            die "ROCm muse-inference refused: /sys/module/amdgpu/parameters/cwsr_enable is 1 and MES firmware is ${mes:-unknown} (need 0 when MES is below 150). Add amdgpu.cwsr_enable=0 to GRUB_CMDLINE_LINUX_DEFAULT, run update-grub, reboot, then confirm the sysfs value prints 0."
+        fi
+    fi
+    if [[ "$cwsr" != "0" && "$cwsr" != "1" ]]; then
+        warn "Could not read cwsr_enable. ROCm start still requires the Vulkan server to be stopped."
+    fi
+    info "ROCm guard passed (cwsr_enable=${cwsr:-unknown}, MES=${mes:-unknown})"
+}
+
+cmd_muse_inference_guard() {
+    local allowed
+    allowed="$(decision | jq -r '.muse_inference_allowed')"
+    if [[ "$allowed" != "true" ]]; then
+        die "muse-inference needs NVIDIA SM80 or newer. This machine is below SM80, so OpenMonoAgent.ai uses llama.cpp built for the GPU arch."
+    fi
+}
+
+build_args() {
+    local kf="$1" gpu_index="${2:-}" port="${3:-$PORT}"
+    local id ctx slots n draft kv
+    id="$(profile_id)"
+    ctx="$(profile '.server.context')"
+    slots="$(profile '.server.parallel_slots')"
+    n="$(profile '.server.ngl')"
+    draft="$(profile '.server.spec_draft_n_max')"
+    kv="$(profile '.server.kv')"
+    printf '%s\n' -m "$(model_path)" -md "$(drafter_path)" \
+        --spec-type draft-dflash2 --spec-draft-n-max "$draft" \
+        --alias muse-glimmer-1.5-ud-q4kxl --host "$HOST" --port "$port" \
+        -ngl "$n" -c "$ctx" -np "$slots" -fa on --jinja
+    if [[ "$kv" == "q8_0" ]]; then
+        printf '%s\n' -ctk q8_0 -ctv q8_0
+    fi
+    if [[ "$(profile '.server.kv_unified')" == "true" ]]; then
+        printf '%s\n' --kv-unified
+    fi
+    if [[ "$(profile '.server.ubatch')" != "null" && -n "$(profile '.server.ubatch')" ]]; then
+        printf '%s\n' -ub "$(profile '.server.ubatch')" -b "$(profile '.server.batch')"
+    fi
+    printf '%s\n' --temp 1.0 --top-p 0.95 --top-k 64 --min-p 0.0
+    local effort
+    effort="$(profile '.client.reasoning_effort')"
+    if [[ -n "${OPENMONO_REASONING_EFFORT:-}" ]]; then
+        effort="$OPENMONO_REASONING_EFFORT"
+    fi
+    [[ -n "$effort" && "$effort" != "null" ]] && printf '%s\n' --reasoning-effort "$effort"
+    [[ -n "$kf" ]] && printf '%s\n' --api-key-file "$kf"
+    return 0
+}
+
+prepare_run() {
+    local kf
+    kf="$(key_file)"
+    if ! is_loopback "$HOST" && [[ -z "$kf" ]]; then
+        die "Binding $HOST needs an API key. Set GLIMMER_API_KEY_FILE, or LLAMA_API_KEY in docker/.env. Default bind is 127.0.0.1."
+    fi
+    KEY_PATH="$kf"
+}
+
+profile_env_prefix() {
+    local id env_json k v
+    id="$(profile_id)"
+    env_json="$(jq -c --arg id "$id" '.profiles[] | select(.id==$id) | .env // {}' "$PROFILES")"
+    while IFS=$'\t' read -r k v; do
+        [[ -n "$k" ]] && printf '%s=%s ' "$k" "$v"
+    done < <(jq -r 'to_entries[] | [.key, .value] | @tsv' <<<"$env_json")
+}
+
+export_profile_env() {
+    local id env_json k v
+    id="$(profile_id)"
+    env_json="$(jq -c --arg id "$id" '.profiles[] | select(.id==$id) | .env // {}' "$PROFILES")"
+    while IFS=$'\t' read -r k v; do
+        [[ -n "$k" ]] && export "$k=$v"
+    done < <(jq -r 'to_entries[] | [.key, .value] | @tsv' <<<"$env_json")
+}
+
+cmd_print_cmd() {
+    prepare_run
+    local -a argv=()
+    while IFS= read -r a; do argv+=("$a"); done < <(build_args "$KEY_PATH")
+    profile_env_prefix
+    printf '%s' "$BIN"
+    printf ' %q' "${argv[@]}"
+    printf '\n'
+}
+
+start_one() {
+    local pidfile="$1" logfile="$2" gpu_index="$3" port="$4"
+    local -a argv=()
+    while IFS= read -r a; do argv+=("$a"); done < <(build_args "$KEY_PATH" "$gpu_index" "$port")
+    export_profile_env
+    mkdir -p "$(dirname "$logfile")"
+    if [[ -n "$gpu_index" ]]; then
+        CUDA_VISIBLE_DEVICES="$gpu_index" setsid nohup "$BIN" "${argv[@]}" >"$logfile" 2>&1 < /dev/null &
+    else
+        setsid nohup "$BIN" "${argv[@]}" >"$logfile" 2>&1 < /dev/null &
+    fi
+    echo $! > "$pidfile"
+}
+
+cmd_serve() {
+    local foreground=0
+    [[ "${1:-}" == "--foreground" ]] && foreground=1
+    prepare_run
+    [[ -x "$BIN" ]] || die "No llama-server at $BIN. Run: bash scripts/glimmer.sh build"
+    [[ -f "$(model_path)" ]] || die "No model at $(model_path). Run: bash scripts/glimmer.sh fetch"
+    [[ -f "$(drafter_path)" ]] || die "No drafter at $(drafter_path). Run: bash scripts/glimmer.sh fetch"
+    if [[ "$foreground" == "1" ]]; then
+        local -a argv=()
+        while IFS= read -r a; do argv+=("$a"); done < <(build_args "$KEY_PATH")
+        export_profile_env
+        exec "$BIN" "${argv[@]}"
+    fi
+    if [[ -f "$PIDFILE" ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+        info "Already running (pid $(cat "$PIDFILE"))"
+        return 0
+    fi
+    local replicas
+    replicas="$(profile '.replicas')"
+    if [[ "$replicas" == "2" ]]; then
+        start_one "$PIDFILE" "$LOG" 0 "$PORT"
+        start_one "$PIDFILE2" "$STATE_DIR/logs/glimmer-gpu1.log" 1 "$((PORT + 10))"
+        info "Started Volta replicas on ports ${PORT} and $((PORT + 10))"
+    else
+        start_one "$PIDFILE" "$LOG" "" "$PORT"
+        info "Started llama-server (pid $(cat "$PIDFILE")) on ${HOST}:${PORT}. Log: $LOG"
+    fi
+    local i
+    for i in $(seq 1 150); do
+        curl -sf -m 3 "http://127.0.0.1:${PORT}/health" 2>/dev/null | grep -q '"ok"' && { info "Ready"; return 0; }
+        kill -0 "$(cat "$PIDFILE")" 2>/dev/null || { tail -n 20 "$LOG" >&2; die "llama-server exited. See $LOG"; }
+        sleep 2
+    done
+    die "llama-server did not become healthy in 5 minutes. See $LOG"
+}
+
+cmd_stop() {
+    local f
+    for f in "$PIDFILE" "$PIDFILE2"; do
+        if [[ -f "$f" ]] && kill -0 "$(cat "$f")" 2>/dev/null; then
+            kill "$(cat "$f")"
+        fi
+        rm -f "$f"
+    done
+    info "Stopped"
+}
+
+cmd_status() {
+    if [[ -f "$PIDFILE" ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+        info "running (pid $(cat "$PIDFILE")), $(curl -s -m 3 "http://127.0.0.1:${PORT}/health" 2>/dev/null || echo 'no health answer')"
+    else
+        info "not running"
+    fi
+}
+
+cmd_logs() { tail -n "${2:-100}" "$LOG" 2>/dev/null || info "no log yet"; }
+
+cmd_prepare() {
+    cmd_fetch
+    cmd_build
+}
+
+cmd_rocm_recipe() {
+    cmd_rocm_guard
+    cat <<'EOF'
+ROCm muse-inference fallback for a Ryzen 9 7940HS brick with 32 GB RAM.
+This is a working second engine, not the default. Stop llama.cpp Vulkan first.
+
+python3 -m venv venv && ./venv/bin/pip install --no-deps \
+  --index-url https://stable.repo.amd.com/rocm/whl-next/ \
+  rocm-sdk-core==10.0.0 rocm-sdk-libraries==10.0.0 rocm-sdk-device-gfx1103==10.0.0
+./venv/bin/pip install ./muse_inference-0.1.0rc7+rocm10.0-py3-none-manylinux_2_34_x86_64.whl
+# wheel: https://github.com/meta-models/muse-inference/releases/tag/v0.1.0rc7
+# kernel: add amdgpu.cwsr_enable=0 to GRUB_CMDLINE_LINUX_DEFAULT, update-grub, reboot
+# confirm: cat /sys/module/amdgpu/parameters/cwsr_enable prints 0
+./venv/bin/muse-inference serve --native-device gpu
+# catalog variant native-int4, DFlash-2 draft 7
+EOF
+}
+
+cmd_write_settings() {
+    local settings="${OPENMONO_SETTINGS_FILE:-$STATE_DIR/settings.json}"
+    mkdir -p "$(dirname "$settings")"
+    [[ -f "$settings" ]] || echo '{}' > "$settings"
+    local effort temp top_p top_k min_p ctx slots max_out
+    effort="$(profile '.client.reasoning_effort')"
+    if [[ -n "${OPENMONO_REASONING_EFFORT:-}" ]]; then
+        effort="$OPENMONO_REASONING_EFFORT"
+    fi
+    temp="$(profile '.client.temperature')"
+    top_p="$(profile '.client.top_p')"
+    top_k="$(profile '.client.top_k')"
+    min_p="$(profile '.client.min_p')"
+    ctx="$(profile '.client.context_size')"
+    slots="$(profile '.client.parallel_slots')"
+    max_out="$(profile '.client.max_output_tokens')"
+    local tmp
+    tmp="$(mktemp "${settings}.tmp.XXXXXX")"
+    jq --arg model "Muse Glimmer 1.5 30B" --arg effort "$effort" \
+        --argjson temp "$temp" --argjson top_p "$top_p" --argjson top_k "$top_k" \
+        --argjson min_p "$min_p" --argjson ctx "$ctx" --argjson slots "$slots" \
+        --argjson max_out "$max_out" '
+        .llm = (.llm // {})
+        | .llm.model = $model
+        | .llm.reasoning_effort = $effort
+        | .llm.temperature = $temp
+        | .llm.top_p = $top_p
+        | .llm.top_k = $top_k
+        | .llm.min_p = $min_p
+        | .llm.max_output_tokens = $max_out
+        | .inference = (.inference // {})
+        | .inference.context_size = $ctx
+        | .inference.parallel_slots = $slots
+        ' "$settings" > "$tmp"
+    mv "$tmp" "$settings"
+}
+
+case "${1:-help}" in
+    decide)     shift; bash "$TIER_SH" decide "$@" ;;
+    detect)     shift; bash "$TIER_SH" detect "$@" ;;
+    fetch)      cmd_fetch ;;
+    build)      cmd_build ;;
+    prepare)    cmd_prepare ;;
+    print-cmd)  cmd_print_cmd ;;
+    serve|start) shift; cmd_serve "$@" ;;
+    stop)       cmd_stop ;;
+    status)     cmd_status ;;
+    logs)       cmd_logs "$@" ;;
+    rocm-guard) cmd_rocm_guard ;;
+    rocm-recipe) cmd_rocm_recipe ;;
+    muse-guard) cmd_muse_inference_guard ;;
+    write-settings) cmd_write_settings ;;
+    help|--help|-h|*) sed -n '2,12p' "$0" | sed 's/^# \?//' ;;
+esac

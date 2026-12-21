@@ -27,7 +27,7 @@
   "git_tag": "v0.2.29",
   "git_commit": "3f72fa282604d2405e00a73c928c5076bc0c0df0",
   "model_name": "Qwen4-35B-A3B",
-  "weights_base": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+  "weights_base": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b",
   "client": {
     "max_output_tokens": 16384,
     "temperature": 1.0,
@@ -64,9 +64,18 @@
     }
   },
   "source_build": {
-    "when_missing_flags": ["avx2"],
-    "cmake_flags": ["-DSTRATA_ISA_FLOOR=avx", "-DSTRATA_GEOMETRY=q4_lite"],
-    "cmake_flags_common": ["-DSTRATA_ENABLE_CUDA=ON", "-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_BUILD_TESTS=OFF"],
+    "when_missing_flags": [
+      "avx2"
+    ],
+    "cmake_flags": [
+      "-DSTRATA_ISA_FLOOR=avx",
+      "-DSTRATA_GEOMETRY=q4_lite"
+    ],
+    "cmake_flags_common": [
+      "-DSTRATA_ENABLE_CUDA=ON",
+      "-DCMAKE_BUILD_TYPE=Release",
+      "-DSTRATA_BUILD_TESTS=OFF"
+    ],
     "cmake_source_subdir": "engine",
     "cmake_target": "strata",
     "note": "The shipped Strata engine (and the q4_lite engine Strata's setup downloads) refuses to start when AVX2 is missing. Build the engine from the pinned git_commit (the v0.2.29 tag; its engine source is 0.1.77, the same as the shipped package): cmake -S <src>/engine with these flags, the CUDA architecture of the detected GPU, and --target strata. The Strata server config then points at that binary."
@@ -75,7 +84,11 @@
     "_comment": "Strata's own ./setup.sh (v0.2.29, git_commit) prepares the Unsloth GGUF for the engine: the trunk view, the pack, the expert profile and the MTP runtime, and writes terminal/strata-<model>.json for serve/server.py. OpenMonoAgent.ai downloads the shards first and passes --gguf-dir, so nothing is downloaded twice.",
     "family": "qwen4-35b-a3b",
     "shard2_strata_name": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
-    "gguf_quants": ["UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS"]
+    "gguf_quants": [
+      "UD-Q4_K_XL",
+      "UD-IQ4_XS",
+      "UD-IQ3_XXS"
+    ]
   },
   "mtp_drafter": {
     "_comment": "Strata 0.2.29 builds the Qwen4 draft layer itself at the pinned Dec 7 Qwen revision (e45bb9529f2e, q8_0 experts, every tensor checked against pinned hashes), so scripts/qwen4.sh mtp-drafter does nothing for q8_0. It only builds the q4_0-experts drafter (tools/mtp_fetch.py, mtp_pack.py, mtp_rt.py from the Strata checkout) into the folder named by the config key qwen4_mtp when a profile sets server.mtp_experts to q4_0.",
@@ -95,42 +108,47 @@
     "UD-IQ4_XS": {
       "label": "UD-IQ4_XS",
       "files": [
-        {"name": "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", "bytes": 20516282464, "sha256": "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"},
-        {"name": "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", "bytes": 11520258240, "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"}
+        {
+          "name": "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+          "bytes": 20516282464,
+          "sha256": "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"
+        },
+        {
+          "name": "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+          "bytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+        }
       ],
       "prepare_bytes": 29200000000
     },
     "UD-Q4_K_XL": {
       "label": "UD-Q4_K_XL",
       "files": [
-        {"name": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "bytes": 24719106144, "sha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"},
-        {"name": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", "bytes": 11520258240, "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"}
+        {
+          "name": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+          "bytes": 24719106144,
+          "sha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"
+        },
+        {
+          "name": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+          "bytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+        }
       ],
       "prepare_bytes": 33200000000
-    },
-    "UD-Q6_K": {
-      "label": "Q6_K",
-      "folder": "UD-Q6_K",
-      "files": [
-        {"name": "Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf", "bytes": 29186981984},
-        {"name": "Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf", "bytes": 21760487616}
-      ]
-    },
-    "Q8_0": {
-      "label": "Q8_0",
-      "files": [
-        {"name": "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf", "bytes": 38232743776},
-        {"name": "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf", "bytes": 21760487616}
-      ]
     }
   },
   "profiles": [
     {
       "id": "2x32gb",
       "status": "tested",
-      "summary": "Two 32 GB-class GPUs (64 GB total), for example 2x V100. Tested 4 Dec 2026 on Strata v0.2.26: UD-IQ4_XS, context 262144, int8 KV, MTP spec 4, spec-min-p 0.35, prefill 512, reasoning budget 256, one slot via --batch, layer split auto. Retested 7 Dec 2026 (Strata 0.2.28, Dec 7 MTP drafter, OMA 1.10.1) on UD-Q4_K_XL, the daily quant: spec 4, ple-io ram, prefill 512, layer split auto, no --batch and no reasoning budget (decode 271 / 190 tok/s short / code, HumanEval 19/20, GSM8K 20/20, tools 48/50, SWE 18/20). V100 (sm_70) uses the cuda12 package. Retested 8 Dec 2026 on Strata 0.2.29 (Control and q4-lite engine 0.1.77 cuda12, Dec 7 MTP drafter built with the 0.1.77 tools, OMA qwen4 a722f35), same settings, in a same-session head to head with Qwen3.8-Flash-Next IQ3_S: decode 232 / 190 / 154 tok/s short / code / prose, 185 / 195 / 193 after 4K / 16K / 32K, prefill 2835 / 3257 / 3291 tok/s at 4K / 16K / 32K, MTP acceptance 59%, SWE 51/60 (604 s per round), HumanEval 48/50, GSM8K 78/80, tools 96/100, needles 12/12, OMA tasks 6/6, 15 minute soak: 650 requests, 0 errors. Flash-Next: SWE 54/60 at 1124 s per round, decode 101 tok/s code, 61 GB VRAM. Peak VRAM 30.8 GB.",
+      "summary": "Opt-in only after December 2026 routing. Auto pick on this hardware is Muse Glimmer 1.5 30B. Two 32 GB-class GPUs (64 GB total), for example 2x V100. Tested 4 Dec 2026 on Strata v0.2.26: UD-IQ4_XS, context 262144, int8 KV, MTP spec 4, spec-min-p 0.35, prefill 512, reasoning budget 256, one slot via --batch, layer split auto. Retested 7 Dec 2026 (Strata 0.2.28, Dec 7 MTP drafter, OMA 1.10.1) on UD-Q4_K_XL, the daily quant: spec 4, ple-io ram, prefill 512, layer split auto, no --batch and no reasoning budget (decode 271 / 190 tok/s short / code, HumanEval 19/20, GSM8K 20/20, tools 48/50, SWE 18/20). V100 (sm_70) uses the cuda12 package. Retested 8 Dec 2026 on Strata 0.2.29 (Control and q4-lite engine 0.1.77 cuda12, Dec 7 MTP drafter built with the 0.1.77 tools, OMA qwen4 a722f35), same settings, in a same-session head to head with Qwen3.8-Flash-Next IQ3_S: decode 232 / 190 / 154 tok/s short / code / prose, 185 / 195 / 193 after 4K / 16K / 32K, prefill 2835 / 3257 / 3291 tok/s at 4K / 16K / 32K, MTP acceptance 59%, SWE 51/60 (604 s per round), HumanEval 48/50, GSM8K 78/80, tools 96/100, needles 12/12, OMA tasks 6/6, 15 minute soak: 650 requests, 0 errors. Flash-Next: SWE 54/60 at 1124 s per round, decode 101 tok/s code, 61 GB VRAM. Peak VRAM 30.8 GB.",
       "backend": "strata",
-      "match": {"gpu_count": 2, "vram_each_mib_min": 30000, "vram_each_mib_max": 36000},
+      "match": {
+        "gpu_count": 2,
+        "vram_each_mib_min": 30000,
+        "vram_each_mib_max": 36000
+      },
       "server": {
         "quant": "UD-Q4_K_XL",
         "context": 262144,
@@ -147,58 +165,18 @@
         "stream_experts": true,
         "model_resident": "partial",
         "resident_budget_gib": null
-      }
+      },
+      "auto": false
     },
     {
       "id": "vram80plus",
       "status": "untested, estimated",
-      "summary": "One card with 80 GB or more VRAM (A100 80, H100, 96 GB). Q8_0 stays resident, full 262K context. Untested. Not used for multi-GPU.",
+      "summary": "Opt-in only after December 2026 routing. Auto pick on this hardware is Muse Glimmer 1.5 30B. One card with 80 GB or more VRAM (A100 80, H100, 96 GB). Q8_0 stays resident, full 262K context. Untested. Not used for multi-GPU. Quant ceiling is Q4: this row now uses UD-Q4_K_XL.",
       "backend": "strata",
-      "match": {"vram_total_mib_min": 76000, "gpu_count": 1},
-      "server": {
-        "quant": "Q8_0",
-        "context": 262144,
-        "kv": "int8",
-        "expert_cache": null,
-        "prefill": 8192,
-        "vram_reserve": 64,
-        "spec": 4,
-        "spec_min_p": 0.35,
-        "parallel_slots": 1,
-        "lock_expert_arena": true,
-        "stream_experts": false,
-        "model_resident": "vram",
-        "resident_budget_gib": null
-      }
-    },
-    {
-      "id": "vram64",
-      "status": "untested, estimated",
-      "summary": "One card with 64 GB-class VRAM (about 59 to 74 GiB). Q6_K (Unsloth UD-Q6_K) stays resident, full 262K context. Untested. Two 32 GB cards use 2x32gb instead.",
-      "backend": "strata",
-      "match": {"vram_total_mib_min": 60000, "vram_total_mib_max": 75999, "gpu_count": 1},
-      "server": {
-        "quant": "UD-Q6_K",
-        "context": 262144,
-        "kv": "int8",
-        "expert_cache": null,
-        "prefill": 8192,
-        "vram_reserve": 64,
-        "spec": 4,
-        "spec_min_p": 0.35,
-        "parallel_slots": 1,
-        "lock_expert_arena": true,
-        "stream_experts": false,
-        "model_resident": "vram",
-        "resident_budget_gib": null
-      }
-    },
-    {
-      "id": "vram48",
-      "status": "untested, estimated",
-      "summary": "One card with 48 GB-class VRAM (about 43 to 58 GiB), such as A6000 or RTX 6000. UD-Q4_K_XL stays resident, full 262K context. Untested.",
-      "backend": "strata",
-      "match": {"vram_total_mib_min": 44000, "vram_total_mib_max": 59999, "gpu_count": 1},
+      "match": {
+        "vram_total_mib_min": 76000,
+        "gpu_count": 1
+      },
       "server": {
         "quant": "UD-Q4_K_XL",
         "context": 262144,
@@ -213,14 +191,74 @@
         "stream_experts": false,
         "model_resident": "vram",
         "resident_budget_gib": null
-      }
+      },
+      "auto": false
+    },
+    {
+      "id": "vram64",
+      "status": "untested, estimated",
+      "summary": "Opt-in only after December 2026 routing. Auto pick on this hardware is Muse Glimmer 1.5 30B. One card with 64 GB-class VRAM (about 59 to 74 GiB). Q6_K (Unsloth UD-Q6_K) stays resident, full 262K context. Untested. Two 32 GB cards use 2x32gb instead. Quant ceiling is Q4: this row now uses UD-Q4_K_XL.",
+      "backend": "strata",
+      "match": {
+        "vram_total_mib_min": 60000,
+        "vram_total_mib_max": 75999,
+        "gpu_count": 1
+      },
+      "server": {
+        "quant": "UD-Q4_K_XL",
+        "context": 262144,
+        "kv": "int8",
+        "expert_cache": null,
+        "prefill": 8192,
+        "vram_reserve": 64,
+        "spec": 4,
+        "spec_min_p": 0.35,
+        "parallel_slots": 1,
+        "lock_expert_arena": true,
+        "stream_experts": false,
+        "model_resident": "vram",
+        "resident_budget_gib": null
+      },
+      "auto": false
+    },
+    {
+      "id": "vram48",
+      "status": "untested, estimated",
+      "summary": "Opt-in only after December 2026 routing. Auto pick on this hardware is Muse Glimmer 1.5 30B. One card with 48 GB-class VRAM (about 43 to 58 GiB), such as A6000 or RTX 6000. UD-Q4_K_XL stays resident, full 262K context. Untested.",
+      "backend": "strata",
+      "match": {
+        "vram_total_mib_min": 44000,
+        "vram_total_mib_max": 59999,
+        "gpu_count": 1
+      },
+      "server": {
+        "quant": "UD-Q4_K_XL",
+        "context": 262144,
+        "kv": "int8",
+        "expert_cache": null,
+        "prefill": 8192,
+        "vram_reserve": 64,
+        "spec": 4,
+        "spec_min_p": 0.35,
+        "parallel_slots": 1,
+        "lock_expert_arena": true,
+        "stream_experts": false,
+        "model_resident": "vram",
+        "resident_budget_gib": null
+      },
+      "auto": false
     },
     {
       "id": "24gb-ram256",
       "status": "untested, estimated",
-      "summary": "One 24 GB-class GPU and 256 GB-class system RAM. Same full 262K context as the tested 64 GB row, with a larger expert cache.",
+      "summary": "Opt-in only after December 2026 routing. Auto pick on this hardware is Muse Glimmer 1.5 30B. One 24 GB-class GPU and 256 GB-class system RAM. Same full 262K context as the tested 64 GB row, with a larger expert cache.",
       "backend": "strata",
-      "match": {"gpu_count": 1, "vram_mib_min": 20000, "vram_mib_max": 43999, "ram_gib_min": 192},
+      "match": {
+        "gpu_count": 1,
+        "vram_mib_min": 20000,
+        "vram_mib_max": 43999,
+        "ram_gib_min": 192
+      },
       "server": {
         "quant": "UD-IQ4_XS",
         "context": 262144,
@@ -235,14 +273,21 @@
         "stream_experts": true,
         "model_resident": "partial",
         "resident_budget_gib": null
-      }
+      },
+      "auto": false
     },
     {
       "id": "24gb-ram128",
       "status": "untested, estimated",
-      "summary": "One 24 GB-class GPU and 128 GB-class system RAM. Full 262K context, expert cache scaled up from the tested 10240.",
+      "summary": "Opt-in only after December 2026 routing. Auto pick on this hardware is Muse Glimmer 1.5 30B. One 24 GB-class GPU and 128 GB-class system RAM. Full 262K context, expert cache scaled up from the tested 10240.",
       "backend": "strata",
-      "match": {"gpu_count": 1, "vram_mib_min": 20000, "vram_mib_max": 43999, "ram_gib_min": 112, "ram_gib_max": 191},
+      "match": {
+        "gpu_count": 1,
+        "vram_mib_min": 20000,
+        "vram_mib_max": 43999,
+        "ram_gib_min": 112,
+        "ram_gib_max": 191
+      },
       "server": {
         "quant": "UD-IQ4_XS",
         "context": 262144,
@@ -257,14 +302,21 @@
         "stream_experts": true,
         "model_resident": "partial",
         "resident_budget_gib": null
-      }
+      },
+      "auto": false
     },
     {
       "id": "24gb-ram96",
       "status": "untested, estimated",
-      "summary": "One 24 GB-class GPU and 96 GB-class system RAM. Full 262K context, expert cache larger than the tested 64 GB row.",
+      "summary": "Opt-in only after December 2026 routing. Auto pick on this hardware is Muse Glimmer 1.5 30B. One 24 GB-class GPU and 96 GB-class system RAM. Full 262K context, expert cache larger than the tested 64 GB row.",
       "backend": "strata",
-      "match": {"gpu_count": 1, "vram_mib_min": 20000, "vram_mib_max": 43999, "ram_gib_min": 80, "ram_gib_max": 111},
+      "match": {
+        "gpu_count": 1,
+        "vram_mib_min": 20000,
+        "vram_mib_max": 43999,
+        "ram_gib_min": 80,
+        "ram_gib_max": 111
+      },
       "server": {
         "quant": "UD-IQ4_XS",
         "context": 262144,
@@ -279,14 +331,21 @@
         "stream_experts": true,
         "model_resident": "partial",
         "resident_budget_gib": null
-      }
+      },
+      "auto": false
     },
     {
       "id": "24gb-ram64",
       "status": "tested",
-      "summary": "One 24 GB-class GPU and 64 GB-class system RAM. Tested 7 Dec 2026 on an RTX 3090 Ti with 64 GB RAM (Strata 0.2.28, Dec 7 MTP drafter, OMA 1.10.1): UD-Q4_K_XL, context 262144, int8 KV, expert cache auto (10240 does not fit beside the drafter), ple-io ram, prefill 8192, vram reserve 64, MTP spec 4, spec-min-p 0.35. Decode 327 / 287 tok/s short / code, HumanEval 20/20, GSM8K 20/20, tools 48/50, SWE 15/20. Retested 8 Dec 2026 on Strata 0.2.29 (Control and q4-lite engine 0.1.77, Dec 7 MTP drafter built with the 0.1.77 tools, OMA qwen4 a722f35), same settings, in a same-session head to head with Qwen3.8-Flash-Next IQ3_S: decode 374 / 280 / 215 tok/s short / code / prose, 275 / 265 / 250 after 4K / 16K / 32K, prefill 5197 / 6136 / 6158 tok/s at 4K / 16K / 32K, MTP acceptance 58%, SWE 50/60 (10 tasks x6, 399 s per round), HumanEval 46/50, GSM8K 78/80, tools 96/100, needles 12/12, OMA tasks 6/6, 15 minute soak at concurrency 2: 890 requests, 0 errors. Flash-Next on the same box: SWE 48/60 at 1488 s per round, decode 86 tok/s code. Peak VRAM 24.1 GB, RAM 29 GB.",
+      "summary": "Opt-in only after December 2026 routing. Auto pick on this hardware is Muse Glimmer 1.5 30B. One 24 GB-class GPU and 64 GB-class system RAM. Tested 7 Dec 2026 on an RTX 3090 Ti with 64 GB RAM (Strata 0.2.28, Dec 7 MTP drafter, OMA 1.10.1): UD-Q4_K_XL, context 262144, int8 KV, expert cache auto (10240 does not fit beside the drafter), ple-io ram, prefill 8192, vram reserve 64, MTP spec 4, spec-min-p 0.35. Decode 327 / 287 tok/s short / code, HumanEval 20/20, GSM8K 20/20, tools 48/50, SWE 15/20. Retested 8 Dec 2026 on Strata 0.2.29 (Control and q4-lite engine 0.1.77, Dec 7 MTP drafter built with the 0.1.77 tools, OMA qwen4 a722f35), same settings, in a same-session head to head with Qwen3.8-Flash-Next IQ3_S: decode 374 / 280 / 215 tok/s short / code / prose, 275 / 265 / 250 after 4K / 16K / 32K, prefill 5197 / 6136 / 6158 tok/s at 4K / 16K / 32K, MTP acceptance 58%, SWE 50/60 (10 tasks x6, 399 s per round), HumanEval 46/50, GSM8K 78/80, tools 96/100, needles 12/12, OMA tasks 6/6, 15 minute soak at concurrency 2: 890 requests, 0 errors. Flash-Next on the same box: SWE 48/60 at 1488 s per round, decode 86 tok/s code. Peak VRAM 24.1 GB, RAM 29 GB.",
       "backend": "strata",
-      "match": {"gpu_count": 1, "vram_mib_min": 20000, "vram_mib_max": 43999, "ram_gib_min": 56, "ram_gib_max": 79},
+      "match": {
+        "gpu_count": 1,
+        "vram_mib_min": 20000,
+        "vram_mib_max": 43999,
+        "ram_gib_min": 56,
+        "ram_gib_max": 79
+      },
       "server": {
         "quant": "UD-Q4_K_XL",
         "context": 262144,
@@ -302,14 +361,21 @@
         "stream_experts": true,
         "model_resident": "partial",
         "resident_budget_gib": null
-      }
+      },
+      "auto": false
     },
     {
       "id": "24gb-ram32",
       "status": "tested",
-      "summary": "One 24 GB-class GPU and 32-48 GB-class system RAM (reported 28-55 GiB: a 32 GB box reports about 30, a 48 GB box about 46). Replaces the earlier 24gb-ram32 (32-39) and 24gb-ram48 (40-55) rows. The 24gb-ram64 block (UD-Q4_K_XL, 262144 context, int8 KV, ple-io ram, the draft layer (MTP) on at spec 4), plus an explicit resident budget from reported RAM: min(16, max(2, RAM - 9)) GiB, which is 16 across this band. Tested 9 Dec 2026 on a 24 GB card with system memory capped by a cgroup (MemoryMax): at a 28 GiB cap, UD-Q4_K_XL, 262144 context, resident budget 16: prefill 5155 tok/s at 30K, decode 148 tok/s, no memory-limit events. That run had the draft layer off (Strata's plain start with --spec 2). Measured again with the draft layer on at spec 4, same card, 28 GiB cap, 262144 context: decode at 30K 204 tok/s instead of 144 (code 252 instead of 155), prefill within 1%, about 46 MiB more VRAM and no more RAM, so the row turns MTP on at spec 4 like 24gb-ram64. Strata forces --spec-min-p 0.5 with MTP on, so the row sets no spec_min_p. Budget 12 at the same cap: 5157 / 143. A 24 GiB cap with budget 16: 5177 / 142. A 20 GiB cap with budget 12: 4618 / 144. Context 131072 at a 28 GiB cap: 5193 / 146. Without an explicit budget (engine auto) the 28 GiB cap gave 509 / 95 and the 24 and 20 GiB caps failed to load, so the budget is required. UD-IQ4_XS at 131072 with budget 16 at a 28 GiB cap: 2674 / 173.",
+      "summary": "Opt-in only after December 2026 routing. Auto pick on this hardware is Muse Glimmer 1.5 30B. One 24 GB-class GPU and 32-48 GB-class system RAM (reported 28-55 GiB: a 32 GB box reports about 30, a 48 GB box about 46). Replaces the earlier 24gb-ram32 (32-39) and 24gb-ram48 (40-55) rows. The 24gb-ram64 block (UD-Q4_K_XL, 262144 context, int8 KV, ple-io ram, the draft layer (MTP) on at spec 4), plus an explicit resident budget from reported RAM: min(16, max(2, RAM - 9)) GiB, which is 16 across this band. Tested 9 Dec 2026 on a 24 GB card with system memory capped by a cgroup (MemoryMax): at a 28 GiB cap, UD-Q4_K_XL, 262144 context, resident budget 16: prefill 5155 tok/s at 30K, decode 148 tok/s, no memory-limit events. That run had the draft layer off (Strata's plain start with --spec 2). Measured again with the draft layer on at spec 4, same card, 28 GiB cap, 262144 context: decode at 30K 204 tok/s instead of 144 (code 252 instead of 155), prefill within 1%, about 46 MiB more VRAM and no more RAM, so the row turns MTP on at spec 4 like 24gb-ram64. Strata forces --spec-min-p 0.5 with MTP on, so the row sets no spec_min_p. Budget 12 at the same cap: 5157 / 143. A 24 GiB cap with budget 16: 5177 / 142. A 20 GiB cap with budget 12: 4618 / 144. Context 131072 at a 28 GiB cap: 5193 / 146. Without an explicit budget (engine auto) the 28 GiB cap gave 509 / 95 and the 24 and 20 GiB caps failed to load, so the budget is required. UD-IQ4_XS at 131072 with budget 16 at a 28 GiB cap: 2674 / 173.",
       "backend": "strata",
-      "match": {"gpu_count": 1, "vram_mib_min": 20000, "vram_mib_max": 43999, "ram_gib_min": 28, "ram_gib_max": 55},
+      "match": {
+        "gpu_count": 1,
+        "vram_mib_min": 20000,
+        "vram_mib_max": 43999,
+        "ram_gib_min": 28,
+        "ram_gib_max": 55
+      },
       "server": {
         "quant": "UD-Q4_K_XL",
         "context": 262144,
@@ -324,15 +390,25 @@
         "stream_experts": true,
         "model_resident": "partial",
         "resident_budget_gib": null,
-        "resident_budget_from_ram": {"max_gib": 16, "headroom_gib": 9, "min_gib": 2}
-      }
+        "resident_budget_from_ram": {
+          "max_gib": 16,
+          "headroom_gib": 9,
+          "min_gib": 2
+        }
+      },
+      "auto": false
     },
     {
       "id": "24gb-ram-low",
       "status": "untested, estimated",
-      "summary": "One 24 GB-class GPU with under 28 reported GiB of system RAM (for example a 24 GB box, which reports about 22-23). No RAM floor; measurement pending. Strata keeps what fits in VRAM, copies the hottest of the rest into RAM, and reads the remainder from disk, so less RAM costs speed rather than correctness. The resident budget is derived from reported RAM: min(16, max(2, RAM - 9)) GiB (8 GiB -> 2, 16 -> 7, 24 -> 15, 27 -> 16; provisional values). The UD-IQ4_XS weights (~30 GB) stream from disk beside the engine, the same mechanism the tested 12gb-ram16 row uses on a 16 GiB box. Context 131072 with int8 KV; spec 3 and the q4_0 drafter follow the tested low-RAM rows (spec 4 failed to load on the 8 GB cards). Untested on a 24 GB card: first load is slow while the weights stream, and if the KV cache does not fit at 131072, drop --max-context.",
+      "summary": "Opt-in only after December 2026 routing. Auto pick on this hardware is Muse Glimmer 1.5 30B. One 24 GB-class GPU with under 28 reported GiB of system RAM (for example a 24 GB box, which reports about 22-23). No RAM floor; measurement pending. Strata keeps what fits in VRAM, copies the hottest of the rest into RAM, and reads the remainder from disk, so less RAM costs speed rather than correctness. The resident budget is derived from reported RAM: min(16, max(2, RAM - 9)) GiB (8 GiB -> 2, 16 -> 7, 24 -> 15, 27 -> 16; provisional values). The UD-IQ4_XS weights (~30 GB) stream from disk beside the engine, the same mechanism the tested 12gb-ram16 row uses on a 16 GiB box. Context 131072 with int8 KV; spec 3 and the q4_0 drafter follow the tested low-RAM rows (spec 4 failed to load on the 8 GB cards). Untested on a 24 GB card: first load is slow while the weights stream, and if the KV cache does not fit at 131072, drop --max-context.",
       "backend": "strata",
-      "match": {"gpu_count": 1, "vram_mib_min": 20000, "vram_mib_max": 43999, "ram_gib_max": 27},
+      "match": {
+        "gpu_count": 1,
+        "vram_mib_min": 20000,
+        "vram_mib_max": 43999,
+        "ram_gib_max": 27
+      },
       "server": {
         "quant": "UD-IQ4_XS",
         "context": 131072,
@@ -349,17 +425,27 @@
         "stream_experts": true,
         "model_resident": "partial",
         "resident_budget_gib": null,
-        "resident_budget_from_ram": {"max_gib": 16, "headroom_gib": 9, "min_gib": 2}
-      }
+        "resident_budget_from_ram": {
+          "max_gib": 16,
+          "headroom_gib": 9,
+          "min_gib": 2
+        }
+      },
+      "auto": false
     },
     {
       "id": "8gb-ram256",
       "status": "untested, estimated",
       "summary": "One 8 GB-class GPU and 256 GB-class RAM. Prefill stays 2048 and the expert cache stays at the engine default (a large cache stalls this card). Resident budget and context scale up. The full expert arena is not locked.",
       "backend": "strata",
-      "match": {"gpu_count": 1, "vram_mib_min": 7000, "vram_mib_max": 11999, "ram_gib_min": 192},
+      "match": {
+        "gpu_count": 1,
+        "vram_mib_min": 7000,
+        "vram_mib_max": 11999,
+        "ram_gib_min": 192
+      },
       "server": {
-        "quant": "UD-IQ4_XS",
+        "quant": "UD-Q4_K_XL",
         "context": 262144,
         "kv": "int8",
         "expert_cache": null,
@@ -379,9 +465,15 @@
       "status": "untested, estimated",
       "summary": "One 8 GB-class GPU and 128 GB-class RAM. Full 262K context, resident budget 80 GiB, default expert cache, prefill 2048, expert arena not locked.",
       "backend": "strata",
-      "match": {"gpu_count": 1, "vram_mib_min": 7000, "vram_mib_max": 11999, "ram_gib_min": 112, "ram_gib_max": 191},
+      "match": {
+        "gpu_count": 1,
+        "vram_mib_min": 7000,
+        "vram_mib_max": 11999,
+        "ram_gib_min": 112,
+        "ram_gib_max": 191
+      },
       "server": {
-        "quant": "UD-IQ4_XS",
+        "quant": "UD-Q4_K_XL",
         "context": 262144,
         "kv": "int8",
         "expert_cache": null,
@@ -401,9 +493,15 @@
       "status": "untested, estimated",
       "summary": "One 8 GB-class GPU and 96 GB-class RAM. Full 262K context, resident budget 56 GiB, default expert cache, prefill 2048, expert arena not locked.",
       "backend": "strata",
-      "match": {"gpu_count": 1, "vram_mib_min": 7000, "vram_mib_max": 11999, "ram_gib_min": 80, "ram_gib_max": 111},
+      "match": {
+        "gpu_count": 1,
+        "vram_mib_min": 7000,
+        "vram_mib_max": 11999,
+        "ram_gib_min": 80,
+        "ram_gib_max": 111
+      },
       "server": {
-        "quant": "UD-IQ4_XS",
+        "quant": "UD-Q4_K_XL",
         "context": 262144,
         "kv": "int8",
         "expert_cache": null,
@@ -423,9 +521,15 @@
       "status": "untested, estimated",
       "summary": "One 8 GB-class GPU and 64 GB-class RAM. Full 262K context and a larger resident budget than the tested 32 GB row. Prefill stays 2048. Expert cache stays default. Expert arena is not locked.",
       "backend": "strata",
-      "match": {"gpu_count": 1, "vram_mib_min": 7000, "vram_mib_max": 11999, "ram_gib_min": 56, "ram_gib_max": 79},
+      "match": {
+        "gpu_count": 1,
+        "vram_mib_min": 7000,
+        "vram_mib_max": 11999,
+        "ram_gib_min": 56,
+        "ram_gib_max": 79
+      },
       "server": {
-        "quant": "UD-IQ4_XS",
+        "quant": "UD-Q4_K_XL",
         "context": 262144,
         "kv": "int8",
         "expert_cache": null,
@@ -443,11 +547,17 @@
     {
       "id": "8gb-ram32",
       "status": "tested",
-      "summary": "One 8 GB-class GPU and 32 GB-class RAM. Tested 4 Dec 2026 on an RTX 3070 with 32 GB RAM: UD-IQ4_XS, context 65536, int8 KV, MTP spec 3 (spec 4 fails to load on 8 GB), prefill 2048, expert cache auto, resident budget 18 GiB, expert arena not locked. Retested 7 Dec 2026 (Strata 0.2.28, Dec 7 MTP drafter): UD-IQ4_XS, spec 3, ple-io direct, mmap experts, vram reserve 512, decode 90 / 67 tok/s short / code, HumanEval 18/20, GSM8K 20/20, tools 49/50. Retested 8 Dec 2026 on Strata 0.2.29 (engine 0.1.77), same box and settings, matched benchmark (HumanEval 20, GSM8K 20, tools 50, 10 minute soak): MTP 0.2.28 / MTP 0.2.29 decode 85 / 89 tok/s short, 66 / 68 code, 67 / 76 after 4K; prefill 4K 1673 / 1784 tok/s; soak 152 / 159 GSM8K items, 0 errors; HumanEval 20/20, 18/20; GSM8K 20/20; tools 49/50 on both.",
+      "summary": "One 8 GB-class GPU and 32 GB-class RAM. December 2026 default: UD-Q4_K_XL on Strata, 64K context, int8 KV, MTP spec 3, 1 slot, effort high. Directly measured on RTX 3070 8 GB. UD-IQ4_XS remains the constrained-RAM fallback when the host cannot hold the Q4_K_XL working set. One 8 GB-class GPU and 32 GB-class RAM. Tested 4 Dec 2026 on an RTX 3070 with 32 GB RAM: UD-IQ4_XS, context 65536, int8 KV, MTP spec 3 (spec 4 fails to load on 8 GB), prefill 2048, expert cache auto, resident budget 18 GiB, expert arena not locked. Retested 7 Dec 2026 (Strata 0.2.28, Dec 7 MTP drafter): UD-IQ4_XS, spec 3, ple-io direct, mmap experts, vram reserve 512, decode 90 / 67 tok/s short / code, HumanEval 18/20, GSM8K 20/20, tools 49/50. Retested 8 Dec 2026 on Strata 0.2.29 (engine 0.1.77), same box and settings, matched benchmark (HumanEval 20, GSM8K 20, tools 50, 10 minute soak): MTP 0.2.28 / MTP 0.2.29 decode 85 / 89 tok/s short, 66 / 68 code, 67 / 76 after 4K; prefill 4K 1673 / 1784 tok/s; soak 152 / 159 GSM8K items, 0 errors; HumanEval 20/20, 18/20; GSM8K 20/20; tools 49/50 on both.",
       "backend": "strata",
-      "match": {"gpu_count": 1, "vram_mib_min": 7000, "vram_mib_max": 11999, "ram_gib_min": 28, "ram_gib_max": 55},
+      "match": {
+        "gpu_count": 1,
+        "vram_mib_min": 7000,
+        "vram_mib_max": 11999,
+        "ram_gib_min": 28,
+        "ram_gib_max": 55
+      },
       "server": {
-        "quant": "UD-IQ4_XS",
+        "quant": "UD-Q4_K_XL",
         "context": 65536,
         "kv": "int8",
         "expert_cache": null,
@@ -467,11 +577,20 @@
     {
       "id": "12gb-ram32",
       "status": "untested, estimated",
-      "summary": "RTX 3060 12 GB excluded (exclude_gpu): that card keeps its Inkling 2 Mini profile at this RAM size. One 12 GB-class GPU (12-19 GB VRAM, for example a 12 GB card other than the RTX 3060 12 GB, or a 16 GB card) and 32-48 GB-class system RAM (reported 28-55 GiB). Scaled from the tested 8gb-ram32 row (same server settings, more VRAM headroom): the UD-IQ4_XS weights stream from disk beside the engine, context 65536, spec 3, mmap experts, expert cache auto, resident budget 18 GiB. Untested on a 12 GB card with this much RAM — first load is slow while the weights stream; if the KV cache does not fit, drop --max-context.",
+      "summary": "RTX 3060 12 GB excluded (exclude_gpu): that card keeps its Inkling 2 Mini profile at this RAM size. One 12 GB-class GPU (12-19 GB VRAM, for example a 12 GB card other than the RTX 3060 12 GB, or a 16 GB card) and 32-48 GB-class system RAM (reported 28-55 GiB). Scaled from the tested 8gb-ram32 row (same server settings, more VRAM headroom): the UD-IQ4_XS weights stream from disk beside the engine, context 65536, spec 3, mmap experts, expert cache auto, resident budget 18 GiB. Untested on a 12 GB card with this much RAM \u2014 first load is slow while the weights stream; if the KV cache does not fit, drop --max-context.",
       "backend": "strata",
-      "match": {"gpu_count": 1, "vram_mib_min": 12000, "vram_mib_max": 19999, "ram_gib_min": 28, "ram_gib_max": 55, "exclude_gpu": ["rtx3060-12gb"]},
+      "match": {
+        "gpu_count": 1,
+        "vram_mib_min": 12000,
+        "vram_mib_max": 19999,
+        "ram_gib_min": 28,
+        "ram_gib_max": 55,
+        "exclude_gpu": [
+          "rtx3060-12gb"
+        ]
+      },
       "server": {
-        "quant": "UD-IQ4_XS",
+        "quant": "UD-Q4_K_XL",
         "context": 65536,
         "kv": "int8",
         "expert_cache": "auto",
@@ -491,11 +610,19 @@
     {
       "id": "12gb-ram64",
       "status": "untested, estimated",
-      "summary": "RTX 3060 12 GB excluded (exclude_gpu): that card keeps its Inkling 2 Mini profile at this RAM size. One 12 GB-class GPU (12-19 GB VRAM, not an RTX 3060 12 GB) and 64 GB-class or larger system RAM (reported 56+ GiB). Scaled from the estimated 8gb-ram64 row: full 262K context, resident budget 40 GiB, prefill 2048, expert cache default, arena not locked. Untested — first load is slow while the weights stream.",
+      "summary": "RTX 3060 12 GB excluded (exclude_gpu): that card keeps its Inkling 2 Mini profile at this RAM size. One 12 GB-class GPU (12-19 GB VRAM, not an RTX 3060 12 GB) and 64 GB-class or larger system RAM (reported 56+ GiB). Scaled from the estimated 8gb-ram64 row: full 262K context, resident budget 40 GiB, prefill 2048, expert cache default, arena not locked. Untested \u2014 first load is slow while the weights stream.",
       "backend": "strata",
-      "match": {"gpu_count": 1, "vram_mib_min": 12000, "vram_mib_max": 19999, "ram_gib_min": 56, "exclude_gpu": ["rtx3060-12gb"]},
+      "match": {
+        "gpu_count": 1,
+        "vram_mib_min": 12000,
+        "vram_mib_max": 19999,
+        "ram_gib_min": 56,
+        "exclude_gpu": [
+          "rtx3060-12gb"
+        ]
+      },
       "server": {
-        "quant": "UD-IQ4_XS",
+        "quant": "UD-Q4_K_XL",
         "context": 262144,
         "kv": "int8",
         "expert_cache": null,
@@ -514,9 +641,21 @@
       "status": "tested",
       "summary": "One 12 GB-class GPU and 16 GB-class RAM (the box reports about 14 to 16 GiB). Tested 4 to 5 Dec 2026 on an RTX 3060 12 GB (sm_86) with 16 GB RAM and an AMD A10-7870K CPU with no AVX2, Strata v0.2.26. UD-IQ4_XS trunk40 pack, server context 32768, client context 24576, max output 6144, int8 KV, ple-io mmap, vram reserve 64 MiB, expert cache auto (the engine chose 4748 slots, about 7.5 GiB; the full 16 GiB arena does not fit, so the arena is not locked), MTP spec 3, spec-min-p 0.35, prefill auto. Retested 7 Dec 2026 on Strata 0.2.28 (engine 0.1.76 source build at the pinned git_commit) with the Dec 7 MTP drafter built with q4_0 experts (547 MiB; the q8_0 drafter takes 931 MiB of the 3060 and cut the expert cache from 4748 to 4047 slots): decode after 4K 17 to 20 tok/s (+17% over q8_0), short about 50, HumanEval 19/20, GSM8K 20/20, tools 49/50. An 8 hour autonomous accountant app build passed 46/46 hidden checks by hour 6, the agent's own tests passed 73/73, decode about 30 tok/s, peak GPU temp 54 C, no crashes. On this box agent tasks are prefill and SSD bound. No AVX2 uses the source build (tag v0.2.26, CUDA 12, -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ISA_FLOOR=avx -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_Q6K_EXPERTS=ON). A 12 GB box with AVX2 uses the shipped binary (cuda12 or cuda13). Retested 8 Dec 2026 on Strata 0.2.29 (engine 0.1.77 source build of the v0.2.29 tag), same box, q4_0 MTP drafter, matched benchmark (HumanEval 20, GSM8K 20, tools 50, 10 minute soak): MTP 0.2.28 / MTP 0.2.29 decode 36 / 44 tok/s short, 16 / 17 code, 18 / 17 after 4K; prefill 4K 160 / 176 tok/s; soak 46 / 44 GSM8K items, 0 errors; HumanEval 19/20, 20/20; GSM8K 20/20; tools 49/50, 50/50.",
       "backend": "strata",
-      "cmake_flags_extra": ["-DSTRATA_NATIVE_EXPERTS=ON", "-DSTRATA_Q6K_EXPERTS=ON"],
-      "match": {"gpu_count": 1, "vram_mib_min": 12000, "vram_mib_max": 19999, "ram_gib_min": 12, "ram_gib_max": 27},
-      "client": {"context_size": 24576, "max_output_tokens": 6144},
+      "cmake_flags_extra": [
+        "-DSTRATA_NATIVE_EXPERTS=ON",
+        "-DSTRATA_Q6K_EXPERTS=ON"
+      ],
+      "match": {
+        "gpu_count": 1,
+        "vram_mib_min": 12000,
+        "vram_mib_max": 19999,
+        "ram_gib_min": 12,
+        "ram_gib_max": 27
+      },
+      "client": {
+        "context_size": 24576,
+        "max_output_tokens": 6144
+      },
       "server": {
         "quant": "UD-IQ4_XS",
         "context": 32768,
@@ -541,7 +680,12 @@
       "status": "specified",
       "summary": "No NVIDIA GPU and the CPU has no AVX2. The shipped binary will not start. Build Strata from source with -DSTRATA_ISA_FLOOR=avx and -DSTRATA_GEOMETRY=q4_lite.",
       "backend": "strata",
-      "match": {"gpu_count": 0, "require_missing_flags": ["avx2"]},
+      "match": {
+        "gpu_count": 0,
+        "require_missing_flags": [
+          "avx2"
+        ]
+      },
       "server": {
         "quant": "UD-IQ4_XS",
         "context": 65536,
@@ -562,27 +706,70 @@
     {
       "id": "7940hs-vulkan-iq4",
       "status": "tested",
-      "summary": "Ryzen 9 7940HS with the Radeon 780M iGPU, the iGPU (Vulkan) mode picked at setup (AMD_IGPU_MODE=1), and 28 or more reported GiB. Served by the Docker Vulkan path on upstream llama.cpp ghcr.io/ggml-org/llama.cpp:server-vulkan-b13119 (the llama_vulkan pin in versions.json). UD-IQ4_XS, context 131072 in one slot (-np 1), q8_0 KV, the model's own MTP head (--spec-type draft-mtp --spec-draft-n-max 2), flash attention on, per-layer token embeddings on the CPU, vision off, GGML_VK_ALLOW_GRAPHICS_QUEUE=1, model loaded with mmap (--load-mode mmap --lazy-mode on, as measured; b13119 no longer accepts --no-mmap). Tested 9 Dec 2026 on a 7940HS box reporting 28 GiB, as 2 slots of 65536 (the same total KV as one 131072 slot; the default install uses one slot): decode 33-34 tok/s code and 22-23 creative, prefill 352 / 310 / 269 tok/s at 16K / 32K / 59K, 2 concurrent requests about 13 tok/s each, tool calls and the reasoning toggle OK, minimum MemAvailable 5.85 GiB. Below 28 GiB, or without the Vulkan mode, the iGPU keeps Ternary-Bonsai-2-27B on Prism.",
+      "summary": "Opt-in only. The December 2026 default on a Ryzen 9 7940HS brick with 32 GB RAM is Muse Glimmer 1.5 30B plus DFlash-2 on llama.cpp Vulkan. Ryzen 9 7940HS with the Radeon 780M iGPU, the iGPU (Vulkan) mode picked at setup (AMD_IGPU_MODE=1), and 28 or more reported GiB. Served by the Docker Vulkan path on upstream llama.cpp ghcr.io/ggml-org/llama.cpp:server-vulkan-b13119 (the llama_vulkan pin in versions.json). UD-IQ4_XS, context 131072 in one slot (-np 1), q8_0 KV, the model's own MTP head (--spec-type draft-mtp --spec-draft-n-max 2), flash attention on, per-layer token embeddings on the CPU, vision off, GGML_VK_ALLOW_GRAPHICS_QUEUE=1, model loaded with mmap (--load-mode mmap --lazy-mode on, as measured; b13119 no longer accepts --no-mmap). Tested 9 Dec 2026 on a 7940HS box reporting 28 GiB, as 2 slots of 65536 (the same total KV as one 131072 slot; the default install uses one slot): decode 33-34 tok/s code and 22-23 creative, prefill 352 / 310 / 269 tok/s at 16K / 32K / 59K, 2 concurrent requests about 13 tok/s each, tool calls and the reasoning toggle OK, minimum MemAvailable 5.85 GiB. Below 28 GiB, or without the Vulkan mode, the iGPU keeps Ternary-Bonsai-2-27B on Prism.",
       "backend": "llama",
-      "match": {"gpu_count": 0, "amd_igpu": true, "amd_igpu_mode": true, "ram_gib_min": 28},
-      "client": {"context_size": 122880, "max_output_tokens": 8192, "max_concurrent_requests": 1, "parallel_slots": 1},
-      "server": {"quant": "UD-IQ4_XS", "context": 131072, "kv": "q8_0", "parallel_slots": 1},
+      "match": {
+        "gpu_count": 0,
+        "amd_igpu": true,
+        "amd_igpu_mode": true,
+        "ram_gib_min": 28
+      },
+      "client": {
+        "context_size": 122880,
+        "max_output_tokens": 8192,
+        "max_concurrent_requests": 1,
+        "parallel_slots": 1
+      },
+      "server": {
+        "quant": "UD-IQ4_XS",
+        "context": 131072,
+        "kv": "q8_0",
+        "parallel_slots": 1
+      },
       "docker": {
         "image_key": "llama_vulkan",
         "min_build": 13119,
         "load_mode": "mmap",
-        "env": {"GGML_VK_ALLOW_GRAPHICS_QUEUE": "1"},
-        "args": ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2", "--lazy-mode", "on", "-ot", "per_layer_token_embd=CPU", "--no-mmproj", "-cram", "2048", "--batch-size", "2048", "--ubatch-size", "512"]
-      }
+        "env": {
+          "GGML_VK_ALLOW_GRAPHICS_QUEUE": "1"
+        },
+        "args": [
+          "--spec-type",
+          "draft-mtp",
+          "--spec-draft-n-max",
+          "2",
+          "--lazy-mode",
+          "on",
+          "-ot",
+          "per_layer_token_embd=CPU",
+          "--no-mmproj",
+          "-cram",
+          "2048",
+          "--batch-size",
+          "2048",
+          "--ubatch-size",
+          "512"
+        ]
+      },
+      "auto": false
     },
     {
       "id": "7940hs-vulkan",
       "status": "tested",
       "auto": false,
-      "summary": "Ryzen 9 7940HS with the Radeon 780M iGPU, the iGPU (Vulkan) mode picked at setup (AMD_IGPU_MODE=1), and 32 or more reported GiB. Opt-in only (--qwen4-profile=7940hs-vulkan): never auto-selected; the automatic iGPU row is 7940hs-vulkan-iq4. Served by the same Docker Vulkan path and image as that row (upstream llama.cpp ghcr.io/ggml-org/llama.cpp:server-vulkan-b13119, the llama_vulkan pin). UD-Q4_K_XL, context 65536 in one slot (-np 1), f16 KV, the model's own MTP head at draft depth 1 (--spec-type draft-mtp --spec-draft-n-max 1), flash attention on, per-layer token embeddings on the CPU, vision off, reasoning off, GGML_VK_ALLOW_GRAPHICS_QUEUE=1, model loaded with mmap (--load-mode mmap --lazy-mode on: b13119 no longer accepts --no-mmap). Tested 9 Dec 2026 on b13119 with 2 slots (-np 2) on the same 65536 context: every flag accepted, decode 28 tok/s code and 23 creative, tool calls valid. Documented floor 32 reported GiB: at 28 GiB a 32K prefill ran the host out of memory (the iGPU's GTT memory is not counted by a container memory cap). Earlier native-build numbers (llama.cpp b13085, 2 slots of 32K): decode 30 / 27 tok/s short / code, 26 after 4K, 21 after 16K, MTP acceptance 83 to 86%, HumanEval 19/20, tools 48/50; depth 2 was faster on short and code prompts but slower after 4K, so depth 1 is the agent setting.",
+      "summary": "Opt-in only. The December 2026 default on a Ryzen 9 7940HS brick with 32 GB RAM is Muse Glimmer 1.5 30B plus DFlash-2 on llama.cpp Vulkan. Ryzen 9 7940HS with the Radeon 780M iGPU, the iGPU (Vulkan) mode picked at setup (AMD_IGPU_MODE=1), and 32 or more reported GiB. Opt-in only (--qwen4-profile=7940hs-vulkan): never auto-selected; the automatic iGPU row is 7940hs-vulkan-iq4. Served by the same Docker Vulkan path and image as that row (upstream llama.cpp ghcr.io/ggml-org/llama.cpp:server-vulkan-b13119, the llama_vulkan pin). UD-Q4_K_XL, context 65536 in one slot (-np 1), f16 KV, the model's own MTP head at draft depth 1 (--spec-type draft-mtp --spec-draft-n-max 1), flash attention on, per-layer token embeddings on the CPU, vision off, reasoning off, GGML_VK_ALLOW_GRAPHICS_QUEUE=1, model loaded with mmap (--load-mode mmap --lazy-mode on: b13119 no longer accepts --no-mmap). Tested 9 Dec 2026 on b13119 with 2 slots (-np 2) on the same 65536 context: every flag accepted, decode 28 tok/s code and 23 creative, tool calls valid. Documented floor 32 reported GiB: at 28 GiB a 32K prefill ran the host out of memory (the iGPU's GTT memory is not counted by a container memory cap). Earlier native-build numbers (llama.cpp b13085, 2 slots of 32K): decode 30 / 27 tok/s short / code, 26 after 4K, 21 after 16K, MTP acceptance 83 to 86%, HumanEval 19/20, tools 48/50; depth 2 was faster on short and code prompts but slower after 4K, so depth 1 is the agent setting.",
       "backend": "llama",
-      "match": {"amd_igpu": true, "amd_igpu_mode": true, "ram_gib_min": 32},
-      "client": {"context_size": 57344, "max_output_tokens": 8192, "max_concurrent_requests": 1, "parallel_slots": 1},
+      "match": {
+        "amd_igpu": true,
+        "amd_igpu_mode": true,
+        "ram_gib_min": 32
+      },
+      "client": {
+        "context_size": 57344,
+        "max_output_tokens": 8192,
+        "max_concurrent_requests": 1,
+        "parallel_slots": 1
+      },
       "server": {
         "quant": "UD-Q4_K_XL",
         "context": 65536,
@@ -593,24 +780,80 @@
         "image_key": "llama_vulkan",
         "min_build": 13119,
         "load_mode": "mmap",
-        "env": {"GGML_VK_ALLOW_GRAPHICS_QUEUE": "1"},
-        "args": ["--spec-type", "draft-mtp", "--spec-draft-n-max", "1", "--lazy-mode", "on", "-ot", "per_layer_token_embd=CPU", "--no-mmproj", "-cram", "2048", "--batch-size", "2048", "--ubatch-size", "512"]
+        "env": {
+          "GGML_VK_ALLOW_GRAPHICS_QUEUE": "1"
+        },
+        "args": [
+          "--spec-type",
+          "draft-mtp",
+          "--spec-draft-n-max",
+          "1",
+          "--lazy-mode",
+          "on",
+          "-ot",
+          "per_layer_token_embd=CPU",
+          "--no-mmproj",
+          "-cram",
+          "2048",
+          "--batch-size",
+          "2048",
+          "--ubatch-size",
+          "512"
+        ]
       },
       "source_build": {
         "note": "Legacy manual path, not used by install: scripts/qwen4-brick.sh builds this llama.cpp commit natively and serves the row with it.",
         "repo": "https://github.com/ggml-org/llama.cpp.git",
         "commit": "aa16847d7c49c1094d076dc8e1cdd2413b485a98",
         "tag": "b13085",
-        "cmake_flags": ["-DGGML_VULKAN=ON", "-DCMAKE_BUILD_TYPE=Release", "-DLLAMA_BUILD_TESTS=OFF"],
-        "env": {"GGML_VK_ALLOW_GRAPHICS_QUEUE": "1"},
+        "cmake_flags": [
+          "-DGGML_VULKAN=ON",
+          "-DCMAKE_BUILD_TYPE=Release",
+          "-DLLAMA_BUILD_TESTS=OFF"
+        ],
+        "env": {
+          "GGML_VK_ALLOW_GRAPHICS_QUEUE": "1"
+        },
         "args": [
-          "-ngl", "999", "-fa", "on", "--jinja",
-          "--cache-type-k", "f16", "--cache-type-v", "f16",
-          "-b", "2048", "-ub", "512", "-cram", "2048", "--threads", "8",
-          "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0.0",
-          "--metrics", "--load-mode", "mmap", "--lazy-mode", "on",
-          "-ot", "per_layer_token_embd=CPU", "--no-mmproj", "--reasoning", "off",
-          "--spec-type", "draft-mtp", "--spec-draft-n-max", "1"
+          "-ngl",
+          "999",
+          "-fa",
+          "on",
+          "--jinja",
+          "--cache-type-k",
+          "f16",
+          "--cache-type-v",
+          "f16",
+          "-b",
+          "2048",
+          "-ub",
+          "512",
+          "-cram",
+          "2048",
+          "--threads",
+          "8",
+          "--temp",
+          "1.0",
+          "--top-p",
+          "0.95",
+          "--top-k",
+          "20",
+          "--min-p",
+          "0.0",
+          "--metrics",
+          "--load-mode",
+          "mmap",
+          "--lazy-mode",
+          "on",
+          "-ot",
+          "per_layer_token_embd=CPU",
+          "--no-mmproj",
+          "--reasoning",
+          "off",
+          "--spec-type",
+          "draft-mtp",
+          "--spec-draft-n-max",
+          "1"
         ]
       }
     }

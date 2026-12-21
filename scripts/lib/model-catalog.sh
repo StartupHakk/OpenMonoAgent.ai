@@ -212,7 +212,7 @@ mc_auto_pick_menu_line() {
 mc_flag() {
     local name="${1:-}"
     case "$name" in
-        CAN_BONSAI|CAN_STRATA|CAN_QWEN4) printf '%s' "${!name:-0}" ;;
+        CAN_BONSAI|CAN_STRATA|CAN_QWEN4|CAN_GLIMMER) printf '%s' "${!name:-0}" ;;
         *)                     printf '0' ;;
     esac
 }
@@ -301,6 +301,9 @@ mc_auto_pick() {
     local vram="${_GPU_TIER:-0}" ram="${TOTAL_MEM:-0}"
     # Qwen4 profiles live in scripts/qwen4-profiles.json. install.sh exports
     # CAN_QWEN4 only when a row matches. A slow disk skips every Strata pick.
+    if [ "${CAN_GLIMMER:-0}" = "1" ]; then
+        echo glimmer; return
+    fi
     if [ "${SLOW_DISK:-0}" != "1" ] && [ "${CAN_QWEN4:-0}" = "1" ]; then
         echo qwen4; return
     fi
@@ -338,6 +341,7 @@ mc_auto_reason() {
     local vram="${_GPU_TIER:-0}" ram="${TOTAL_MEM:-0}" id
     id="$(mc_auto_pick)"
     case "$id" in
+        glimmer) echo "${TIER_REASON:-Muse Glimmer 1.5 30B with DFlash-2}" ;;
         qwen4) echo "${QWEN4_REASON:-Qwen4-35B-A3B on Strata 0.2.29}" ;;
         flash-next) echo "≥24GB VRAM and ${ram}GB system RAM — Strata runs Qwen3.8-Flash-Next natively" ;;
         bonsai-pq2) if [ "${AMD_IGPU_MODE:-0}" = "1" ]; then
