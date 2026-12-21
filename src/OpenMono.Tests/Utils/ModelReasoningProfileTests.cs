@@ -337,4 +337,32 @@ public class ModelReasoningProfileTests
             try { Directory.Delete(dir, recursive: true); } catch { /* best effort */ }
         }
     }
+
+    [Theory]
+    [InlineData("muse-glimmer-1.5-ud-q4kxl", "low")]
+    [InlineData("Muse Glimmer 1.5 30B", "low")]
+    [InlineData("Qwen3.8-Flash-Next", "none")]
+    [InlineData("inkling-2-mini", "none")]
+    [InlineData(null, "none")]
+    public void OffEffort_GlimmerUsesFloorLow_OthersUseNone(string? model, string expected)
+    {
+        ModelReasoningProfile.OffEffort(model).Should().Be(expected);
+    }
+
+    [Theory]
+    [InlineData("muse-glimmer-1.5-ud-q4kxl", "none", "low")]
+    [InlineData("muse-glimmer-1.5-ud-q4kxl", "off", "low")]
+    [InlineData("muse-glimmer-1.5-ud-q4kxl", "low", "low")]
+    [InlineData("muse-glimmer-1.5-ud-q4kxl", "medium", "medium")]
+    [InlineData("muse-glimmer-1.5-ud-q4kxl", "high", "high")]
+    [InlineData("muse-glimmer-1.5-ud-q4kxl", "xhigh", "xhigh")]
+    [InlineData("Qwen3.8-Flash-Next", "none", "none")]
+    [InlineData("Qwen3.8-Flash-Next", "xhigh", "xhigh")]
+    public void NormalizeEfforts_GlimmerNeverGetsOffValue_LevelsUnchanged(string model, string effort, string expected)
+    {
+        ModelReasoningProfile.NormalizeTemplateEffort(model, effort).Should().Be(expected);
+        ModelReasoningProfile.MapOffEffort(model, effort).Should().Be(expected);
+        if (effort != "xhigh")
+            ModelReasoningProfile.NormalizeTopLevelEffort(model, effort).Should().Be(expected);
+    }
 }

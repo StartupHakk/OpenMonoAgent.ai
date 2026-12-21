@@ -807,9 +807,14 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
                 ["enable_thinking"] = options.EnableThinking.Value,
             };
             if (!omitReasoningEffort && options.ReasoningEffort is { Length: > 0 })
-                kwargs["reasoning_effort"] = options.ReasoningEffortVerified
+            {
+                var kwEffort = options.ReasoningEffortVerified
                     ? options.ReasoningEffort
                     : ModelReasoningProfile.NormalizeTemplateEffort(model, options.ReasoningEffort);
+                // A verified "none" (or any off value) still must not reach a
+                // template that has no off level, such as Muse Glimmer 1.5.
+                kwargs["reasoning_effort"] = ModelReasoningProfile.MapOffEffort(model, kwEffort);
+            }
             if (options.PreserveThinking.HasValue)
                 kwargs["preserve_thinking"] = options.PreserveThinking.Value;
             body["chat_template_kwargs"] = kwargs;
@@ -825,9 +830,14 @@ public sealed class OpenAiCompatClient : ILlmClient, IDisposable
         {
             string? effort = null;
             if (!string.IsNullOrEmpty(options.ReasoningEffort))
+            {
                 effort = options.ReasoningEffortVerified ? options.ReasoningEffort : ModelReasoningProfile.NormalizeTopLevelEffort(model, options.ReasoningEffort);
+                // Stall recovery passes "none" explicitly; map it for backends
+                // whose template has no off level (Muse Glimmer 1.5 -> "low").
+                effort = ModelReasoningProfile.MapOffEffort(model, effort);
+            }
             else if (options.EnableThinking == false)
-                effort = "none";
+                effort = ModelReasoningProfile.OffEffort(model);
             // Thinking on with no chosen level: send nothing and let the template use its own default. Never guess a value.
             if (effort is not null) body["reasoning_effort"] = effort;
         }

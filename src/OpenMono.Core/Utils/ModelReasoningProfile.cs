@@ -401,6 +401,31 @@ public sealed record ModelReasoningProfile
     public static bool OmitReasoningEffort(string? modelName, bool rejectedByServer)
         => rejectedByServer || OmitsReasoningEffort(modelName);
 
+    public static bool IsGlimmer(string? modelName) =>
+        !string.IsNullOrWhiteSpace(modelName)
+        && modelName.Contains("glimmer", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Effort sent when thinking is explicitly off (<c>/think off</c>, stall
+    /// recovery, summaries). Most backends understand "none". Muse Glimmer
+    /// 1.5's chat template accepts only low, medium, high and xhigh (strengths
+    /// 8, 32, 256, 512) and defaults to xhigh (512) when no effort is given.
+    /// llama.cpp answers a top-level "none" by dropping the effort for a
+    /// template that does not list it, so Glimmer would fall back to xhigh and
+    /// reason more, not less. Glimmer has no off level, so its floor, "low",
+    /// is sent instead.
+    /// </summary>
+    public static string OffEffort(string? modelName) => IsGlimmer(modelName) ? "low" : "none";
+
+    /// <summary>
+    /// Effort that must never reach a backend as an "off" value it cannot
+    /// honour. For Glimmer, "none"/"off" become its floor ("low").
+    /// Every other value is returned unchanged, so it is safe to apply to
+    /// verified efforts too.
+    /// </summary>
+    public static string MapOffEffort(string? modelName, string effort)
+        => IsGlimmer(modelName) && IsOff(effort.Trim()) ? "low" : effort;
+
     public static bool IsInkling(string? modelName) =>
         !string.IsNullOrWhiteSpace(modelName)
         && modelName.Contains("inkling", StringComparison.OrdinalIgnoreCase);
@@ -425,7 +450,7 @@ public sealed record ModelReasoningProfile
         }
         if (effort.Equals("xhigh", StringComparison.OrdinalIgnoreCase))
             return "high";
-        return effort;
+        return MapOffEffort(modelName, effort);
     }
 
     /// <summary>
@@ -436,7 +461,7 @@ public sealed record ModelReasoningProfile
     {
         if (IsInkling(modelName) && effort.Equals("high", StringComparison.OrdinalIgnoreCase))
             return "low";
-        return effort;
+        return MapOffEffort(modelName, effort);
     }
 
     /// <summary>

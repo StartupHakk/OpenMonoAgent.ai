@@ -674,7 +674,7 @@ yet, the first `config set llm.*` creates one (`local` for a loopback endpoint, 
 | `presence_penalty` | float | `1.5` | Penalise repeated tokens |
 | `min_p` | float | `0.0` | Min-P sampling cutoff |
 | `repetition_penalty` | float | `1.0` | Repetition penalty multiplier |
-| `reasoning_effort` | string | *(unset)* | Starting reasoning effort for new sessions. The session's `/think` toggle and level (`off`, `low`, `medium`, `high`, `xhigh`) override it: `/think off` turns thinking off, and a level picked in the session replaces the configured value. Glimmer setup writes the profile default (`high`, or `medium` on the Ryzen 9 7940HS brick). The RTX 3060 profile sets `low`. Remove the key to use the model profile |
+| `reasoning_effort` | string | *(unset)* | Starting reasoning effort for new sessions. The session's `/think` toggle and level (`off`, `low`, `medium`, `high`, `xhigh`) override it: `/think off` turns thinking off, and a level picked in the session replaces the configured value. On Muse Glimmer 1.5, `/think off` sends `reasoning_effort: "low"` instead of `"none"`, because its chat template has no off level (`low` is its lowest, strength 8) and falls back to `xhigh` (strength 512) when the effort is dropped. Glimmer setup writes the profile default (`high`, or `medium` on the Ryzen 9 7940HS brick). The RTX 3060 profile sets `low`. Remove the key to use the model profile |
 
 ### Context window (per session)
 

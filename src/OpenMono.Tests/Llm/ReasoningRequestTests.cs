@@ -46,6 +46,86 @@ public class ReasoningRequestTests
         doc.RootElement.GetProperty("reasoning_effort").GetString().Should().Be("none");
     }
 
+    private static string BuildJsonFor(string configModel, LlmOptions options)
+    {
+        var body = OpenAiCompatClient.BuildRequestBody(Messages(), null, options, configModel);
+        return JsonSerializer.Serialize(body);
+    }
+
+    [Theory]
+    [InlineData("muse-glimmer-1.5-ud-q4kxl")]
+    [InlineData("Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf")]
+    public void BuildRequestBody_Glimmer_ThinkingOff_SendsFloorLowNotNone(string model)
+    {
+        // /think off: the loop sends EnableThinking=false and no effort. Glimmer's
+        // template has no off level and falls back to xhigh (512) when the effort
+        // is dropped, so its floor "low" (8) is sent instead of "none".
+        var json = BuildJsonFor(model, new LlmOptions { EnableThinking = false });
+
+        using var doc = JsonDocument.Parse(json);
+        doc.RootElement.GetProperty("reasoning_effort").GetString().Should().Be("low");
+        json.Should().NotContain("none");
+    }
+
+    [Fact]
+    public void BuildRequestBody_Glimmer_StallRecoveryNone_MappedToLow()
+    {
+        // Stall recovery sets ReasoningEffort = "none" explicitly.
+        foreach (var verified in new[] { false, true })
+        {
+            var json = BuildJsonFor("muse-glimmer-1.5-ud-q4kxl", new LlmOptions
+            {
+                EnableThinking = false,
+                ReasoningEffort = "none",
+                ReasoningEffortVerified = verified,
+            });
+
+            using var doc = JsonDocument.Parse(json);
+            doc.RootElement.GetProperty("reasoning_effort").GetString().Should().Be("low");
+            doc.RootElement.GetProperty("chat_template_kwargs")
+                .GetProperty("reasoning_effort").GetString().Should().Be("low");
+        }
+    }
+
+    [Theory]
+    [InlineData("low")]
+    [InlineData("medium")]
+    [InlineData("high")]
+    public void BuildRequestBody_Glimmer_LevelsSentUnchanged(string level)
+    {
+        foreach (var verified in new[] { false, true })
+        {
+            var json = BuildJsonFor("muse-glimmer-1.5-ud-q4kxl", new LlmOptions
+            {
+                EnableThinking = true,
+                ReasoningEffort = level,
+                ReasoningEffortVerified = verified,
+            });
+
+            using var doc = JsonDocument.Parse(json);
+            doc.RootElement.GetProperty("reasoning_effort").GetString().Should().Be(level);
+            doc.RootElement.GetProperty("chat_template_kwargs")
+                .GetProperty("reasoning_effort").GetString().Should().Be(level);
+        }
+    }
+
+    [Theory]
+    [InlineData("Qwen3.8-Flash-Next")]
+    [InlineData("Qwen3.8-27B")]
+    [InlineData("test")]
+    public void BuildRequestBody_NonGlimmer_ThinkingOff_StillSendsNone(string model)
+    {
+        var json = BuildJsonFor(model, new LlmOptions { EnableThinking = false });
+        using var doc = JsonDocument.Parse(json);
+        doc.RootElement.GetProperty("reasoning_effort").GetString().Should().Be("none");
+
+        json = BuildJsonFor(model, new LlmOptions { EnableThinking = false, ReasoningEffort = "none" });
+        using var doc2 = JsonDocument.Parse(json);
+        doc2.RootElement.GetProperty("reasoning_effort").GetString().Should().Be("none");
+        doc2.RootElement.GetProperty("chat_template_kwargs")
+            .GetProperty("reasoning_effort").GetString().Should().Be("none");
+    }
+
     [Fact]
     public void BuildRequestBody_VerifiedXhigh_SentVerbatim()
     {
