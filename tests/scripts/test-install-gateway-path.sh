@@ -192,5 +192,36 @@ else
     ok "uninstall: /usr/local/bin/openmono present on host — absence check skipped"
 fi
 
+
+# ── 5. _resolve_gateway_port reuses port held by our own openmono-gateway ───
+# Regression: install.sh starts openmono-gateway on 47480, then openmono setup
+# gateway / search / scraper immediately calls _resolve_gateway_port; it must
+# recognize our own running container instead of failing "port 47480 in use".
+GW_SELF="$T/gw-self"
+mkdir -p "$GW_SELF/bin" "$GW_SELF/docker"
+printf 'GATEWAY_PORT=47480\n' > "$GW_SELF/docker/.env"
+cat > "$GW_SELF/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$1" == "port" && "$2" == "openmono-gateway" && "$3" == "8080/tcp" ]]; then
+    printf '127.0.0.1:47480\n172.17.0.1:47480\n'
+    exit 0
+fi
+exit 0
+STUB
+chmod +x "$GW_SELF/bin/docker"
+gw_port_out="$(
+    PATH="$GW_SELF/bin:$PATH"
+    REPO_DIR="$SRC"
+    DOCKER_DIR="$GW_SELF/docker"
+    OM_GATEWAY_PORT_DEFAULT=47480
+    OM_GATEWAY_PORT_LEGACY=18474
+    _env_get() { sed -n "s/^${1}=//p" "$DOCKER_DIR/.env" | tail -1; }
+    eval "$(sed -n '/^_gateway_holds_port() {/,/^}/p;/^_resolve_gateway_port() {/,/^}/p' "$SRC/openmono")"
+    _resolve_gateway_port
+)"
+[[ "$gw_port_out" == "47480" ]] && ok "gateway-port: reuses 47480 when held by our own openmono-gateway" || bad "gateway-port self-reuse got: $gw_port_out"
+
+grep -q 'full)      TOTAL_STEPS=9 ;;' "$SRC/scripts/install.sh" && ok "install.sh: TOTAL_STEPS=9 for full role (no [9/8])" || bad "install.sh TOTAL_STEPS mismatch"
+
 echo "passed=$pass failed=$fail"
 [[ "$fail" == "0" ]]

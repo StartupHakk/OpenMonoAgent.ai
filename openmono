@@ -512,18 +512,40 @@ _start_web_services() {
 # tunnel routes through, whether or not SearXNG/Scrapling are added.
 # The legacy launcher default is also Strata's control port. qwen4.sh
 # gateway-port moves to the next free port unless OPENMONO_GATEWAY_PORT pins one.
+# True when our own openmono-gateway container is already running and publishing
+# the requested host port, so re-running setup gateway/search/scraper reuses it
+# instead of treating our own listener as a port conflict.
+_gateway_holds_port() {
+    local want="$1"
+    [[ "$want" =~ ^[0-9]+$ ]] || return 1
+    command -v docker >/dev/null 2>&1 || return 1
+    docker port openmono-gateway 8080/tcp 2>/dev/null | grep -qE ":${want}$"
+}
+
 _resolve_gateway_port() {
     local saved=""
     saved="$(_env_get GATEWAY_PORT)"
     if [[ -n "${OPENMONO_GATEWAY_PORT:-}" ]]; then
+        if _gateway_holds_port "$OPENMONO_GATEWAY_PORT"; then
+            printf '%s\n' "$OPENMONO_GATEWAY_PORT"
+            return 0
+        fi
         # Explicit pin, including OPENMONO_GATEWAY_PORT set to the legacy port.
         OPENMONO_GATEWAY_PORT="$OPENMONO_GATEWAY_PORT" bash "$REPO_DIR/scripts/qwen4.sh" gateway-port
     elif [[ -n "$saved" && "$saved" != "$OM_GATEWAY_PORT_LEGACY" ]]; then
+        if _gateway_holds_port "$saved"; then
+            printf '%s\n' "$saved"
+            return 0
+        fi
         OPENMONO_GATEWAY_PORT="$saved" bash "$REPO_DIR/scripts/qwen4.sh" gateway-port
-    elif [[ "$saved" == "$OM_GATEWAY_PORT_LEGACY" ]] && om_tcp_port_busy "$OM_GATEWAY_PORT_DEFAULT"; then
+    elif [[ "$saved" == "$OM_GATEWAY_PORT_LEGACY" ]] && ! _gateway_holds_port "$OM_GATEWAY_PORT_DEFAULT" && om_tcp_port_busy "$OM_GATEWAY_PORT_DEFAULT"; then
         warn "GATEWAY_PORT stays ${OM_GATEWAY_PORT_LEGACY}: ${OM_GATEWAY_PORT_DEFAULT} is in use. Set OPENMONO_GATEWAY_PORT to choose a port."
         printf '%s\n' "$saved"
     else
+        if _gateway_holds_port "$OM_GATEWAY_PORT_DEFAULT"; then
+            printf '%s\n' "$OM_GATEWAY_PORT_DEFAULT"
+            return 0
+        fi
         # Unset, or the legacy default with the new default free: take the current default.
         env -u OPENMONO_GATEWAY_PORT -u GATEWAY_PORT bash "$REPO_DIR/scripts/qwen4.sh" gateway-port
     fi
@@ -1060,6 +1082,15 @@ EOF
                 echo "  llama-server port : ${INFERENCE_PORT}"
                 if [[ "$NATIVE_INFERENCE" == "true" ]]; then
                     echo "  mode              : Metal GPU (native llama.cpp)"
+                elif [[ "$(_inference_backend)" == "glimmer" ]]; then
+                    local _gprof=""
+                    _gprof="$(bash "$REPO_DIR/scripts/glimmer.sh" profile 2>/dev/null || true)"
+                    case "$_gprof" in
+                        7940hs-vulkan) echo "  mode              : Muse Glimmer 1.5 (AMD Vulkan, Docker)" ;;
+                        2x32gb)        echo "  mode              : Muse Glimmer 1.5 (Dual NVIDIA CUDA, Docker)" ;;
+                        24gb-glimmer)  echo "  mode              : Muse Glimmer 1.5 (NVIDIA CUDA, Docker)" ;;
+                        *)             echo "  mode              : Muse Glimmer 1.5 ($(_glimmer_docker && echo Docker || echo native))" ;;
+                    esac
                 else
                     echo "  mode              : $([ "${GPU_MODE:-0}" = "1" ] && echo GPU || { [ "${AMD_IGPU_MODE:-0}" = "1" ] && echo "AMD iGPU (Vulkan)" || echo CPU; })"
                 fi

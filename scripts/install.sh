@@ -449,8 +449,8 @@ fi
 # Step counts vary by role. We keep numbering stable per-role rather than
 # printing "skipped" lines — cleaner UX.
 case "$OPENMONO_ROLE" in
-    full)      TOTAL_STEPS=8 ;;
-    inference) TOTAL_STEPS=7 ;;  # skip step 5 (code-review-graph)
+    full)      TOTAL_STEPS=9 ;;
+    inference) TOTAL_STEPS=8 ;;  # skip step 5 (code-review-graph)
     agent)     TOTAL_STEPS=5 ;;  # skip steps 4, 6, 8 (model, GPU, start llama)
 esac
 
