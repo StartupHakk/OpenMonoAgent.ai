@@ -440,7 +440,7 @@ if [ -n "$INSTALL_DIR" ] && [ -d "$INSTALL_DIR/docker" ] && command -v docker &>
         ok "Compose stack torn down"
 
         # Belt-and-suspenders: containers named explicitly in the compose file.
-        for c in llama-server openmono-agent openmono-gateway openmono-searxng openmono-scrapling openmono-host-bridge; do
+        for c in llama-server llama-server-glimmer-gpu1 openmono-agent openmono-gateway openmono-searxng openmono-scrapling openmono-host-bridge; do
             if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$c"; then
                 info "Force-removing leftover container: $c"
                 do_run docker rm -f "$c"
@@ -634,6 +634,28 @@ if [ -f "$INSTALL_DIR/scripts/strata.sh" ]; then
         info "Stopping Strata inference server..."
         bash "$INSTALL_DIR/scripts/strata.sh" stop || warn "Strata stop hit an issue — stop it manually (see docs/STRATA.md)"
     fi
+fi
+
+# Host-native Glimmer (macOS Metal, or a Linux install made before Glimmer moved
+# into Docker) runs llama-server outside Docker. Stop it even when the current
+# configuration no longer selects Glimmer, or a reinstall fails with
+# "couldn't bind HTTP server socket" on the inference port. Uses the pidfiles
+# and the Glimmer binary/weights on the command line; other llama-server
+# processes and containers are left alone.
+if [ -n "$INSTALL_DIR" ] && [ -f "$INSTALL_DIR/scripts/glimmer.sh" ]; then
+    if [ "$DRY_RUN" = "1" ]; then
+        printf "  [dry-run] bash %s/scripts/glimmer.sh stop-host\n" "$INSTALL_DIR"
+    else
+        info "Stopping any host-native Glimmer llama-server..."
+        bash "$INSTALL_DIR/scripts/glimmer.sh" stop-host || warn "Could not stop host-native Glimmer — stop it manually"
+    fi
+elif [ -f "$HOME/.openmono/glimmer.pid" ]; then
+    _gl_pid="$(cat "$HOME/.openmono/glimmer.pid" 2>/dev/null || true)"
+    if [ -n "$_gl_pid" ] && kill -0 "$_gl_pid" 2>/dev/null; then
+        info "Stopping host-native Glimmer llama-server (pid $_gl_pid)..."
+        do_run kill "$_gl_pid" || true
+    fi
+    rm -f "$HOME/.openmono/glimmer.pid" "$HOME/.openmono/glimmer-gpu1.pid"
 fi
 
 next_step "Removing $HOME/.openmono/ state"

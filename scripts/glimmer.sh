@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # OpenMonoAgent.ai Muse Glimmer 1.5 30B serve path.
-# Native llama-server at the pinned commit, because DFlash-2 needs
-# --spec-type draft-dflash2. Production bind is loopback and a key is required
-# for a non-loopback bind, matching the rest of the repo.
+# Linux serves it from the upstream llama.cpp server image in Docker Compose
+# (write-override generates docker/docker-compose.override.yml); macOS keeps a
+# host-native Metal llama-server built at the pinned commit, because DFlash-2
+# needs --spec-type draft-dflash2. Production bind is loopback and a key is
+# required for a non-loopback bind, matching the rest of the repo.
 #
 #   glimmer.sh decide|detect|fetch|build|print-cmd|serve|stop|status|logs
+#   glimmer.sh runtime|print-override|write-override   Docker runtime helpers
+#   glimmer.sh stop-host      stop any host-native Glimmer llama-server
 #   glimmer.sh rocm-guard     refuse ROCm when CWSR is on and MES is below 150
-#   glimmer.sh prepare        fetch weights and build llama-server
+#   glimmer.sh prepare        fetch weights (and build llama-server on macOS)
 #
 # Vision: the mmproj projector is downloaded and loaded with --mmproj by default.
 # Turn it off with --no-vision, OPENMONO_VISION_ENABLED=0, or --vision=off at setup
@@ -43,6 +47,15 @@ resolve_port() {
 }
 PORT="$(resolve_port)"
 HOST="${STRATA_HOST:-${INFERENCE_BIND:-127.0.0.1}}"
+# Host-native fallback on Linux (GLIMMER_RUNTIME=native): a loopback-only bind is
+# unreachable from the Caddy gateway container, whose host.docker.internal maps to
+# the docker bridge address, and answers 502. Bind all interfaces there instead.
+# Only with a key: a non-loopback bind without one is refused. macOS keeps
+# loopback (Docker Desktop reaches host loopback).
+if [[ -z "${STRATA_HOST:-}${INFERENCE_BIND:-}" && "${GLIMMER_RUNTIME:-}" == "native" && "$(uname -s 2>/dev/null)" == "Linux" ]] \
+    && { [[ -n "${GLIMMER_API_KEY_FILE:-${QWEN4_API_KEY_FILE:-}}" ]] || grep -qE '^LLAMA_API_KEY=[^[:space:]]' "$REPO_DIR/docker/.env" 2>/dev/null || [[ -s "$STATE_DIR/glimmer.key" ]]; }; then
+    HOST="0.0.0.0"
+fi
 PIDFILE="$STATE_DIR/glimmer.pid"
 PIDFILE2="$STATE_DIR/glimmer-gpu1.pid"
 LOG="$STATE_DIR/logs/glimmer.log"
@@ -419,6 +432,322 @@ build_args() {
     return 0
 }
 
+# ── Runtime: Docker Compose on Linux, host-native llama-server on macOS ──────
+# Linux serves Glimmer from the upstream llama.cpp server images pinned at or
+# past the validated build (b13547), so the container lifecycle (logs -f, stop,
+# start, status, uninstall, restart policy) is the same as the other Docker
+# llama-server backends and nothing is compiled on the host. macOS keeps the
+# host-native Metal build. GLIMMER_RUNTIME=docker|native overrides (tests).
+DOCKER_DIR="$REPO_DIR/docker"
+OVERRIDE_FILE="$DOCKER_DIR/docker-compose.override.yml"
+GLIMMER_DOCKER_BUILD="${GLIMMER_DOCKER_BUILD:-b13559}"
+GLIMMER_IMAGE_VULKAN="ghcr.io/ggml-org/llama.cpp:server-vulkan-${GLIMMER_DOCKER_BUILD}"
+# The CUDA 12 image: its default arch list keeps 70-virtual PTX, so Volta runs
+# on it. The CUDA 13 images (server-cuda13) start at 75 and drop Volta.
+GLIMMER_IMAGE_CUDA="ghcr.io/ggml-org/llama.cpp:server-cuda-${GLIMMER_DOCKER_BUILD}"
+GPU1_CONTAINER="llama-server-glimmer-gpu1"
+
+glimmer_runtime() {
+    case "${GLIMMER_RUNTIME:-}" in
+        docker|native) printf '%s' "$GLIMMER_RUNTIME"; return ;;
+    esac
+    if [[ "$(uname -s 2>/dev/null)" == "Darwin" ]]; then printf 'native'; else printf 'docker'; fi
+}
+
+docker_image() {
+    if [[ -n "${GLIMMER_LLAMA_IMAGE:-}" ]]; then printf '%s' "$GLIMMER_LLAMA_IMAGE"; return; fi
+    if [[ "$(profile_id)" == "7940hs-vulkan" ]]; then printf '%s' "$GLIMMER_IMAGE_VULKAN"; else printf '%s' "$GLIMMER_IMAGE_CUDA"; fi
+}
+
+compose_glimmer() {
+    ( cd "$DOCKER_DIR" && docker compose "$@" )
+}
+
+# Mirror docker/.env LLAMA_API_KEY into docker/.llama-api-key, the file the
+# llama_api_key compose secret mounts into llama-server and the Caddy gateway.
+sync_key_file() {
+    if ! declare -F om_llama_key_file_sync >/dev/null 2>&1; then
+        # shellcheck source=scripts/lib/llama-key.sh
+        source "$SCRIPT_DIR/lib/llama-key.sh"
+    fi
+    om_llama_key_file_sync "$DOCKER_DIR" || warn "Could not sync docker/.llama-api-key from LLAMA_API_KEY"
+}
+
+# llama-server arguments for the compose override, container paths, one per line.
+docker_command_lines() {
+    local ctx slots n draft kv effort
+    ctx="$(profile '.server.context')"
+    slots="$(profile '.server.parallel_slots')"
+    n="$(profile '.server.ngl')"
+    draft="$(profile '.server.spec_draft_n_max')"
+    kv="$(profile '.server.kv')"
+    printf '%s\n' --model "/models/$(weights_name)" \
+        --model-draft "/models/$(drafter_name)" \
+        --spec-type draft-dflash2 --spec-draft-n-max "$draft" \
+        --alias muse-glimmer-1.5-ud-q4kxl --host 0.0.0.0 --port 7474 \
+        -ngl "$n" -c "$ctx" -np "$slots" -fa on --jinja
+    if [[ "$kv" == "q8_0" ]]; then
+        printf '%s\n' -ctk q8_0 -ctv q8_0
+    fi
+    if [[ "$(profile '.server.kv_unified')" == "true" ]]; then
+        printf '%s\n' --kv-unified
+    fi
+    if [[ "$(profile '.server.ubatch')" != "null" && -n "$(profile '.server.ubatch')" ]]; then
+        printf '%s\n' -ub "$(profile '.server.ubatch')" -b "$(profile '.server.batch')"
+    fi
+    printf '%s\n' --temp 1.0 --top-p 0.95 --top-k 64 --min-p 0.0
+    effort="$(profile '.client.reasoning_effort')"
+    [[ -n "${OPENMONO_REASONING_EFFORT:-}" ]] && effort="$OPENMONO_REASONING_EFFORT"
+    [[ -n "$effort" && "$effort" != "null" ]] && printf '%s\n' --reasoning-effort "$effort"
+    if vision_enabled; then
+        if [[ -f "$(mmproj_path)" || "${GLIMMER_PRINT_ONLY:-0}" == "1" ]]; then
+            printf '%s\n' --mmproj "/models/$(mmproj_name)"
+        else
+            warn "Vision projector missing at $(mmproj_path); starting without --mmproj. Run: bash scripts/glimmer.sh fetch"
+        fi
+    fi
+    return 0
+}
+
+# Device access and profile environment for one service. $1 = GPU index for a
+# replica, empty for a single server that may use every GPU.
+docker_device_lines() {
+    local gpu="${1:-}" id env_json k v
+    id="$(profile_id)"
+    if [[ "$id" == "7940hs-vulkan" ]]; then
+        cat <<'YAML'
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "44"
+      - "109"
+    shm_size: "4gb"
+YAML
+    fi
+    printf '    environment:\n'
+    printf '      - LD_LIBRARY_PATH=/app\n'
+    printf '      - LLAMA_ARG_API_KEY_FILE=/run/secrets/llama_api_key\n'
+    if [[ "$id" == "7940hs-vulkan" ]]; then
+        printf '      - GGML_VULKAN_DEVICE=0\n'
+        printf '      - RADV_PERFTEST=compute\n'
+    else
+        printf '      - NVIDIA_DRIVER_CAPABILITIES=compute,utility\n'
+    fi
+    env_json="$(jq -c --arg id "$id" '.profiles[] | select(.id==$id) | .env // {}' "$PROFILES")"
+    while IFS=$'\t' read -r k v; do
+        [[ -n "$k" ]] && printf '      - %s=%s\n' "$k" "$v"
+    done < <(jq -r 'to_entries[] | [.key, .value] | @tsv' <<<"$env_json")
+    if [[ "$id" != "7940hs-vulkan" && -z "$gpu" ]]; then
+        cat <<'YAML'
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+YAML
+    elif [[ "$id" != "7940hs-vulkan" ]]; then
+        cat <<YAML
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${gpu}"]
+              capabilities: [gpu]
+YAML
+    fi
+}
+
+docker_models_volume_lines() {
+    # The base compose file mounts ../models at /models. A custom models
+    # directory replaces that mount.
+    if [[ "$MODEL_DIR" != "$REPO_DIR/models" ]]; then
+        printf '    volumes: !override\n      - %s:/models:ro\n' "$MODEL_DIR"
+    fi
+}
+
+# Prints docker-compose.override.yml for the selected Glimmer profile.
+cmd_print_override() {
+    local id image replicas
+    id="$(profile_id)"
+    image="$(docker_image)"
+    replicas="$(replica_count)"
+    cat <<YAML
+# Muse Glimmer 1.5 30B configuration (generated by scripts/glimmer.sh, profile ${id})
+# Linux serves Glimmer from the upstream llama.cpp server image in Docker Compose.
+# Regenerated by setup and by each start, so vision on/off and the profile stay current.
+services:
+  llama-server:
+    image: \${LLAMA_IMAGE:-${image}}
+    restart: unless-stopped
+    command:
+$(docker_command_lines | sed 's/^/      - /')
+YAML
+    docker_device_lines "$([[ "$replicas" == "2" ]] && echo 0)"
+    docker_models_volume_lines
+    printf '    secrets:\n      - llama_api_key\n'
+    if [[ "$replicas" == "2" ]]; then
+        cat <<YAML
+  # Second replica on GPU 1, published on INFERENCE_PORT+10. The agent and the
+  # gateway use the GPU 0 replica (llama-server).
+  llama-server-gpu1:
+    image: \${LLAMA_IMAGE:-${image}}
+    container_name: ${GPU1_CONTAINER}
+    profiles: ["full", "server"]
+    restart: unless-stopped
+    command:
+$(docker_command_lines | sed 's/^/      - /')
+YAML
+        docker_device_lines 1
+        if [[ "$MODEL_DIR" == "$REPO_DIR/models" ]]; then
+            printf '    volumes:\n      - ../models:/models:ro\n'
+        else
+            docker_models_volume_lines
+        fi
+        cat <<YAML
+    ports:
+      - "\${INFERENCE_BIND:-127.0.0.1}:$((PORT + 10)):7474"
+    secrets:
+      - llama_api_key
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:7474/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+YAML
+    fi
+}
+
+cmd_write_override() {
+    local out="${1:-$OVERRIDE_FILE}" tmp
+    mkdir -p "$(dirname "$out")"
+    tmp="$(mktemp "${out}.tmp.XXXXXX")"
+    if cmd_print_override > "$tmp"; then
+        mv "$tmp" "$out"
+        info "Wrote $out (profile $(profile_id), image $(docker_image))"
+    else
+        rm -f "$tmp"
+        die "Could not write $out"
+    fi
+}
+
+docker_services() {
+    printf 'llama-server'
+    [[ "$(replica_count)" == "2" ]] && printf ' llama-server-gpu1'
+}
+
+docker_wait_healthy() {
+    local i port2
+    port2="$((PORT + 10))"
+    for i in $(seq 1 150); do
+        if health_ok "$PORT"; then
+            if [[ "$(replica_count)" != "2" ]] || health_ok "$port2"; then
+                info "Ready"
+                return 0
+            fi
+        fi
+        sleep 2
+    done
+    compose_glimmer logs --tail 20 $(docker_services) >&2 || true
+    die "Glimmer llama-server container did not become healthy in 5 minutes. See: openmono logs"
+}
+
+cmd_docker_serve() {
+    local -a svcs
+    command -v docker >/dev/null 2>&1 || die "docker is required for Glimmer on Linux"
+    if muse_inference_running; then
+        die "Do not start llama.cpp Vulkan while muse-inference is running on the same iGPU. Stop muse-inference first."
+    fi
+    [[ -f "$(model_path)" ]] || die "No model at $(model_path). Run: bash scripts/glimmer.sh fetch"
+    [[ -f "$(drafter_path)" ]] || die "No drafter at $(drafter_path). Run: bash scripts/glimmer.sh fetch"
+    # A host-native Glimmer left over from an older install would hold the port.
+    stop_host_native quiet
+    sync_key_file
+    cmd_write_override "$OVERRIDE_FILE" >&2
+    read -r -a svcs <<<"$(docker_services)"
+    compose_glimmer pull "${svcs[@]}" >/dev/null 2>&1 || warn "Could not pull the Glimmer image; trying the local copy"
+    compose_glimmer up -d "${svcs[@]}" || die "docker compose up failed for ${svcs[*]}"
+    info "Started Glimmer in Docker (${svcs[*]}) on port ${PORT}"
+    docker_wait_healthy
+}
+
+cmd_docker_stop() {
+    local -a svcs=(llama-server)
+    if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+        docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$GPU1_CONTAINER" && svcs+=(llama-server-gpu1)
+        compose_glimmer stop "${svcs[@]}" >/dev/null 2>&1 || true
+    fi
+    stop_host_native quiet
+    info "Stopped"
+}
+
+cmd_docker_status() {
+    local port2="$((PORT + 10))"
+    printf '[glimmer] Docker llama-server (profile %s): %s\n' "$(profile_id)" "$(health_ok "$PORT" && echo "healthy on port ${PORT}" || echo "not healthy on port ${PORT}")"
+    if command -v docker >/dev/null 2>&1; then
+        compose_glimmer ps $(docker_services) 2>/dev/null || true
+    fi
+    if [[ "$(replica_count)" == "2" ]]; then
+        printf '[glimmer] GPU 1 replica: %s\n' "$(health_ok "$port2" && echo "healthy on port ${port2}" || echo "not healthy on port ${port2}")"
+    fi
+}
+
+cmd_docker_logs() {
+    compose_glimmer logs -f --tail "${2:-100}" $(docker_services)
+}
+
+# Stop host-native Glimmer llama-server processes: the pidfiles first, then any
+# llama-server started from the Glimmer source build directory or loading the
+# Glimmer weights outside a container. Safe when nothing runs, and never touches
+# other llama-server processes or a container's llama-server.
+host_native_glimmer_pids() {
+    local f pid cmd
+    for f in "$PIDFILE" "$PIDFILE2" "$HOME/.openmono/glimmer.pid" "$HOME/.openmono/glimmer-gpu1.pid"; do
+        if [[ -f "$f" ]]; then
+            pid="$(cat "$f" 2>/dev/null || true)"
+            if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+                cmd="$(process_cmdline "$pid")"
+                if [[ -z "$cmd" || "$cmd" == *llama-server* ]]; then printf '%s\n' "$pid"; fi
+            fi
+        fi
+    done
+    while IFS= read -r pid; do
+        [[ "$pid" =~ ^[0-9]+$ ]] || continue
+        cmd="$(process_cmdline "$pid")"
+        [[ "$cmd" == *llama-server* ]] || continue
+        if [[ "$cmd" == *"$SRC_DIR/"* || "$cmd" == *llama.cpp-glimmer-src* || "$cmd" == *"$(weights_name)"* ]]; then
+            # A container's llama-server loads /models/<weights>; leave it to compose.
+            if [[ "$cmd" == *" /models/$(weights_name)"* && "$MODEL_DIR" != "/models" ]]; then continue; fi
+            if [[ -r "/proc/$pid/cgroup" ]] && grep -qE 'docker|containerd|libpod' "/proc/$pid/cgroup" 2>/dev/null; then continue; fi
+            printf '%s\n' "$pid"
+        fi
+    done < <(llama_server_pids)
+}
+
+stop_host_native() {
+    local quiet="${1:-}" pid i alive
+    local -a pids=()
+    mapfile -t pids < <(host_native_glimmer_pids | sort -un)
+    for pid in ${pids[@]+"${pids[@]}"}; do
+        [[ "$quiet" == "quiet" ]] || info "Stopping host-native Glimmer llama-server (pid $pid)"
+        kill "$pid" 2>/dev/null || true
+    done
+    for i in $(seq 1 20); do
+        alive=0
+        for pid in ${pids[@]+"${pids[@]}"}; do kill -0 "$pid" 2>/dev/null && alive=1; done
+        [[ "$alive" == "0" ]] && break
+        sleep 0.5
+    done
+    for pid in ${pids[@]+"${pids[@]}"}; do kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true; done
+    rm -f "$PIDFILE" "$PIDFILE2"
+    [[ "$STATE_DIR" == "$HOME/.openmono" ]] || rm -f "$HOME/.openmono/glimmer.pid" "$HOME/.openmono/glimmer-gpu1.pid"
+    if [[ ${#pids[@]} -gt 0 && "$quiet" != "quiet" ]]; then info "Stopped ${#pids[@]} host-native Glimmer process(es)"; fi
+    return 0
+}
+
 prepare_run() {
     local kf
     kf="$(key_file)"
@@ -578,10 +907,24 @@ cmd_status() {
     fi
 }
 
-cmd_logs() { tail -n "${2:-100}" "$LOG" 2>/dev/null || info "no log yet"; }
+cmd_logs() {
+    if [[ "$(glimmer_runtime)" == "docker" ]]; then
+        cmd_docker_logs "$@"
+        return
+    fi
+    # Follow like docker compose logs -f; `openmono logs -f` passes -f through.
+    local lines=100 a
+    for a in "$@"; do [[ "$a" =~ ^[0-9]+$ ]] && lines="$a"; done
+    [[ -f "$LOG" ]] || { info "no log yet"; return 0; }
+    tail -n "$lines" -f "$LOG"
+}
 
 cmd_prepare() {
     cmd_fetch
+    if [[ "$(glimmer_runtime)" == "docker" ]]; then
+        info "Linux serves Glimmer from the Docker image $(docker_image); no host build"
+        return 0
+    fi
     cmd_build
 }
 
@@ -654,11 +997,16 @@ case "${1:-help}" in
     build)      cmd_build ;;
     prepare)    cmd_prepare ;;
     print-cmd)  cmd_print_cmd ;;
+    runtime)    glimmer_runtime; printf '\n' ;;
+    print-override) GLIMMER_PRINT_ONLY=1; cmd_print_override ;;
+    write-override) shift; cmd_write_override "$@" ;;
     print-cmake) cmd_print_cmake ;;
     print-cudaflags) shift; cuda_flags_with_amx_guard "${1:-0}"; printf "\n" ;;
-    serve|start) shift; cmd_serve "$@" ;;
-    stop)       cmd_stop ;;
-    status)     cmd_status ;;
+    serve|start) shift
+                if [[ "$(glimmer_runtime)" == "docker" ]]; then cmd_docker_serve "$@"; else cmd_serve "$@"; fi ;;
+    stop)       if [[ "$(glimmer_runtime)" == "docker" ]]; then cmd_docker_stop; else cmd_stop; fi ;;
+    stop-host)  stop_host_native ;;
+    status)     if [[ "$(glimmer_runtime)" == "docker" ]]; then cmd_docker_status; else cmd_status; fi ;;
     logs)       cmd_logs "$@" ;;
     rocm-guard) cmd_rocm_guard ;;
     rocm-recipe) cmd_rocm_recipe ;;

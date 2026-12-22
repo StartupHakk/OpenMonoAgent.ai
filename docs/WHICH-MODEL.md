@@ -29,6 +29,12 @@ Muse Glimmer 1.5 30B takes image input. Setup downloads `mmproj-Muse-Glimmer-1.5
 
 Vision is on by default on every Glimmer profile. The projector adds about 1.6 GB of VRAM or shared memory, and each image adds visual tokens (up to 4,096 per image) to the KV cache. Turn it off with `OPENMONO_VISION_ENABLED=0 openmono setup --model=glimmer` or `openmono setup --model=glimmer --vision=off`: setup then skips the projector download, starts the server without `--mmproj`, and writes `OPENMONO_VISION_ENABLED=0` to `docker/.env` and `inference.vision_enabled: false` to `settings.json`. For a one-off start without the projector, run `bash scripts/glimmer.sh serve --no-vision` (or `print-cmd --no-vision`). A Glimmer install made before vision was added recorded `OPENMONO_VISION_ENABLED=0`; it stays text-only until setup runs again or `OPENMONO_VISION_ENABLED=1` is set and the projector is fetched with `bash scripts/glimmer.sh fetch`.
 
+## How Glimmer runs
+
+On Linux, setup serves Muse Glimmer 1.5 30B from the upstream llama.cpp server image in Docker Compose, the same `llama-server` service as the other Docker models: `ghcr.io/ggml-org/llama.cpp:server-vulkan-b13559` on the Radeon 780M, and `ghcr.io/ggml-org/llama.cpp:server-cuda-b13559` on NVIDIA cards. Build b13559 is newer than the validated b13547 and includes DFlash-2 and Glimmer 1.5 vision. The CUDA image is the CUDA 12 build, which keeps Volta (SM70) support; the CUDA 13 images (`server-cuda13`) do not. Setup writes `docker/docker-compose.override.yml` with the profile's command: weights, DFlash-2 drafter, draft depth, context, slots, KV cache type, flash attention, jinja, reasoning effort, and `--mmproj` when vision is on. `openmono start`, `stop`, `restart`, `status`, `logs -f` and `uninstall` manage the container, which restarts with `unless-stopped`. On the two-GPU Volta profile a second container serves GPU 1 on the inference port plus 10.
+
+On macOS, Glimmer keeps the host-native llama-server built for Metal at the pinned commit.
+
 ## Why Glimmer is not used on 8 to 16 GB cards
 
 Muse Glimmer 1.5 is a dense model. llama.cpp reports `n_expert = 0`. Every layer has to run on the GPU. The UD-Q4_K_XL weights are 15,686,273,120 bytes. With the DFlash-2 drafter and a 131K q8_0 KV cache, the 24 GB sweep measured 18,037 MiB idle VRAM, which is above a 16 GB card.

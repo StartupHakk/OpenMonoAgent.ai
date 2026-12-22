@@ -115,7 +115,7 @@ else DOCKER_ENV_BAK=created; fi
 printf 'INFERENCE_BACKEND=glimmer\nINFERENCE_PORT=7599\n' > "$REPO/docker/.env"
 H="$T/h8"; mkdir -p "$H/.openmono"
 out="$(env -u INFERENCE_PORT HOME="$H" bash "$REPO/openmono" status 2>&1 || true)"
-grep -q 'not running on port 7599' <<<"$out" \
+grep -qE '(not running|not healthy) on port 7599' <<<"$out" \
     && ok "B3 openmono passes docker/.env INFERENCE_PORT=7599 to glimmer.sh" \
     || bad "B3 openmono status: $(grep -i 'port' <<<"$out" | head -3 | tr '\n' ' ')"
 
@@ -204,7 +204,7 @@ EOF
 chmod +x "$T/fakebin/sha256sum"
 W="$(jq -r '.artifacts.weights.name' "$REPO/scripts/glimmer-profiles.json")"; DR="$(jq -r '.artifacts.drafter.name' "$REPO/scripts/glimmer-profiles.json")"
 touch "$T/mv/$W" "$T/mv/$DR"
-serve_once() { rm -f "$T/argv.log"; vrun "$@" GLIMMER_ARGV_LOG="$T/argv.log" GLIMMER_LLAMA_BINARY="$T/llama-server" \
+serve_once() { rm -f "$T/argv.log"; vrun GLIMMER_RUNTIME=native "$@" GLIMMER_ARGV_LOG="$T/argv.log" GLIMMER_LLAMA_BINARY="$T/llama-server" \
     timeout 60 bash "$REPO/scripts/glimmer.sh" serve --foreground >"$T/serve.out" 2>"$T/serve.err"; tr '\n' ' ' < "$T/argv.log" 2>/dev/null; }
 rm -f "$T/mv/$MMPROJ"
 got="$(serve_once)"
@@ -236,7 +236,7 @@ vrun OPENMONO_VISION_ENABLED=0 PATH="$T/fakebin:$PATH" CURL_LOG="$T/curl.log" ba
 grep -q "/$MMPROJ$" "$T/curl.log" && bad "vision: fetch downloaded mmproj with vision off" || ok "vision: fetch skips the mmproj when vision is off"
 
 # install.sh records the Glimmer vision choice (default on, explicit off honored).
-grep -q 'OPENMONO_VISION_ENABLED=%s\\n" "${INFERENCE_PORT:-7474}" "${PARALLEL_SLOTS:-1}" "${INFERENCE_PORT:-7474}" "${_glimmer_vision:-1}"' "$REPO/scripts/install.sh" \
+grep -q 'OPENMONO_VISION_ENABLED=%s\\n" "${INFERENCE_PORT:-7474}" "${PARALLEL_SLOTS:-1}" "$_glimmer_upstream" "${_glimmer_vision:-1}"' "$REPO/scripts/install.sh" \
     && ok "vision: install.sh writes the Glimmer OPENMONO_VISION_ENABLED choice (default 1)" \
     || bad "vision: install.sh Glimmer docker/.env vision line not updated"
 grep -q 'OPENMONO_VISION_ENABLED=0\\n" "${INFERENCE_PORT:-7474}"' "$REPO/scripts/install.sh" \

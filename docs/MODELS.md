@@ -275,6 +275,8 @@ Harness: OpenMonoAgent.ai
 
 The December 2026 default on a Ryzen 9 7940HS brick with 32 GB RAM is Muse Glimmer 1.5 30B UD-Q4_K_XL plus the DFlash-2 Q4_K_M drafter on llama.cpp Vulkan RADV, draft depth 7, 32K context, flash attention on, effort medium. LiveCodeBench 4 of 4 and Other Accuracy 12 of 12. Decode 15.2 tok/s on real tasks. Caveat: one run per configuration, 32K context only, and the 24-task gauntlet was not run on this hardware.
 
+On Linux, Glimmer runs in the Docker `llama-server` container from `ghcr.io/ggml-org/llama.cpp:server-vulkan-b13559` (NVIDIA profiles use `server-cuda-b13559`, the CUDA 12 image that keeps Volta support). macOS keeps a host-native Metal build. See [Which model for my hardware](WHICH-MODEL.md#how-glimmer-runs).
+
 The previous Qwen4 Vulkan rows remain available with `--qwen4-profile=7940hs-vulkan-iq4` or `--qwen4-profile=7940hs-vulkan`.
 
 ROCm muse-inference is the second engine. See [Which model for my hardware](WHICH-MODEL.md).

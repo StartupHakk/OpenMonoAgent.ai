@@ -4,8 +4,11 @@
     "Harness: OpenMonoAgent.ai. Q4 is the weight ceiling. UD-Q4_K_XL is the top pick.",
     "q8_0 below is a KV cache type, not a model quant.",
     "llama.cpp commit f8de65784b4bce0bf7e1782e15daa7f7e19c11aa (build b13547) is the pin",
-    "validated on the Glimmer tiers. Docker images older than that pin do not expose",
-    "--spec-type draft-dflash2, so these rows serve a native llama-server build.",
+    "validated on the Glimmer tiers. Linux serves these rows from the upstream Docker",
+    "images ghcr.io/ggml-org/llama.cpp:server-vulkan-b13559 and :server-cuda-b13559",
+    "(revision 6a72ead, after b13547, with draft-dflash2 and Glimmer vision). The CUDA",
+    "image is the CUDA 12 build, which keeps Volta SM70. macOS serves a native Metal",
+    "llama-server build at the pinned commit.",
     "Ryzen 9 7940HS bricks have 32 GB RAM."
   ],
   "schema": 1,

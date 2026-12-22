@@ -368,7 +368,15 @@ _desired_endpoint() {
 _caddy_upstream() {
     local port="$1"
     case "$(_backend)" in
-        strata|glimmer|native-metal) printf 'host.docker.internal:%s' "$port" ;;
+        strata|native-metal)         printf 'host.docker.internal:%s' "$port" ;;
+        glimmer)
+            # Linux Glimmer serves from the llama-server container; macOS keeps
+            # host-native llama-server (Metal) behind the host upstream.
+            if [[ "$(uname -s)" == "Darwin" || "${GLIMMER_RUNTIME:-}" == "native" ]]; then
+                printf 'host.docker.internal:%s' "$port"
+            else
+                printf 'llama-server:7474'
+            fi ;;
         *)                           printf 'llama-server:7474' ;;
     esac
 }

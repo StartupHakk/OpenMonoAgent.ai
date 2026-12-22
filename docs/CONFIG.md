@@ -124,7 +124,7 @@ for `--load-mode ${LLAMA_LOAD_MODE:-none}`, or the saved Qwen4 780M row's mode,
 after a timestamped `.bak` copy beside it; Prism and unknown builds are left
 alone.)
 
-On the Radeon 780M, the December 2026 default on a Ryzen 9 7940HS brick with 32 GB RAM is Muse Glimmer 1.5 30B on native llama.cpp Vulkan RADV. The opt-in Qwen4 780M rows load the model with `--load-mode mmap --lazy-mode on`, as measured. Stock Qwen on the iGPU uses `none` (the old `--no-mmap`). To change it, set `LLAMA_LOAD_MODE` in `docker/.env` (`none` or `mmap`; llama.cpp b10875 and newer).
+On the Radeon 780M, the December 2026 default on a Ryzen 9 7940HS brick with 32 GB RAM is Muse Glimmer 1.5 30B on llama.cpp Vulkan RADV, served from the upstream Docker image on Linux. The opt-in Qwen4 780M rows load the model with `--load-mode mmap --lazy-mode on`, as measured. Stock Qwen on the iGPU uses `none` (the old `--no-mmap`). To change it, set `LLAMA_LOAD_MODE` in `docker/.env` (`none` or `mmap`; llama.cpp b10875 and newer).
 
 **New default model:**
 

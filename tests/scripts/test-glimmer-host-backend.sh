@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Glimmer is a host-native backend: apply_settings must keep it, and openmono
-# start/stop/endpoint rewrite must treat it like Strata. Also covers dual-replica
+# Glimmer keeps INFERENCE_BACKEND=glimmer through apply_settings. On Linux it
+# serves from the Docker llama-server container; with GLIMMER_RUNTIME=native
+# (macOS Metal) openmono start/stop/endpoint rewrite treat it like Strata. Also covers dual-replica
 # health, CUDA arch selection, and the ROCm/Vulkan process guards.
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -47,8 +48,14 @@ got_backend="$(sed -n 's/^INFERENCE_BACKEND=//p' "$T/docker.env" | head -1)"
 got_upstream="$(sed -n 's/^LLAMA_UPSTREAM=//p' "$T/docker.env" | head -1)"
 [[ "$got_backend" == "glimmer" ]] && ok "apply_settings keeps INFERENCE_BACKEND=glimmer" \
     || bad "apply_settings backend=$got_backend"
-[[ "$got_upstream" == "host.docker.internal:7474" ]] && ok "apply_settings sets LLAMA_UPSTREAM=host.docker.internal:7474" \
+[[ "$got_upstream" == "llama-server:7474" ]] && ok "apply_settings sets Linux Glimmer LLAMA_UPSTREAM=llama-server:7474 (Docker)" \
     || bad "apply_settings upstream=$got_upstream"
+HOME="$T/home" OPENMONO_STATE_DIR="$T/state" OPENMONO_SETTINGS_FILE="$T/settings.json" \
+    OPENMONO_DOCKER_ENV="$T/docker.env" GLIMMER_RUNTIME=native bash "$REPO/scripts/apply_settings.sh" --apply --quiet
+got_upstream="$(sed -n 's/^LLAMA_UPSTREAM=//p' "$T/docker.env" | head -1)"
+[[ "$got_upstream" == "host.docker.internal:7474" ]] && ok "apply_settings keeps host-native Glimmer upstream host.docker.internal:7474" \
+    || bad "native apply_settings upstream=$got_upstream"
+sed -i 's/^LLAMA_UPSTREAM=.*/LLAMA_UPSTREAM=llama-server:7474/' "$T/docker.env"
 
 # Custom port survives.
 jq '.inference.port = 7488' "$T/settings.json" > "$T/settings.json.tmp" && mv "$T/settings.json.tmp" "$T/settings.json"
@@ -56,7 +63,7 @@ HOME="$T/home" OPENMONO_STATE_DIR="$T/state" OPENMONO_SETTINGS_FILE="$T/settings
     OPENMONO_DOCKER_ENV="$T/docker.env" bash "$REPO/scripts/apply_settings.sh" --apply --quiet
 got_upstream="$(sed -n 's/^LLAMA_UPSTREAM=//p' "$T/docker.env" | head -1)"
 got_backend="$(sed -n 's/^INFERENCE_BACKEND=//p' "$T/docker.env" | head -1)"
-[[ "$got_backend" == "glimmer" && "$got_upstream" == "host.docker.internal:7488" ]] \
+[[ "$got_backend" == "glimmer" && "$got_upstream" == "llama-server:7474" ]] \
     && ok "apply_settings keeps glimmer on a custom port" \
     || bad "custom port backend=$got_backend upstream=$got_upstream"
 
@@ -114,7 +121,7 @@ echo "$HEALTH1_PID" > "$T/gstate/glimmer-gpu1.pid"
 cat > "$T/decision-volta.json" <<'EOF'
 {"profile_id":"2x32gb","cuda_arch":"70","route":"GLIMMER_VOLTA_SM70"}
 EOF
-status_out="$(OPENMONO_STATE_DIR="$T/gstate" INFERENCE_PORT=17474 GLIMMER_DECISION_FILE="$T/decision-volta.json" \
+status_out="$(GLIMMER_RUNTIME=native OPENMONO_STATE_DIR="$T/gstate" INFERENCE_PORT=17474 GLIMMER_DECISION_FILE="$T/decision-volta.json" \
     bash "$REPO/scripts/glimmer.sh" status 2>&1)"
 grep -q 'port 17474' <<<"$status_out" && grep -q 'port 17484' <<<"$status_out" \
     && ok "dual Volta status reports PORT and PORT+10" \
@@ -153,7 +160,7 @@ chmod +x "$T/bin/muse-inference"
 "$T/bin/muse-inference" serve >/dev/null 2>&1 &
 MUSE_PID=$!
 sleep 0.2
-if OPENMONO_STATE_DIR="$T/empty-state" bash "$REPO/scripts/glimmer.sh" serve >/tmp/glimmer-serve-muse.out 2>/tmp/glimmer-serve-muse.err; then
+if GLIMMER_RUNTIME=native OPENMONO_STATE_DIR="$T/empty-state" bash "$REPO/scripts/glimmer.sh" serve >/tmp/glimmer-serve-muse.out 2>/tmp/glimmer-serve-muse.err; then
     bad "Vulkan serve started while muse-inference was running"
 else
     grep -qi 'muse-inference' /tmp/glimmer-serve-muse.err \
@@ -208,7 +215,7 @@ chmod +x "$T/obin/docker"
 : > "$T/docker-stub.log"
 
 HOME="$T/ohome" PATH="$T/obin:$PATH" GLIMMER_STUB_LOG="$T/glimmer-stub.log" DOCKER_STUB_LOG="$T/docker-stub.log" \
-    OPENMONO_NATIVE=false bash "$REPO/openmono" start >/tmp/openmono-glimmer-start.out 2>/tmp/openmono-glimmer-start.err
+    GLIMMER_RUNTIME=native OPENMONO_NATIVE=false bash "$REPO/openmono" start >/tmp/openmono-glimmer-start.out 2>/tmp/openmono-glimmer-start.err
 start_rc=$?
 got_backend="$(sed -n 's/^INFERENCE_BACKEND=//p' "$REPO/docker/.env" | head -1)"
 got_upstream="$(sed -n 's/^LLAMA_UPSTREAM=//p' "$REPO/docker/.env" | head -1)"
@@ -219,7 +226,7 @@ grep -q 'glimmer.sh serve' "$T/glimmer-stub.log" && ok "openmono start serves gl
 grep -q 'llama-server' "$T/docker-stub.log" && bad "openmono start touched Docker llama-server" || ok "openmono start does not start Docker llama-server"
 
 HOME="$T/ohome" PATH="$T/obin:$PATH" GLIMMER_STUB_LOG="$T/glimmer-stub.log" DOCKER_STUB_LOG="$T/docker-stub.log" \
-    OPENMONO_NATIVE=false bash "$REPO/openmono" stop --llama >/tmp/openmono-glimmer-stop.out 2>/tmp/openmono-glimmer-stop.err
+    GLIMMER_RUNTIME=native OPENMONO_NATIVE=false bash "$REPO/openmono" stop --llama >/tmp/openmono-glimmer-stop.out 2>/tmp/openmono-glimmer-stop.err
 grep -q 'glimmer.sh stop' "$T/glimmer-stub.log" && ok "openmono stop --llama stops glimmer.sh" || bad "stop stub log: $(cat "$T/glimmer-stub.log")"
 grep -E 'compose stop .*llama-server|stop llama-server' "$T/docker-stub.log" \
     && bad "openmono stop included Docker llama-server" \
@@ -237,8 +244,11 @@ if [[ -z "$rewrite_src" ]]; then
 else
     rewritten="$(
         _inference_backend() { printf 'glimmer'; }
+        eval "$(sed -n '/^_glimmer_docker() {/,/^}/p;/^_glimmer_host_native() {/,/^}/p;/^_host_native_upstream() {/,/^}/p' "$REPO/openmono")"
+        _OPENMONO_OS=Linux
         _inference_port() { printf '7474'; }
         NATIVE_INFERENCE=false
+        GLIMMER_RUNTIME=native
         INFERENCE_PORT=7474
         cfg_endpoint="http://127.0.0.1:7474/v1"
         _rewrite() {

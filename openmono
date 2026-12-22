@@ -349,6 +349,28 @@ _inference_backend() {
     fi
 }
 
+# Glimmer runtime: Linux serves Muse Glimmer from the llama-server container
+# (Docker Compose, generated override); macOS keeps host-native llama-server
+# (Metal). GLIMMER_RUNTIME=docker|native overrides, as in scripts/glimmer.sh.
+_glimmer_docker() {
+    [[ "$(_inference_backend)" == "glimmer" ]] || return 1
+    case "${GLIMMER_RUNTIME:-}" in
+        docker) return 0 ;;
+        native) return 1 ;;
+    esac
+    [[ "$NATIVE_INFERENCE" == "true" || "$_OPENMONO_OS" == "Darwin" ]] && return 1
+    return 0
+}
+# True when Glimmer is the backend and serves host-native (macOS Metal).
+_glimmer_host_native() {
+    [[ "$(_inference_backend)" == "glimmer" ]] && ! _glimmer_docker
+}
+# True when the backend serves host-native behind the Caddy host upstream
+# (Strata, or Glimmer on macOS).
+_host_native_upstream() {
+    [[ "$(_inference_backend)" == "strata" ]] || _glimmer_host_native
+}
+
 # Port resolution: settings.json wins, then applied env, then 7474.
 _inference_port() {
     local p=""
@@ -403,9 +425,17 @@ _apply_llama_key_restart() {
         fi
     elif [[ "$(_inference_backend)" == "glimmer" ]]; then
         _apply_inference_settings
-        bash "$REPO_DIR/scripts/glimmer.sh" stop || true
-        bash "$REPO_DIR/scripts/glimmer.sh" serve || \
-            warn "Restart Glimmer manually: openmono restart"
+        _llama_key_prepare
+        if _glimmer_docker; then
+            # Docker Glimmer reads the key file through the compose secret;
+            # recreate so a changed key file is mounted fresh.
+            (cd "$DOCKER_DIR" && docker compose up -d --force-recreate llama-server) || \
+                warn "Restart Glimmer manually: openmono restart"
+        else
+            bash "$REPO_DIR/scripts/glimmer.sh" stop || true
+            bash "$REPO_DIR/scripts/glimmer.sh" serve || \
+                warn "Restart Glimmer manually: openmono restart"
+        fi
         if (cd "$DOCKER_DIR" && _compose ps --services 2>/dev/null | grep -q '^caddy$'); then
             (cd "$DOCKER_DIR" && _compose up -d --force-recreate caddy) || \
                 warn "Restart gateway manually: openmono restart"
@@ -421,7 +451,7 @@ _apply_llama_key_restart() {
     fi
 }
 
-# docker compose wrapper: on a host-native backend (Strata or Glimmer), layer
+# docker compose wrapper: on a host-native backend (Strata, or Glimmer on macOS), layer
 # docker-compose.strata.yml so the Caddy gateway fronts the host server
 # (host.docker.internal:7474) instead of the llama-server container.
 _compose() {
@@ -429,7 +459,7 @@ _compose() {
     _llama_key_prepare
     local backend
     backend="$(_inference_backend)"
-    if [[ ( "$backend" == "strata" || "$backend" == "glimmer" ) && -f "$DOCKER_DIR/docker-compose.strata.yml" ]]; then
+    if { [[ "$backend" == "strata" ]] || _glimmer_host_native; } && [[ -f "$DOCKER_DIR/docker-compose.strata.yml" ]]; then
         docker compose -f docker-compose.yml -f docker-compose.strata.yml "$@"
     else
         docker compose "$@"
@@ -1126,7 +1156,7 @@ cmd_start() {
         return 0
     fi
 
-    # Host-native backends: Strata, or Muse Glimmer on llama.cpp.
+    # Glimmer: Docker llama-server on Linux, host-native llama-server on macOS.
     if [[ "$(_inference_backend)" == "glimmer" ]]; then
         bash "$REPO_DIR/scripts/glimmer.sh" serve || return $?
         _start_web_services || true
@@ -1194,6 +1224,12 @@ _stop_inventory() {
             echo "  - Strata inference server (host-native). Stop with: openmono stop"
         else
             echo "  - Strata inference server: not running"
+        fi
+    elif _glimmer_docker; then
+        if _inference_curl -sf "http://localhost:${INFERENCE_PORT}/health" &>/dev/null; then
+            echo "  - llama-server (docker, Muse Glimmer) healthy on port ${INFERENCE_PORT}"
+        else
+            echo "  - llama-server (docker, Muse Glimmer): not responding"
         fi
     elif [[ "$(_inference_backend)" == "glimmer" ]]; then
         bash "$REPO_DIR/scripts/glimmer.sh" status || true
@@ -1309,7 +1345,7 @@ cmd_stop() {
         if [[ "$sel_llama" == "true" ]]; then
             OPENMONO_APPLIED_PORT="$(_applied_inference_port)" native_cmd_stop || { warn "native llama-server stop failed — continuing with containers."; rc=1; }
         fi
-    elif [[ "$backend" == "glimmer" ]]; then
+    elif [[ "$backend" == "glimmer" ]] && ! _glimmer_docker; then
         if [[ "$sel_llama" == "true" ]]; then
             bash "$REPO_DIR/scripts/glimmer.sh" stop || { warn "Glimmer stop failed. Continuing with containers."; rc=1; }
         fi
@@ -1334,7 +1370,10 @@ cmd_stop() {
         # Explicit service names bypass compose profile filtering, so every
         # selected service is stopped regardless of which profiles started it.
         local svcs=()
-        [[ "$sel_llama" == "true" && "$backend" != "strata" && "$backend" != "glimmer" ]] && svcs+=(llama-server)
+        [[ "$sel_llama" == "true" && "$backend" != "strata" ]] && { [[ "$backend" != "glimmer" ]] || _glimmer_docker; } && svcs+=(llama-server)
+        if [[ "$sel_llama" == "true" ]] && _glimmer_docker && docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx llama-server-glimmer-gpu1; then
+            svcs+=(llama-server-gpu1)
+        fi
         [[ "$sel_gateway" == "true" ]] && svcs+=(caddy)
         [[ "$sel_search" == "true" ]] && svcs+=(searxng)
         [[ "$sel_scraper" == "true" ]] && svcs+=(scrapling)
@@ -2100,7 +2139,7 @@ cmd_agent_sandbox() {
             source "$REPO_DIR/scripts/macos/inference.sh" 2>/dev/null || true
             native_load_config || exit 1
             native_ensure_running || exit 1
-        elif [[ "$(_inference_backend)" == "strata" || "$(_inference_backend)" == "glimmer" ]]; then
+        elif _host_native_upstream; then
             # Host-native backend: cmd_start already handled this.
             true
         else
@@ -2158,7 +2197,7 @@ cmd_agent_sandbox() {
         [[ "$_ep" == */* ]] && _path="/${_ep#*/}"
         _port="${_host_port##*:}"
         [[ "$_port" == "$_host_port" ]] && _port=""   # no explicit port
-        if [[ "$(_inference_backend)" == "strata" || "$(_inference_backend)" == "glimmer" ]]; then
+        if _host_native_upstream; then
             _port="${_port:-$(_inference_port)}"
             export OPENMONO_ENDPOINT="http://host.docker.internal:${_port}${_path}"
         elif [[ "$NATIVE_INFERENCE" == "true" ]]; then

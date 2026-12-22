@@ -565,7 +565,7 @@ The `OPENMONO_VISION_ENABLED=1` environment variable still works as a one-off
 override when the setting is unset. Non-interactive installs take the default:
 vision **on** for Strata (it needs ~1–2 GB extra headroom — opt out with
 `STRATA_VISION=no`) and the catalog default on llama.cpp (on when the model
-ships a projector). Host-native Muse Glimmer 1.5 30B also
+ships a projector). Muse Glimmer 1.5 30B also
 enables vision by default: setup downloads the 1.66 GB `mmproj` projector and
 `scripts/glimmer.sh` passes `--mmproj`. Opt out with `OPENMONO_VISION_ENABLED=0`
 or `--vision=off`, or start once without it with `bash scripts/glimmer.sh serve --no-vision`. To toggle

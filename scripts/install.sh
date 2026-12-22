@@ -75,6 +75,18 @@ source "$SCRIPT_DIR/lib/secrets.sh"
 source "$SCRIPT_DIR/lib/llama-compose.sh"
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/lib/versions.sh"
+# shellcheck source=scripts/lib/llama-key.sh
+source "$SCRIPT_DIR/lib/llama-key.sh"
+
+# Glimmer runtime, same rule as scripts/glimmer.sh: Docker Compose llama-server on
+# Linux, host-native llama-server on macOS (Metal). GLIMMER_RUNTIME overrides.
+glimmer_runtime() {
+    case "${GLIMMER_RUNTIME:-}" in
+        docker|native) printf '%s' "$GLIMMER_RUNTIME"; return ;;
+    esac
+    if [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then printf 'native'; else printf 'docker'; fi
+}
+
 
 # ── Context size presets (tokens) — edit here to change globally ─────────────
 CTX_24G=196608       # GPU 24GB+  q8_0 KV  (~8GB KV + 15GB weights ≈ 23GB)
@@ -1130,18 +1142,36 @@ fi
 if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" = "glimmer" ]; then
     next_step "Recording Glimmer backend configuration"
     OVERRIDE_FILE="$INSTALL_DIR/docker/docker-compose.override.yml"
-    if [ -f "$OVERRIDE_FILE" ]; then
-        info "Removing stale llama-server override ($OVERRIDE_FILE). Glimmer serves on the host."
-        rm -f "$OVERRIDE_FILE"
+    if [ "$(glimmer_runtime)" = "docker" ]; then
+        # Linux: Glimmer runs as the compose llama-server service. The override
+        # carries the profile's image, command and devices.
+        if ! OPENMONO_VISION_ENABLED="${_glimmer_vision:-1}" OPENMONO_MODELS_DIR="$INSTALL_DIR/models" \
+            bash "$SCRIPT_DIR/glimmer.sh" write-override "$OVERRIDE_FILE"; then
+            die "Could not write the Glimmer Docker override ($OVERRIDE_FILE)"
+        fi
+        _glimmer_upstream="llama-server:7474"
+    else
+        if [ -f "$OVERRIDE_FILE" ]; then
+            info "Removing stale llama-server override ($OVERRIDE_FILE). Glimmer serves on the host."
+            rm -f "$OVERRIDE_FILE"
+        fi
+        _glimmer_upstream="host.docker.internal:${INFERENCE_PORT:-7474}"
     fi
     if [ -f "$DOCKER_ENV_FILE" ]; then
         grep -v -E "^INFERENCE_BACKEND=|^INFERENCE_PORT=|^LLAMA_PORT=|^STRATA_PORT=|^INFERENCE_PARALLEL=|^STRATA_PARALLEL=|^LLAMA_PARALLEL=|^LLAMA_UPSTREAM=|^OPENMONO_VISION_ENABLED=" "$DOCKER_ENV_FILE" > "${DOCKER_ENV_FILE}.tmp" || true
         mv "${DOCKER_ENV_FILE}.tmp" "$DOCKER_ENV_FILE"
     fi
-    printf "INFERENCE_BACKEND=glimmer\nINFERENCE_PORT=%s\nINFERENCE_PARALLEL=%s\nLLAMA_UPSTREAM=host.docker.internal:%s\nOPENMONO_VISION_ENABLED=%s\n" "${INFERENCE_PORT:-7474}" "${PARALLEL_SLOTS:-1}" "${INFERENCE_PORT:-7474}" "${_glimmer_vision:-1}" >> "$DOCKER_ENV_FILE"
+    printf "INFERENCE_BACKEND=glimmer\nINFERENCE_PORT=%s\nINFERENCE_PARALLEL=%s\nLLAMA_UPSTREAM=%s\nOPENMONO_VISION_ENABLED=%s\n" "${INFERENCE_PORT:-7474}" "${PARALLEL_SLOTS:-1}" "$_glimmer_upstream" "${_glimmer_vision:-1}" >> "$DOCKER_ENV_FILE"
+    # Keep the compose secret file (read by llama-server and the Caddy gateway) in
+    # step with LLAMA_API_KEY.
+    om_llama_key_file_sync "$INSTALL_DIR/docker" || warn "Could not sync docker/.llama-api-key from LLAMA_API_KEY"
     if [ "${_glimmer_vision:-1}" = "1" ]; then om_persist_vision true; else om_persist_vision false; fi
     detail "Vision: $([ "${_glimmer_vision:-1}" = "1" ] && echo on || echo off) (mirrored to inference.vision_enabled)"
-    detail "Glimmer endpoint: http://127.0.0.1:${INFERENCE_PORT:-7474}/v1 (host-native llama.cpp, OpenAI-compatible)"
+    if [ "$(glimmer_runtime)" = "docker" ]; then
+        detail "Glimmer endpoint: http://127.0.0.1:${INFERENCE_PORT:-7474}/v1 (Docker llama-server, OpenAI-compatible)"
+    else
+        detail "Glimmer endpoint: http://127.0.0.1:${INFERENCE_PORT:-7474}/v1 (host-native llama.cpp, OpenAI-compatible)"
+    fi
 fi
 
 if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" != "strata" ] && [ "$INFERENCE_BACKEND" != "glimmer" ]; then
@@ -1684,6 +1714,13 @@ ok "Docker images built"
 if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" = "glimmer" ]; then
     next_step "Starting Muse Glimmer inference server"
     export INFERENCE_PORT="${INFERENCE_PORT:-7474}"
+    # Materialize settings (creates LLAMA_API_KEY when missing) and sync the key file
+    # that llama-server and the Caddy gateway mount.
+    bash "$SCRIPT_DIR/apply_settings.sh" --apply --quiet || \
+        warn "Could not apply settings.json to docker/.env — check: bash scripts/apply_settings.sh --check"
+    om_llama_key_file_sync "$INSTALL_DIR/docker" || warn "Could not sync docker/.llama-api-key from LLAMA_API_KEY"
+    # A host-native Glimmer left running by an earlier install holds the port.
+    bash "$SCRIPT_DIR/glimmer.sh" stop-host >/dev/null 2>&1 || true
     if ! OPENMONO_VISION_ENABLED="${_glimmer_vision:-1}" bash "$SCRIPT_DIR/glimmer.sh" serve; then
         warn "Glimmer did not become healthy yet. First boot can take several minutes."
         warn "Check: bash scripts/glimmer.sh logs"
