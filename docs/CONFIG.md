@@ -667,14 +667,16 @@ yet, the first `config set llm.*` creates one (`local` for a loopback endpoint, 
 | `model` | string | *(from /props)* | Model name sent in requests (the default backend's `default_model`) |
 | `api_key` | string | — | Default backend key. Stored in `backend-secrets.json` (entry `default`, 0600), not in `settings.json`: `openmono config set llm.api_key --key-stdin` (or `--key-file PATH`) writes it there, and a value left in `settings.json` by an older version is moved on the next agent start (a timestamped 0600 backup of `settings.json` is kept, with `llm.api_key` removed once the key is in the secrets file; a different key already in the secrets file is reported and left for you to resolve). The secrets file stays mode 0600 and is not encrypted: the agent container and the shell scripts both read it, and OS keystores are not available the same way on Linux, macOS and inside that container |
 | `context_size` | int | *(from the server)* | Explicit context size in tokens (the default backend's `context_size`). Acts as a **cap**: the effective size is `min(server value, context_size)`; used as-is when the server reports nothing. Also `OPENMONO_CONTEXT_SIZE` |
-| `max_output_tokens` | int | `16384` | Max tokens per response |
-| `temperature` | float | `0.7` | Sampling temperature |
-| `top_p` | float | `0.8` | Nucleus sampling threshold |
+| `max_output_tokens` | int | `16384` | Max tokens per response. A Qwen4 model name uses 8192 when this key is unset |
+| `max_turns` | int | *(profile)* | Main agent-loop turn cap. Unset: 30 for a Qwen4 model name, otherwise the loop's safety cap of 1000. Sub-agents keep their own caps. Also `OPENMONO_MAX_TURNS` |
+| `temperature` | float | `0.7` | Sampling temperature. A Qwen4 model name uses 0 when this key is unset. Also `OPENMONO_TEMPERATURE` (0 is allowed) |
+| `top_p` | float | `0.8` | Nucleus sampling threshold. A Qwen4 model name uses 1 when this key is unset |
 | `top_k` | int | `20` | Top-K sampling |
 | `presence_penalty` | float | `1.5` | Penalise repeated tokens |
 | `min_p` | float | `0.0` | Min-P sampling cutoff |
 | `repetition_penalty` | float | `1.0` | Repetition penalty multiplier |
-| `reasoning_effort` | string | *(unset)* | Starting reasoning effort for new sessions. The session's `/think` toggle and level (`off`, `low`, `medium`, `high`, `xhigh`) override it: `/think off` turns thinking off, and a level picked in the session replaces the configured value. On Muse Glimmer 1.5, `/think off` sends `reasoning_effort: "low"` instead of `"none"`, because its chat template has no off level (`low` is its lowest, strength 8) and falls back to `xhigh` (strength 512) when the effort is dropped. Glimmer setup writes the profile default (`high`, or `medium` on the Ryzen 9 7940HS brick). The RTX 3060 profile sets `low`. Remove the key to use the model profile |
+| `reasoning_effort` | string | *(unset)* | Starting reasoning effort for new sessions. The session's `/think` toggle and level (`off`, `low`, `medium`, `high`, `xhigh`) override it: `/think off` turns thinking off, and a level picked in the session replaces the configured value. A Qwen4 model name starts at `high` when this key is unset. On Muse Glimmer 1.5, `/think off` sends `reasoning_effort: "low"` instead of `"none"`, because its chat template has no off level (`low` is its lowest, strength 8) and falls back to `xhigh` (strength 512) when the effort is dropped. Glimmer setup writes the profile default (`high`, or `medium` on the Ryzen 9 7940HS brick). The RTX 3060 profile sets `low`. Remove the key to use the model profile |
+| `repo_test_file_rule` | bool | *(on for Qwen4)* | Qwen4 profile option. When on, the system prompt says not to modify existing test files unless asked. Set `false` (or `OPENMONO_REPO_TEST_FILE_RULE=0`) to drop it. It does not apply to other model names |
 
 ### Context window (per session)
 
@@ -964,7 +966,7 @@ MCP servers started as subprocesses on session init. Each server's tools are reg
 
 ## `model_presets`
 
-Named LLM parameter bundles. Activate one via `"active": true` or the `OPENMONO_MODEL_PRESET` env var. Activation is applied at startup; there is no runtime command to switch presets. The built-in `qwen` and `qwen38` presets ship with the default sampling values for their model families. The built-in `qwen4` preset is the 4 Dec 2026 bench: temperature 1.0, top_p 0.95, top_k 20, presence_penalty 0, max_output_tokens 16384, one concurrent request. Qwen4 does not send `reasoning_effort`. Activate it with `OPENMONO_MODEL_PRESET=qwen4`. A Qwen4 install also writes those values on `llm`.
+Named LLM parameter bundles. Activate one via `"active": true` or the `OPENMONO_MODEL_PRESET` env var. Activation is applied at startup; there is no runtime command to switch presets. The built-in `qwen` and `qwen38` presets ship with the default sampling values for their model families. The built-in `qwen4` preset is the 18 Dec 2026 gauntlet: temperature 0, top_p 1, top_k 20, presence_penalty 0, max_output_tokens 8192, max_turns 30, reasoning_effort high, one concurrent request. Activate it with `OPENMONO_MODEL_PRESET=qwen4`. A Qwen4 model name gets those values without activating the preset, unless you set the key. A Qwen4 install also writes them on `llm`, and that explicit copy wins over the profile.
 
 ```jsonc
 "model_presets": {
@@ -1198,12 +1200,15 @@ none.
 | `OPENMONO_API_KEY` | `llm.api_key` |
 | `OPENMONO_CONTEXT_SIZE` | `llm.context_size` |
 | `OPENMONO_MAX_OUTPUT_TOKENS` | `llm.max_output_tokens` |
+| `OPENMONO_MAX_TURNS` | `llm.max_turns` |
+| `OPENMONO_TEMPERATURE` | `llm.temperature` (0 is a real value) |
 | `OPENMONO_TOP_P` | `llm.top_p` |
 | `OPENMONO_TOP_K` | `llm.top_k` |
 | `OPENMONO_PRESENCE_PENALTY` | `llm.presence_penalty` |
 | `OPENMONO_MIN_P` | `llm.min_p` |
 | `OPENMONO_REPETITION_PENALTY` | `llm.repetition_penalty` |
 | `OPENMONO_REASONING_EFFORT` | `llm.reasoning_effort` |
+| `OPENMONO_REPO_TEST_FILE_RULE` | `llm.repo_test_file_rule` (`0`/`1`/`true`/`false`) |
 | `OPENMONO_WORKSPACE` | `working_directory` |
 | `OPENMONO_HOST_WORKSPACE` | `host_working_directory` |
 | `OPENMONO_DATA_DIR` | `data_directory` |

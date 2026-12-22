@@ -244,13 +244,14 @@ write_settings() {
         .llm = (.llm // {})
         | .llm.model = $d.model_name
         | .llm.max_output_tokens = $d.client.max_output_tokens
+        | .llm.max_turns = $d.client.max_turns
         | .llm.temperature = $d.client.temperature
         | .llm.top_p = $d.client.top_p
         | .llm.top_k = $d.client.top_k
         | .llm.presence_penalty = $d.client.presence_penalty
         | .llm.max_concurrent_requests = $d.client.max_concurrent_requests
+        | .llm.reasoning_effort = $d.client.reasoning_effort
         | if (.llm.endpoint // "") == "" then .llm.endpoint = "http://127.0.0.1:7474" else . end
-        | del(.llm.reasoning_effort)
         | .llm.context_size = ($d.client.context_size // $d.server.context // .llm.context_size)
         | .inference = (.inference // {})
         | .inference.parallel_slots = ($d.parallel_slots // 1)
@@ -263,6 +264,8 @@ write_settings() {
             top_k: $d.client.top_k,
             presence_penalty: $d.client.presence_penalty,
             max_output_tokens: $d.client.max_output_tokens,
+            max_turns: $d.client.max_turns,
+            reasoning_effort: $d.client.reasoning_effort,
             max_concurrent_requests: $d.client.max_concurrent_requests,
             active: false
           }
@@ -1170,7 +1173,7 @@ cmd_self_test() {
     export QWEN4_MOCK_CPUFLAGS="avx avx2 fma f16c"
     export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3060,12288,8.6"
     run_case "12gb-ram16-avx2" 12gb-ram16 tested UD-IQ4_XS strata \
-        '.package=="cuda12" and .server.context==32768 and .client.context_size==24576 and .client.max_output_tokens==6144 and .server.expert_cache=="auto" and .server.prefill=="auto" and .server.ple_io=="mmap" and .server.mtp_experts=="q4_0" and .mtp_drafter.experts=="q4_0" and .server.spec==3 and .server.spec_min_p==0.35 and .server.vram_reserve_mib==64 and .server.lock_expert_arena==false and (.argv|index("--expert-cache")) and (.argv|index("--ple-io")) and (.argv|index("--mtp-q4")|not) and (.argv|index("--vram-reserve-mib")) and (.argv|index("--lock-expert-arena")|not) and (.cmake_flags|length==0)'
+        '.package=="cuda12" and .server.context==32768 and .client.context_size==24576 and .client.max_output_tokens==8192 and .server.expert_cache=="auto" and .server.prefill=="auto" and .server.ple_io=="mmap" and .server.mtp_experts=="q4_0" and .mtp_drafter.experts=="q4_0" and .server.spec==3 and .server.spec_min_p==0.35 and .server.vram_reserve_mib==64 and .server.lock_expert_arena==false and (.argv|index("--expert-cache")) and (.argv|index("--ple-io")) and (.argv|index("--mtp-q4")|not) and (.argv|index("--vram-reserve-mib")) and (.argv|index("--lock-expert-arena")|not) and (.cmake_flags|length==0)'
     export QWEN4_MOCK_CUDA=13.0
     run_case "12gb-ram16-avx2-cuda13" 12gb-ram16 tested UD-IQ4_XS strata '.package=="cuda13"'
     export QWEN4_MOCK_CPUFLAGS="avx fma"
@@ -1219,7 +1222,7 @@ cmd_self_test() {
     info "ok unknown override"
     unset OPENMONO_QWEN4_PROFILE
 
-    # render writes the tested client settings and does not keep reasoning_effort.
+    # render writes the Qwen4 client defaults (18 Dec 2026): 8192 tokens, 30 turns, effort high.
     local dir
     dir="$(mktemp -d)"
     OPENMONO_STATE_DIR="$dir" OPENMONO_SETTINGS_FILE="$dir/settings.json" \
@@ -1227,12 +1230,12 @@ cmd_self_test() {
         QWEN4_MOCK_RAM_GIB=30 QWEN4_MOCK_CUDA=13.0 \
         QWEN4_MOCK_CPUFLAGS="avx avx2 fma f16c" QWEN4_MOCK_DISK_ROTATIONAL=0 QWEN4_MOCK_DISK_MBPS=1800 \
         cmd_render >/dev/null
-    jq -e '.llm.temperature == 1 and .llm.top_p == 0.95 and .llm.top_k == 20 and .llm.presence_penalty == 0 and .llm.max_output_tokens == 16384' "$dir/settings.json" >/dev/null \
+    jq -e '.llm.temperature == 0 and .llm.top_p == 1 and .llm.top_k == 20 and .llm.presence_penalty == 0 and .llm.max_output_tokens == 8192 and .llm.max_turns == 30 and .llm.reasoning_effort == "high"' "$dir/settings.json" >/dev/null \
         || die "FAIL settings sampler $(jq -c .llm "$dir/settings.json")"
     assert_eq "settings slots" "$(jq -r '.inference.parallel_slots' "$dir/settings.json")" "1"
     assert_eq "settings concurrent" "$(jq -r '.llm.max_concurrent_requests' "$dir/settings.json")" "1"
-    jq -e '.llm | has("reasoning_effort") | not' "$dir/settings.json" >/dev/null \
-        || die "FAIL settings must omit reasoning_effort"
+    jq -e '.model_presets.qwen4.reasoning_effort == "high" and .model_presets.qwen4.max_turns == 30 and .model_presets.qwen4.max_output_tokens == 8192' "$dir/settings.json" >/dev/null \
+        || die "FAIL qwen4 preset $(jq -c .model_presets.qwen4 "$dir/settings.json")"
     jq -e '.argv | index("--parallel") | not' "$dir/qwen4-server.json" >/dev/null \
         || die "FAIL server argv must not pass --parallel"
     rm -rf "$dir"

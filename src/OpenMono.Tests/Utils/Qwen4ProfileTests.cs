@@ -36,24 +36,24 @@ public class Qwen4ProfileTests
     }
 
     [Fact]
-    public void Qwen4_OmitsReasoningEffort_Qwen38_DoesNot()
+    public void Qwen4_SendsReasoningEffort_Qwen38_DoesToo()
     {
-        ModelReasoningProfile.OmitsReasoningEffort("Qwen4-35B-A3B").Should().BeTrue();
+        ModelReasoningProfile.OmitsReasoningEffort("Qwen4-35B-A3B").Should().BeFalse();
         ModelReasoningProfile.OmitsReasoningEffort("Qwen3.8-27B").Should().BeFalse();
     }
 
     [Fact]
-    public void Qwen4_RequestBody_HasNoReasoningEffort()
+    public void Qwen4_RequestBody_SendsReasoningEffort()
     {
         var messages = new List<Message> { new() { Role = MessageRole.User, Content = "ping" } };
         var options = new LlmOptions
         {
             Model = "Qwen4-35B-A3B",
-            Temperature = 1.0,
-            TopP = 0.95,
+            Temperature = 0,
+            TopP = 1,
             TopK = 20,
             PresencePenalty = 0,
-            MaxTokens = 16384,
+            MaxTokens = 8192,
             EnableThinking = true,
             ReasoningEffort = "high",
         };
@@ -61,11 +61,13 @@ public class Qwen4ProfileTests
         var body = (Dictionary<string, object?>)OpenAiCompatClient.BuildRequestBody(
             messages, tools: null, options, configModel: "Qwen4-35B-A3B");
 
-        body.ContainsKey("reasoning_effort").Should().BeFalse();
-        body["temperature"].Should().Be(1.0);
+        body["reasoning_effort"].Should().Be("high");
+        body["temperature"].Should().Be(0.0);
+        body["top_p"].Should().Be(1.0);
+        body["max_tokens"].Should().Be(8192);
         body["presence_penalty"].Should().Be(0.0);
         if (body["chat_template_kwargs"] is Dictionary<string, object?> kwargs)
-            kwargs.ContainsKey("reasoning_effort").Should().BeFalse();
+            kwargs["reasoning_effort"].Should().Be("high");
     }
 
     private static string FindRepoRoot()

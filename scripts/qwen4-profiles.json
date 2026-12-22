@@ -29,14 +29,16 @@
   "model_name": "Qwen4-35B-A3B",
   "weights_base": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b",
   "client": {
-    "max_output_tokens": 16384,
-    "temperature": 1.0,
-    "top_p": 0.95,
+    "max_output_tokens": 8192,
+    "max_turns": 30,
+    "temperature": 0,
+    "top_p": 1,
     "top_k": 20,
     "presence_penalty": 0,
     "max_concurrent_requests": 1,
     "parallel_slots": 1,
-    "omit_reasoning_effort": true
+    "reasoning_effort": "high",
+    "omit_reasoning_effort": false
   },
   "disk": {
     "slow_if_rotational": true,
@@ -639,7 +641,7 @@
     {
       "id": "12gb-ram16",
       "status": "tested",
-      "summary": "One 12 GB-class GPU and 16 GB-class RAM (the box reports about 14 to 16 GiB). Tested 4 to 5 Dec 2026 on an RTX 3060 12 GB (sm_86) with 16 GB RAM and an AMD A10-7870K CPU with no AVX2, Strata v0.2.26. UD-IQ4_XS trunk40 pack, server context 32768, client context 24576, max output 6144, int8 KV, ple-io mmap, vram reserve 64 MiB, expert cache auto (the engine chose 4748 slots, about 7.5 GiB; the full 16 GiB arena does not fit, so the arena is not locked), MTP spec 3, spec-min-p 0.35, prefill auto. Retested 7 Dec 2026 on Strata 0.2.28 (engine 0.1.76 source build at the pinned git_commit) with the Dec 7 MTP drafter built with q4_0 experts (547 MiB; the q8_0 drafter takes 931 MiB of the 3060 and cut the expert cache from 4748 to 4047 slots): decode after 4K 17 to 20 tok/s (+17% over q8_0), short about 50, HumanEval 19/20, GSM8K 20/20, tools 49/50. An 8 hour autonomous accountant app build passed 46/46 hidden checks by hour 6, the agent's own tests passed 73/73, decode about 30 tok/s, peak GPU temp 54 C, no crashes. On this box agent tasks are prefill and SSD bound. No AVX2 uses the source build (tag v0.2.26, CUDA 12, -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ISA_FLOOR=avx -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_Q6K_EXPERTS=ON). A 12 GB box with AVX2 uses the shipped binary (cuda12 or cuda13). Retested 8 Dec 2026 on Strata 0.2.29 (engine 0.1.77 source build of the v0.2.29 tag), same box, q4_0 MTP drafter, matched benchmark (HumanEval 20, GSM8K 20, tools 50, 10 minute soak): MTP 0.2.28 / MTP 0.2.29 decode 36 / 44 tok/s short, 16 / 17 code, 18 / 17 after 4K; prefill 4K 160 / 176 tok/s; soak 46 / 44 GSM8K items, 0 errors; HumanEval 19/20, 20/20; GSM8K 20/20; tools 49/50, 50/50.",
+      "summary": "One 12 GB-class GPU and 16 GB-class RAM (the box reports about 14 to 16 GiB). Tested 4 to 5 Dec 2026 on an RTX 3060 12 GB (sm_86) with 16 GB RAM and an AMD A10-7870K CPU with no AVX2, Strata v0.2.26. UD-IQ4_XS trunk40 pack, server context 32768, client context 24576, max output 8192, int8 KV, ple-io mmap, vram reserve 64 MiB, expert cache auto (the engine chose 4748 slots, about 7.5 GiB; the full 16 GiB arena does not fit, so the arena is not locked), MTP spec 3, spec-min-p 0.35, prefill auto. Retested 7 Dec 2026 on Strata 0.2.28 (engine 0.1.76 source build at the pinned git_commit) with the Dec 7 MTP drafter built with q4_0 experts (547 MiB; the q8_0 drafter takes 931 MiB of the 3060 and cut the expert cache from 4748 to 4047 slots): decode after 4K 17 to 20 tok/s (+17% over q8_0), short about 50, HumanEval 19/20, GSM8K 20/20, tools 49/50. An 8 hour autonomous accountant app build passed 46/46 hidden checks by hour 6, the agent's own tests passed 73/73, decode about 30 tok/s, peak GPU temp 54 C, no crashes. On this box agent tasks are prefill and SSD bound. No AVX2 uses the source build (tag v0.2.26, CUDA 12, -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ISA_FLOOR=avx -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_Q6K_EXPERTS=ON). A 12 GB box with AVX2 uses the shipped binary (cuda12 or cuda13). Retested 8 Dec 2026 on Strata 0.2.29 (engine 0.1.77 source build of the v0.2.29 tag), same box, q4_0 MTP drafter, matched benchmark (HumanEval 20, GSM8K 20, tools 50, 10 minute soak): MTP 0.2.28 / MTP 0.2.29 decode 36 / 44 tok/s short, 16 / 17 code, 18 / 17 after 4K; prefill 4K 160 / 176 tok/s; soak 46 / 44 GSM8K items, 0 errors; HumanEval 19/20, 20/20; GSM8K 20/20; tools 49/50, 50/50.",
       "backend": "strata",
       "cmake_flags_extra": [
         "-DSTRATA_NATIVE_EXPERTS=ON",
@@ -654,7 +656,7 @@
       },
       "client": {
         "context_size": 24576,
-        "max_output_tokens": 6144
+        "max_output_tokens": 8192
       },
       "server": {
         "quant": "UD-IQ4_XS",

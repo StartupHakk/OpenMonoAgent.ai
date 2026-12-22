@@ -2,9 +2,11 @@
   "llm": {
     "endpoint": "http://127.0.0.1:7474",
     "model": "Qwen4-35B-A3B",
-    "max_output_tokens": 16384,
-    "temperature": 1.0,
-    "top_p": 0.95,
+    "max_output_tokens": 8192,
+    "max_turns": 30,
+    "temperature": 0,
+    "top_p": 1,
+    "reasoning_effort": "high",
     "top_k": 20,
     "presence_penalty": 0,
     "max_concurrent_requests": 1
@@ -17,11 +19,13 @@
   },
   "model_presets": {
     "qwen4": {
-      "temperature": 1.0,
-      "top_p": 0.95,
+      "temperature": 0,
+      "top_p": 1,
       "top_k": 20,
       "presence_penalty": 0,
-      "max_output_tokens": 16384,
+      "max_output_tokens": 8192,
+      "max_turns": 30,
+      "reasoning_effort": "high",
       "max_concurrent_requests": 1,
       "active": false
     }

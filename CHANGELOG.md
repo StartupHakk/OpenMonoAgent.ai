@@ -2,6 +2,12 @@
 
 All notable changes to OpenMono.ai are documented here.
 
+## [Unreleased]
+
+### Changed
+
+- **Qwen4 agent defaults** — a Qwen4 model name (any quant, any OpenAI-compatible backend) uses reasoning effort high, temperature 0, top_p 1, 8192 tokens per turn, and a 30-turn cap. Settings, environment, and CLI values still win. The system prompt asks Qwen4 not to edit existing test files unless asked (`llm.repo_test_file_rule`). There is no separate single-shot mode.
+
 ## [1.11.0] - 2026-12-08
 
 ### Security
