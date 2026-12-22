@@ -509,6 +509,18 @@ docker_command_lines() {
     return 0
 }
 
+# Emit each llama-server argument as a double-quoted YAML list item so Docker
+# Compose validates numeric and boolean arguments (ports, sizes, floats, "on")
+# as strings instead of YAML numbers/booleans.
+docker_command_yaml() {
+    local line
+    while IFS= read -r line; do
+        line="${line//\\/\\\\}"
+        line="${line//\"/\\\"}"
+        printf '      - "%s"\n' "$line"
+    done < <(docker_command_lines)
+}
+
 # Device access and profile environment for one service. $1 = GPU index for a
 # replica, empty for a single server that may use every GPU.
 docker_device_lines() {
@@ -583,7 +595,7 @@ services:
     image: \${LLAMA_IMAGE:-${image}}
     restart: unless-stopped
     command:
-$(docker_command_lines | sed 's/^/      - /')
+$(docker_command_yaml)
 YAML
     docker_device_lines "$([[ "$replicas" == "2" ]] && echo 0)"
     docker_models_volume_lines
@@ -598,7 +610,7 @@ YAML
     profiles: ["full", "server"]
     restart: unless-stopped
     command:
-$(docker_command_lines | sed 's/^/      - /')
+$(docker_command_yaml)
 YAML
         docker_device_lines 1
         if [[ "$MODEL_DIR" == "$REPO_DIR/models" ]]; then

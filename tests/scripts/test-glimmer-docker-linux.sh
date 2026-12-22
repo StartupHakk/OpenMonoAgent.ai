@@ -53,12 +53,13 @@ import sys, yaml
 class L(yaml.SafeLoader):
     pass
 L.add_multi_constructor("!", lambda loader, suffix, node: loader.construct_sequence(node) if isinstance(node, yaml.SequenceNode) else loader.construct_scalar(node))
-L.add_constructor("tag:yaml.org,2002:int", lambda loader, node: loader.construct_scalar(node))
-L.add_constructor("tag:yaml.org,2002:float", lambda loader, node: loader.construct_scalar(node))
-L.add_constructor("tag:yaml.org,2002:bool", lambda loader, node: loader.construct_scalar(node))
 d = yaml.load(sys.stdin, Loader=L)
 svc = d["services"][sys.argv[1]]
-print(" ".join(svc.get("command") or []))
+cmd = svc.get("command") or []
+non_str = [(i, type(x).__name__, x) for i, x in enumerate(cmd) if not isinstance(x, str)]
+if non_str:
+    raise SystemExit(f"command items must all be YAML strings, got: {non_str}")
+print(" ".join(cmd))
 ' "$1"
 }
 
