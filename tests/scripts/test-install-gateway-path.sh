@@ -215,11 +215,17 @@ gw_port_out="$(
     DOCKER_DIR="$GW_SELF/docker"
     OM_GATEWAY_PORT_DEFAULT=47480
     OM_GATEWAY_PORT_LEGACY=18474
+    source "$SRC/scripts/lib/ports.sh"
     _env_get() { sed -n "s/^${1}=//p" "$DOCKER_DIR/.env" | tail -1; }
-    eval "$(sed -n '/^_gateway_holds_port() {/,/^}/p;/^_resolve_gateway_port() {/,/^}/p' "$SRC/openmono")"
+    eval "$(sed -n '/^_resolve_gateway_port() {/,/^}/p' "$SRC/openmono")"
     _resolve_gateway_port
 )"
 [[ "$gw_port_out" == "47480" ]] && ok "gateway-port: reuses 47480 when held by our own openmono-gateway" || bad "gateway-port self-reuse got: $gw_port_out"
+if sed -n '/^_resolve_gateway_port() {/,/^}/p' "$SRC/openmono" | grep -q 'qwen4.sh'; then
+    bad "gateway-port: _resolve_gateway_port should not invoke qwen4.sh"
+else
+    ok "gateway-port: _resolve_gateway_port uses scripts/lib/ports.sh (not qwen4.sh)"
+fi
 
 grep -q 'full)      TOTAL_STEPS=9 ;;' "$SRC/scripts/install.sh" && ok "install.sh: TOTAL_STEPS=9 for full role (no [9/8])" || bad "install.sh TOTAL_STEPS mismatch"
 

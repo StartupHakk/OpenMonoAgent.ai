@@ -822,27 +822,7 @@ port_busy() {
 # Strata's control server). If it is busy and the user did not pin a port, use the
 # next free port. A pinned busy port fails.
 cmd_gateway_port() {
-    local explicit="${OPENMONO_GATEWAY_PORT:-}"
-    local desired="${explicit:-${GATEWAY_PORT:-47480}}"
-    local p
-    if ! [[ "$desired" =~ ^[0-9]+$ ]]; then
-        die "Gateway port '${desired}' is not a number. Set OPENMONO_GATEWAY_PORT."
-    fi
-    if ! port_busy "$desired"; then
-        printf '%s\n' "$desired"
-        return 0
-    fi
-    if [[ -n "$explicit" ]]; then
-        die "Gateway port ${desired} is already in use. Set OPENMONO_GATEWAY_PORT to a free port (Strata's control server often holds the old default)."
-    fi
-    for ((p = desired + 1; p <= desired + 20; p++)); do
-        if ! port_busy "$p"; then
-            warn "Gateway port ${desired} is already in use. Using ${p}. Set OPENMONO_GATEWAY_PORT to choose one."
-            printf '%s\n' "$p"
-            return 0
-        fi
-    done
-    die "Gateway port ${desired} is already in use and nothing in $((desired + 1))-$((desired + 20)) is free. Set OPENMONO_GATEWAY_PORT."
+    om_select_gateway_port
 }
 
 # The cmake command for the engine. The project lives in <src>/engine; the

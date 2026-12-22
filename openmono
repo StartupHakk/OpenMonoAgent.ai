@@ -510,44 +510,22 @@ _start_web_services() {
 
 # Install/refresh the Caddy gateway baseline — the single front door the frpc
 # tunnel routes through, whether or not SearXNG/Scrapling are added.
-# The legacy launcher default is also Strata's control port. qwen4.sh
-# gateway-port moves to the next free port unless OPENMONO_GATEWAY_PORT pins one.
-# True when our own openmono-gateway container is already running and publishing
-# the requested host port, so re-running setup gateway/search/scraper reuses it
-# instead of treating our own listener as a port conflict.
-_gateway_holds_port() {
-    local want="$1"
-    [[ "$want" =~ ^[0-9]+$ ]] || return 1
-    command -v docker >/dev/null 2>&1 || return 1
-    docker port openmono-gateway 8080/tcp 2>/dev/null | grep -qE ":${want}$"
-}
-
+# om_select_gateway_port (scripts/lib/ports.sh) reuses our own openmono-gateway
+# container's port or picks the next free port unless OPENMONO_GATEWAY_PORT pins one.
 _resolve_gateway_port() {
     local saved=""
     saved="$(_env_get GATEWAY_PORT)"
     if [[ -n "${OPENMONO_GATEWAY_PORT:-}" ]]; then
-        if _gateway_holds_port "$OPENMONO_GATEWAY_PORT"; then
-            printf '%s\n' "$OPENMONO_GATEWAY_PORT"
-            return 0
-        fi
         # Explicit pin, including OPENMONO_GATEWAY_PORT set to the legacy port.
-        OPENMONO_GATEWAY_PORT="$OPENMONO_GATEWAY_PORT" bash "$REPO_DIR/scripts/qwen4.sh" gateway-port
+        OPENMONO_GATEWAY_PORT="$OPENMONO_GATEWAY_PORT" om_select_gateway_port
     elif [[ -n "$saved" && "$saved" != "$OM_GATEWAY_PORT_LEGACY" ]]; then
-        if _gateway_holds_port "$saved"; then
-            printf '%s\n' "$saved"
-            return 0
-        fi
-        OPENMONO_GATEWAY_PORT="$saved" bash "$REPO_DIR/scripts/qwen4.sh" gateway-port
-    elif [[ "$saved" == "$OM_GATEWAY_PORT_LEGACY" ]] && ! _gateway_holds_port "$OM_GATEWAY_PORT_DEFAULT" && om_tcp_port_busy "$OM_GATEWAY_PORT_DEFAULT"; then
+        OPENMONO_GATEWAY_PORT="$saved" om_select_gateway_port
+    elif [[ "$saved" == "$OM_GATEWAY_PORT_LEGACY" ]] && ! om_gateway_holds_port "$OM_GATEWAY_PORT_DEFAULT" && om_tcp_port_busy "$OM_GATEWAY_PORT_DEFAULT"; then
         warn "GATEWAY_PORT stays ${OM_GATEWAY_PORT_LEGACY}: ${OM_GATEWAY_PORT_DEFAULT} is in use. Set OPENMONO_GATEWAY_PORT to choose a port."
         printf '%s\n' "$saved"
     else
-        if _gateway_holds_port "$OM_GATEWAY_PORT_DEFAULT"; then
-            printf '%s\n' "$OM_GATEWAY_PORT_DEFAULT"
-            return 0
-        fi
         # Unset, or the legacy default with the new default free: take the current default.
-        env -u OPENMONO_GATEWAY_PORT -u GATEWAY_PORT bash "$REPO_DIR/scripts/qwen4.sh" gateway-port
+        OPENMONO_GATEWAY_PORT="" GATEWAY_PORT="" om_select_gateway_port
     fi
 }
 
