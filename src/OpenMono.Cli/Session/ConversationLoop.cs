@@ -664,14 +664,14 @@ public sealed class ConversationLoop : IDisposable
             : _config.Llm.SamplingOverrides?.NonThinking;
         var sampling = Utils.ModelReasoningProfile.EffectiveSampling(
             _config.Llm, ActiveModel, profile, thinking, samplingOverride);
-        // llm.reasoning_effort is sent even when the session thinking flag is off,
-        // so the 3060 profile can force "low" without the effort proxy. Qwen4
-        // passes its session level through (seeded high, or a later /think
-        // choice) so the field is sent without a server probe. Off sends nothing.
-        var configuredEffort = Utils.ModelReasoningProfile.RequestReasoningEffort(
-            _config.Llm, ActiveModel, _session.Meta.ThinkingLevel);
+        // llm.reasoning_effort seeds the session and is the fallback when the
+        // session has no level. A Qwen4 name with that key unset uses high.
+        // The session's live /think toggle and level decide the request.
+        var configuredEffort = Utils.ModelReasoningProfile.SeedReasoningEffort(_config.Llm, ActiveModel);
         var effort = Utils.ModelReasoningProfile.SelectRequestEffort(profile, configuredEffort, thinkingLevel, thinking);
         var requestEffort = effort.Effort;
+        // enableThinking follows the session flag once the effort is resolved.
+        // Sampler overrides stay tied to the session flag.
         var enableThinking = thinking || Utils.ModelReasoningProfile.IsActiveEffort(requestEffort);
 
         var options = new LlmOptions
@@ -686,7 +686,14 @@ public sealed class ConversationLoop : IDisposable
             Temperature = sampling.Temperature,
             PresencePenalty = samplingOverride?.PresencePenalty
                 ?? (thinking ? 0.0 : _config.Llm.PresencePenalty),
-            EnableThinking = profile.Kind == Utils.ReasoningKind.None && requestEffort is null ? null : enableThinking,
+            // Unprobed (Kind None) normally sends no reasoning params. When
+            // llm.reasoning_effort is configured and the session turned thinking
+            // off, send enable_thinking=false explicitly so the client also sends
+            // reasoning_effort "none"; otherwise the server falls back to its own
+            // --reasoning-effort default.
+            EnableThinking = profile.Kind == Utils.ReasoningKind.None && requestEffort is null
+                ? (!thinking && !string.IsNullOrWhiteSpace(_config.Llm.ReasoningEffort) ? false : (bool?)null)
+                : enableThinking,
             ReasoningEffort = requestEffort,
             ReasoningEffortVerified = effort.Verified,
             PreserveThinking = profile.PreserveThinking && thinking,

@@ -34,6 +34,18 @@ public class ModelReasoningProfileTests
         ModelReasoningProfile.OmitsReasoningEffort("Qwen3.8-Flash-Next").Should().BeFalse();
         ModelReasoningProfile.OmitReasoningEffort("Qwen4-35B-A3B", rejectedByServer: false).Should().BeFalse();
         ModelReasoningProfile.OmitReasoningEffort("Qwen4-35B-A3B", rejectedByServer: true).Should().BeTrue();
+    }
+
+    [Fact]
+    public void Glimmer_SendsReasoningEffort()
+    {
+        ModelReasoningProfile.OmitsReasoningEffort("Muse Glimmer 1.5 30B").Should().BeFalse();
+        ModelReasoningProfile.OmitsReasoningEffort("muse-glimmer-1.5-ud-q4kxl").Should().BeFalse();
+    }
+
+    [Fact]
+    public void OmitReasoningEffort_UnknownModelKeepsTheFallback()
+    {
         ModelReasoningProfile.OmitReasoningEffort("Qwen3.8-Flash-Next", rejectedByServer: false).Should().BeFalse();
         ModelReasoningProfile.OmitReasoningEffort("Qwen3.8-Flash-Next", rejectedByServer: true).Should().BeTrue();
         ModelReasoningProfile.OmitReasoningEffort("some-other-model", rejectedByServer: false).Should().BeFalse();
@@ -201,6 +213,91 @@ public class ModelReasoningProfileTests
             .Should().BeEquivalentTo(new ModelReasoningProfile.RequestEffort(null, false));
     }
 
+    private static ModelReasoningProfile ProbedEffortProfile() =>
+        ModelReasoningProfile.Resolve("Muse Glimmer 1.5 30B", CapsInfo(["low", "medium", "high", "xhigh"]));
+
+    [Theory]
+    [InlineData("low")]
+    [InlineData("medium")]
+    [InlineData("high")]
+    public void SelectRequestEffort_ConfiguredDefault_ThinkOff_SendsNoEffort(string configured)
+    {
+        // /think off: the session flag is false, so the configured default must not re-enable thinking.
+        ModelReasoningProfile.SelectRequestEffort(ProbedEffortProfile(), configured, level: "off", thinking: false)
+            .Should().BeEquivalentTo(new ModelReasoningProfile.RequestEffort(null, true));
+        ModelReasoningProfile.SelectRequestEffort(ProbedEffortProfile(), configured, level: configured, thinking: false)
+            .Should().BeEquivalentTo(new ModelReasoningProfile.RequestEffort(null, true));
+
+        var unprobed = ModelReasoningProfile.Resolve("Muse Glimmer 1.5 30B", serverInfo: null);
+        ModelReasoningProfile.SelectRequestEffort(unprobed, configured, level: "off", thinking: false)
+            .Should().BeEquivalentTo(new ModelReasoningProfile.RequestEffort(null, false));
+    }
+
+    [Theory]
+    [InlineData("high", "high")]
+    [InlineData("low", "low")]
+    [InlineData("xhigh", "xhigh")]
+    public void SelectRequestEffort_ConfiguredDefault_SessionLevelWins(string level, string expected)
+    {
+        ModelReasoningProfile.SelectRequestEffort(ProbedEffortProfile(), configured: "medium", level, thinking: true)
+            .Should().BeEquivalentTo(new ModelReasoningProfile.RequestEffort(expected, true));
+
+        // Unprobed: the configured default is already sent unverified, so the session level replaces it.
+        var unprobed = ModelReasoningProfile.Resolve("Muse Glimmer 1.5 30B", serverInfo: null);
+        ModelReasoningProfile.SelectRequestEffort(unprobed, configured: "medium", level, thinking: true)
+            .Should().BeEquivalentTo(new ModelReasoningProfile.RequestEffort(expected, false));
+    }
+
+    [Fact]
+    public void SelectRequestEffort_ConfiguredDefault_ProbedSessionLevelMappedToNearest()
+    {
+        var profile = ModelReasoningProfile.Resolve("Qwen3.8-27B", CapsInfo(["low", "high", "xhigh"]));
+        ModelReasoningProfile.SelectRequestEffort(profile, configured: "high", level: "medium", thinking: true)
+            .Should().BeEquivalentTo(new ModelReasoningProfile.RequestEffort("low", true));
+    }
+
+    [Fact]
+    public void SelectRequestEffort_FreshSessionSeededFromConfigured_UsesConfigured()
+    {
+        var profile = ProbedEffortProfile();
+        var seeded = ModelReasoningProfile.SessionThinking(profile, "medium");
+        seeded.Enabled.Should().BeTrue();
+        seeded.Level.Should().Be("medium");
+        ModelReasoningProfile.SelectRequestEffort(profile, configured: "medium", seeded.Level, seeded.Enabled)
+            .Should().BeEquivalentTo(new ModelReasoningProfile.RequestEffort("medium", true));
+
+        var unprobed = ModelReasoningProfile.Resolve("Muse Glimmer 1.5 30B", serverInfo: null);
+        var seededUnprobed = ModelReasoningProfile.SessionThinking(unprobed, "medium");
+        seededUnprobed.Enabled.Should().BeTrue();
+        ModelReasoningProfile.SelectRequestEffort(unprobed, configured: "medium", seededUnprobed.Level, seededUnprobed.Enabled)
+            .Should().BeEquivalentTo(new ModelReasoningProfile.RequestEffort("medium", false));
+    }
+
+    [Fact]
+    public void SelectRequestEffort_ConfiguredDefault_FallsBackWhenSessionHasNoLevel()
+    {
+        ModelReasoningProfile.SelectRequestEffort(ProbedEffortProfile(), configured: "medium", level: null, thinking: true)
+            .Should().BeEquivalentTo(new ModelReasoningProfile.RequestEffort("medium", true));
+    }
+
+    [Fact]
+    public void SelectRequestEffort_Unprobed_WithoutConfigured_NeverSendsSessionLevel()
+    {
+        var unprobed = ModelReasoningProfile.Resolve("Muse Glimmer 1.5 30B", serverInfo: null);
+        ModelReasoningProfile.SelectRequestEffort(unprobed, configured: null, level: "high", thinking: true)
+            .Should().BeEquivalentTo(new ModelReasoningProfile.RequestEffort(null, false));
+        ModelReasoningProfile.SelectRequestEffort(unprobed, configured: null, level: "off", thinking: false)
+            .Should().BeEquivalentTo(new ModelReasoningProfile.RequestEffort(null, false));
+    }
+
+    [Fact]
+    public void SelectRequestEffort_Unprobed_BinaryOnKeepsConfiguredEffort()
+    {
+        var unprobed = ModelReasoningProfile.Resolve("Muse Glimmer 1.5 30B", serverInfo: null);
+        ModelReasoningProfile.SelectRequestEffort(unprobed, configured: "low", level: "on", thinking: true)
+            .Should().BeEquivalentTo(new ModelReasoningProfile.RequestEffort("low", false));
+    }
+
     [Fact]
     public void SessionThinking_UsesConfiguredEffort()
     {
@@ -240,5 +337,33 @@ public class ModelReasoningProfileTests
             Environment.SetEnvironmentVariable("OPENMONO_REASONING_EFFORT", previousEffort);
             try { Directory.Delete(dir, recursive: true); } catch { /* best effort */ }
         }
+    }
+
+    [Theory]
+    [InlineData("muse-glimmer-1.5-ud-q4kxl", "low")]
+    [InlineData("Muse Glimmer 1.5 30B", "low")]
+    [InlineData("Qwen3.8-Flash-Next", "none")]
+    [InlineData("inkling-2-mini", "none")]
+    [InlineData(null, "none")]
+    public void OffEffort_GlimmerUsesFloorLow_OthersUseNone(string? model, string expected)
+    {
+        ModelReasoningProfile.OffEffort(model).Should().Be(expected);
+    }
+
+    [Theory]
+    [InlineData("muse-glimmer-1.5-ud-q4kxl", "none", "low")]
+    [InlineData("muse-glimmer-1.5-ud-q4kxl", "off", "low")]
+    [InlineData("muse-glimmer-1.5-ud-q4kxl", "low", "low")]
+    [InlineData("muse-glimmer-1.5-ud-q4kxl", "medium", "medium")]
+    [InlineData("muse-glimmer-1.5-ud-q4kxl", "high", "high")]
+    [InlineData("muse-glimmer-1.5-ud-q4kxl", "xhigh", "xhigh")]
+    [InlineData("Qwen3.8-Flash-Next", "none", "none")]
+    [InlineData("Qwen3.8-Flash-Next", "xhigh", "xhigh")]
+    public void NormalizeEfforts_GlimmerNeverGetsOffValue_LevelsUnchanged(string model, string effort, string expected)
+    {
+        ModelReasoningProfile.NormalizeTemplateEffort(model, effort).Should().Be(expected);
+        ModelReasoningProfile.MapOffEffort(model, effort).Should().Be(expected);
+        if (effort != "xhigh")
+            ModelReasoningProfile.NormalizeTopLevelEffort(model, effort).Should().Be(expected);
     }
 }

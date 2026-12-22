@@ -124,15 +124,12 @@ for `--load-mode ${LLAMA_LOAD_MODE:-none}`, or the saved Qwen4 780M row's mode,
 after a timestamped `.bak` copy beside it; Prism and unknown builds are left
 alone.)
 
-On the Radeon 780M, both Qwen4 rows load the model with `--load-mode mmap
---lazy-mode on`, as measured. Stock Qwen on the iGPU uses `none` (the old
-`--no-mmap`). To change it, set `LLAMA_LOAD_MODE` in `docker/.env` (`none` or
-`mmap`; llama.cpp b10875 and newer).
+On the Radeon 780M, the December 2026 default on a Ryzen 9 7940HS brick with 32 GB RAM is Muse Glimmer 1.5 30B on llama.cpp Vulkan RADV, served from the upstream Docker image on Linux. The opt-in Qwen4 780M rows load the model with `--load-mode mmap --lazy-mode on`, as measured. Stock Qwen on the iGPU uses `none` (the old `--no-mmap`). To change it, set `LLAMA_LOAD_MODE` in `docker/.env` (`none` or `mmap`; llama.cpp b10875 and newer).
 
 **New default model:**
 
 A release can change what a fresh `openmono setup` installs on a machine (for
-example Qwen4-35B-A3B UD-IQ4_XS on a Radeon 780M iGPU with 28 GiB or more). An
+example Muse Glimmer 1.5 30B on a Ryzen 9 7940HS brick with 32 GB RAM). An
 upgraded box keeps its model unless you agree to switch, because moving the
 llama.cpp image and config underneath the old model is what can break a box.
 Right after the code pull, before any component is touched, `openmono upgrade`
@@ -678,7 +675,7 @@ yet, the first `config set llm.*` creates one (`local` for a loopback endpoint, 
 | `presence_penalty` | float | `1.5` | Penalise repeated tokens |
 | `min_p` | float | `0.0` | Min-P sampling cutoff |
 | `repetition_penalty` | float | `1.0` | Repetition penalty multiplier |
-| `reasoning_effort` | string | *(profile)* | When set, this effort is sent on every request and overrides the session or playbook level. The RTX 3060 profile sets `low`. A Qwen4 model name defaults to `high` when the key is unset; remove the key to use that profile default. `off` or `none` turns it off |
+| `reasoning_effort` | string | *(unset)* | Starting reasoning effort for new sessions. The session's `/think` toggle and level (`off`, `low`, `medium`, `high`, `xhigh`) override it: `/think off` turns thinking off, and a level picked in the session replaces the configured value. A Qwen4 model name starts at `high` when this key is unset. On Muse Glimmer 1.5, `/think off` sends `reasoning_effort: "low"` instead of `"none"`, because its chat template has no off level (`low` is its lowest, strength 8) and falls back to `xhigh` (strength 512) when the effort is dropped. Glimmer setup writes the profile default (`high`, or `medium` on the Ryzen 9 7940HS brick). The RTX 3060 profile sets `low`. Remove the key to use the model profile |
 | `repo_test_file_rule` | bool | *(on for Qwen4)* | Qwen4 profile option. When on, the system prompt says not to modify existing test files unless asked. Set `false` (or `OPENMONO_REPO_TEST_FILE_RULE=0`) to drop it. It does not apply to other model names |
 
 ### Context window (per session)

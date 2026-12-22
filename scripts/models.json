@@ -232,13 +232,33 @@
       "prism": false,
       "aliases": ["qwen4", "qwen4-35b", "qwen4-35b-a3b"],
       "requires": "CAN_QWEN4",
-      "deny": "Qwen4-35B-A3B needs a matching row in scripts/qwen4-profiles.json: a 24 GB-class card at any RAM size, a 12-19 GB card from 12 GiB (an RTX 3060 12 GB only at 12-27 GiB), an 8 GB-class card from 28 GiB, a single 48, 64 or 80 GB+ card, two 32 GB GPUs, a CPU without AVX2, or a Radeon 780M iGPU in iGPU (Vulkan) mode from 28 GiB. Slow disks stay on llama.cpp. Re-run with --model=qwen or --model=flash-next.",
+      "deny": "Qwen4-35B-A3B is the default on 8 to 16 GB NVIDIA cards that match scripts/qwen4-profiles.json: an 8 GB-class card from 28 GiB, a 12-19 GB card from 12 GiB (an RTX 3060 12 GB only at 12-27 GiB), or a CPU without AVX2. 24 GB and larger NVIDIA cards, two 32 GB Volta GPUs, and a Ryzen 9 7940HS brick with 32 GB RAM use Muse Glimmer 1.5 30B. Slow disks stay on llama.cpp. Re-run with --model=glimmer, --model=qwen, or --model=flash-next.",
       "menu": {
         "label": "Qwen4-35B-A3B via Strata 0.2.29",
         "tag": "recommended",
         "line": "Qwen4-35B-A3B via Strata 0.2.29 (recommended local model)"
       },
       "script": "scripts/qwen4.sh",
+      "port_env": "INFERENCE_PORT",
+      "port_default": 7474
+    },
+    {
+      "id": "glimmer",
+      "backend": "glimmer",
+      "prism": false,
+      "aliases": ["glimmer", "muse-glimmer", "muse-glimmer-1.5"],
+      "requires": "CAN_GLIMMER",
+      "deny": "Muse Glimmer 1.5 30B is the default on a 24 GB or larger NVIDIA card, two 32 GB Volta GPUs, and a Ryzen 9 7940HS brick with 32 GB RAM. This box does not match those tiers. Use --model=qwen4 on an 8 to 16 GB NVIDIA card, or --model=qwen.",
+      "menu": {
+        "label": "Muse Glimmer 1.5 30B UD-Q4_K_XL plus DFlash-2",
+        "tag": "recommended",
+        "line": "Muse Glimmer 1.5 30B UD-Q4_K_XL plus DFlash-2 (recommended local model)"
+      },
+      "files": {
+        "name": "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+        "url": "https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/ed6648bec6218743a833b54606b4ab8a6fce0d87/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
+      },
+      "script": "scripts/glimmer.sh",
       "port_env": "INFERENCE_PORT",
       "port_default": 7474
     }

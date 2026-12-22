@@ -683,6 +683,85 @@ public class ConversationLoopTests
         llm.LastOptions.EnableThinking.Should().BeTrue();
     }
 
+    private static async Task<LlmOptions> RunConfiguredEffortTurnAsync(bool thinking, string? level, bool probed)
+    {
+        var llm = new FakeLlmClient([
+            new StreamChunk { TextDelta = "ok", IsComplete = false },
+            new StreamChunk { IsComplete = true },
+        ]);
+        var tools = new ToolRegistry();
+        var session = new SessionState();
+        session.Meta.ThinkingEnabled = thinking;
+        session.Meta.ThinkingLevel = level;
+        var renderer = new TerminalRenderer();
+        var config = new AppConfig();
+        config.Llm.ReasoningEffort = "medium";
+        var permissions = new PermissionEngine(config, renderer, renderer);
+        var profile = probed
+            ? OpenMono.Utils.ModelReasoningProfile.Resolve("Muse Glimmer 1.5 30B",
+                new OpenMono.Utils.ServerReasoningInfo
+                {
+                    EffortLevels = ["low", "medium", "high", "xhigh"],
+                    EffortSource = "server_caps",
+                    HasThinkingTemplate = true,
+                })
+            : OpenMono.Utils.ModelReasoningProfile.Resolve("Muse Glimmer 1.5 30B", serverInfo: null);
+        var loop = new ConversationLoop(llm, tools, permissions, renderer, renderer, renderer, config, session,
+            reasoningProfile: () => profile);
+        await loop.RunTurnAsync("Hi", null, CancellationToken.None);
+        llm.LastOptions.Should().NotBeNull();
+        return llm.LastOptions!;
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RunTurn_ConfiguredEffort_ThinkOff_DisablesThinking(bool probed)
+    {
+        var options = await RunConfiguredEffortTurnAsync(thinking: false, level: "off", probed);
+
+        options.EnableThinking.Should().Be(false);
+        options.ReasoningEffort.Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData(true, "high")]
+    [InlineData(true, "low")]
+    [InlineData(false, "high")]
+    [InlineData(false, "low")]
+    public async Task RunTurn_ConfiguredEffort_SessionLevelWins(bool probed, string level)
+    {
+        var options = await RunConfiguredEffortTurnAsync(thinking: true, level, probed);
+
+        options.EnableThinking.Should().Be(true);
+        options.ReasoningEffort.Should().Be(level);
+        options.ReasoningEffortVerified.Should().Be(probed);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RunTurn_ConfiguredEffort_FreshSessionKeepsDefault(bool probed)
+    {
+        var profile = probed
+            ? OpenMono.Utils.ModelReasoningProfile.Resolve("Muse Glimmer 1.5 30B",
+                new OpenMono.Utils.ServerReasoningInfo
+                {
+                    EffortLevels = ["low", "medium", "high", "xhigh"],
+                    EffortSource = "server_caps",
+                    HasThinkingTemplate = true,
+                })
+            : OpenMono.Utils.ModelReasoningProfile.Resolve("Muse Glimmer 1.5 30B", serverInfo: null);
+        var seeded = OpenMono.Utils.ModelReasoningProfile.SessionThinking(profile, "medium");
+        seeded.Enabled.Should().BeTrue();
+        seeded.Level.Should().Be("medium");
+
+        var options = await RunConfiguredEffortTurnAsync(seeded.Enabled, seeded.Level, probed);
+
+        options.EnableThinking.Should().Be(true);
+        options.ReasoningEffort.Should().Be("medium");
+    }
+
     private sealed class FakeLlmClient : ILlmClient
     {
         private readonly List<List<StreamChunk>> _rounds;

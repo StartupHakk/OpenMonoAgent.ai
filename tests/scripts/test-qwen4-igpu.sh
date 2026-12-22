@@ -25,21 +25,24 @@ expect() { # ram mode want [profile]
         || bad "iGPU ${1} GiB, Vulkan mode $2${4:+, --qwen4-profile=$4}: got $got, want $3"
 }
 
-# Vulkan mode on: Qwen4 IQ4_XS from 28 reported GiB, Bonsai (no Qwen4 row) below.
+# December 2026: a 32 GB class 7940HS brick auto-routes to Glimmer, so Qwen4 is not selected.
 expect 24 1 llama
 expect 27 1 llama
-for r in 28 30 64; do expect "$r" 1 7940hs-vulkan-iq4; done
-# Vulkan mode off (CPU only picked at setup): never a Vulkan row.
+for r in 28 30 64; do expect "$r" 1 llama; done
+# Vulkan mode off still leaves Qwen4 unselected on this brick.
 for r in 24 28 30 64; do expect "$r" 0 llama; done
-# The opt-in Q4_K_XL row works through the flag (install.sh warns without the mode).
+# Opt-in Qwen4 rows still work through the flag.
+expect 30 1 7940hs-vulkan-iq4 7940hs-vulkan-iq4
 expect 30 1 7940hs-vulkan 7940hs-vulkan
 expect 64 0 7940hs-vulkan 7940hs-vulkan
 # Not a 7940HS: the Vulkan mode alone does not select it.
 got="$(AMD_IGPU_MODE=1 QWEN4_MOCK_AMD_IGPU=0 QWEN4_MOCK_RAM_GIB=30 bash "$REPO/scripts/qwen4.sh" decide 2>/dev/null | jq -r '.profile_id')"
 [[ "$got" == "llama" ]] && ok "no iGPU detected -> llama" || bad "no iGPU detected: got $got"
 
-# The auto row's settings and the shell view install.sh evaluates.
+# Auto detect on the brick does not select Qwen4. The opt-in IQ4 row still renders.
 sh="$(AMD_IGPU_MODE=1 QWEN4_MOCK_RAM_GIB=30 bash "$REPO/scripts/qwen4.sh" detect 2>/dev/null)"
+grep -qxF "QWEN4_USE=0" <<<"$sh" && ok "detect: brick auto does not use Qwen4" || bad "detect auto: $sh"
+sh="$(AMD_IGPU_MODE=1 OPENMONO_QWEN4_PROFILE=7940hs-vulkan-iq4 QWEN4_MOCK_RAM_GIB=30 bash "$REPO/scripts/qwen4.sh" detect 2>/dev/null)"
 for want in "QWEN4_PROFILE=7940hs-vulkan-iq4" "QWEN4_BACKEND=llama" "QWEN4_USE=1" "QWEN4_CONTEXT=131072" \
     "QWEN4_KV=q8_0" "QWEN4_PARALLEL_SLOTS=1" "QWEN4_DOCKER_MIN_BUILD=13119" \
     "QWEN4_MODEL_FILE=Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf" "QWEN4_DOCKER_ENV=GGML_VK_ALLOW_GRAPHICS_QUEUE=1" \
@@ -49,6 +52,8 @@ done
 grep -q "^QWEN4_DOCKER_ARGS='--spec-type draft-mtp --spec-draft-n-max 2 .*--no-mmproj" <<<"$sh" \
     && ok "detect: MTP draft args and no vision" || bad "detect: docker args: $(grep DOCKER_ARGS <<<"$sh")"
 grep -q '^QWEN4_LLAMA_NATIVE=' <<<"$sh" && bad "detect still exports QWEN4_LLAMA_NATIVE" || ok "detect: no native llama.cpp flag"
+tier="$(TIER_MOCK=1 TIER_MOCK_GPUS="" TIER_MOCK_AMD_IGPU=1 TIER_MOCK_GFX=gfx1103 TIER_MOCK_RAM_GB=32 bash "$REPO/scripts/hardware-tier.sh" decide 2>/dev/null)"
+[[ "$(jq -r '.route' <<<"$tier")" == "GLIMMER_APU_VULKAN" ]] && ok "hardware tier routes the 32 GB brick to Glimmer" || bad "hardware tier: $tier"
 
 # The opt-in Q4_K_XL row: same Docker path, one slot by default.
 shq="$(AMD_IGPU_MODE=1 OPENMONO_QWEN4_PROFILE=7940hs-vulkan QWEN4_MOCK_RAM_GIB=33 bash "$REPO/scripts/qwen4.sh" detect 2>/dev/null)"
@@ -70,7 +75,7 @@ slots_after() { # starting PARALLEL_SLOTS -> slots after install.sh's Qwen4 slot
     blk="$(awk '/# Strata v0.2.26 rejects --parallel together with --batch/{f=1} /om_warn_parallel_slots "\$INFERENCE_BACKEND"/{f=0} f' "$REPO/scripts/install.sh")"
     (
         info(){ :; }; warn(){ :; }; om_persist_parallel_slots(){ :; }
-        eval "$(AMD_IGPU_MODE=1 OPENMONO_QWEN4_PROFILE="${2:-}" QWEN4_MOCK_RAM_GIB=33 bash "$REPO/scripts/qwen4.sh" detect 2>/dev/null)"
+        eval "$(AMD_IGPU_MODE=1 OPENMONO_QWEN4_PROFILE="${2:-7940hs-vulkan-iq4}" QWEN4_MOCK_RAM_GIB=33 bash "$REPO/scripts/qwen4.sh" detect 2>/dev/null)"
         PARALLEL_SLOTS="$1"
         eval "$blk"
         printf '%s' "$PARALLEL_SLOTS"
@@ -93,8 +98,14 @@ auto_pick() { # can_qwen4 -> model id
         MC_PLATFORM=linux GPU_MODE=0 AMD_IGPU_MODE=1 CAN_BONSAI=1 CAN_QWEN4="$1" SLOW_DISK=0 _GPU_TIER=0 TOTAL_MEM=30 mc_auto_pick
     )
 }
-[[ "$(auto_pick 1)" == "qwen4" ]] && ok "auto pick with the row: qwen4" || bad "auto pick with the row: $(auto_pick 1)"
-[[ "$(auto_pick 0)" == "bonsai-pq2" ]] && ok "auto pick without the row: bonsai-pq2" || bad "auto pick without the row: $(auto_pick 0)"
+auto_pick_glimmer() {
+    (
+        source "$REPO/scripts/lib/model-catalog.sh" >/dev/null 2>&1
+        MC_PLATFORM=linux GPU_MODE=0 AMD_IGPU_MODE=1 CAN_BONSAI=1 CAN_QWEN4=0 CAN_GLIMMER=1 SLOW_DISK=0 _GPU_TIER=0 TOTAL_MEM=30 mc_auto_pick
+    )
+}
+[[ "$(auto_pick_glimmer)" == "glimmer" ]] && ok "auto pick on the brick: glimmer" || bad "auto pick on the brick: $(auto_pick_glimmer)"
+[[ "$(auto_pick 0)" == "bonsai-pq2" ]] && ok "auto pick without Glimmer or Qwen4: bonsai-pq2" || bad "auto pick without the row: $(auto_pick 0)"
 
 # The Docker Vulkan override install.sh writes for the row (the real block, stubbed around).
 # shellcheck disable=SC2034  # the variables are read by the eval'd install.sh block
@@ -113,7 +124,7 @@ gen_override() { # <dir> qwen4|stock [profile]
         OVERRIDE_FILE="$tdir/override.yml"; DOCKER_ENV_FILE="$tdir/.env"
         printf 'LLAMA_IMAGE=ghcr.io/ggml-org/llama.cpp:server-vulkan-b12110\nMODEL_NAME=x\n' > "$DOCKER_ENV_FILE"
         if [[ "$mode" == qwen4 ]]; then
-            eval "$(AMD_IGPU_MODE=1 OPENMONO_QWEN4_PROFILE="$prof" QWEN4_MOCK_RAM_GIB=33 bash "$REPO/scripts/qwen4.sh" detect 2>/dev/null)"
+            eval "$(AMD_IGPU_MODE=1 OPENMONO_QWEN4_PROFILE="${prof:-7940hs-vulkan-iq4}" QWEN4_MOCK_RAM_GIB=33 bash "$REPO/scripts/qwen4.sh" detect 2>/dev/null)"
             QWEN4_LLAMA=1
         else
             QWEN4_LLAMA=0; QWEN4_DOCKER_ARGS=""
@@ -197,8 +208,8 @@ gen_env "$tdir" 7940hs-vulkan ""
 [[ "$(envs_of)" == "CTX_SIZE=65536 KV_CACHE_K=f16 KV_CACHE_V=f16 " ]] && ok "--qwen4-profile=7940hs-vulkan: docker/.env CTX_SIZE 65536, f16 KV" || bad "Q4_K_XL docker/.env: $(envs_of)"
 gen_env "$tdir" 7940hs-vulkan 'CTX_SIZE=131072\nKV_CACHE_K=q8_0\nKV_CACHE_V=q8_0\n'
 [[ "$(envs_of)" == "CTX_SIZE=65536 KV_CACHE_K=f16 KV_CACHE_V=f16 " ]] && ok "7940hs-vulkan over an earlier IQ4 docker/.env: 65536, f16" || bad "Q4_K_XL over stale .env: $(envs_of)"
-gen_env "$tdir" "" 'KV_CACHE_K=f16\n'
-[[ "$(envs_of)" == "CTX_SIZE=131072 KV_CACHE_K=q8_0 KV_CACHE_V=q8_0 " ]] && ok "IQ4 row: docker/.env CTX_SIZE 131072, q8_0 KV" || bad "IQ4 docker/.env: $(envs_of)"
+gen_env "$tdir" 7940hs-vulkan-iq4 'KV_CACHE_K=f16\n'
+[[ "$(envs_of)" == "CTX_SIZE=131072 KV_CACHE_K=q8_0 KV_CACHE_V=q8_0 " ]] && ok "opt-in IQ4 row: docker/.env CTX_SIZE 131072, q8_0 KV" || bad "IQ4 docker/.env: $(envs_of)"
 rm -rf "$tdir"
 
 echo "$pass passed, $fail failed"

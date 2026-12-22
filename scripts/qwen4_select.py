@@ -472,6 +472,16 @@ def mtp_drafter(table: dict, server: dict) -> dict | None:
     }
 
 
+def glimmer_owns_box(hw: dict) -> bool:
+    """December 2026 routing: Glimmer takes 24 GB+ NVIDIA, dual Volta, and the 7940HS brick."""
+    try:
+        import hardware_tier
+    except ImportError:
+        sys.path.insert(0, str(ROOT))
+        import hardware_tier
+    return bool(hardware_tier.detect(hw).get("use_glimmer"))
+
+
 def decide(hw: dict, table: dict, override: str | None = None) -> dict:
     rows = gpus(hw)
     slow = disk_is_slow(hw, table)
@@ -519,6 +529,13 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
             "OpenMonoAgent.ai keeps llama.cpp."
         )
         return fallback_decision(table, hw, reason, slow=True)
+
+    if chosen is None and glimmer_owns_box(hw):
+        reason = (
+            f"Hardware tier routes this machine to Muse Glimmer 1.5 30B. {detected}. "
+            "Qwen4 is the default only on 8 to 16 GB NVIDIA cards."
+        )
+        return fallback_decision(table, hw, reason, slow=False)
 
     if chosen is None:
         for profile in table.get("profiles") or []:

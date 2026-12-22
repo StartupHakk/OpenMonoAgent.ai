@@ -1,0 +1,177 @@
+{
+  "_comment": [
+    "OpenMonoAgent.ai Muse Glimmer 1.5 30B hardware profiles (December 2026).",
+    "Harness: OpenMonoAgent.ai. Q4 is the weight ceiling. UD-Q4_K_XL is the top pick.",
+    "q8_0 below is a KV cache type, not a model quant.",
+    "llama.cpp commit f8de65784b4bce0bf7e1782e15daa7f7e19c11aa (build b13547) is the pin",
+    "validated on the Glimmer tiers. Linux serves these rows from the upstream Docker",
+    "images ghcr.io/ggml-org/llama.cpp:server-vulkan-b13559 and :server-cuda-b13559",
+    "(revision 6a72ead, after b13547, with draft-dflash2 and Glimmer vision). The CUDA",
+    "image is the CUDA 12 build, which keeps Volta SM70. macOS serves a native Metal",
+    "llama-server build at the pinned commit.",
+    "Ryzen 9 7940HS bricks have 32 GB RAM."
+  ],
+  "schema": 1,
+  "model_name": "Muse Glimmer 1.5 30B",
+  "llama_cpp_repo": "https://github.com/ggml-org/llama.cpp.git",
+  "llama_cpp_commit": "f8de65784b4bce0bf7e1782e15daa7f7e19c11aa",
+  "llama_cpp_build": "b13547",
+  "artifacts": {
+    "hf_repo": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+    "hf_revision": "ed6648bec6218743a833b54606b4ab8a6fce0d87",
+    "weights": {
+      "name": "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+      "bytes": 15686273120,
+      "sha256": "638bff03d01a73b9a6efb869f8044e629f42664e947d1fc41956cdc192d584fa",
+      "quant": "UD-Q4_K_XL"
+    },
+    "drafter": {
+      "name": "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+      "bytes": 1883987232,
+      "sha256": "06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9",
+      "quant": "Q4_K_M"
+    },
+    "mmproj": {
+      "name": "mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+      "bytes": 1664293824,
+      "sha256": "117d56155de6e58119cc05d29ec1a7a9870c27430ec519648c3323bd3179a629",
+      "quant": "Q4_K_M",
+      "projector_type": "muse-glimmer-1.5"
+    },
+    "muse_inference": {
+      "pypi_version": "0.1.0rc7",
+      "model": "glimmer_1_5",
+      "cuda_variant": "cuda-int4-text",
+      "hf_repo": "meta-models/Muse-Glimmer-1.5-30B-ExecuTorch",
+      "hf_snapshot": "e290bb1556dce9ffc4d90b19ee819ea3b5ad89f9",
+      "rocm_wheel": "muse_inference-0.1.0rc7+rocm10.0-py3-none-manylinux_2_34_x86_64.whl",
+      "rocm_release": "https://github.com/meta-models/muse-inference/releases/tag/v0.1.0rc7"
+    }
+  },
+  "client": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 64,
+    "min_p": 0.0,
+    "max_output_tokens": 8192,
+    "max_concurrent_requests": 1,
+    "parallel_slots": 1
+  },
+  "profiles": [
+    {
+      "id": "24gb-glimmer",
+      "route": "GLIMMER_24GB",
+      "status": "tested",
+      "summary": "24 GB class NVIDIA, Ampere SM86 measured on an RTX 3090 Ti 24 GB with 64 GB RAM. Primary: llama.cpp CUDA, UD-Q4_K_XL plus DFlash-2 Q4_K_M, draft n 15, 131072 context, 1 slot, q8_0 KV, flash attention on, jinja, effort high. Ada and Blackwell use the same recipe and are expected, unverified. Full 24-task gauntlet on this llama.cpp plus DFlash-2 arm was not run. The verified full-gauntlet alternative is muse-inference native INT4 plus DFlash-2 n 15, 98304 context, 1 session, q4 KV.",
+      "engine": "llama.cpp-cuda",
+      "alt_engine": "muse-inference",
+      "min_sm": 80,
+      "server": {
+        "quant": "UD-Q4_K_XL",
+        "context": 131072,
+        "kv": "q8_0",
+        "parallel_slots": 1,
+        "flash_attn": true,
+        "jinja": true,
+        "spec_type": "draft-dflash2",
+        "spec_draft_n_max": 15,
+        "ngl": 99,
+        "cuda_arch": "86"
+      },
+      "client": {
+        "reasoning_effort": "high",
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 64,
+        "min_p": 0.0,
+        "context_size": 131072,
+        "max_output_tokens": 8192,
+        "parallel_slots": 1
+      },
+      "muse_inference": {
+        "context": 98304,
+        "concurrency": 1,
+        "dflash": true,
+        "dflash_n_draft": 15,
+        "kv_storage": "q4_gs32_zpf16",
+        "variant": "cuda-int4-text"
+      },
+      "cmake_flags": ["-DGGML_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=86", "-DGGML_NATIVE=ON", "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF"]
+    },
+    {
+      "id": "7940hs-vulkan",
+      "route": "GLIMMER_APU_VULKAN",
+      "status": "tested",
+      "summary": "Ryzen 9 7940HS brick, Radeon 780M gfx1103, 32 GB RAM. Primary: llama.cpp Vulkan RADV, UD-Q4_K_XL plus DFlash-2 Q4_K_M, draft depth 7, 32768 context, 1 slot, flash attention on, effort medium. Do not ship plain Vulkan. ROCm muse-inference is the working second engine and needs amdgpu.cwsr_enable=0 when MES firmware is below 150. Do not run ROCm while Vulkan is serving on the same iGPU.",
+      "engine": "llama.cpp-vulkan",
+      "alt_engine": "muse-inference-rocm",
+      "server": {
+        "quant": "UD-Q4_K_XL",
+        "context": 32768,
+        "kv": "f16",
+        "parallel_slots": 1,
+        "flash_attn": true,
+        "jinja": true,
+        "spec_type": "draft-dflash2",
+        "spec_draft_n_max": 7,
+        "ngl": 99
+      },
+      "client": {
+        "reasoning_effort": "medium",
+        "reasoning_effort_latency": "low",
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 64,
+        "min_p": 0.0,
+        "context_size": 32768,
+        "max_output_tokens": 8192,
+        "parallel_slots": 1,
+        "request_timeout_s": 600
+      },
+      "env": {"GGML_VK_ALLOW_GRAPHICS_QUEUE": "1"},
+      "cmake_flags": ["-DGGML_VULKAN=ON", "-DGGML_NATIVE=ON", "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF"],
+      "rocm": {
+        "cwsr_enable_required": 0,
+        "mes_firmware_workaround_below": 150,
+        "native_device": "gpu",
+        "catalog_variant": "native-int4",
+        "dflash_draft": 7
+      }
+    },
+    {
+      "id": "2x32gb",
+      "route": "GLIMMER_VOLTA_SM70",
+      "status": "tested",
+      "summary": "Two Tesla V100S PCIe 32 GB GPUs, 64 GB VRAM, SM70. llama.cpp CUDA arch 70, UD-Q4_K_XL plus DFlash-2 Q4_K_M, draft n 3, 262144 context, 4 slots per GPU, kv-unified, ub 2048, b 2048, one replica per GPU, effort high. GPU 0 listens on INFERENCE_PORT. GPU 1 listens on INFERENCE_PORT+10. Health and status check both ports. The agent and gateway use GPU 0. muse-inference is never selected below SM80. Single Volta cards are untested.",
+      "engine": "llama.cpp-cuda-sm70",
+      "min_sm": 70,
+      "replicas": 2,
+      "server": {
+        "quant": "UD-Q4_K_XL",
+        "context": 262144,
+        "kv": "f16",
+        "parallel_slots": 4,
+        "flash_attn": true,
+        "jinja": true,
+        "kv_unified": true,
+        "ubatch": 2048,
+        "batch": 2048,
+        "spec_type": "draft-dflash2",
+        "spec_draft_n_max": 3,
+        "ngl": 99,
+        "cuda_arch": "70"
+      },
+      "client": {
+        "reasoning_effort": "high",
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 64,
+        "min_p": 0.0,
+        "context_size": 262144,
+        "max_output_tokens": 8192,
+        "parallel_slots": 4
+      },
+      "cmake_flags": ["-DGGML_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=70", "-DBUILD_SHARED_LIBS=OFF", "-DGGML_NATIVE=ON", "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF"]
+    }
+  ]
+}

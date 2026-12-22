@@ -658,7 +658,7 @@ public sealed class PlaybookExecutor : IDisposable
             ? tt
             : (playbook.Temperature ?? sampling.Temperature);
         var stepTopP = thinkingEnabled && profile.ThinkingTopP is { } ttp ? ttp : sampling.TopP;
-        var configuredEffort = ModelReasoningProfile.RequestReasoningEffort(_config.Llm, stepModel, thinkLevel);
+        var configuredEffort = ModelReasoningProfile.SeedReasoningEffort(_config.Llm, stepModel);
         var effort = ModelReasoningProfile.SelectRequestEffort(profile, configuredEffort, thinkLevel, thinkingEnabled);
         var requestEffort = effort.Effort;
         var enableThinking = thinkingEnabled || ModelReasoningProfile.IsActiveEffort(requestEffort);
@@ -668,8 +668,10 @@ public sealed class PlaybookExecutor : IDisposable
             Temperature = stepTemperature,
             TopP = stepTopP,
             MaxTokens = sampling.MaxOutputTokens,
+            // See ConversationLoop: with llm.reasoning_effort configured, an
+            // unprobed step with thinking off must say so explicitly.
             EnableThinking = profile.Kind == ReasoningKind.None && !ModelReasoningProfile.IsActiveEffort(requestEffort)
-                ? null
+                ? (!thinkingEnabled && !string.IsNullOrWhiteSpace(_config.Llm.ReasoningEffort) ? false : (bool?)null)
                 : enableThinking,
             ReasoningEffort = requestEffort,
             ReasoningEffortVerified = effort.Verified,

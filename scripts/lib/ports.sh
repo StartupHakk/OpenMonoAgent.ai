@@ -269,3 +269,45 @@ om_migrate_backends_gateway() {
     chmod 0600 "$file" 2>/dev/null || true
     return 0
 }
+
+# True when our own openmono-gateway container is already running and publishing
+# the requested host port, so re-running setup gateway/search/scraper reuses it
+# instead of treating our own listener as a port conflict.
+om_gateway_holds_port() {
+    local want="${1:-}"
+    [[ "$want" =~ ^[0-9]+$ ]] || return 1
+    command -v docker >/dev/null 2>&1 || return 1
+    docker port openmono-gateway 8080/tcp 2>/dev/null | grep -qE ":${want}$"
+}
+
+# om_select_gateway_port
+# Picks the host port for the Caddy gateway. Honors OPENMONO_GATEWAY_PORT
+# (pinned) or GATEWAY_PORT (default OM_GATEWAY_PORT_DEFAULT). Reuses the port
+# when our own openmono-gateway container already holds it. When unpinned and
+# busy, scans the next 20 ports for a free one.
+om_select_gateway_port() {
+    local explicit="${OPENMONO_GATEWAY_PORT:-}"
+    local desired="${explicit:-${GATEWAY_PORT:-${OM_GATEWAY_PORT_DEFAULT:-47480}}}"
+    local p
+    if ! [[ "$desired" =~ ^[0-9]+$ ]]; then
+        printf '[gateway] Gateway port %s is not a number. Set OPENMONO_GATEWAY_PORT.\n' "'${desired}'" >&2
+        return 1
+    fi
+    if om_gateway_holds_port "$desired" || ! om_tcp_port_busy "$desired"; then
+        printf '%s\n' "$desired"
+        return 0
+    fi
+    if [[ -n "$explicit" ]]; then
+        printf '[gateway] Gateway port %s is already in use. Set OPENMONO_GATEWAY_PORT to a free port.\n' "$desired" >&2
+        return 1
+    fi
+    for ((p = desired + 1; p <= desired + 20; p++)); do
+        if ! om_tcp_port_busy "$p"; then
+            printf '[gateway] Gateway port %s is already in use. Using %s. Set OPENMONO_GATEWAY_PORT to choose one.\n' "$desired" "$p" >&2
+            printf '%s\n' "$p"
+            return 0
+        fi
+    done
+    printf '[gateway] Gateway port %s is already in use and nothing in %s-%s is free. Set OPENMONO_GATEWAY_PORT.\n' "$desired" "$((desired + 1))" "$((desired + 20))" >&2
+    return 1
+}

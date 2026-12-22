@@ -120,22 +120,28 @@ source "$REPO/scripts/lib/llama-compose.sh"
 source "$REPO/scripts/lib/upgrade-model.sh"
 
 # ── 1. unchanged pick ────────────────────────────────────────────────────────
-box unchanged 30 "$IQ4" "$STOCK"
-om_um_plan llama vulkan; out="$(OPENMONO_UPGRADE_INTERACTIVE=1 om_um_choose false </dev/null)"; rc=$?
-check "unchanged (780M already on Qwen4 IQ4): status unchanged" '[[ "$OM_UM_STATUS" == unchanged ]]'
+box unchanged 30 "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf" "$STOCK"
+printf 'INFERENCE_BACKEND=glimmer\nINFERENCE_PORT=7474\nMODEL_NAME=Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf\nAMD_IGPU_MODE=1\n' > "$STUB/docker/.env"
+om_um_plan glimmer vulkan; out="$(OPENMONO_UPGRADE_INTERACTIVE=1 om_um_choose false </dev/null)"; rc=$?
+check "unchanged (780M already on Glimmer): status unchanged" '[[ "$OM_UM_STATUS" == unchanged ]]'
 check "unchanged: no prompt, no output, keep (rc 1)" '[[ $rc -eq 1 && -z "$out" ]]'
-check "unchanged: the selector was asked (qwen4.sh decide)" 'grep -q "^qwen4 decide" "$STUB/qwen4.log"'
 box under28 20 "$BONSAI" "$PRISM"
 om_um_plan llama prism_vulkan
 check "780M under 28 GiB on Bonsai: no Qwen4 row, unchanged" '[[ "$OM_UM_STATUS" == unchanged ]]'
 box flash 64 "" "" ; printf 'STRATA_FLAVOR=""\n' > "$STUB/state/strata.env"
-QWEN4_MOCK_AMD_IGPU=0 QWEN4_MOCK_GPUS='NVIDIA RTX,24576' QWEN4_MOCK_CUDA=13.0 om_um_plan strata ""
+QWEN4_MOCK_AMD_IGPU=0 QWEN4_MOCK_GPUS='NVIDIA RTX,24576,8.6' QWEN4_MOCK_CUDA=13.0 om_um_plan strata ""
 check "opt-in Flash-Next on Strata: never nagged (unchanged)" '[[ "$OM_UM_STATUS" == unchanged ]]'
 
 # ── 2. changed + terminal + yes: download, one-step swap, one restart ────────
 box yes 30 "$BONSAI" "$PRISM"
 om_um_plan llama prism_vulkan
-check "780M 30 GiB on Bonsai: switch to the Qwen4 IQ4 row" '[[ "$OM_UM_STATUS" == switch && "$OM_UM_TARGET_PROFILE" == 7940hs-vulkan-iq4 ]]'
+check "780M 30 GiB on Bonsai: hint to Glimmer, no backend switch" '[[ "$OM_UM_STATUS" == hint && "$OM_UM_TARGET_PROFILE" == 7940hs-vulkan && "$OM_UM_TARGET_BACKEND" == glimmer ]]'
+out="$(OPENMONO_UPGRADE_INTERACTIVE=1 om_um_choose false <<<"y")"; rc=$?
+check "Glimmer hint does not switch backends" '[[ $rc -eq 1 ]] && grep -q "re-run: openmono setup" <<<"$out"'
+# Opt-in Qwen4 iGPU row still exercises the llama swap path.
+export OPENMONO_QWEN4_PROFILE=7940hs-vulkan-iq4
+om_um_plan llama prism_vulkan
+check "opt-in Qwen4 IQ4 row: switch" '[[ "$OM_UM_STATUS" == switch && "$OM_UM_TARGET_PROFILE" == 7940hs-vulkan-iq4 ]]'
 # The two UD-IQ4_XS shards in scripts/qwen4-profiles.json, in GiB.
 want_size="$(jq -r '.quants["UD-IQ4_XS"].files | map(.bytes) | add' "$REPO/scripts/qwen4-profiles.json" 2>/dev/null)"
 want_size="$(awk -v b="$want_size" 'BEGIN { printf "%.1f GiB", b / 1073741824 }')"
@@ -169,6 +175,7 @@ check "swap: .bak copies of docker/.env, the override and settings.json" \
 
 # ── 3. changed + terminal + no: nothing changes, remembered ─────────────────
 box no 30 "$BONSAI" "$PRISM"
+export OPENMONO_QWEN4_PROFILE=7940hs-vulkan-iq4
 om_um_plan llama prism_vulkan
 out="$(OPENMONO_UPGRADE_INTERACTIVE=1 om_um_choose false <<<"")"; rc=$?
 check "terminal Enter (default No): keep (rc 1)" '[[ $rc -eq 1 ]]'
@@ -182,6 +189,7 @@ check "no, then --switch-model: switches anyway" '[[ $rc -eq 0 ]]'
 
 # ── 4. no terminal ───────────────────────────────────────────────────────────
 box notty 30 "$BONSAI" "$PRISM"
+export OPENMONO_QWEN4_PROFILE=7940hs-vulkan-iq4
 om_um_plan llama prism_vulkan
 out="$(OPENMONO_UPGRADE_INTERACTIVE=0 om_um_choose false <<<"y")"; rc=$?
 check "no terminal: keep (rc 1), never prompts" '[[ $rc -eq 1 ]] && ! grep -q "\[y/N\]" <<<"$out"'
@@ -192,6 +200,7 @@ check "no terminal + --switch-model: switch" '[[ $rc -eq 0 ]] && grep -q -- "--s
 
 # ── 5. download failure leaves everything as it was ─────────────────────────
 box dlfail 30 "$BONSAI" "$PRISM"
+export OPENMONO_QWEN4_PROFILE=7940hs-vulkan-iq4
 touch "$STUB/prepare_fail"
 om_um_plan llama prism_vulkan
 out="$(om_um_prepare)"; rc=$?
@@ -203,6 +212,7 @@ check "download failure: no docker call" '[[ ! -s "$STUB/docker.log" ]]'
 
 # ── 6. health failure after the switch rolls back ───────────────────────────
 box rollback 30 "$BONSAI" "$PRISM"
+export OPENMONO_QWEN4_PROFILE=7940hs-vulkan-iq4
 echo "$IQ4" > "$STUB/unhealthy"
 om_um_plan llama prism_vulkan
 om_um_prepare >/dev/null
@@ -214,6 +224,7 @@ check "switch health failure: previous image running again" '[[ "$(cat "$STUB/ru
 check "switch health failure: two restarts (new, then previous)" '[[ "$(grep -c "force-recreate llama-server" "$STUB/docker.log")" == 2 ]]'
 check "switch health failure: new pin not recorded" '[[ "$(jq -r ".llama.version // empty" "$OPENMONO_VERSIONS_FILE" 2>/dev/null)" != "$STOCK" ]]'
 box pullfail 30 "$BONSAI" "$PRISM"; touch "$STUB/pull_fail"
+export OPENMONO_QWEN4_PROFILE=7940hs-vulkan-iq4
 om_um_plan llama prism_vulkan; om_um_prepare >/dev/null
 om_um_swap_llama >/dev/null; rc=$?
 check "image pull failure: rc 1, nothing switched, no restart" '[[ $rc -eq 1 ]] && same_as_before pullfail && ! grep -q compose "$STUB/docker.log"'
@@ -244,6 +255,7 @@ check "image already current: rc 1, no restart, no backups left" '[[ $rc -eq 1 ]
 
 # ── 7. locks ─────────────────────────────────────────────────────────────────
 box locked 30 "$BONSAI" "$PRISM"
+export OPENMONO_QWEN4_PROFILE=7940hs-vulkan-iq4
 printf '{"llama":{"version":"%s","status":"pinned"}}\n' "$PRISM" > "$OPENMONO_VERSIONS_FILE"; snap locked
 om_um_plan llama prism_vulkan
 out="$(OPENMONO_UPGRADE_INTERACTIVE=1 om_um_choose false <<<"y")"; rc=$?
@@ -254,47 +266,48 @@ check "llama locked: --switch-model does not override the lock" '[[ $rc -eq 1 ]]
 
 # ── 8. Qwen4 on Strata: missing draft layer, other row, lock ────────────────
 strata_box() { # <name> <profile> <config has qwen4_mtp 0|1>
-    box "$1" 62 "" ""
-    export QWEN4_MOCK_AMD_IGPU=0 QWEN4_MOCK_GPUS='NVIDIA RTX,24576' QWEN4_MOCK_CUDA=13.0
+    box "$1" 30 "" ""
+    export QWEN4_MOCK_AMD_IGPU=0 QWEN4_MOCK_GPUS='NVIDIA GeForce RTX 3070,8192,8.6' QWEN4_MOCK_CUDA=13.0
+    unset OPENMONO_QWEN4_PROFILE
     printf 'INFERENCE_BACKEND=strata\nINFERENCE_PORT=7474\n' > "$STUB/docker/.env"
     printf 'STRATA_FLAVOR="qwen4-0.2.26"\nSTRATA_MODEL="Qwen4-35B-A3B"\nSTRATA_QUANT="UD-Q4_K_XL"\nQWEN4_PROFILE="%s"\n' "$2" > "$STUB/state/strata.env"
     if [[ "$3" == 1 ]]; then echo '{"qwen4_mtp":"/x/mtp"}' > "$STUB/state/strata-q.json"; else echo '{}' > "$STUB/state/strata-q.json"; fi
     printf 'QWEN4_STRATA_CONFIG=%s\nQWEN4_MODEL_DIR=%s\n' "$STUB/state/strata-q.json" "$STUB/models" > "$STUB/state/qwen4-strata.env"
 }
-strata_box draft 24gb-ram64 0; om_um_plan strata ""
-check "Strata 24gb-ram64 without the draft layer: switch (draft)" '[[ "$OM_UM_STATUS" == switch && "$OM_UM_KIND" == draft ]]'
+strata_box draft 8gb-ram32 0; om_um_plan strata ""
+check "Strata 8gb-ram32 without the draft layer: switch (draft)" '[[ "$OM_UM_STATUS" == switch && "$OM_UM_KIND" == draft ]]'
 out="$(OPENMONO_UPGRADE_INTERACTIVE=1 om_um_choose false <<<"n")"
-check "draft prompt: names the draft layer, size and default No" 'grep -q "The Qwen4 draft layer (MTP) is available for profile 24gb-ram64" <<<"$out" && grep -q "download: ~1.7 GB" <<<"$out" && grep -qF "Add the draft layer now? [y/N]" <<<"$out"'
-strata_box drafton 24gb-ram64 1; om_um_plan strata ""
-check "Strata 24gb-ram64 with the draft layer: unchanged" '[[ "$OM_UM_STATUS" == unchanged ]]'
-strata_box row 24gb-ram96 1; om_um_plan strata ""
-check "Strata on another Qwen4 row: switch to 24gb-ram64" '[[ "$OM_UM_STATUS" == switch && "$OM_UM_KIND" == model && "$OM_UM_TARGET_PROFILE" == 24gb-ram64 ]]'
-strata_box slock 24gb-ram64 0
+check "draft prompt: names the draft layer, size and default No" 'grep -q "The Qwen4 draft layer (MTP) is available for profile 8gb-ram32" <<<"$out" && grep -q "download: ~1.7 GB" <<<"$out" && grep -qF "Add the draft layer now? [y/N]" <<<"$out"'
+strata_box drafton 8gb-ram32 1; om_um_plan strata ""
+check "Strata 8gb-ram32 with the draft layer: unchanged" '[[ "$OM_UM_STATUS" == unchanged ]]'
+strata_box row 8gb-ram64 1; om_um_plan strata ""
+check "Strata on another Qwen4 row: switch to 8gb-ram32" '[[ "$OM_UM_STATUS" == switch && "$OM_UM_KIND" == model && "$OM_UM_TARGET_PROFILE" == 8gb-ram32 ]]'
+strata_box slock 8gb-ram32 0
 printf '{"strata":{"version":"0.2.29","status":"pinned"}}\n' > "$OPENMONO_VERSIONS_FILE"
 om_um_plan strata ""
 check "strata locked: no draft-layer switch" '[[ "$OM_UM_STATUS" == locked ]]'
 # Strata swap: restart once, check, roll back on failure.
-strata_box sswap 24gb-ram96 1
+strata_box sswap 8gb-ram64 1
 om_um_plan strata ""; om_um_prepare >/dev/null
 om_um_strata_restart() { echo restart >> "$STUB/docker.log"; }
 echo " " > "$STUB/unhealthy"   # the stub server is down (matches any state)
 out="$(om_um_swap_strata)"; rc=$?
 check "Strata not running: prepared, no restart, rc 0" '[[ $rc -eq 0 ]] && ! grep -q restart "$STUB/docker.log" && grep -q "openmono start" <<<"$out"'
 rm -f "$STUB/unhealthy"
-strata_box sfail 24gb-ram96 1
+strata_box sfail 8gb-ram64 1
 om_um_plan strata ""; om_um_prepare >/dev/null
 # healthy before, then failing after the restart
 om_um_strata_restart() { echo restart >> "$STUB/docker.log"; echo " " > "$STUB/unhealthy"; }
 out="$(om_um_swap_strata)"; rc=$?
 check "Strata health failure after restart: rc 2, rolled back" '[[ $rc -eq 2 ]] && grep -q "Rolling back to the previous profile" <<<"$out"'
-check "Strata rollback: profile files restored" '[[ "$(om_um_file_get "$STUB/state/strata.env" QWEN4_PROFILE)" == 24gb-ram96 ]] && [[ "$(jq -r .inference.ctx_size "$STUB/state/settings.json")" == 98304 ]]'
+check "Strata rollback: profile files restored" '[[ "$(om_um_file_get "$STUB/state/strata.env" QWEN4_PROFILE)" == 8gb-ram64 ]] && [[ "$(jq -r .inference.ctx_size "$STUB/state/settings.json")" == 98304 ]]'
 
 # ── 9. other changes: a hint, never a cross-backend switch ──────────────────
 box cuda 62 "Qwen3.8-27B-Q4_K_M.gguf" "ghcr.io/ggml-org/llama.cpp:server-cuda-b12110" "GPU_MODE=1"$'\n'
 sed -i 's/^AMD_IGPU_MODE=1/AMD_IGPU_MODE=0/' "$STUB/docker/.env"
-QWEN4_MOCK_AMD_IGPU=0 QWEN4_MOCK_GPUS='NVIDIA RTX,24576' QWEN4_MOCK_CUDA=13.0 om_um_plan llama cuda
+QWEN4_MOCK_AMD_IGPU=0 QWEN4_MOCK_GPUS='NVIDIA RTX,24576,8.6' QWEN4_MOCK_CUDA=13.0 om_um_plan llama cuda
 out="$(OPENMONO_UPGRADE_INTERACTIVE=1 om_um_choose false <<<"y")"; rc=$?
-check "llama.cpp CUDA box, Strata row now default: hint, no prompt" '[[ "$OM_UM_STATUS" == hint && $rc -eq 1 ]] && ! grep -q "\[y/N\]" <<<"$out" && grep -q "re-run: openmono setup" <<<"$out"'
+check "llama.cpp CUDA 24 GB box, Glimmer now default: hint, no prompt" '[[ "$OM_UM_STATUS" == hint && $rc -eq 1 ]] && ! grep -q "\[y/N\]" <<<"$out" && grep -q "re-run: openmono setup" <<<"$out"'
 
 # ── 10. openmono wiring and order ────────────────────────────────────────────
 up="$(awk '/^cmd_upgrade\(\)/{f=1} f{print} f&&/^}/{exit}' "$OM")"

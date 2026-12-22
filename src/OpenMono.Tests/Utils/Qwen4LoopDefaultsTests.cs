@@ -28,7 +28,7 @@ public class Qwen4LoopDefaultsTests
         sampling.Temperature.Should().Be(0);
         sampling.TopP.Should().Be(1);
         sampling.MaxOutputTokens.Should().Be(8192);
-        ModelReasoningProfile.RequestReasoningEffort(config.Llm, model, sessionLevel: null).Should().Be("high");
+        ModelReasoningProfile.SeedReasoningEffort(config.Llm, model).Should().Be("high");
         ModelReasoningProfile.EffectiveMaxTurns(config.Llm, model, ModelReasoningProfile.DefaultAgentMaxTurns).Should().Be(30);
         ModelReasoningProfile.IsQwen4(model).Should().BeTrue();
     }
@@ -49,7 +49,7 @@ public class Qwen4LoopDefaultsTests
         sampling.Temperature.Should().Be(0.7);
         sampling.TopP.Should().Be(0.8);
         sampling.MaxOutputTokens.Should().Be(16384);
-        ModelReasoningProfile.RequestReasoningEffort(config.Llm, model, sessionLevel: null).Should().BeNull();
+        ModelReasoningProfile.SeedReasoningEffort(config.Llm, model).Should().BeNull();
         ModelReasoningProfile.EffectiveMaxTurns(config.Llm, model, ModelReasoningProfile.DefaultAgentMaxTurns).Should().Be(1000);
         ModelReasoningProfile.RepoTestFileRule(config.Llm, model).Should().BeNull();
     }
@@ -65,8 +65,10 @@ public class Qwen4LoopDefaultsTests
     public void Qwen4_SessionLevel_BeatsTheProfileEffort()
     {
         var config = new AppConfig();
-        ModelReasoningProfile.RequestReasoningEffort(config.Llm, "Qwen4-35B-A3B", "low").Should().Be("low");
-        ModelReasoningProfile.RequestReasoningEffort(config.Llm, "Qwen4-35B-A3B", "off").Should().Be("off");
+        var configured = ModelReasoningProfile.SeedReasoningEffort(config.Llm, "Qwen4-35B-A3B");
+        var profile = ModelReasoningProfile.Resolve("Qwen4-35B-A3B");
+        ModelReasoningProfile.SelectRequestEffort(profile, configured, "low", thinking: true).Effort.Should().Be("low");
+        ModelReasoningProfile.SelectRequestEffort(profile, configured, "off", thinking: false).Effort.Should().BeNull();
     }
 
     [Fact]
@@ -100,7 +102,12 @@ public class Qwen4LoopDefaultsTests
             sampling.TopP.Should().Be(0.5);
             sampling.MaxOutputTokens.Should().Be(2048);
             config.Llm.ReasoningEffort.Should().Be("low");
-            ModelReasoningProfile.RequestReasoningEffort(config.Llm, model, "high").Should().Be("low");
+            var seeded = ModelReasoningProfile.SeedReasoningEffort(config.Llm, model);
+            seeded.Should().Be("low");
+            var seededThinking = ModelReasoningProfile.SessionThinking(ModelReasoningProfile.Resolve(model), seeded);
+            ModelReasoningProfile.SelectRequestEffort(
+                ModelReasoningProfile.Resolve(model), seeded, seededThinking.Level, seededThinking.Enabled)
+                .Effort.Should().Be("low");
             ModelReasoningProfile.EffectiveMaxTurns(config.Llm, model, ModelReasoningProfile.DefaultAgentMaxTurns).Should().Be(12);
             ModelReasoningProfile.RepoTestFileRule(config.Llm, model).Should().BeNull();
         }
@@ -179,7 +186,9 @@ public class Qwen4LoopDefaultsTests
     [Fact]
     public async Task AgentLoop_Qwen4_SendsProfileDefaults()
     {
-        var sent = await CaptureOptions(new AppConfig { Llm = { Model = "Qwen4-35B-A3B-UD-Q4_K_XL.gguf" } });
+        var sent = await CaptureOptions(
+            new AppConfig { Llm = { Model = "Qwen4-35B-A3B-UD-Q4_K_XL.gguf" } },
+            seedLevel: "high");
         sent.Temperature.Should().Be(0);
         sent.TopP.Should().Be(1);
         sent.MaxTokens.Should().Be(8192);
@@ -234,7 +243,7 @@ public class Qwen4LoopDefaultsTests
             },
         };
 
-        var sent = await CaptureOptions(config);
+        var sent = await CaptureOptions(config, seedLevel: "low");
         sent.Temperature.Should().Be(0.2);
         sent.TopP.Should().Be(0.6);
         sent.MaxTokens.Should().Be(1024);
