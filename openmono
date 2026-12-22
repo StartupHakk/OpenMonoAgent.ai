@@ -473,7 +473,14 @@ _compose() {
 # layered with docker-compose.strata.yml so it fronts the host's Strata.
 _start_web_services() {
     local gateway=false search=false scrape=false
-    [[ "$(_env_get GATEWAY_ENABLED)" == "true" ]] && gateway=true
+    local gateway_flag; gateway_flag="$(_env_get GATEWAY_ENABLED)"
+    [[ "$gateway_flag" == "true" ]] && gateway=true
+    # A server box whose install never recorded the flag (for example a direct
+    # scripts/install.sh run from an older version) still gets the gateway
+    # baseline. An explicit GATEWAY_ENABLED=false is respected.
+    if [[ -z "$gateway_flag" ]] && _has_local_inference; then
+        _env_set GATEWAY_ENABLED true; gateway=true
+    fi
     [[ "$(_env_get WEB_SEARCH_ENABLED)" == "true" ]] && search=true
     [[ "$(_env_get WEB_SCRAPE_ENABLED)" == "true" ]] && scrape=true
 
@@ -602,12 +609,15 @@ _probe_web_gateway() {
 # Loud post-setup / status warning when the gateway does not answer /services.
 _warn_gateway_unreachable() {
     local url="$1" probe
+    # Advisory only: always succeeds so a caller under set -e is not aborted
+    # (and does not exit non-zero) just because the probe has not answered yet.
     probe="$(_probe_web_gateway "$url")" && return 0
     warn "Web gateway not reachable at ${url}/services (${probe#fail:}) — run: openmono start"
     local port; port="${url#*://}"; port="${port%%/*}"; port="${port##*:}"
     if [[ "$port" == "$OM_GATEWAY_PORT_LEGACY" ]]; then
         warn "The configured URL still uses the legacy gateway port ${OM_GATEWAY_PORT_LEGACY}; 'openmono start' migrates it"
     fi
+    return 0
 }
 
 # ── Status: web gateway section (printed when settings.json has .web.gateway) ──
@@ -632,10 +642,14 @@ _web_gateway_status() {
 # remote port now reaches llama + web services. No-op when no tunnel is set up
 # (fresh installs configure the gateway target directly in tunnel setup).
 _retarget_tunnel_to_gateway() {
-    local gw_port="$1" changed=false cfg brew_etc
-    brew_etc="$(brew --prefix 2>/dev/null)/etc/frp/frpc.toml"
+    local gw_port="$1" changed=false cfg brew_etc=""
+    # brew is usually absent on Linux; a failing command substitution here
+    # would abort the caller under set -e (exit 127).
+    if command -v brew >/dev/null 2>&1; then
+        brew_etc="$(brew --prefix 2>/dev/null || true)/etc/frp/frpc.toml"
+    fi
     for cfg in "$HOME/.config/frp/frpc.toml" "$brew_etc" "/etc/frp/frpc.toml"; do
-        [[ -f "$cfg" ]] || continue
+        [[ -n "$cfg" && -f "$cfg" ]] || continue
         grep -q '^localPort' "$cfg" || continue
         grep -q "^localPort[[:space:]]*=[[:space:]]*${gw_port}\b" "$cfg" && continue
         sed -i.bak -E "s/^(localPort[[:space:]]*=[[:space:]]*).*/\1${gw_port}/" "$cfg" 2>/dev/null && rm -f "$cfg.bak" || continue

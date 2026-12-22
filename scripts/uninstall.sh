@@ -527,6 +527,18 @@ else
     detail "/usr/local/bin/openmono not present — skipping"
 fi
 
+# User-level fallback written by install.sh when /usr/local/bin was not
+# writable. Only remove it when it points into this install.
+if [ -L "$HOME/.local/bin/openmono" ]; then
+    _ul_target="$(readlink -f "$HOME/.local/bin/openmono" 2>/dev/null || readlink "$HOME/.local/bin/openmono")"
+    _ul_repo="$(readlink -f "$INSTALL_DIR/openmono" 2>/dev/null || printf '%s' "$INSTALL_DIR/openmono")"
+    if [ "$_ul_target" = "$_ul_repo" ] || [ "$(readlink "$HOME/.local/bin/openmono")" = "$INSTALL_DIR/openmono" ]; then
+        rm_path "$HOME/.local/bin/openmono" "$HOME/.local/bin/openmono"
+    else
+        detail "$HOME/.local/bin/openmono does not point into this install — leaving it"
+    fi
+fi
+
 # ── Step 6: Stop host daemons: host-bridge + frp tunnel (frpc) ───────────────
 # The host-bridge daemon runs OUTSIDE Docker (bare-metal executor for host
 # mode), so compose teardown above never touches it. A stale daemon keeps
@@ -614,8 +626,13 @@ else
         else
             detail "frpc systemd service not present — skipping stop/disable"
         fi
+        _frpc_unit_present=0
+        [ -e /etc/systemd/system/frpc.service ] || [ -L /etc/systemd/system/frpc.service ] && _frpc_unit_present=1
         sudo_rm_path "/etc/systemd/system/frpc.service" "frpc systemd unit"
-        command -v systemctl &>/dev/null && do_run $SUDO systemctl daemon-reload
+        # Reload systemd only when a unit file was actually removed.
+        if [ "$_frpc_unit_present" = "1" ] && command -v systemctl &>/dev/null; then
+            do_run $SUDO systemctl daemon-reload
+        fi
         sudo_rm_path "/usr/local/bin/frpc" "/usr/local/bin/frpc"
         sudo_rm_path "/etc/frp"            "/etc/frp (frpc config)"
     fi

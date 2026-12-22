@@ -1722,8 +1722,9 @@ if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" = "glimmer" ]; then
     # A host-native Glimmer left running by an earlier install holds the port.
     bash "$SCRIPT_DIR/glimmer.sh" stop-host >/dev/null 2>&1 || true
     if ! OPENMONO_VISION_ENABLED="${_glimmer_vision:-1}" bash "$SCRIPT_DIR/glimmer.sh" serve; then
-        warn "Glimmer did not become healthy yet. First boot can take several minutes."
-        warn "Check: bash scripts/glimmer.sh logs"
+        err "Glimmer inference server did not become healthy."
+        err "Check the server log: openmono logs   (or: bash scripts/glimmer.sh logs)"
+        die "Inference backend failed its health check"
     fi
 fi
 
@@ -1737,8 +1738,9 @@ if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" = "strata" ]; then
         warn "Could not apply settings.json to the Strata config — check: bash scripts/apply_settings.sh --check"
 
     if ! bash "$SCRIPT_DIR/strata.sh" start; then
-        warn "Strata did not become healthy yet — first boot can take several minutes."
-        warn "Check: bash scripts/strata.sh logs   (or: openmono logs)"
+        err "Strata inference server did not become healthy."
+        err "Check the server log: openmono logs   (or: bash scripts/strata.sh logs)"
+        die "Inference backend failed its health check"
     fi
     if [ "${_RTX3060_SERVING:-0}" = "1" ]; then
         info "RTX 3060 12GB — enabling the Strata boot service (overclock only if OPENMONO_RTX3060_OC=1)"
@@ -1809,12 +1811,12 @@ if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" != "strata" ] && [ 
     if [ "$HEALTHY" = true ]; then
         ok "llama-server is healthy on port ${INFERENCE_PORT}"
     else
-        warn "llama-server did not become healthy within 180s."
-        warn "This can be normal on low-RAM systems (model is ~20 GB)."
-        warn "Check: openmono logs"
+        err "llama-server did not become healthy within 180s."
+        err "Check the server log: openmono logs   (or: docker compose logs llama-server)"
         if [ "$OPENMONO_VERBOSE" != "1" ]; then
-            warn "Re-run with OPENMONO_VERBOSE=1 for detailed output."
+            err "Re-run with OPENMONO_VERBOSE=1 for detailed output."
         fi
+        die "Inference backend failed its health check"
     fi
 fi  # End of Step 8 (skipped on agent role)
 
@@ -1823,6 +1825,60 @@ fi  # End of Step 8 (skipped on agent role)
 # /props capabilities (modalities.vision), so there is no guess to go stale.
 # Optional manual override: openmono config set inference.vision_enabled true|false
 
+
+# ── Step 8b: Caddy gateway baseline (inference + full only) ──────────────────
+# The gateway is the single front door (frpc tunnel, WebSearch/WebFetch). Only
+# `openmono setup` used to install it (after install.sh returned), so a direct
+# `bash scripts/install.sh` left GATEWAY_ENABLED unset and neither the install
+# nor `openmono start` started openmono-gateway. Enable and start it here so
+# every install path ends with the gateway running. An explicit
+# GATEWAY_ENABLED=false in docker/.env is respected.
+if [ "$OPENMONO_ROLE" != "agent" ]; then
+    _gw_flag="$(sed -n 's/^GATEWAY_ENABLED=//p' "$DOCKER_ENV_FILE" 2>/dev/null | tail -1 | tr -d '[:space:]"')"
+    if [ "$_gw_flag" = "false" ]; then
+        detail "GATEWAY_ENABLED=false — leaving the Caddy gateway stopped"
+    else
+        next_step "Starting the Caddy gateway"
+        _gw_port="$(OPENMONO_GATEWAY_PORT="${OPENMONO_GATEWAY_PORT:-}" bash "$SCRIPT_DIR/qwen4.sh" gateway-port 2>/dev/null || true)"
+        _gw_saved="$(sed -n 's/^GATEWAY_PORT=//p' "$DOCKER_ENV_FILE" 2>/dev/null | tail -1 | tr -d '[:space:]')"
+        if [ -n "$_gw_saved" ] && [ -z "${OPENMONO_GATEWAY_PORT:-}" ]; then
+            _gw_port="$_gw_saved"
+        fi
+        [[ "$_gw_port" =~ ^[0-9]+$ ]] || _gw_port=47480
+        touch "$DOCKER_ENV_FILE"
+        grep -v -E "^GATEWAY_ENABLED=|^GATEWAY_PORT=" "$DOCKER_ENV_FILE" > "${DOCKER_ENV_FILE}.tmp" || true
+        mv "${DOCKER_ENV_FILE}.tmp" "$DOCKER_ENV_FILE"
+        printf "GATEWAY_PORT=%s\nGATEWAY_ENABLED=true\n" "$_gw_port" >> "$DOCKER_ENV_FILE"
+        om_llama_key_file_sync "$INSTALL_DIR/docker" || warn "Could not sync docker/.llama-api-key from LLAMA_API_KEY"
+        _gw_compose=(docker compose)
+        if { [ "$INFERENCE_BACKEND" = "strata" ] || { [ "$INFERENCE_BACKEND" = "glimmer" ] && [ "$(glimmer_runtime)" = "native" ]; }; } \
+           && [ -f "$INSTALL_DIR/docker/docker-compose.strata.yml" ]; then
+            _gw_compose+=(-f docker-compose.yml -f docker-compose.strata.yml)
+        fi
+        _gw_bridge=""
+        if [ "$(uname -s)" = "Linux" ]; then
+            _gw_bridge="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null || true)"
+        fi
+        if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+            warn "Docker is not available — Caddy gateway enabled but not started. Later: openmono start"
+        elif ( cd "$INSTALL_DIR/docker" && GATEWAY_BRIDGE_BIND="${_gw_bridge:-127.0.0.1}" "${_gw_compose[@]}" --profile server up -d caddy ); then
+            ok "Caddy gateway running on port ${_gw_port}"
+        else
+            warn "Caddy gateway did not start. Retry: openmono setup gateway"
+        fi
+        # Mirror the gateway URL into the agent settings when they exist.
+        _gw_settings="$(_om_settings_file 2>/dev/null || true)"
+        if [ -n "$_gw_settings" ] && [ -f "$_gw_settings" ] && command -v jq >/dev/null 2>&1; then
+            _gw_tmp="${_gw_settings}.gw.tmp"
+            if jq --arg url "http://host.docker.internal:${_gw_port}" '.web = ((.web // {}) + {gateway: $url})' "$_gw_settings" > "$_gw_tmp" 2>/dev/null; then
+                mv "$_gw_tmp" "$_gw_settings"
+            else
+                rm -f "$_gw_tmp"
+            fi
+        fi
+    fi
+fi
+
 # ── Shell integration ─────────────────────────────────────────────────────────
 # Put the openmono CLI on PATH so `openmono <cmd>` resolves to the repo script.
 # IMPORTANT: we use a PATH entry (not an alias) because an alias would shadow
@@ -1830,14 +1886,37 @@ fi  # End of Step 8 (skipped on agent role)
 
 # Install a symlink to /usr/local/bin when possible so the CLI is
 # immediately available (no shell reload needed).
-if [ -w /usr/local/bin ]; then
+# /usr/local/bin when writable (or passwordless sudo works); otherwise the
+# user-writable ~/.local/bin, so uninstall + reinstall never leaves `openmono`
+# missing from PATH.
+_om_cli_linked=0
+if [ -d /usr/local/bin ] && [ -w /usr/local/bin ]; then
     if ln -sf "$INSTALL_DIR/openmono" /usr/local/bin/openmono 2>/dev/null; then
         detail "Symlinked /usr/local/bin/openmono -> $INSTALL_DIR/openmono"
-    else
-        warn "Could not create /usr/local/bin/openmono symlink (permission issue)"
+        _om_cli_linked=1
     fi
-else
-    detail "/usr/local/bin is not writable — shell integration will be handled by openmono cmd_setup"
+elif [ -d /usr/local/bin ] && [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    if sudo -n ln -sf "$INSTALL_DIR/openmono" /usr/local/bin/openmono 2>/dev/null; then
+        detail "Symlinked /usr/local/bin/openmono -> $INSTALL_DIR/openmono (with sudo)"
+        _om_cli_linked=1
+    fi
+elif [ "$(id -u)" -eq 0 ] && [ -d /usr/local/bin ]; then
+    if ln -sf "$INSTALL_DIR/openmono" /usr/local/bin/openmono 2>/dev/null; then
+        detail "Symlinked /usr/local/bin/openmono -> $INSTALL_DIR/openmono"
+        _om_cli_linked=1
+    fi
+fi
+if [ "$_om_cli_linked" = "0" ]; then
+    mkdir -p "$HOME/.local/bin"
+    if ln -sf "$INSTALL_DIR/openmono" "$HOME/.local/bin/openmono" 2>/dev/null; then
+        detail "/usr/local/bin is not writable — symlinked $HOME/.local/bin/openmono -> $INSTALL_DIR/openmono"
+        case ":$PATH:" in
+            *":$HOME/.local/bin:"*) ;;
+            *) warn "$HOME/.local/bin is not on PATH. Add it: export PATH=\"\$HOME/.local/bin:\$PATH\" (or run $INSTALL_DIR/openmono)" ;;
+        esac
+    else
+        warn "Could not create the openmono CLI symlink in /usr/local/bin or $HOME/.local/bin. Run: $INSTALL_DIR/openmono"
+    fi
 fi
 
 # Installation completed successfully — clear persisted setup choices so a

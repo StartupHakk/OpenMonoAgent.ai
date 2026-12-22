@@ -572,17 +572,62 @@ YAML
     fi
 }
 
+# Docker model symlink handling. A bind mount of MODEL_DIR at /models cannot
+# follow a symlink inside MODEL_DIR whose target lives outside it (the target
+# path does not exist in the container), so llama-server crash-loops. For each
+# required file that is such a symlink, mount the resolved real file directly
+# at /models/<name>:ro, which overlays the dangling link without copying it.
+# Broken symlinks and missing files fail before Docker starts.
+# Sets DOCKER_MODEL_FILE_MOUNTS to the extra "- src:/models/name:ro" lines.
+DOCKER_MODEL_FILE_MOUNTS=""
+docker_check_model_files() {
+    local label path name real models_real mounts=""
+    models_real="$(readlink -f "$MODEL_DIR" 2>/dev/null || printf '%s' "$MODEL_DIR")"
+    local -a entries=("weights:$(model_path)" "drafter:$(drafter_path)")
+    if vision_enabled && [[ -n "$(mmproj_name)" ]]; then
+        entries+=("mmproj:$(mmproj_path)")
+    fi
+    for label in "${entries[@]}"; do
+        path="${label#*:}"; label="${label%%:*}"
+        name="$(basename "$path")"
+        if [[ -L "$path" && ! -e "$path" ]]; then
+            die "Glimmer ${label} is a broken symlink: ${path} -> $(readlink "$path"). Fix or remove it, then run: bash scripts/glimmer.sh fetch"
+        fi
+        if [[ ! -f "$path" ]]; then
+            die "No Glimmer ${label} at ${path}. Run: bash scripts/glimmer.sh fetch"
+        fi
+        if [[ -L "$path" ]]; then
+            real="$(readlink -f "$path")"
+            case "$real" in
+                "$models_real"/*) ;;
+                *)
+                    [[ -f "$real" ]] || die "Glimmer ${label} symlink ${path} does not resolve to a file"
+                    mounts+="$(printf '      - "%s:/models/%s:ro"' "$real" "$name")"
+                    ;;
+            esac
+        fi
+    done
+    DOCKER_MODEL_FILE_MOUNTS="$(printf '%s\n' "${mounts[@]+"${mounts[@]}"}")"
+    [[ -n "$DOCKER_MODEL_FILE_MOUNTS" ]] || DOCKER_MODEL_FILE_MOUNTS=""
+}
+
 docker_models_volume_lines() {
     # The base compose file mounts ../models at /models. A custom models
-    # directory replaces that mount.
+    # directory replaces that mount. Files symlinked outside MODEL_DIR are
+    # mounted individually from their resolved real path.
+    local extra="${DOCKER_MODEL_FILE_MOUNTS:-}"
     if [[ "$MODEL_DIR" != "$REPO_DIR/models" ]]; then
-        printf '    volumes: !override\n      - %s:/models:ro\n' "$MODEL_DIR"
+        printf '    volumes: !override\n      - "%s:/models:ro"\n' "$MODEL_DIR"
+        if [[ -n "$extra" ]]; then printf '%s\n' "$extra"; fi
+    elif [[ -n "$extra" ]]; then
+        printf '    volumes:\n      - ../models:/models:ro\n%s\n' "$extra"
     fi
 }
 
 # Prints docker-compose.override.yml for the selected Glimmer profile.
 cmd_print_override() {
     local id image replicas
+    docker_check_model_files
     id="$(profile_id)"
     image="$(docker_image)"
     replicas="$(replica_count)"
@@ -613,7 +658,7 @@ YAML
 $(docker_command_yaml)
 YAML
         docker_device_lines 1
-        if [[ "$MODEL_DIR" == "$REPO_DIR/models" ]]; then
+        if [[ "$MODEL_DIR" == "$REPO_DIR/models" && -z "${DOCKER_MODEL_FILE_MOUNTS:-}" ]]; then
             printf '    volumes:\n      - ../models:/models:ro\n'
         else
             docker_models_volume_lines
@@ -652,9 +697,10 @@ docker_services() {
 }
 
 docker_wait_healthy() {
-    local i port2
+    local i port2 tries="${GLIMMER_HEALTH_TRIES:-150}"
+    [[ "$tries" =~ ^[0-9]+$ ]] || tries=150
     port2="$((PORT + 10))"
-    for i in $(seq 1 150); do
+    for i in $(seq 1 "$tries"); do
         if health_ok "$PORT"; then
             if [[ "$(replica_count)" != "2" ]] || health_ok "$port2"; then
                 info "Ready"
