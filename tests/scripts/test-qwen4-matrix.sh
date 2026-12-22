@@ -35,26 +35,22 @@ for v in 12282 16384; do
     for r in 56 62 128; do expect "$v" "$r" 13.0 12gb-ram64; done
 done
 
-# 24 GB class (20000-43999 MiB): no RAM floor; a 32 GB box (28-31) gets 24gb-ram32.
-for v in 24576 32768; do
-    for r in 4 8 15 16 23 24 27; do expect "$v" "$r" 13.0 24gb-ram-low; done
-    for r in 28 30 31 32 46 55; do expect "$v" "$r" 13.0 24gb-ram32; done
-    for r in 56 62 79; do expect "$v" "$r" 13.0 24gb-ram64; done
-    expect "$v" 80 13.0 24gb-ram96; expect "$v" 128 13.0 24gb-ram128; expect "$v" 192 13.0 24gb-ram256
+# 24 GB class and 48 GB class auto-route to Glimmer. Qwen4 rows stay opt-in.
+for v in 24564 24576 32768 49152; do
+    for r in 4 30 62 128; do expect "$v" "$r" 13.0 llama; done
 done
-
-# 48 GB class: one row at any RAM.
-for r in 8 30 62; do expect 49152 "$r" 13.0 vram48; done
+got="$(QWEN4_MOCK_GPUS="NVIDIA Test GPU,24576,8.6" QWEN4_MOCK_RAM_GIB=30 QWEN4_MOCK_CUDA=13.0 OPENMONO_QWEN4_PROFILE=24gb-ram32 bash "$REPO/scripts/qwen4.sh" decide 2>/dev/null | jq -r '.profile_id')"
+[[ "$got" == "24gb-ram32" ]] && ok "opt-in 24gb-ram32 still selects" || bad "opt-in 24gb-ram32: got $got"
 
 # CUDA: 12.4 keeps the row (cuda12 package); 11.8 falls back.
-expect 24576 30 12.4 24gb-ram32
+expect 24576 30 12.4 llama
 expect 24576 30 11.8 llama
 expect 12282 30 11.8 llama
 
 # Resident budget on the sub-28 row: min(16, max(2, RAM - 9)), same value in argv and Strata setup.
 for pair in 4:2 8:2 16:7 24:15 27:16; do
     r="${pair%%:*}"; want="${pair#*:}"
-    out="$(QWEN4_MOCK_GPUS="NVIDIA Test GPU,24576,8.6" QWEN4_MOCK_RAM_GIB="$r" QWEN4_MOCK_CUDA=13.0 bash "$REPO/scripts/qwen4.sh" decide 2>/dev/null)"
+    out="$(QWEN4_MOCK_GPUS="NVIDIA Test GPU,24576,8.6" QWEN4_MOCK_RAM_GIB="$r" QWEN4_MOCK_CUDA=13.0 OPENMONO_QWEN4_PROFILE=24gb-ram-low bash "$REPO/scripts/qwen4.sh" decide 2>/dev/null)"
     got="$(jq -r '[.server.resident_budget_gib, (.argv|index("--resident-budget-gib")) as $i | .argv[$i+1], (.strata_setup_args|index("--resident-budget-gib")) as $j | .strata_setup_args[$j+1]] | map(tostring) | join(",")' <<<"$out")"
     [[ "$got" == "$want,$want,$want" ]] && ok "resident budget at $r GiB = $want" || bad "resident budget at $r GiB: got $got, want $want"
 done
@@ -62,14 +58,14 @@ done
 # 24gb-ram32 (28-55 GiB) gets the same rule, 16 across the band; without it the engine's
 # automatic budget loaded slowly or not at all under a 28 GiB or lower memory cap.
 for r in 28 30 46 55; do
-    out="$(QWEN4_MOCK_GPUS="NVIDIA Test GPU,24576,8.6" QWEN4_MOCK_RAM_GIB="$r" QWEN4_MOCK_CUDA=13.0 bash "$REPO/scripts/qwen4.sh" decide 2>/dev/null)"
+    out="$(QWEN4_MOCK_GPUS="NVIDIA Test GPU,24576,8.6" QWEN4_MOCK_RAM_GIB="$r" QWEN4_MOCK_CUDA=13.0 OPENMONO_QWEN4_PROFILE=24gb-ram32 bash "$REPO/scripts/qwen4.sh" decide 2>/dev/null)"
     got="$(jq -r '[.profile_id, .server.resident_budget_gib, (.argv|index("--resident-budget-gib")) as $i | .argv[$i+1], (.strata_setup_args|index("--resident-budget-gib")) as $j | .strata_setup_args[$j+1]] | map(tostring) | join(",")' <<<"$out")"
     [[ "$got" == "24gb-ram32,16,16,16" ]] && ok "24gb-ram32 resident budget at $r GiB = 16" || bad "24gb-ram32 resident budget at $r GiB: got $got"
 done
 # End to end: apply-config puts the budget into the config Strata's server runs,
 # replacing whatever Strata's setup wrote.
 tdir="$(mktemp -d)"
-QWEN4_MOCK_GPUS="NVIDIA Test GPU,24576,8.6" QWEN4_MOCK_RAM_GIB=30 QWEN4_MOCK_CUDA=13.0 bash "$REPO/scripts/qwen4.sh" decide >"$tdir/d.json" 2>/dev/null
+QWEN4_MOCK_GPUS="NVIDIA Test GPU,24576,8.6" QWEN4_MOCK_RAM_GIB=30 QWEN4_MOCK_CUDA=13.0 OPENMONO_QWEN4_PROFILE=24gb-ram32 bash "$REPO/scripts/qwen4.sh" decide >"$tdir/d.json" 2>/dev/null
 printf '{"args":["--pack","p","--resident-budget-gib","4","--max-context","65536"]}' >"$tdir/cfg.json"
 python3 "$REPO/scripts/qwen4_select.py" apply-config --config "$tdir/cfg.json" --decision "$tdir/d.json" >/dev/null 2>&1
 got="$(jq -r '.args as $a | ($a|index("--resident-budget-gib")) as $i | ($a|index("--max-context")) as $m | "\($a[$i+1]),\($a[$m+1]),\([$a[]|select(.=="--resident-budget-gib")]|length)"' "$tdir/cfg.json" 2>/dev/null)"
@@ -80,7 +76,7 @@ rm -rf "$tdir"
 # so every row with a spec asks for --mtp on (24gb-ram32 too, measured on at spec 4).
 for case in "24576:64:24gb-ram64:on" "24576:30:24gb-ram32:on" "24576:16:24gb-ram-low:on" "8192:30:8gb-ram32:on" "12288:16:12gb-ram16:on"; do
     IFS=: read -r v r want_id want_mtp <<<"$case"
-    out="$(QWEN4_MOCK_GPUS="NVIDIA Test GPU,$v,8.6" QWEN4_MOCK_RAM_GIB="$r" QWEN4_MOCK_CUDA=13.0 bash "$REPO/scripts/qwen4.sh" decide 2>/dev/null)"
+    out="$(QWEN4_MOCK_GPUS="NVIDIA Test GPU,$v,8.6" QWEN4_MOCK_RAM_GIB="$r" QWEN4_MOCK_CUDA=13.0 OPENMONO_QWEN4_PROFILE="$want_id" bash "$REPO/scripts/qwen4.sh" decide 2>/dev/null)"
     got="$(jq -r '[.profile_id, ((.strata_setup_args|index("--mtp")) as $m | .strata_setup_args[$m+1])] | map(tostring) | join(",")' <<<"$out")"
     [[ "$got" == "$want_id,$want_mtp" ]] && ok "strata setup --mtp $want_mtp for $want_id" || bad "strata setup --mtp for $want_id: got $got"
 done

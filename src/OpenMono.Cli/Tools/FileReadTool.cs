@@ -76,7 +76,11 @@ public sealed class FileReadTool : ToolBase
         {
             // The server told us this model can't see images: say so instead of
             // attaching an image it would never receive.
-            var visionEndpoint = context.Config.Llm.Endpoint;
+            // Check the backend this session actually talks to (after a /models or
+            // backend switch), falling back to the configured default endpoint.
+            var visionEndpoint = context.EffectiveContext?.Endpoint
+                ?? context.Session.EffectiveContext?.Endpoint
+                ?? context.Config.Llm.Endpoint;
             var visionModel = string.IsNullOrWhiteSpace(context.Session.Model) ? context.Config.Llm.Model : context.Session.Model;
             if (Utils.ModelVision.Get(visionEndpoint, visionModel) == Utils.VisionState.No)
             {

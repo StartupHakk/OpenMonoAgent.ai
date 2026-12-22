@@ -822,27 +822,7 @@ port_busy() {
 # Strata's control server). If it is busy and the user did not pin a port, use the
 # next free port. A pinned busy port fails.
 cmd_gateway_port() {
-    local explicit="${OPENMONO_GATEWAY_PORT:-}"
-    local desired="${explicit:-${GATEWAY_PORT:-47480}}"
-    local p
-    if ! [[ "$desired" =~ ^[0-9]+$ ]]; then
-        die "Gateway port '${desired}' is not a number. Set OPENMONO_GATEWAY_PORT."
-    fi
-    if ! port_busy "$desired"; then
-        printf '%s\n' "$desired"
-        return 0
-    fi
-    if [[ -n "$explicit" ]]; then
-        die "Gateway port ${desired} is already in use. Set OPENMONO_GATEWAY_PORT to a free port (Strata's control server often holds the old default)."
-    fi
-    for ((p = desired + 1; p <= desired + 20; p++)); do
-        if ! port_busy "$p"; then
-            warn "Gateway port ${desired} is already in use. Using ${p}. Set OPENMONO_GATEWAY_PORT to choose one."
-            printf '%s\n' "$p"
-            return 0
-        fi
-    done
-    die "Gateway port ${desired} is already in use and nothing in $((desired + 1))-$((desired + 20)) is free. Set OPENMONO_GATEWAY_PORT."
+    om_select_gateway_port
 }
 
 # The cmake command for the engine. The project lives in <src>/engine; the
@@ -1027,73 +1007,86 @@ cmd_self_test() {
 
     # Tested 24 GB GPU + 64 GB RAM, CUDA 13.
     export QWEN4_MOCK_RAM_GIB=62
-    export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3090 Ti,24576"
+    export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3090 Ti,24576,8.6"
+    auto="$(cmd_decide)"
+    jq -e '.use_qwen4==false and (.reason|test("Muse Glimmer"))' <<<"$auto" >/dev/null \
+        || die "FAIL 24 GB auto pick must route to Glimmer: $(jq -c '{use_qwen4,reason}' <<<"$auto")"
+    info "ok 24 GB auto pick routes to Glimmer"
+    export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3090 Ti,24564,8.6"
+    auto="$(cmd_decide)"
+    jq -e '.use_qwen4==false and (.reason|test("Muse Glimmer"))' <<<"$auto" >/dev/null \
+        || die "FAIL 24564 MiB 3090 Ti auto pick must route to Glimmer: $(jq -c '{use_qwen4,reason}' <<<"$auto")"
+    info "ok 24564 MiB RTX 3090 Ti auto pick routes to Glimmer"
+    export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3090 Ti,24576,8.6"
+    export OPENMONO_QWEN4_PROFILE=24gb-ram64
     run_case "3090-64-cuda13" 24gb-ram64 tested UD-Q4_K_XL strata \
-        '.package=="cuda13" and .package_file=="strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda13.tar.gz" and .server.expert_cache=="auto" and .server.context==262144 and .server.prefill==8192 and .server.vram_reserve_mib==64 and .server.ple_io=="ram" and .server.spec==4 and .server.spec_min_p==0.35 and .server.lock_expert_arena==false and (.argv|index("--parallel")|not) and (.argv|index("--expert-cache")) and (.argv|index("--ple-io")) and .mtp_drafter.revision=="e45bb9529f2e6c3f4c2c91984926a3e1619f296d" and .mtp_drafter.experts=="q8_0" and (.model_shards|map(.sha256|length==64)|all) and (.model_shards[0].url|test("resolve/252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c/UD-Q4_K_XL/")) and .strata_version=="0.2.29" and .engine_version=="0.1.77"'
+        '.package=="cuda13" and .package_file=="strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda13.tar.gz" and .server.expert_cache=="auto" and .server.context==262144 and .server.prefill==8192 and .server.vram_reserve_mib==64 and .server.ple_io=="ram" and .server.spec==4 and .server.spec_min_p==0.35 and .server.lock_expert_arena==false and (.argv|index("--parallel")|not) and (.argv|index("--expert-cache")) and (.argv|index("--ple-io")) and .mtp_drafter.revision=="e45bb9529f2e6c3f4c2c91984926a3e1619f296d" and .mtp_drafter.experts=="q8_0" and (.model_shards|map(.sha256|length==64)|all) and (.model_shards[0].url|test("resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q4_K_XL/")) and .strata_version=="0.2.29" and .engine_version=="0.1.77"'
 
     # Same box, driver only speaks CUDA 12.
     export QWEN4_MOCK_CUDA=12.4
-    run_case "3090-64-cuda12" 24gb-ram64 tested UD-Q4_K_XL strata '.package=="cuda12"'
+    OPENMONO_QWEN4_PROFILE=24gb-ram64 run_case "3090-64-cuda12" 24gb-ram64 tested UD-Q4_K_XL strata '.package=="cuda12"'
     export QWEN4_MOCK_CUDA=13.0
 
     # Driver too old for either package.
     export QWEN4_MOCK_CUDA=11.8
-    run_case "3090-cuda11" llama fallback "" llama '.use_qwen4==false and (.reason|test("cuda12"))'
+    unset OPENMONO_QWEN4_PROFILE
+    OPENMONO_QWEN4_PROFILE=24gb-ram64 run_case "3090-cuda11" llama fallback "" llama '.use_qwen4==false and (.reason|test("cuda12"))'
     export QWEN4_MOCK_CUDA=13.0
 
     # No AVX2 on the tested GPU: keep the 24 GB server row, build from source.
     export QWEN4_MOCK_CPUFLAGS="avx fma f16c"
-    run_case "3090-no-avx2" 24gb-ram64 tested UD-Q4_K_XL strata \
+    OPENMONO_QWEN4_PROFILE=24gb-ram64 run_case "3090-no-avx2" 24gb-ram64 tested UD-Q4_K_XL strata \
         '.package=="source" and (.cmake_flags|index("-DSTRATA_ISA_FLOOR=avx")) and (.cmake_flags|index("-DSTRATA_GEOMETRY=q4_lite")) and (.reason|test("FMA yes")) and (.reason|test("F16C yes")) and (.reason|test("AVX2 no"))'
     export QWEN4_MOCK_CPUFLAGS="avx avx2 fma f16c"
 
     # RAM scales the expert cache. Context stays 262144. Names are not consulted.
     export QWEN4_MOCK_RAM_GIB=90
     export QWEN4_MOCK_GPUS="Some 24GB Card,24576"
-    run_case "ram96" 24gb-ram96 "untested, estimated" UD-IQ4_XS strata \
+    OPENMONO_QWEN4_PROFILE=24gb-ram96 run_case "ram96" 24gb-ram96 "untested, estimated" UD-IQ4_XS strata \
         '.server.expert_cache==15360 and .server.context==262144 and .server.prefill==8192'
     export QWEN4_MOCK_RAM_GIB=120
-    run_case "ram128" 24gb-ram128 "untested, estimated" UD-IQ4_XS strata '.server.expert_cache==20480 and .server.context==262144'
+    OPENMONO_QWEN4_PROFILE=24gb-ram128 run_case "ram128" 24gb-ram128 "untested, estimated" UD-IQ4_XS strata '.server.expert_cache==20480 and .server.context==262144'
     export QWEN4_MOCK_RAM_GIB=240
-    run_case "ram256" 24gb-ram256 "untested, estimated" UD-IQ4_XS strata '.server.expert_cache==30720 and .server.context==262144'
+    OPENMONO_QWEN4_PROFILE=24gb-ram256 run_case "ram256" 24gb-ram256 "untested, estimated" UD-IQ4_XS strata '.server.expert_cache==30720 and .server.context==262144'
     export QWEN4_MOCK_RAM_GIB=64
-    run_case "ram64-exact" 24gb-ram64 tested UD-Q4_K_XL strata '.server.expert_cache=="auto"'
+    OPENMONO_QWEN4_PROFILE=24gb-ram64 run_case "ram64-exact" 24gb-ram64 tested UD-Q4_K_XL strata '.server.expert_cache=="auto"'
 
     # 24 GB-class GPU below the tested 64 GB RAM bar. RAM is reported GiB (a 32 GB
     # box reports ~30). 28-55 is 24gb-ram32 (tested under a 28 GiB memory cap: the 64 GB
     # block with MTP on at spec 4, plus a resident budget from RAM, 16 across the band);
     # under 28 is 24gb-ram-low with no RAM floor and a resident budget sized from RAM.
     export QWEN4_MOCK_RAM_GIB=44
-    run_case "ram48" 24gb-ram32 tested UD-Q4_K_XL strata \
+    OPENMONO_QWEN4_PROFILE=24gb-ram32 run_case "ram48" 24gb-ram32 tested UD-Q4_K_XL strata \
         '.server.expert_cache=="auto" and .server.context==262144 and .server.prefill==8192 and .server.ple_io=="ram" and .server.spec==4 and (.server|has("mtp_mode")|not) and (.server.spec_min_p==null) and (.argv|index("--spec-min-p")|not) and (.strata_setup_args|index("--mtp")) as $m | .strata_setup_args[$m+1]=="on" and .server.stream_experts==true and .server.resident_budget_gib==16 and (.server|has("resident_budget_from_ram")|not)'
     export QWEN4_MOCK_RAM_GIB=30
-    run_case "ram30" 24gb-ram32 tested UD-Q4_K_XL strata \
+    OPENMONO_QWEN4_PROFILE=24gb-ram32 run_case "ram30" 24gb-ram32 tested UD-Q4_K_XL strata \
         '.server.context==262144 and .server.resident_budget_gib==16 and (.argv|index("--resident-budget-gib")) as $i | .argv[$i+1]=="16" and (.strata_setup_args|index("--resident-budget-gib")) as $j | .strata_setup_args[$j+1]=="16"'
     export QWEN4_MOCK_RAM_GIB=28
-    run_case "ram28-boundary" 24gb-ram32 tested UD-Q4_K_XL strata \
+    OPENMONO_QWEN4_PROFILE=24gb-ram32 run_case "ram28-boundary" 24gb-ram32 tested UD-Q4_K_XL strata \
         '.server.context==262144 and .server.resident_budget_gib==16 and (.argv|index("--resident-budget-gib")) as $i | .argv[$i+1]=="16" and (.strata_setup_args|index("--resident-budget-gib")) as $j | .strata_setup_args[$j+1]=="16"'
     export QWEN4_MOCK_RAM_GIB=55
-    run_case "ram55" 24gb-ram32 tested UD-Q4_K_XL strata '.server.expert_cache=="auto" and .server.resident_budget_gib==16'
+    OPENMONO_QWEN4_PROFILE=24gb-ram32 run_case "ram55" 24gb-ram32 tested UD-Q4_K_XL strata '.server.expert_cache=="auto" and .server.resident_budget_gib==16'
     export QWEN4_MOCK_RAM_GIB=27
-    run_case "ram27-boundary" 24gb-ram-low "untested, estimated" UD-IQ4_XS strata \
+    OPENMONO_QWEN4_PROFILE=24gb-ram-low run_case "ram27-boundary" 24gb-ram-low "untested, estimated" UD-IQ4_XS strata \
         '.server.expert_cache=="auto" and .server.context==131072 and .server.prefill==4096 and .server.ple_io=="mmap" and .server.spec==3 and .server.mtp_experts=="q4_0" and .server.stream_experts==true and .server.resident_budget_gib==16 and (.server|has("resident_budget_from_ram")|not)'
     export QWEN4_MOCK_RAM_GIB=24
-    run_case "ram-low-24" 24gb-ram-low "untested, estimated" UD-IQ4_XS strata \
+    OPENMONO_QWEN4_PROFILE=24gb-ram-low run_case "ram-low-24" 24gb-ram-low "untested, estimated" UD-IQ4_XS strata \
         '.server.resident_budget_gib==15 and (.argv|index("--resident-budget-gib")) as $i | .argv[$i+1]=="15" and (.strata_setup_args|index("--resident-budget-gib")) as $j | .strata_setup_args[$j+1]=="15"'
     export QWEN4_MOCK_RAM_GIB=16
-    run_case "ram-low-16" 24gb-ram-low "untested, estimated" UD-IQ4_XS strata \
+    OPENMONO_QWEN4_PROFILE=24gb-ram-low run_case "ram-low-16" 24gb-ram-low "untested, estimated" UD-IQ4_XS strata \
         '.server.spec==3 and .server.context==131072 and .server.resident_budget_gib==7 and (.argv|index("--resident-budget-gib")) as $i | .argv[$i+1]=="7"'
     export QWEN4_MOCK_RAM_GIB=8
-    run_case "ram-low-8" 24gb-ram-low "untested, estimated" UD-IQ4_XS strata \
+    OPENMONO_QWEN4_PROFILE=24gb-ram-low run_case "ram-low-8" 24gb-ram-low "untested, estimated" UD-IQ4_XS strata \
         '.server.spec==3 and .server.resident_budget_gib==2 and (.strata_setup_args|index("--resident-budget-gib")) as $j | .strata_setup_args[$j+1]=="2"'
     export QWEN4_MOCK_RAM_GIB=56
-    run_case "ram56-boundary" 24gb-ram64 tested UD-Q4_K_XL strata '.server.expert_cache=="auto"'
+    OPENMONO_QWEN4_PROFILE=24gb-ram64 run_case "ram56-boundary" 24gb-ram64 tested UD-Q4_K_XL strata '.server.expert_cache=="auto"'
+    unset OPENMONO_QWEN4_PROFILE
 
     # 12-19 GB cards with 28+ GiB: the gap rows (scaled from the 8 GB rows). The
     # RTX 3060 12 GB is excluded (exclude_gpu) and keeps its Inkling profile.
     export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 4070,12282"
     export QWEN4_MOCK_RAM_GIB=30
-    run_case "12gb-ram32" 12gb-ram32 "untested, estimated" UD-IQ4_XS strata \
+    run_case "12gb-ram32" 12gb-ram32 "untested, estimated" UD-Q4_K_XL strata \
         '.server.context==65536 and .server.prefill==2048 and .server.ple_io=="direct" and .server.spec==3 and .server.resident_budget_gib==18'
     export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3060,12288"
     run_case "3060-ram30-excluded" llama fallback "" llama '.use_qwen4==false'
@@ -1106,46 +1099,46 @@ cmd_self_test() {
     # Tested 8 GB + 32 GB RAM.
     export QWEN4_MOCK_RAM_GIB=30
     export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3070,8192"
-    run_case "3070-32" 8gb-ram32 tested UD-IQ4_XS strata \
+    run_case "3070-32" 8gb-ram32 tested UD-Q4_K_XL strata \
         '.server.context==65536 and .server.prefill==2048 and .server.expert_cache==null and .server.resident_budget_gib==18 and .server.spec==3 and .server.ple_io=="direct" and .server.mmap_experts==true and .server.vram_reserve_mib==512 and .server.lock_expert_arena==false and (.argv|index("--expert-cache")|not) and (.argv|index("--lock-expert-arena")|not) and (.argv|index("--resident-budget-gib")) and (.argv|index("--mmap-experts")) and .mtp_drafter.experts=="q8_0"'
     export QWEN4_MOCK_RAM_GIB=15
     run_case "3070-16ram" llama fallback "" llama '.use_qwen4==false'
 
     # 8 GB GPU, more RAM: full context, bigger resident budget, cache stays default.
     export QWEN4_MOCK_RAM_GIB=62
-    run_case "8gb-ram64" 8gb-ram64 "untested, estimated" UD-IQ4_XS strata \
+    run_case "8gb-ram64" 8gb-ram64 "untested, estimated" UD-Q4_K_XL strata \
         '.server.context==262144 and .server.resident_budget_gib==40 and .server.expert_cache==null and .server.prefill==2048 and .server.lock_expert_arena==false'
     export QWEN4_MOCK_RAM_GIB=90
-    run_case "8gb-ram96" 8gb-ram96 "untested, estimated" UD-IQ4_XS strata '.server.resident_budget_gib==56 and .server.context==262144'
+    run_case "8gb-ram96" 8gb-ram96 "untested, estimated" UD-Q4_K_XL strata '.server.resident_budget_gib==56 and .server.context==262144'
     export QWEN4_MOCK_RAM_GIB=120
-    run_case "8gb-ram128" 8gb-ram128 "untested, estimated" UD-IQ4_XS strata '.server.resident_budget_gib==80'
+    run_case "8gb-ram128" 8gb-ram128 "untested, estimated" UD-Q4_K_XL strata '.server.resident_budget_gib==80'
     export QWEN4_MOCK_RAM_GIB=250
-    run_case "8gb-ram256" 8gb-ram256 "untested, estimated" UD-IQ4_XS strata '.server.resident_budget_gib==120'
+    run_case "8gb-ram256" 8gb-ram256 "untested, estimated" UD-Q4_K_XL strata '.server.resident_budget_gib==120'
 
     # Total VRAM tiers. Product names do not matter.
     export QWEN4_MOCK_RAM_GIB=64
     export QWEN4_MOCK_GPUS="Not A Named Card,49140"
-    run_case "vram48" vram48 "untested, estimated" UD-Q4_K_XL strata \
+    OPENMONO_QWEN4_PROFILE=vram48 run_case "vram48" vram48 "untested, estimated" UD-Q4_K_XL strata \
         '.server.context==262144 and .server.lock_expert_arena==true and .server.stream_experts==false and .server.model_resident=="vram"'
     export QWEN4_MOCK_GPUS="Card,65536"
-    run_case "vram64" vram64 "untested, estimated" UD-Q6_K strata '.quant_label=="Q6_K" and .server.context==262144'
+    OPENMONO_QWEN4_PROFILE=vram64 run_case "vram64" vram64 "untested, estimated" UD-Q4_K_XL strata '.quant_label=="UD-Q4_K_XL" and .server.context==262144'
     export QWEN4_MOCK_GPUS="Card,81920"
-    run_case "vram80" vram80plus "untested, estimated" Q8_0 strata '.quant_label=="Q8_0"'
+    OPENMONO_QWEN4_PROFILE=vram80plus run_case "vram80" vram80plus "untested, estimated" UD-Q4_K_XL strata '.quant_label=="UD-Q4_K_XL"'
     export QWEN4_MOCK_GPUS="Card,98304"
-    run_case "vram96" vram80plus "untested, estimated" Q8_0 strata '.server.context==262144'
+    OPENMONO_QWEN4_PROFILE=vram80plus run_case "vram96" vram80plus "untested, estimated" UD-Q4_K_XL strata '.server.context==262144'
     export QWEN4_MOCK_RAM_GIB=128
     export QWEN4_MOCK_GPUS="Card,131072"
-    run_case "vram128" vram80plus "untested, estimated" Q8_0 strata 'true'
+    OPENMONO_QWEN4_PROFILE=vram80plus run_case "vram128" vram80plus "untested, estimated" UD-Q4_K_XL strata 'true'
 
     # 2x 32 GB (V100 class): tested Strata layer split, UD-IQ4_XS, cuda12 on sm_70.
     export QWEN4_MOCK_RAM_GIB=128
     export QWEN4_MOCK_CUDA=12.2
     export QWEN4_MOCK_GPUS=$'Tesla V100,32768,7.0\nTesla V100,32768,7.0'
-    run_case "2x32" 2x32gb tested UD-Q4_K_XL strata \
+    OPENMONO_QWEN4_PROFILE=2x32gb run_case "2x32" 2x32gb tested UD-Q4_K_XL strata \
         '.package=="cuda12" and .server.context==262144 and .server.prefill==512 and .server.spec==4 and .server.spec_min_p==0.35 and .server.ple_io=="ram" and (.server.reasoning_budget_tokens==null) and .server.layer_split=="auto" and (.server.batch==null) and .server.kv=="int8" and (.argv|index("--layer-split")) and (.argv|index("--batch")|not) and (.argv|index("--reasoning-budget-tokens")|not) and (.argv|index("--parallel")|not) and (.argv|index("--tensor-split")|not) and (.reason|test("layer split"))'
     # A CUDA 13 driver still selects cuda12 for sm_70.
     export QWEN4_MOCK_CUDA=13.0
-    run_case "2x32-sm70-cuda12" 2x32gb tested UD-Q4_K_XL strata '.package=="cuda12"'
+    OPENMONO_QWEN4_PROFILE=2x32gb run_case "2x32-sm70-cuda12" 2x32gb tested UD-Q4_K_XL strata '.package=="cuda12"'
     export QWEN4_MOCK_CUDA=13.0
     # Four GPUs are past the verified 2-GPU Strata split, and Q8 stays single-card.
     export QWEN4_MOCK_GPUS=$'GPU A,24576\nGPU B,24576\nGPU C,24576\nGPU D,24576'
@@ -1156,7 +1149,7 @@ cmd_self_test() {
     # Strata unusable (driver older than cuda12): llama.cpp tensor split keeps the 2x32 quant.
     export QWEN4_MOCK_CUDA=11.4
     export QWEN4_MOCK_GPUS=$'Tesla V100,32768,7.0\nTesla V100,32768,7.0'
-    run_case "2x32-old-cuda" 2x32gb tested UD-Q4_K_XL llama \
+    OPENMONO_QWEN4_PROFILE=2x32gb run_case "2x32-old-cuda" 2x32gb tested UD-Q4_K_XL llama \
         '.backend=="llama" and .tensor_split=="32768,32768" and (.reason|test("llama.cpp")) and (.reason|test("tensor split"))'
     export QWEN4_MOCK_CUDA=13.0
 
@@ -1167,10 +1160,10 @@ cmd_self_test() {
     # 16 GB VRAM and a non-3060 12 GB card with 64 GB RAM use the 12gb-ram64 gap row.
     export QWEN4_MOCK_GPUS="GPU,16384"
     export QWEN4_MOCK_RAM_GIB=64
-    run_case "16gb" 12gb-ram64 "untested, estimated" UD-IQ4_XS strata '.server.context==262144'
+    run_case "16gb" 12gb-ram64 "untested, estimated" UD-Q4_K_XL strata '.server.context==262144'
     export QWEN4_MOCK_GPUS="GPU,12288"
     export QWEN4_MOCK_RAM_GIB=64
-    run_case "12gb-ram64" 12gb-ram64 "untested, estimated" UD-IQ4_XS strata '.server.context==262144 and .server.resident_budget_gib==40'
+    run_case "12gb-ram64" 12gb-ram64 "untested, estimated" UD-Q4_K_XL strata '.server.context==262144 and .server.resident_budget_gib==40'
     # Tested 12 GB GPU + 16 GB RAM. AVX2 uses the shipped package. No AVX2 builds from source.
     export QWEN4_MOCK_RAM_GIB=16
     export QWEN4_MOCK_CUDA=12.4
@@ -1214,9 +1207,9 @@ cmd_self_test() {
     export QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3090 Ti,24576"
     export QWEN4_MOCK_RAM_GIB=62
     export OPENMONO_QWEN4_PROFILE=8gb-ram32
-    run_case "override-8gb" 8gb-ram32 tested UD-IQ4_XS strata '.override==true and (.reason|test("Override"))'
+    run_case "override-8gb" 8gb-ram32 tested UD-Q4_K_XL strata '.override==true and (.reason|test("Override"))'
     export OPENMONO_QWEN4_PROFILE=vram80plus
-    run_case "override-vram80" vram80plus "untested, estimated" Q8_0 strata '.override==true'
+    run_case "override-vram80" vram80plus "untested, estimated" UD-Q4_K_XL strata '.override==true'
     export OPENMONO_QWEN4_PROFILE=llama
     run_case "override-llama" llama fallback "" llama '.override==true and .use_qwen4==false'
     export OPENMONO_QWEN4_PROFILE=not-a-profile
@@ -1230,8 +1223,8 @@ cmd_self_test() {
     local dir
     dir="$(mktemp -d)"
     OPENMONO_STATE_DIR="$dir" OPENMONO_SETTINGS_FILE="$dir/settings.json" \
-        QWEN4_MOCK=1 QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3090 Ti,24576" \
-        QWEN4_MOCK_RAM_GIB=62 QWEN4_MOCK_CUDA=13.0 \
+        QWEN4_MOCK=1 QWEN4_MOCK_GPUS="NVIDIA GeForce RTX 3070,8192" \
+        QWEN4_MOCK_RAM_GIB=30 QWEN4_MOCK_CUDA=13.0 \
         QWEN4_MOCK_CPUFLAGS="avx avx2 fma f16c" QWEN4_MOCK_DISK_ROTATIONAL=0 QWEN4_MOCK_DISK_MBPS=1800 \
         cmd_render >/dev/null
     jq -e '.llm.temperature == 1 and .llm.top_p == 0.95 and .llm.top_k == 20 and .llm.presence_penalty == 0 and .llm.max_output_tokens == 16384' "$dir/settings.json" >/dev/null \
@@ -1384,16 +1377,19 @@ CFG
     rm -rf "$tdir"
     info "ok 3060-no-avx2 install plan (12gb-ram16, source build, Strata setup, shared models dir)"
 
-    # 7940HS iGPU: the IQ4_XS row is automatic with the Vulkan mode; the Q4_K_XL
-    # row is opt-in. Both run on the Docker Vulkan image (no native build).
+    # 7940HS iGPU: December 2026 auto pick is Glimmer. The Qwen4 IQ4_XS and Q4_K_XL
+    # rows are opt-in and still run on the Docker Vulkan image.
     (
         export QWEN4_MOCK_GPUS="" QWEN4_MOCK_RAM_GIB=33 QWEN4_MOCK_AMD_IGPU=1 QWEN4_MOCK_CPUFLAGS="avx avx2 fma f16c"
         local auto forced
         auto="$(AMD_IGPU_MODE=0 cmd_decide)"
         assert_eq "iGPU without Vulkan mode: no Qwen4" "$(jq -r '.use_qwen4' <<<"$auto")" "false"
         auto="$(AMD_IGPU_MODE=1 cmd_decide)"
-        jq -e '.profile_id=="7940hs-vulkan-iq4" and .backend=="llama" and .quant=="UD-IQ4_XS" and .server.context==131072 and .server.kv=="q8_0" and .parallel_slots==1 and .server.parallel_slots==1 and .client.context_size==122880 and .client.max_output_tokens==8192 and .llama_native==null and (.docker.args|index("draft-mtp")) and .docker.load_mode=="mmap" and (.docker.args|index("--lazy-mode"))' <<<"$auto" >/dev/null \
-            || die "FAIL iGPU Vulkan auto row: $(jq -c '{profile_id,backend,quant,server}' <<<"$auto")"
+        jq -e '.use_qwen4==false and (.reason|test("Muse Glimmer"))' <<<"$auto" >/dev/null \
+            || die "FAIL iGPU auto pick must route to Glimmer: $(jq -c '{use_qwen4,reason,profile_id}' <<<"$auto")"
+        forced_iq4="$(AMD_IGPU_MODE=1 OPENMONO_QWEN4_PROFILE=7940hs-vulkan-iq4 cmd_decide)"
+        jq -e '.profile_id=="7940hs-vulkan-iq4" and .backend=="llama" and .quant=="UD-IQ4_XS" and .server.context==131072 and .server.kv=="q8_0" and .parallel_slots==1 and .server.parallel_slots==1 and .client.context_size==122880 and .client.max_output_tokens==8192 and .llama_native==null and (.docker.args|index("draft-mtp")) and .docker.load_mode=="mmap" and (.docker.args|index("--lazy-mode"))' <<<"$forced_iq4" >/dev/null \
+            || die "FAIL iGPU opt-in IQ4 row: $(jq -c '{profile_id,backend,quant,server}' <<<"$forced_iq4")"
         forced="$(AMD_IGPU_MODE=1 OPENMONO_QWEN4_PROFILE=7940hs-vulkan cmd_decide)"
         jq -e '.profile_id=="7940hs-vulkan" and .backend=="llama" and .use_qwen4==true and .quant=="UD-Q4_K_XL"
             and .server.context==65536 and .server.kv=="f16" and .server.parallel_slots==1 and .parallel_slots==1
@@ -1405,7 +1401,7 @@ CFG
             || die "FAIL Q4_K_XL iGPU decision: $(jq -c '{profile_id,backend,quant,package,server,docker}' <<<"$forced")"
         assert_eq "Q4_K_XL iGPU load mode" "$(AMD_IGPU_MODE=1 OPENMONO_QWEN4_PROFILE=7940hs-vulkan cmd_detect | sed -n 's/^QWEN4_DOCKER_LOAD_MODE=//p')" "mmap"
     ) || die "FAIL 7940HS iGPU profiles"
-    info "ok 7940HS iGPU profiles (7940hs-vulkan-iq4 auto with Vulkan mode, 7940hs-vulkan opt-in, both on the Docker Vulkan image)"
+    info "ok 7940HS iGPU profiles (Glimmer auto, Qwen4 rows opt-in)"
 
     info "self-test ok"
 }

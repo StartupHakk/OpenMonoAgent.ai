@@ -28,7 +28,10 @@ PORT="${SETTINGS_PORT:-${PORT:-7474}}"
 if [[ -f "$HOME/.openmono/rtx3060-12gb.env" ]] && grep -q '^RTX3060_PROFILE=1$' "$HOME/.openmono/rtx3060-12gb.env"; then
     BACKEND="strata"
 fi
-if [[ "$BACKEND" == "strata" ]] || [[ -z "$BACKEND" && -f "$HOME/.openmono/strata.env" ]]; then
+if [[ "$BACKEND" == "glimmer" ]]; then
+    BACKEND="glimmer"
+    LABEL="glimmer"
+elif [[ "$BACKEND" == "strata" ]] || [[ -z "$BACKEND" && -f "$HOME/.openmono/strata.env" ]]; then
     BACKEND="strata"
     LABEL="strata"
 else
@@ -50,6 +53,16 @@ if hc_curl -sf "http://localhost:$PORT/health" &>/dev/null; then
     echo -e "${GREEN}HEALTHY${NC}"
 else
     echo -e "${RED}UNREACHABLE${NC}"
+fi
+if [[ "$BACKEND" == "glimmer" ]] && { [[ -f "$HOME/.openmono/glimmer-gpu1.pid" ]] || \
+    { command -v docker &>/dev/null && docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx llama-server-glimmer-gpu1; }; }; then
+    PORT2=$((PORT + 10))
+    echo -n "$LABEL GPU 1 (localhost:$PORT2): "
+    if hc_curl -sf "http://localhost:$PORT2/health" &>/dev/null; then
+        echo -e "${GREEN}HEALTHY${NC}"
+    else
+        echo -e "${RED}UNREACHABLE${NC}"
+    fi
 fi
 
 # Check Docker containers
@@ -74,7 +87,7 @@ if [[ "$BACKEND" == "llama" ]]; then
         MODELS=""
     fi
 fi
-if [[ "$BACKEND" == "strata" ]] || [[ -z "${MODEL_NAME:-}" && -z "${PROPS:-}" ]]; then
+if [[ "$BACKEND" == "strata" || "$BACKEND" == "glimmer" ]] || [[ -z "${MODEL_NAME:-}" && -z "${PROPS:-}" ]]; then
     # OpenAI-compatible /v1/models endpoint (both backends serve it)
     MODELS=$(hc_curl -sf "http://localhost:$PORT/v1/models" 2>/dev/null || true)
     if [ -n "$MODELS" ]; then

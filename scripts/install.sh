@@ -27,11 +27,13 @@ set -euo pipefail
 #   OPENMONO_VERBOSE=1    Show detailed command output
 #   INFERENCE_PORT=7474   shared inference port for every backend (default 7474)
 #   OPENMONO_PARALLEL_SLOTS=N  Parallel slots (default 1; asked with --options)
-#   OPENMONO_MODEL        Model engine: auto (default), qwen, qwen4, bonsai-pq2, bonsai-ptq1, flash-next
+#   OPENMONO_MODEL        Model engine: auto (default), glimmer, qwen, qwen4, bonsai-pq2, bonsai-ptq1, flash-next
 #                         auto = analyze hardware, then pick the best model this box
-#                                can run. Qwen4-35B-A3B (Strata 0.2.29) is the
-#                                recommended local model when scripts/qwen4.sh
-#                                matches a profile. Flash-Next remains
+#                                can run. Muse Glimmer 1.5 30B is the default on a
+#                                24 GB or larger NVIDIA card, two 32 GB Volta GPUs,
+#                                and a Ryzen 9 7940HS brick with 32 GB RAM.
+#                                Qwen4-35B-A3B (Strata 0.2.29) stays the default on
+#                                8 to 16 GB NVIDIA cards. Flash-Next remains
 #                                --model=flash-next. Pass --options to choose.
 #   OPENMONO_QWEN4_PROFILE  Force a row from scripts/qwen4-profiles.json
 #                         (24gb-ram64, 12gb-ram16, 8gb-ram32, 2x32gb, vram48, vram64, vram80plus,
@@ -73,6 +75,18 @@ source "$SCRIPT_DIR/lib/secrets.sh"
 source "$SCRIPT_DIR/lib/llama-compose.sh"
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/lib/versions.sh"
+# shellcheck source=scripts/lib/llama-key.sh
+source "$SCRIPT_DIR/lib/llama-key.sh"
+
+# Glimmer runtime, same rule as scripts/glimmer.sh: Docker Compose llama-server on
+# Linux, host-native llama-server on macOS (Metal). GLIMMER_RUNTIME overrides.
+glimmer_runtime() {
+    case "${GLIMMER_RUNTIME:-}" in
+        docker|native) printf '%s' "$GLIMMER_RUNTIME"; return ;;
+    esac
+    if [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then printf 'native'; else printf 'docker'; fi
+}
+
 
 # ── Context size presets (tokens) — edit here to change globally ─────────────
 CTX_24G=196608       # GPU 24GB+  q8_0 KV  (~8GB KV + 15GB weights ≈ 23GB)
@@ -101,6 +115,22 @@ select_model() {
 # Apply the Qwen4 decision install.sh already exported (CAN_QWEN4, QWEN4_BACKEND,
 # QWEN4_MODEL_FILE, ...). Strata rows use scripts/qwen4.sh. Multi-GPU rows that
 # Strata cannot split stay on llama.cpp and keep the Qwen4 GGUF.
+glimmer_apply_backend() {
+    INFERENCE_BACKEND=glimmer
+    IS_BONSAI=0
+    MODEL_NAME="Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
+    MODEL_URL="https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/ed6648bec6218743a833b54606b4ab8a6fce0d87/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
+    MODEL_ALIAS="muse-glimmer-1.5-ud-q4kxl"
+    MODEL_MMPROJ=""
+    MODEL_MMPROJ_URL=""
+    MODEL_ACCURACY="glimmer"
+    _MODEL_LABEL="Muse Glimmer 1.5 30B UD-Q4_K_XL"
+    QWEN4_LLAMA=0
+    STRATA_FLAVOR=""
+    export INFERENCE_BACKEND MODEL_NAME MODEL_ALIAS
+    unset STRATA_FLAVOR
+}
+
 qwen4_apply_backend() {
     if [ "${QWEN4_BACKEND:-strata}" = "llama" ]; then
         INFERENCE_BACKEND=llama
@@ -144,6 +174,15 @@ prompt_model_choice() {
     local _resolved=""
     _resolved="$(mc_id_for "$choice" 2>/dev/null || true)"
 
+    if [ "$choice" = "glimmer" ] || [ "$_resolved" = "glimmer" ]; then
+        if [ "$(mc_flag CAN_GLIMMER)" != "1" ]; then
+            die "$(mc_deny glimmer) ${TIER_REASON:-}"
+        fi
+        glimmer_apply_backend
+        info "Muse Glimmer 1.5 30B profile ${TIER_PROFILE:-} (${TIER_STATUS:-})."
+        return 0
+    fi
+
     # Qwen4 before the generic Strata opt-in, so --model=qwen4 is not Flash-Next.
     if [ "$choice" = "qwen4" ] || [ "$_resolved" = "qwen4" ]; then
         if [ "$(mc_flag CAN_QWEN4)" != "1" ]; then
@@ -181,6 +220,10 @@ prompt_model_choice() {
         _ni_id="$(mc_auto_pick)"
         _ni_key="${_GPU_TIER:-0}"; case "$_ni_key" in 24|16|12) ;; *) _ni_key=cpu ;; esac
         case "$_ni_id" in
+            glimmer)
+                glimmer_apply_backend
+                info "Model: $(mc_menu glimmer line) (hardware auto-pick: $(mc_auto_reason))."
+                ;;
             qwen4)
                 qwen4_apply_backend
                 info "Model: $(mc_menu qwen4 line) (hardware auto-pick: $(mc_auto_reason))."
@@ -290,6 +333,7 @@ prompt_model_choice() {
     # Row 1 or anything else (incl. bare Enter) → exactly what the no-options
     # hardware gate would have picked.
     case "$_auto_id" in
+        glimmer) glimmer_apply_backend; return 0 ;;
         qwen4) qwen4_apply_backend; return 0 ;;
         flash-next) STRATA_FLAVOR=""; unset STRATA_FLAVOR; INFERENCE_BACKEND=strata; return 0 ;;
         bonsai-pq2) select_bonsai_model pq2;  INFERENCE_BACKEND=llama; return 0 ;;
@@ -375,8 +419,8 @@ else
     INFERENCE_BACKEND="${OPENMONO_INFERENCE_BACKEND:-none}"
 fi
 case "$INFERENCE_BACKEND" in
-    strata|llama|none) ;;
-    *) err "Invalid OPENMONO_INFERENCE_BACKEND='$INFERENCE_BACKEND' (expected: strata, llama)"; exit 1 ;;
+    strata|llama|glimmer|none) ;;
+    *) err "Invalid OPENMONO_INFERENCE_BACKEND='$INFERENCE_BACKEND' (expected: strata, llama, glimmer)"; exit 1 ;;
 esac
 if [ "${OPENMONO_INFERENCE_BACKEND:-}" = "strata" ]; then
     info "Inference backend: Strata — explicitly selected via OPENMONO_INFERENCE_BACKEND"
@@ -405,8 +449,8 @@ fi
 # Step counts vary by role. We keep numbering stable per-role rather than
 # printing "skipped" lines — cleaner UX.
 case "$OPENMONO_ROLE" in
-    full)      TOTAL_STEPS=8 ;;
-    inference) TOTAL_STEPS=7 ;;  # skip step 5 (code-review-graph)
+    full)      TOTAL_STEPS=9 ;;
+    inference) TOTAL_STEPS=8 ;;  # skip step 5 (code-review-graph)
     agent)     TOTAL_STEPS=5 ;;  # skip steps 4, 6, 8 (model, GPU, start llama)
 esac
 
@@ -625,6 +669,15 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
     # Probe Qwen4 before the 3060 Inkling shortcut. A 12 GB card with 16 GB-class
     # RAM matches the tested 12gb-ram16 row and must not be replaced by Inkling.
     if [ "${OPENMONO_MODEL:-auto}" != "inkling-2-mini" ]; then
+        _tier_detect="$(AMD_IGPU_MODE="${AMD_IGPU_MODE:-0}" bash "$SCRIPT_DIR/hardware-tier.sh" detect 2>/dev/null || true)"
+        if [ -n "$_tier_detect" ] && printf '%s\n' "$_tier_detect" | grep -Eqv '^[A-Z_][A-Z0-9_]*='; then
+            warn "Hardware tier detector returned unexpected output. Keeping the existing model pick."
+            _tier_detect=""
+        elif [ -n "$_tier_detect" ]; then
+            # shellcheck disable=SC2086
+            eval "$_tier_detect"
+            info "Hardware tier: ${TIER_ROUTE:-unknown} (${TIER_MEASURED:-})"
+        fi
         _qwen4_detect="$(AMD_IGPU_MODE="${AMD_IGPU_MODE:-0}" OPENMONO_QWEN4_PROFILE="${OPENMONO_QWEN4_PROFILE:-}" bash "$SCRIPT_DIR/qwen4.sh" detect 2>/dev/null || true)"
         if [ -n "$_qwen4_detect" ] && printf '%s\n' "$_qwen4_detect" | grep -Eqv '^[A-Z_][A-Z0-9_]*='; then
             warn "Qwen4 detector returned unexpected output. Keeping the existing model pick."
@@ -663,6 +716,10 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
     # Without --options, hardware decides the model: export the policy pick so the
     # explicit-selection path in prompt_model_choice runs with no menu. An
     # explicit OPENMONO_MODEL= (i.e. --model=) always wins over the hardware gate.
+    if [ -n "${OPENMONO_QWEN4_PROFILE:-}" ] && [ "${OPENMONO_MODEL:-auto}" = "auto" ]; then
+        OPENMONO_MODEL=qwen4
+        export OPENMONO_MODEL
+    fi
     if [ "${OPENMONO_SETUP_OPTIONS:-0}" != "1" ] && [ "${OPENMONO_MODEL:-auto}" = "auto" ]; then
         OPENMONO_MODEL="$(mc_auto_pick)"; export OPENMONO_MODEL
         info "Auto-selected model '$OPENMONO_MODEL' — $(mc_auto_reason)"
@@ -683,7 +740,7 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
     # keystroke or a stuck `read` can never swallow the vision prompt.
     # OPENMONO_VISION=yes|no presets it non-interactively; the catalog's mmproj
     # availability still gates whether the question is even possible.
-    if [ "$INFERENCE_BACKEND" != "strata" ] && [ -n "${MODEL_MMPROJ:-}" ]; then
+    if [ "$INFERENCE_BACKEND" != "strata" ] && [ "$INFERENCE_BACKEND" != "glimmer" ] && [ -n "${MODEL_MMPROJ:-}" ]; then
         _vision_choice="${OPENMONO_VISION:-}"
         if [ -z "$_vision_choice" ]; then
             _vision_choice="$(mc_vision_default)"
@@ -745,7 +802,7 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
     export INFERENCE_PARALLEL="$PARALLEL_SLOTS"
     # Bonsai / Prism model plumbing below applies only to the llama.cpp backend;
     # Strata owns its own weights and engine, so skip it entirely for strata.
-    if [ "$INFERENCE_BACKEND" != "strata" ]; then
+    if [ "$INFERENCE_BACKEND" != "strata" ] && [ "$INFERENCE_BACKEND" != "glimmer" ]; then
     # Bonsai gate: needs an accelerated backend (NVIDIA/CUDA or 7940HS/Vulkan).
     # Fail BEFORE the multi-GB model download, not after it.
     if [ "${IS_BONSAI:-0}" = "1" ] && [ "${GPU_MODE:-0}" != "1" ] && [ "${AMD_IGPU_MODE:-0}" != "1" ]; then
@@ -872,7 +929,32 @@ if [ "$INFERENCE_BACKEND" = "strata" ] && [ "$OPENMONO_ROLE" != "agent" ]; then
     ok "Strata model ready (server starts in the final step)"
 fi
 
-if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" != "strata" ]; then
+if [ "$INFERENCE_BACKEND" = "glimmer" ] && [ "$OPENMONO_ROLE" != "agent" ]; then
+    next_step "Muse Glimmer 1.5 30B setup"
+    info "Profile ${TIER_PROFILE:-} on llama.cpp with DFlash-2. Weights and drafter are sha256 checked."
+    if [ "${TIER_PROFILE:-}" = "7940hs-vulkan" ]; then
+        info "Ryzen 9 7940HS brick, 32 GB RAM: Vulkan RADV, draft depth 7, 32K context, flash attention on, effort medium."
+        info "ROCm muse-inference is the second engine. It needs amdgpu.cwsr_enable=0 when MES firmware is below 150, and it must not run while Vulkan is serving."
+    fi
+    # Vision (mmproj) is on by default. OPENMONO_VISION_ENABLED=0 or --vision=off
+    # (OPENMONO_VISION=off) turns it off; the choice is recorded in docker/.env below
+    # and glimmer.sh reads it back on later starts.
+    _glimmer_vision=1
+    case "${OPENMONO_VISION_ENABLED:-}" in 0|false|no|off|FALSE|NO|OFF) _glimmer_vision=0 ;; esac
+    case "${OPENMONO_VISION:-}" in 0|false|no|off|FALSE|NO|OFF) _glimmer_vision=0 ;; esac
+    if [ "$_glimmer_vision" = "1" ]; then
+        info "Vision: on (mmproj projector, sha256 checked). Disable with OPENMONO_VISION_ENABLED=0 or --vision=off."
+    else
+        info "Vision: off (no mmproj projector)."
+    fi
+    if ! OPENMONO_VISION_ENABLED="$_glimmer_vision" OPENMONO_MODELS_DIR="$INSTALL_DIR/models" bash "$SCRIPT_DIR/glimmer.sh" prepare; then
+        die "Glimmer install failed. Retry: bash scripts/glimmer.sh prepare"
+    fi
+    bash "$SCRIPT_DIR/glimmer.sh" write-settings || warn "Could not write Glimmer client settings."
+    ok "Glimmer model ready (server starts in the final step)"
+fi
+
+if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" != "strata" ] && [ "$INFERENCE_BACKEND" != "glimmer" ]; then
     MODEL_DIR="$INSTALL_DIR/models"
 
     if [ "${QWEN4_LLAMA:-0}" = "1" ]; then
@@ -1057,7 +1139,42 @@ if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" = "strata" ]; then
     detail "Caddy gateway (optional) can front it via docker/docker-compose.strata.yml"
 fi
 
-if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" != "strata" ]; then
+if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" = "glimmer" ]; then
+    next_step "Recording Glimmer backend configuration"
+    OVERRIDE_FILE="$INSTALL_DIR/docker/docker-compose.override.yml"
+    if [ "$(glimmer_runtime)" = "docker" ]; then
+        # Linux: Glimmer runs as the compose llama-server service. The override
+        # carries the profile's image, command and devices.
+        if ! OPENMONO_VISION_ENABLED="${_glimmer_vision:-1}" OPENMONO_MODELS_DIR="$INSTALL_DIR/models" \
+            bash "$SCRIPT_DIR/glimmer.sh" write-override "$OVERRIDE_FILE"; then
+            die "Could not write the Glimmer Docker override ($OVERRIDE_FILE)"
+        fi
+        _glimmer_upstream="llama-server:7474"
+    else
+        if [ -f "$OVERRIDE_FILE" ]; then
+            info "Removing stale llama-server override ($OVERRIDE_FILE). Glimmer serves on the host."
+            rm -f "$OVERRIDE_FILE"
+        fi
+        _glimmer_upstream="host.docker.internal:${INFERENCE_PORT:-7474}"
+    fi
+    if [ -f "$DOCKER_ENV_FILE" ]; then
+        grep -v -E "^INFERENCE_BACKEND=|^INFERENCE_PORT=|^LLAMA_PORT=|^STRATA_PORT=|^INFERENCE_PARALLEL=|^STRATA_PARALLEL=|^LLAMA_PARALLEL=|^LLAMA_UPSTREAM=|^OPENMONO_VISION_ENABLED=" "$DOCKER_ENV_FILE" > "${DOCKER_ENV_FILE}.tmp" || true
+        mv "${DOCKER_ENV_FILE}.tmp" "$DOCKER_ENV_FILE"
+    fi
+    printf "INFERENCE_BACKEND=glimmer\nINFERENCE_PORT=%s\nINFERENCE_PARALLEL=%s\nLLAMA_UPSTREAM=%s\nOPENMONO_VISION_ENABLED=%s\n" "${INFERENCE_PORT:-7474}" "${PARALLEL_SLOTS:-1}" "$_glimmer_upstream" "${_glimmer_vision:-1}" >> "$DOCKER_ENV_FILE"
+    # Keep the compose secret file (read by llama-server and the Caddy gateway) in
+    # step with LLAMA_API_KEY.
+    om_llama_key_file_sync "$INSTALL_DIR/docker" || warn "Could not sync docker/.llama-api-key from LLAMA_API_KEY"
+    if [ "${_glimmer_vision:-1}" = "1" ]; then om_persist_vision true; else om_persist_vision false; fi
+    detail "Vision: $([ "${_glimmer_vision:-1}" = "1" ] && echo on || echo off) (mirrored to inference.vision_enabled)"
+    if [ "$(glimmer_runtime)" = "docker" ]; then
+        detail "Glimmer endpoint: http://127.0.0.1:${INFERENCE_PORT:-7474}/v1 (Docker llama-server, OpenAI-compatible)"
+    else
+        detail "Glimmer endpoint: http://127.0.0.1:${INFERENCE_PORT:-7474}/v1 (host-native llama.cpp, OpenAI-compatible)"
+    fi
+fi
+
+if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" != "strata" ] && [ "$INFERENCE_BACKEND" != "glimmer" ]; then
     next_step "Configuring GPU / CPU mode"
 
     if [ "${GPU_MODE:-0}" = "1" ]; then
@@ -1394,14 +1511,27 @@ fi  # End of Step 6 (skipped on agent role)
 # when there is no default yet or the default is already a managed local server — a relay the
 # user configured stays the default. The API key is set by apply_settings, once, and never rotated.
 if [ "$OPENMONO_ROLE" != "agent" ]; then
-    _om_dir="$HOME/.openmono"
+    # backends.json lives beside the active settings.json (~/.openmono-config once in use).
+    _om_dir="$(dirname "$(_om_settings_file)")"
     mkdir -p "$_om_dir"
-    if [ "${INFERENCE_BACKEND:-llama}" = "strata" ]; then
+    if [ "${INFERENCE_BACKEND:-llama}" = "strata" ] || [ "${INFERENCE_BACKEND:-llama}" = "glimmer" ]; then
         _ep="http://127.0.0.1:${INFERENCE_PORT:-7474}/v1"
     else
         _ep="http://127.0.0.1:${INFERENCE_PORT:-7474}"
     fi
-    if om_bk_ensure_managed "$_om_dir" local "$_ep" "${MODEL_ALIAS:-}" "${_CTX:-${CTX_CPU:-}}" "" auto; then
+    # Glimmer skips the llama context selection, so $_CTX is unset: record the
+    # Glimmer profile's own context window instead of the CPU default.
+    _bk_ctx="${_CTX:-${CTX_CPU:-}}"
+    if [ "${INFERENCE_BACKEND:-llama}" = "glimmer" ]; then
+        _bk_ctx=""
+        if [ -n "${TIER_PROFILE:-}" ]; then
+            _bk_ctx="$(jq -r --arg id "$TIER_PROFILE" '.profiles[] | select(.id==$id) | .client.context_size // empty' "$SCRIPT_DIR/glimmer-profiles.json" 2>/dev/null || true)"
+        fi
+        if [ -z "$_bk_ctx" ]; then
+            _bk_ctx="$(jq -r '.inference.ctx_size // empty' "$(_om_settings_file)" 2>/dev/null || true)"
+        fi
+    fi
+    if om_bk_ensure_managed "$_om_dir" local "$_ep" "${MODEL_ALIAS:-}" "$_bk_ctx" "" auto; then
         ok "Local backend recorded in $_om_dir/backends.json ($_ep)"
     else
         warn "Could not record the local backend in $_om_dir/backends.json"
@@ -1420,7 +1550,7 @@ run docker compose down || true
 
 # Only build the images this role actually needs. Skip the llama-server build for
 # the agent role, the host-native Strata backend, and Bonsai (prebuilt Prism image).
-if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" != "strata" ]; then
+if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" != "strata" ] && [ "$INFERENCE_BACKEND" != "glimmer" ]; then
     if [ "${IS_BONSAI:-0}" = "1" ]; then
         _PRISM_BACKEND="$(prism_backend)"
         info "Bonsai selected — using prebuilt Prism image from Docker Hub (no llama-server build)"
@@ -1581,6 +1711,23 @@ ok "Docker images built"
 
 # ── Step 8: Start inference backend (inference + full only) ──────────────────
 
+if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" = "glimmer" ]; then
+    next_step "Starting Muse Glimmer inference server"
+    export INFERENCE_PORT="${INFERENCE_PORT:-7474}"
+    # Materialize settings (creates LLAMA_API_KEY when missing) and sync the key file
+    # that llama-server and the Caddy gateway mount.
+    bash "$SCRIPT_DIR/apply_settings.sh" --apply --quiet || \
+        warn "Could not apply settings.json to docker/.env — check: bash scripts/apply_settings.sh --check"
+    om_llama_key_file_sync "$INSTALL_DIR/docker" || warn "Could not sync docker/.llama-api-key from LLAMA_API_KEY"
+    # A host-native Glimmer left running by an earlier install holds the port.
+    bash "$SCRIPT_DIR/glimmer.sh" stop-host >/dev/null 2>&1 || true
+    if ! OPENMONO_VISION_ENABLED="${_glimmer_vision:-1}" bash "$SCRIPT_DIR/glimmer.sh" serve; then
+        err "Glimmer inference server did not become healthy."
+        err "Check the server log: openmono logs   (or: bash scripts/glimmer.sh logs)"
+        die "Inference backend failed its health check"
+    fi
+fi
+
 if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" = "strata" ]; then
     next_step "Starting Strata inference server"
 
@@ -1591,8 +1738,9 @@ if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" = "strata" ]; then
         warn "Could not apply settings.json to the Strata config — check: bash scripts/apply_settings.sh --check"
 
     if ! bash "$SCRIPT_DIR/strata.sh" start; then
-        warn "Strata did not become healthy yet — first boot can take several minutes."
-        warn "Check: bash scripts/strata.sh logs   (or: openmono logs)"
+        err "Strata inference server did not become healthy."
+        err "Check the server log: openmono logs   (or: bash scripts/strata.sh logs)"
+        die "Inference backend failed its health check"
     fi
     if [ "${_RTX3060_SERVING:-0}" = "1" ]; then
         info "RTX 3060 12GB — enabling the Strata boot service (overclock only if OPENMONO_RTX3060_OC=1)"
@@ -1605,7 +1753,7 @@ if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" = "strata" ]; then
     fi
 fi
 
-if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" != "strata" ]; then
+if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" != "strata" ] && [ "$INFERENCE_BACKEND" != "glimmer" ]; then
     next_step "Starting llama-server"
 
     INFERENCE_PORT="${INFERENCE_PORT:-7474}"
@@ -1663,12 +1811,12 @@ if [ "$OPENMONO_ROLE" != "agent" ] && [ "$INFERENCE_BACKEND" != "strata" ]; then
     if [ "$HEALTHY" = true ]; then
         ok "llama-server is healthy on port ${INFERENCE_PORT}"
     else
-        warn "llama-server did not become healthy within 180s."
-        warn "This can be normal on low-RAM systems (model is ~20 GB)."
-        warn "Check: openmono logs"
+        err "llama-server did not become healthy within 180s."
+        err "Check the server log: openmono logs   (or: docker compose logs llama-server)"
         if [ "$OPENMONO_VERBOSE" != "1" ]; then
-            warn "Re-run with OPENMONO_VERBOSE=1 for detailed output."
+            err "Re-run with OPENMONO_VERBOSE=1 for detailed output."
         fi
+        die "Inference backend failed its health check"
     fi
 fi  # End of Step 8 (skipped on agent role)
 
@@ -1677,6 +1825,60 @@ fi  # End of Step 8 (skipped on agent role)
 # /props capabilities (modalities.vision), so there is no guess to go stale.
 # Optional manual override: openmono config set inference.vision_enabled true|false
 
+
+# ── Step 8b: Caddy gateway baseline (inference + full only) ──────────────────
+# The gateway is the single front door (frpc tunnel, WebSearch/WebFetch). Only
+# `openmono setup` used to install it (after install.sh returned), so a direct
+# `bash scripts/install.sh` left GATEWAY_ENABLED unset and neither the install
+# nor `openmono start` started openmono-gateway. Enable and start it here so
+# every install path ends with the gateway running. An explicit
+# GATEWAY_ENABLED=false in docker/.env is respected.
+if [ "$OPENMONO_ROLE" != "agent" ]; then
+    _gw_flag="$(sed -n 's/^GATEWAY_ENABLED=//p' "$DOCKER_ENV_FILE" 2>/dev/null | tail -1 | tr -d '[:space:]"')"
+    if [ "$_gw_flag" = "false" ]; then
+        detail "GATEWAY_ENABLED=false — leaving the Caddy gateway stopped"
+    else
+        next_step "Starting the Caddy gateway"
+        _gw_port="$(OPENMONO_GATEWAY_PORT="${OPENMONO_GATEWAY_PORT:-}" bash "$SCRIPT_DIR/qwen4.sh" gateway-port 2>/dev/null || true)"
+        _gw_saved="$(sed -n 's/^GATEWAY_PORT=//p' "$DOCKER_ENV_FILE" 2>/dev/null | tail -1 | tr -d '[:space:]')"
+        if [ -n "$_gw_saved" ] && [ -z "${OPENMONO_GATEWAY_PORT:-}" ]; then
+            _gw_port="$_gw_saved"
+        fi
+        [[ "$_gw_port" =~ ^[0-9]+$ ]] || _gw_port=47480
+        touch "$DOCKER_ENV_FILE"
+        grep -v -E "^GATEWAY_ENABLED=|^GATEWAY_PORT=" "$DOCKER_ENV_FILE" > "${DOCKER_ENV_FILE}.tmp" || true
+        mv "${DOCKER_ENV_FILE}.tmp" "$DOCKER_ENV_FILE"
+        printf "GATEWAY_PORT=%s\nGATEWAY_ENABLED=true\n" "$_gw_port" >> "$DOCKER_ENV_FILE"
+        om_llama_key_file_sync "$INSTALL_DIR/docker" || warn "Could not sync docker/.llama-api-key from LLAMA_API_KEY"
+        _gw_compose=(docker compose)
+        if { [ "$INFERENCE_BACKEND" = "strata" ] || { [ "$INFERENCE_BACKEND" = "glimmer" ] && [ "$(glimmer_runtime)" = "native" ]; }; } \
+           && [ -f "$INSTALL_DIR/docker/docker-compose.strata.yml" ]; then
+            _gw_compose+=(-f docker-compose.yml -f docker-compose.strata.yml)
+        fi
+        _gw_bridge=""
+        if [ "$(uname -s)" = "Linux" ]; then
+            _gw_bridge="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null || true)"
+        fi
+        if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+            warn "Docker is not available — Caddy gateway enabled but not started. Later: openmono start"
+        elif ( cd "$INSTALL_DIR/docker" && GATEWAY_BRIDGE_BIND="${_gw_bridge:-127.0.0.1}" "${_gw_compose[@]}" --profile server up -d caddy ); then
+            ok "Caddy gateway running on port ${_gw_port}"
+        else
+            warn "Caddy gateway did not start. Retry: openmono setup gateway"
+        fi
+        # Mirror the gateway URL into the agent settings when they exist.
+        _gw_settings="$(_om_settings_file 2>/dev/null || true)"
+        if [ -n "$_gw_settings" ] && [ -f "$_gw_settings" ] && command -v jq >/dev/null 2>&1; then
+            _gw_tmp="${_gw_settings}.gw.tmp"
+            if jq --arg url "http://host.docker.internal:${_gw_port}" '.web = ((.web // {}) + {gateway: $url})' "$_gw_settings" > "$_gw_tmp" 2>/dev/null; then
+                mv "$_gw_tmp" "$_gw_settings"
+            else
+                rm -f "$_gw_tmp"
+            fi
+        fi
+    fi
+fi
+
 # ── Shell integration ─────────────────────────────────────────────────────────
 # Put the openmono CLI on PATH so `openmono <cmd>` resolves to the repo script.
 # IMPORTANT: we use a PATH entry (not an alias) because an alias would shadow
@@ -1684,14 +1886,37 @@ fi  # End of Step 8 (skipped on agent role)
 
 # Install a symlink to /usr/local/bin when possible so the CLI is
 # immediately available (no shell reload needed).
-if [ -w /usr/local/bin ]; then
+# /usr/local/bin when writable (or passwordless sudo works); otherwise the
+# user-writable ~/.local/bin, so uninstall + reinstall never leaves `openmono`
+# missing from PATH.
+_om_cli_linked=0
+if [ -d /usr/local/bin ] && [ -w /usr/local/bin ]; then
     if ln -sf "$INSTALL_DIR/openmono" /usr/local/bin/openmono 2>/dev/null; then
         detail "Symlinked /usr/local/bin/openmono -> $INSTALL_DIR/openmono"
-    else
-        warn "Could not create /usr/local/bin/openmono symlink (permission issue)"
+        _om_cli_linked=1
     fi
-else
-    detail "/usr/local/bin is not writable — shell integration will be handled by openmono cmd_setup"
+elif [ -d /usr/local/bin ] && [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    if sudo -n ln -sf "$INSTALL_DIR/openmono" /usr/local/bin/openmono 2>/dev/null; then
+        detail "Symlinked /usr/local/bin/openmono -> $INSTALL_DIR/openmono (with sudo)"
+        _om_cli_linked=1
+    fi
+elif [ "$(id -u)" -eq 0 ] && [ -d /usr/local/bin ]; then
+    if ln -sf "$INSTALL_DIR/openmono" /usr/local/bin/openmono 2>/dev/null; then
+        detail "Symlinked /usr/local/bin/openmono -> $INSTALL_DIR/openmono"
+        _om_cli_linked=1
+    fi
+fi
+if [ "$_om_cli_linked" = "0" ]; then
+    mkdir -p "$HOME/.local/bin"
+    if ln -sf "$INSTALL_DIR/openmono" "$HOME/.local/bin/openmono" 2>/dev/null; then
+        detail "/usr/local/bin is not writable — symlinked $HOME/.local/bin/openmono -> $INSTALL_DIR/openmono"
+        case ":$PATH:" in
+            *":$HOME/.local/bin:"*) ;;
+            *) warn "$HOME/.local/bin is not on PATH. Add it: export PATH=\"\$HOME/.local/bin:\$PATH\" (or run $INSTALL_DIR/openmono)" ;;
+        esac
+    else
+        warn "Could not create the openmono CLI symlink in /usr/local/bin or $HOME/.local/bin. Run: $INSTALL_DIR/openmono"
+    fi
 fi
 
 # Installation completed successfully — clear persisted setup choices so a
@@ -1729,7 +1954,7 @@ if command -v vp_box_record_installed &>/dev/null && command -v vp_box_ensure &>
         case "$_comp" in
             frp)      _om_present=false; command -v frpc &>/dev/null && _om_present=true ;;
             llama)    _om_present=false
-                      if [ "${OPENMONO_INFERENCE_BACKEND:-}" != "strata" ]; then
+                      if [ "${OPENMONO_INFERENCE_BACKEND:-}" != "strata" ] && [ "${OPENMONO_INFERENCE_BACKEND:-}" != "glimmer" ]; then
                           command -v docker &>/dev/null \
                               && docker ps -a --filter "name=llama-server" --format '{{.Image}}' 2>/dev/null | grep -q . \
                               && _om_present=true

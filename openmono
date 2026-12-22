@@ -22,6 +22,7 @@ while [[ -L "$OPENMONO_SCRIPT" ]]; do
 done
 REPO_DIR="$(cd "$(dirname "$OPENMONO_SCRIPT")" && pwd)"
 DOCKER_DIR="$REPO_DIR/docker"
+_INFERENCE_PORT_PRESET="${INFERENCE_PORT:-}"
 INFERENCE_PORT="${INFERENCE_PORT:-7474}"
 OPENMONO_VERSION="$(cat "$REPO_DIR/VERSION" 2>/dev/null | tr -d '[:space:]' || echo "unknown")"
 
@@ -158,10 +159,19 @@ _env_get() {
 
 # Resolve the applied bind port once docker/.env helpers exist. INFERENCE_PORT is
 # the single applied key; LLAMA_PORT/STRATA_PORT are only read from old installs.
-INFERENCE_PORT="${INFERENCE_PORT:-$(_env_get INFERENCE_PORT)}"
-[[ -n "$INFERENCE_PORT" ]] || INFERENCE_PORT="$(_env_get LLAMA_PORT)"
-[[ -n "$INFERENCE_PORT" ]] || INFERENCE_PORT="$(_env_get STRATA_PORT)"
-INFERENCE_PORT="${INFERENCE_PORT:-7474}"
+_INFERENCE_PORT_ENV_FILE="$(_env_get INFERENCE_PORT)"
+[[ -n "$_INFERENCE_PORT_ENV_FILE" ]] || _INFERENCE_PORT_ENV_FILE="$(_env_get LLAMA_PORT)"
+[[ -n "$_INFERENCE_PORT_ENV_FILE" ]] || _INFERENCE_PORT_ENV_FILE="$(_env_get STRATA_PORT)"
+# An exported INFERENCE_PORT that still equals the built-in default may just be this
+# launcher (or an installer parent) exporting its own default, so the applied
+# docker/.env port wins over it. Any other explicit value wins.
+if [[ -n "$_INFERENCE_PORT_PRESET" && ( "$_INFERENCE_PORT_PRESET" != 7474 || -z "$_INFERENCE_PORT_ENV_FILE" ) ]]; then
+    INFERENCE_PORT="$_INFERENCE_PORT_PRESET"
+else
+    INFERENCE_PORT="${_INFERENCE_PORT_ENV_FILE:-7474}"
+fi
+# Export it so host-native backend scripts (glimmer.sh) bind the applied port.
+export INFERENCE_PORT
 
 # curl the local inference server with the shared bearer key. llama.cpp serves
 # /health and /v1/health without one, but /props and /v1/models are gated, and
@@ -301,6 +311,8 @@ _stop_inference_backend_applied() {
         fi
     elif [[ "$(_inference_backend)" == "strata" ]]; then
         bash "$REPO_DIR/scripts/strata.sh" stop || true
+    elif [[ "$(_inference_backend)" == "glimmer" ]]; then
+        bash "$REPO_DIR/scripts/glimmer.sh" stop || true
     else
         if docker info &>/dev/null 2>&1; then
             (cd "$DOCKER_DIR" && docker compose stop llama-server) || true
@@ -328,13 +340,35 @@ _inference_backend() {
     fi
     local b
     b="$(_env_get INFERENCE_BACKEND)"
-    if [[ "$b" == "strata" || "$b" == "llama" ]]; then
+    if [[ "$b" == "strata" || "$b" == "llama" || "$b" == "glimmer" ]]; then
         printf '%s' "$b"
     elif [[ -f "$HOME/.openmono/strata.env" ]]; then
         printf 'strata'
     else
         printf 'llama'
     fi
+}
+
+# Glimmer runtime: Linux serves Muse Glimmer from the llama-server container
+# (Docker Compose, generated override); macOS keeps host-native llama-server
+# (Metal). GLIMMER_RUNTIME=docker|native overrides, as in scripts/glimmer.sh.
+_glimmer_docker() {
+    [[ "$(_inference_backend)" == "glimmer" ]] || return 1
+    case "${GLIMMER_RUNTIME:-}" in
+        docker) return 0 ;;
+        native) return 1 ;;
+    esac
+    [[ "$NATIVE_INFERENCE" == "true" || "$_OPENMONO_OS" == "Darwin" ]] && return 1
+    return 0
+}
+# True when Glimmer is the backend and serves host-native (macOS Metal).
+_glimmer_host_native() {
+    [[ "$(_inference_backend)" == "glimmer" ]] && ! _glimmer_docker
+}
+# True when the backend serves host-native behind the Caddy host upstream
+# (Strata, or Glimmer on macOS).
+_host_native_upstream() {
+    [[ "$(_inference_backend)" == "strata" ]] || _glimmer_host_native
 }
 
 # Port resolution: settings.json wins, then applied env, then 7474.
@@ -389,6 +423,23 @@ _apply_llama_key_restart() {
             (cd "$DOCKER_DIR" && _compose up -d --force-recreate caddy) || \
                 warn "Restart gateway manually: openmono restart"
         fi
+    elif [[ "$(_inference_backend)" == "glimmer" ]]; then
+        _apply_inference_settings
+        _llama_key_prepare
+        if _glimmer_docker; then
+            # Docker Glimmer reads the key file through the compose secret;
+            # recreate so a changed key file is mounted fresh.
+            (cd "$DOCKER_DIR" && docker compose up -d --force-recreate llama-server) || \
+                warn "Restart Glimmer manually: openmono restart"
+        else
+            bash "$REPO_DIR/scripts/glimmer.sh" stop || true
+            bash "$REPO_DIR/scripts/glimmer.sh" serve || \
+                warn "Restart Glimmer manually: openmono restart"
+        fi
+        if (cd "$DOCKER_DIR" && _compose ps --services 2>/dev/null | grep -q '^caddy$'); then
+            (cd "$DOCKER_DIR" && _compose up -d --force-recreate caddy) || \
+                warn "Restart gateway manually: openmono restart"
+        fi
     else
         _apply_inference_settings
         if (cd "$DOCKER_DIR" && docker compose ps --services 2>/dev/null | grep -q '^llama-server$'); then
@@ -400,13 +451,15 @@ _apply_llama_key_restart() {
     fi
 }
 
-# docker compose wrapper: on the Strata backend, layer
-# docker-compose.strata.yml so the Caddy gateway fronts the host's Strata
+# docker compose wrapper: on a host-native backend (Strata, or Glimmer on macOS), layer
+# docker-compose.strata.yml so the Caddy gateway fronts the host server
 # (host.docker.internal:7474) instead of the llama-server container.
 _compose() {
     _export_gateway_bind
     _llama_key_prepare
-    if [[ "$(_inference_backend)" == "strata" && -f "$DOCKER_DIR/docker-compose.strata.yml" ]]; then
+    local backend
+    backend="$(_inference_backend)"
+    if { [[ "$backend" == "strata" ]] || _glimmer_host_native; } && [[ -f "$DOCKER_DIR/docker-compose.strata.yml" ]]; then
         docker compose -f docker-compose.yml -f docker-compose.strata.yml "$@"
     else
         docker compose "$@"
@@ -420,7 +473,14 @@ _compose() {
 # layered with docker-compose.strata.yml so it fronts the host's Strata.
 _start_web_services() {
     local gateway=false search=false scrape=false
-    [[ "$(_env_get GATEWAY_ENABLED)" == "true" ]] && gateway=true
+    local gateway_flag; gateway_flag="$(_env_get GATEWAY_ENABLED)"
+    [[ "$gateway_flag" == "true" ]] && gateway=true
+    # A server box whose install never recorded the flag (for example a direct
+    # scripts/install.sh run from an older version) still gets the gateway
+    # baseline. An explicit GATEWAY_ENABLED=false is respected.
+    if [[ -z "$gateway_flag" ]] && _has_local_inference; then
+        _env_set GATEWAY_ENABLED true; gateway=true
+    fi
     [[ "$(_env_get WEB_SEARCH_ENABLED)" == "true" ]] && search=true
     [[ "$(_env_get WEB_SCRAPE_ENABLED)" == "true" ]] && scrape=true
 
@@ -450,22 +510,22 @@ _start_web_services() {
 
 # Install/refresh the Caddy gateway baseline — the single front door the frpc
 # tunnel routes through, whether or not SearXNG/Scrapling are added.
-# The legacy launcher default is also Strata's control port. qwen4.sh
-# gateway-port moves to the next free port unless OPENMONO_GATEWAY_PORT pins one.
+# om_select_gateway_port (scripts/lib/ports.sh) reuses our own openmono-gateway
+# container's port or picks the next free port unless OPENMONO_GATEWAY_PORT pins one.
 _resolve_gateway_port() {
     local saved=""
     saved="$(_env_get GATEWAY_PORT)"
     if [[ -n "${OPENMONO_GATEWAY_PORT:-}" ]]; then
         # Explicit pin, including OPENMONO_GATEWAY_PORT set to the legacy port.
-        OPENMONO_GATEWAY_PORT="$OPENMONO_GATEWAY_PORT" bash "$REPO_DIR/scripts/qwen4.sh" gateway-port
+        OPENMONO_GATEWAY_PORT="$OPENMONO_GATEWAY_PORT" om_select_gateway_port
     elif [[ -n "$saved" && "$saved" != "$OM_GATEWAY_PORT_LEGACY" ]]; then
-        OPENMONO_GATEWAY_PORT="$saved" bash "$REPO_DIR/scripts/qwen4.sh" gateway-port
-    elif [[ "$saved" == "$OM_GATEWAY_PORT_LEGACY" ]] && om_tcp_port_busy "$OM_GATEWAY_PORT_DEFAULT"; then
+        OPENMONO_GATEWAY_PORT="$saved" om_select_gateway_port
+    elif [[ "$saved" == "$OM_GATEWAY_PORT_LEGACY" ]] && ! om_gateway_holds_port "$OM_GATEWAY_PORT_DEFAULT" && om_tcp_port_busy "$OM_GATEWAY_PORT_DEFAULT"; then
         warn "GATEWAY_PORT stays ${OM_GATEWAY_PORT_LEGACY}: ${OM_GATEWAY_PORT_DEFAULT} is in use. Set OPENMONO_GATEWAY_PORT to choose a port."
         printf '%s\n' "$saved"
     else
         # Unset, or the legacy default with the new default free: take the current default.
-        env -u OPENMONO_GATEWAY_PORT -u GATEWAY_PORT bash "$REPO_DIR/scripts/qwen4.sh" gateway-port
+        OPENMONO_GATEWAY_PORT="" GATEWAY_PORT="" om_select_gateway_port
     fi
 }
 
@@ -549,12 +609,15 @@ _probe_web_gateway() {
 # Loud post-setup / status warning when the gateway does not answer /services.
 _warn_gateway_unreachable() {
     local url="$1" probe
+    # Advisory only: always succeeds so a caller under set -e is not aborted
+    # (and does not exit non-zero) just because the probe has not answered yet.
     probe="$(_probe_web_gateway "$url")" && return 0
     warn "Web gateway not reachable at ${url}/services (${probe#fail:}) — run: openmono start"
     local port; port="${url#*://}"; port="${port%%/*}"; port="${port##*:}"
     if [[ "$port" == "$OM_GATEWAY_PORT_LEGACY" ]]; then
         warn "The configured URL still uses the legacy gateway port ${OM_GATEWAY_PORT_LEGACY}; 'openmono start' migrates it"
     fi
+    return 0
 }
 
 # ── Status: web gateway section (printed when settings.json has .web.gateway) ──
@@ -579,10 +642,14 @@ _web_gateway_status() {
 # remote port now reaches llama + web services. No-op when no tunnel is set up
 # (fresh installs configure the gateway target directly in tunnel setup).
 _retarget_tunnel_to_gateway() {
-    local gw_port="$1" changed=false cfg brew_etc
-    brew_etc="$(brew --prefix 2>/dev/null)/etc/frp/frpc.toml"
+    local gw_port="$1" changed=false cfg brew_etc=""
+    # brew is usually absent on Linux; a failing command substitution here
+    # would abort the caller under set -e (exit 127).
+    if command -v brew >/dev/null 2>&1; then
+        brew_etc="$(brew --prefix 2>/dev/null || true)/etc/frp/frpc.toml"
+    fi
     for cfg in "$HOME/.config/frp/frpc.toml" "$brew_etc" "/etc/frp/frpc.toml"; do
-        [[ -f "$cfg" ]] || continue
+        [[ -n "$cfg" && -f "$cfg" ]] || continue
         grep -q '^localPort' "$cfg" || continue
         grep -q "^localPort[[:space:]]*=[[:space:]]*${gw_port}\b" "$cfg" && continue
         sed -i.bak -E "s/^(localPort[[:space:]]*=[[:space:]]*).*/\1${gw_port}/" "$cfg" 2>/dev/null && rm -f "$cfg.bak" || continue
@@ -814,14 +881,16 @@ cmd_setup() {
                 echo "                Use on the laptop in dual-box mode. Point at a remote"
                 echo "                inference server via 'openmono config set llm.endpoint …'."
                 echo ""
-                echo "Model engine — by default setup picks the BEST model your hardware can run and does not ask:"
-                echo "  Qwen4-35B-A3B (Strata 0.2.29) when a row in scripts/qwen4-profiles.json matches."
+                echo "Model engine: by default setup picks the best model your hardware can run and does not ask:"
+                echo "  Muse Glimmer 1.5 30B on a 24 GB or larger NVIDIA card, two 32 GB Volta GPUs, and a Ryzen 9 7940HS brick with 32 GB RAM."
+                echo "  Qwen4-35B-A3B (Strata 0.2.29) on 8 to 16 GB NVIDIA cards that match an auto row."
                 echo "  Otherwise: 24GB+ VRAM + 48GB-class RAM can still use --model=flash-next."
-                echo "  16GB VRAM → Qwen3.8-27B IQ3_XXS          12GB VRAM / AMD iGPU (32GB+ RAM) → Bonsai PQ2_0"
-                echo "  CPU only → Qwen3.6-35B-A3B              macOS 48GB+ → Qwen3.6-35B-A3B · 24-47GB → PQ2_0 · 16-23GB → PTQ1_0"
-                echo "  (full table: docs/MODELS.md). Pass --options to choose model, vision and parallel slots yourself."
+                echo "  16GB VRAM: Qwen3.8-27B IQ3_XXS          12GB VRAM / AMD iGPU under 28 GiB: Bonsai PQ2_0"
+                echo "  CPU only: Qwen3.6-35B-A3B              macOS 48GB+: Qwen3.6-35B-A3B, 24-47GB: PQ2_0, 16-23GB: PTQ1_0"
+                echo "  (full table: docs/MODELS.md and docs/WHICH-MODEL.md). Pass --options to choose model, vision and parallel slots yourself."
                 echo ""
                 echo "Override the pick with any of:"
+                echo "  --model=glimmer      Muse Glimmer 1.5 30B with DFlash-2"
                 echo "  --model=qwen         Stock Qwen on standard llama.cpp"
                 echo "  --model=bonsai-pq2   Ternary-Bonsai-2-27B PQ2_0 (~7.2GB) [NVIDIA CUDA / AMD iGPU Vulkan / Apple Silicon]"
                 echo "  --model=bonsai-ptq1  Ternary-Bonsai-2-27B PTQ1_0 (~5.9GB, tightest memory)"
@@ -991,6 +1060,15 @@ EOF
                 echo "  llama-server port : ${INFERENCE_PORT}"
                 if [[ "$NATIVE_INFERENCE" == "true" ]]; then
                     echo "  mode              : Metal GPU (native llama.cpp)"
+                elif [[ "$(_inference_backend)" == "glimmer" ]]; then
+                    local _gprof=""
+                    _gprof="$(bash "$REPO_DIR/scripts/glimmer.sh" profile 2>/dev/null || true)"
+                    case "$_gprof" in
+                        7940hs-vulkan) echo "  mode              : Muse Glimmer 1.5 (AMD Vulkan, Docker)" ;;
+                        2x32gb)        echo "  mode              : Muse Glimmer 1.5 (Dual NVIDIA CUDA, Docker)" ;;
+                        24gb-glimmer)  echo "  mode              : Muse Glimmer 1.5 (NVIDIA CUDA, Docker)" ;;
+                        *)             echo "  mode              : Muse Glimmer 1.5 ($(_glimmer_docker && echo Docker || echo native))" ;;
+                    esac
                 else
                     echo "  mode              : $([ "${GPU_MODE:-0}" = "1" ] && echo GPU || { [ "${AMD_IGPU_MODE:-0}" = "1" ] && echo "AMD iGPU (Vulkan)" || echo CPU; })"
                 fi
@@ -1101,7 +1179,14 @@ cmd_start() {
         return 0
     fi
 
-    # Strata backend: host-native server via scripts/strata.sh (no Docker).
+    # Glimmer: Docker llama-server on Linux, host-native llama-server on macOS.
+    if [[ "$(_inference_backend)" == "glimmer" ]]; then
+        bash "$REPO_DIR/scripts/glimmer.sh" serve || return $?
+        _start_web_services || true
+        echo ""
+        echo "  Run the agent: openmono agent"
+        return 0
+    fi
     if [[ "$(_inference_backend)" == "strata" ]]; then
         bash "$REPO_DIR/scripts/strata.sh" start || return $?
         _start_web_services || true
@@ -1159,10 +1244,18 @@ _stop_inventory() {
     echo "Running OpenMono pieces:"
     if [[ "$(_inference_backend)" == "strata" ]]; then
         if pgrep -f 'strata' &>/dev/null; then
-            echo "  - Strata inference server (host-native) — stop with: openmono stop"
+            echo "  - Strata inference server (host-native). Stop with: openmono stop"
         else
             echo "  - Strata inference server: not running"
         fi
+    elif _glimmer_docker; then
+        if _inference_curl -sf "http://localhost:${INFERENCE_PORT}/health" &>/dev/null; then
+            echo "  - llama-server (docker, Muse Glimmer) healthy on port ${INFERENCE_PORT}"
+        else
+            echo "  - llama-server (docker, Muse Glimmer): not responding"
+        fi
+    elif [[ "$(_inference_backend)" == "glimmer" ]]; then
+        bash "$REPO_DIR/scripts/glimmer.sh" status || true
     elif [[ "$NATIVE_INFERENCE" == "true" ]]; then
         # Show the applied port (not a freshly edited settings.json value).
         local nport; nport="$(_applied_inference_port)"
@@ -1275,6 +1368,10 @@ cmd_stop() {
         if [[ "$sel_llama" == "true" ]]; then
             OPENMONO_APPLIED_PORT="$(_applied_inference_port)" native_cmd_stop || { warn "native llama-server stop failed — continuing with containers."; rc=1; }
         fi
+    elif [[ "$backend" == "glimmer" ]] && ! _glimmer_docker; then
+        if [[ "$sel_llama" == "true" ]]; then
+            bash "$REPO_DIR/scripts/glimmer.sh" stop || { warn "Glimmer stop failed. Continuing with containers."; rc=1; }
+        fi
     elif [[ "$backend" == "strata" ]]; then
         # Strata serves host-native (it is not a compose service): stop it via its
         # manager. The gateway/agent containers are still torn down below.
@@ -1296,7 +1393,10 @@ cmd_stop() {
         # Explicit service names bypass compose profile filtering, so every
         # selected service is stopped regardless of which profiles started it.
         local svcs=()
-        [[ "$sel_llama" == "true" && "$backend" != "strata" ]] && svcs+=(llama-server)
+        [[ "$sel_llama" == "true" && "$backend" != "strata" ]] && { [[ "$backend" != "glimmer" ]] || _glimmer_docker; } && svcs+=(llama-server)
+        if [[ "$sel_llama" == "true" ]] && _glimmer_docker && docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx llama-server-glimmer-gpu1; then
+            svcs+=(llama-server-gpu1)
+        fi
         [[ "$sel_gateway" == "true" ]] && svcs+=(caddy)
         [[ "$sel_search" == "true" ]] && svcs+=(searxng)
         [[ "$sel_scraper" == "true" ]] && svcs+=(scrapling)
@@ -2062,9 +2162,8 @@ cmd_agent_sandbox() {
             source "$REPO_DIR/scripts/macos/inference.sh" 2>/dev/null || true
             native_load_config || exit 1
             native_ensure_running || exit 1
-        elif [[ "$(_inference_backend)" == "strata" ]]; then
-            # Strata backend: the first auto-start block above (via cmd_start →
-            # scripts/strata.sh) already handled this. Nothing llama to do here.
+        elif _host_native_upstream; then
+            # Host-native backend: cmd_start already handled this.
             true
         else
             # Probe the port compose actually binds (resolved from docker/.env
@@ -2109,11 +2208,11 @@ cmd_agent_sandbox() {
         # the agent container cannot reach by that name. Rewrite the HOST only,
         # preserving the port and any base path from the config, so a custom
         # custom inference.port or an endpoint like ...:8081/v1 keeps working:
-        #   - Strata serves host-native → reach it via the host gateway.
-        #   - Native Metal llama.cpp also runs on the HOST (not in compose) →
+        #   - Strata and Glimmer serve host-native, so reach them via the host gateway.
+        #   - Native Metal llama.cpp also runs on the HOST (not in compose),
         #     same host-gateway rewrite; leaving localhost in place makes the
         #     container dial itself and every chat request connection-refuses.
-        #   - llama.cpp runs in its own container → reach it by service name.
+        #   - llama.cpp runs in its own container, so reach it by service name.
         local _ep _host_port _port _path
         _ep="${cfg_endpoint#*://}"          # host[:port][/path]
         _host_port="${_ep%%/*}"
@@ -2121,8 +2220,8 @@ cmd_agent_sandbox() {
         [[ "$_ep" == */* ]] && _path="/${_ep#*/}"
         _port="${_host_port##*:}"
         [[ "$_port" == "$_host_port" ]] && _port=""   # no explicit port
-        if [[ "$(_inference_backend)" == "strata" ]]; then
-            _port="${_port:-$(_strata_port)}"
+        if _host_native_upstream; then
+            _port="${_port:-$(_inference_port)}"
             export OPENMONO_ENDPOINT="http://host.docker.internal:${_port}${_path}"
         elif [[ "$NATIVE_INFERENCE" == "true" ]]; then
             # Apple-Silicon native Metal: llama-server is a host process bound
@@ -2280,6 +2379,8 @@ cmd_logs() {
     if [[ "$NATIVE_INFERENCE" == "true" ]]; then
 
         native_cmd_logs || return $?
+    elif [[ "$(_inference_backend)" == "glimmer" ]]; then
+        bash "$REPO_DIR/scripts/glimmer.sh" logs "$@"
     elif [[ "$(_inference_backend)" == "strata" ]]; then
         bash "$REPO_DIR/scripts/strata.sh" logs "$@"
     else
@@ -2328,6 +2429,8 @@ cmd_status() {
 
     if [[ "$NATIVE_INFERENCE" == "true" ]]; then
         native_cmd_status
+    elif [[ "$(_inference_backend)" == "glimmer" ]]; then
+        bash "$REPO_DIR/scripts/glimmer.sh" status || true
     elif [[ "$(_inference_backend)" == "strata" ]]; then
         # Strata backend: host-native server + optional gateway containers.
         bash "$REPO_DIR/scripts/strata.sh" status || true
@@ -4575,16 +4678,29 @@ cmd_tunnel() {
                         info "Restarting Strata with the rotated API key..."
                         bash "$REPO_DIR/scripts/strata.sh" stop || true
                         bash "$REPO_DIR/scripts/strata.sh" start || \
-                            warn "Strata restart failed — run: openmono restart"
+                            warn "Strata restart failed. Run: openmono restart"
                     fi
                     # Recreate Caddy when present so it mounts the new key file.
                     if (cd "$REPO_DIR/docker" && _compose ps --services 2>/dev/null | grep -q '^caddy$'); then
                         info "Restarting Caddy gateway with new API key..."
                         (cd "$REPO_DIR/docker" && _compose up -d --force-recreate caddy) || \
-                            warn "Restart failed — run manually: openmono restart"
+                            warn "Restart failed. Run manually: openmono restart"
                         ok "Gateway restarted"
                     else
-                        warn "Gateway is not running — start it with: openmono setup gateway"
+                        warn "Gateway is not running. Start it with: openmono setup gateway"
+                    fi
+                elif [[ "$(_inference_backend)" == "glimmer" ]]; then
+                    info "Restarting Glimmer with the rotated API key..."
+                    bash "$REPO_DIR/scripts/glimmer.sh" stop || true
+                    bash "$REPO_DIR/scripts/glimmer.sh" serve || \
+                        warn "Glimmer restart failed. Run: openmono restart"
+                    if (cd "$REPO_DIR/docker" && _compose ps --services 2>/dev/null | grep -q '^caddy$'); then
+                        info "Restarting Caddy gateway with new API key..."
+                        (cd "$REPO_DIR/docker" && _compose up -d --force-recreate caddy) || \
+                            warn "Restart failed. Run manually: openmono restart"
+                        ok "Gateway restarted"
+                    else
+                        warn "Gateway is not running. Start it with: openmono setup gateway"
                     fi
                 elif command -v docker &>/dev/null && docker compose version &>/dev/null 2>&1; then
                     if (cd "$REPO_DIR/docker" && docker compose ps --services 2>/dev/null | grep -q '^llama-server$'); then

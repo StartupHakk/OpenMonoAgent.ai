@@ -229,6 +229,18 @@ public sealed record ModelReasoningProfile
         ThinkingTopP = 0.95,
     };
 
+    // Muse Glimmer 1.5 sends reasoning_effort. Brick default is medium; 24 GB
+    // and Volta defaults are high. The named profile prefers high and the
+    // install writes the tier default into settings.
+    private static readonly ModelReasoningProfile _glimmer = new()
+    {
+        Kind = ReasoningKind.EffortLevels,
+        DefaultEnabled = true,
+        DefaultLevel = "high",
+        ThinkingTemperature = 1.0,
+        ThinkingTopP = 0.95,
+    };
+
     private static readonly ModelReasoningProfile _qwen38 = new()
     {
         Kind = ReasoningKind.EffortLevels,
@@ -355,6 +367,8 @@ public sealed record ModelReasoningProfile
             return _inkling;
         if (lower.Contains("qwen4") || lower.Contains("qwen-4"))
             return _qwen4;
+        if (lower.Contains("glimmer") || lower.Contains("muse-glimmer"))
+            return _glimmer;
         if (lower.Contains("qwen-3.8") || lower.Contains("qwen3.8") || lower.StartsWith("qwen38-"))
             return _qwen38;
         if (lower.StartsWith("qwen"))
@@ -387,6 +401,31 @@ public sealed record ModelReasoningProfile
     public static bool OmitReasoningEffort(string? modelName, bool rejectedByServer)
         => rejectedByServer || OmitsReasoningEffort(modelName);
 
+    public static bool IsGlimmer(string? modelName) =>
+        !string.IsNullOrWhiteSpace(modelName)
+        && modelName.Contains("glimmer", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Effort sent when thinking is explicitly off (<c>/think off</c>, stall
+    /// recovery, summaries). Most backends understand "none". Muse Glimmer
+    /// 1.5's chat template accepts only low, medium, high and xhigh (strengths
+    /// 8, 32, 256, 512) and defaults to xhigh (512) when no effort is given.
+    /// llama.cpp answers a top-level "none" by dropping the effort for a
+    /// template that does not list it, so Glimmer would fall back to xhigh and
+    /// reason more, not less. Glimmer has no off level, so its floor, "low",
+    /// is sent instead.
+    /// </summary>
+    public static string OffEffort(string? modelName) => IsGlimmer(modelName) ? "low" : "none";
+
+    /// <summary>
+    /// Effort that must never reach a backend as an "off" value it cannot
+    /// honour. For Glimmer, "none"/"off" become its floor ("low").
+    /// Every other value is returned unchanged, so it is safe to apply to
+    /// verified efforts too.
+    /// </summary>
+    public static string MapOffEffort(string? modelName, string effort)
+        => IsGlimmer(modelName) && IsOff(effort.Trim()) ? "low" : effort;
+
     public static bool IsInkling(string? modelName) =>
         !string.IsNullOrWhiteSpace(modelName)
         && modelName.Contains("inkling", StringComparison.OrdinalIgnoreCase);
@@ -411,7 +450,7 @@ public sealed record ModelReasoningProfile
         }
         if (effort.Equals("xhigh", StringComparison.OrdinalIgnoreCase))
             return "high";
-        return effort;
+        return MapOffEffort(modelName, effort);
     }
 
     /// <summary>
@@ -422,7 +461,7 @@ public sealed record ModelReasoningProfile
     {
         if (IsInkling(modelName) && effort.Equals("high", StringComparison.OrdinalIgnoreCase))
             return "low";
-        return effort;
+        return MapOffEffort(modelName, effort);
     }
 
     /// <summary>
@@ -469,17 +508,28 @@ public sealed record ModelReasoningProfile
     public sealed record RequestEffort(string? Effort, bool Verified);
 
     /// <summary>
-    /// Which effort to put on the request. When the profile was probed and
-    /// advertises effort levels, the candidate (configured effort, else the
-    /// session level when thinking is on) is mapped onto the real levels and
-    /// the result is Verified. Otherwise the configured value passes through
-    /// unverified.
+    /// Which effort to put on the request. The session's live thinking state
+    /// wins: when thinking is off no effort is sent, and when thinking is on
+    /// the session level is used. <paramref name="configured"/>
+    /// (llm.reasoning_effort) is only the default that seeds a new session
+    /// (<see cref="SessionThinking"/>) and the fallback when the session has
+    /// no level of its own. When the profile was probed and advertises effort
+    /// levels, the chosen value is mapped onto the real levels and the result
+    /// is Verified. Otherwise the configured value (or the session level that
+    /// replaces it) passes through unverified, and with nothing configured no
+    /// effort is sent.
     /// </summary>
     public static RequestEffort SelectRequestEffort(ModelReasoningProfile profile, string? configured, string? level, bool thinking)
     {
-        if (profile.Kind == ReasoningKind.EffortLevels && profile.Probed)
+        var probed = profile.Kind == ReasoningKind.EffortLevels && profile.Probed;
+        // /think off: the user turned thinking off for this session, so the
+        // configured default must not turn it back on.
+        if (!thinking)
+            return new RequestEffort(null, probed);
+
+        if (probed)
         {
-            var candidate = !string.IsNullOrWhiteSpace(configured) ? configured : (thinking ? level : null);
+            var candidate = IsActiveEffort(level) ? level : configured;
             if (string.IsNullOrWhiteSpace(candidate) || IsOff(candidate.Trim()))
                 return new RequestEffort(null, true);
             var mapped = NearestLevel(candidate, profile.Levels, profile.DefaultLevel);
@@ -490,6 +540,10 @@ public sealed record ModelReasoningProfile
         if (!string.IsNullOrWhiteSpace(configured))
         {
             var chosen = configured.Trim();
+            // A named effort level picked in the session replaces the default.
+            // Binary "on" is not an effort value, so it keeps the configured one.
+            if (IsActiveEffort(level) && EffortRank(level!.Trim()) > 0)
+                chosen = level.Trim();
             if (!IsOff(chosen))
                 return new RequestEffort(chosen, false);
         }

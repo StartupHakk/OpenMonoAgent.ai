@@ -659,8 +659,10 @@ public sealed class PlaybookExecutor : IDisposable
             Temperature = thinkingEnabled && profile.ThinkingTemperature is { } tt ? tt : (playbook.Temperature ?? _config.Llm.Temperature),
             TopP = thinkingEnabled && profile.ThinkingTopP is { } ttp ? ttp : _config.Llm.TopP,
             MaxTokens = _config.Llm.MaxOutputTokens,
+            // See ConversationLoop: with llm.reasoning_effort configured, an
+            // unprobed step with thinking off must say so explicitly.
             EnableThinking = profile.Kind == ReasoningKind.None && !ModelReasoningProfile.IsActiveEffort(requestEffort)
-                ? null
+                ? (!thinkingEnabled && !string.IsNullOrWhiteSpace(_config.Llm.ReasoningEffort) ? false : (bool?)null)
                 : enableThinking,
             ReasoningEffort = requestEffort,
             ReasoningEffortVerified = effort.Verified,

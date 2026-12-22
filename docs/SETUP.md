@@ -1,14 +1,7 @@
 # Setup & Commands
 
 > [!NOTE]
-> **Qwen4-35B-A3B on Strata is the default on NVIDIA boxes** that match a row in
-> `scripts/qwen4-profiles.json` — every 24 GB-class card at any RAM size, and smaller
-> cards on the RAM tiers in [MODELS.md](MODELS.md). **Qwen3.8-Flash-Next (Strata)** is opt-in only, on 48 GB-class boxes
-> (`--model=flash-next`). Other Linux boxes default to Qwen3.8-27B or Bonsai on
-> llama.cpp; see [MODELS.md](MODELS.md). On a qualifying box Strata serves an
-> OpenAI-compatible API at `http://127.0.0.1:7474/v1`. See
-> [STRATA.md](STRATA.md) for requirements, install/start/stop, dual-box relay, and
-> switching back to the legacy llama.cpp path (`OPENMONO_INFERENCE_BACKEND=llama`).
+> **December 2026 defaults.** Muse Glimmer 1.5 30B is the default on a 24 GB or larger NVIDIA card, two 32 GB Volta GPUs, and a Ryzen 9 7940HS brick with 32 GB RAM. Qwen4-35B-A3B on Strata stays the default on 8 to 16 GB NVIDIA cards that match a row in `scripts/qwen4-profiles.json`. **Qwen3.8-Flash-Next (Strata)** is opt-in only, on 48 GB-class boxes (`--model=flash-next`). Other Linux boxes default to Qwen3.8-27B or Bonsai on llama.cpp; see [MODELS.md](MODELS.md) and [WHICH-MODEL.md](WHICH-MODEL.md). On a qualifying box the server is an OpenAI-compatible API at `http://127.0.0.1:7474/v1`. See [STRATA.md](STRATA.md) for requirements, install/start/stop, dual-box relay, and switching back to the legacy llama.cpp path (`OPENMONO_INFERENCE_BACKEND=llama`).
 
 ## Requirements
 
@@ -98,18 +91,18 @@ reports about 30 GiB). The full policy is in [MODELS.md](MODELS.md).
 
 | GPU / RAM | Model | Size | Accuracy | Context |
 |-----------|-------|------|----------|---------|
-| NVIDIA 8 GB, 28 GiB+ RAM | Qwen4-35B-A3B UD-IQ4_XS (Strata) | ~32 GB | - | 64k; 256k from 56 GiB |
-| NVIDIA 12 GB, 12 GiB+ RAM | Qwen4-35B-A3B UD-IQ4_XS (Strata) | ~32 GB | - | 32k at 12-27 GiB; 64k at 28-55 GiB; 256k from 56 GiB |
-| NVIDIA 16 GB, 12 GiB+ RAM | Qwen4-35B-A3B UD-IQ4_XS (Strata) | ~32 GB | - | 32k at 12-27 GiB; 64k at 28-55 GiB; 256k from 56 GiB |
-| NVIDIA 24 GB, any RAM | Qwen4-35B-A3B (Strata): UD-Q4_K_XL at 28-79 GiB, UD-IQ4_XS otherwise | ~36 GB / ~32 GB | - | 256k; 128k under 28 GiB |
-| NVIDIA 32 GB (one card), any RAM | Same as 24 GB | ~36 GB / ~32 GB | - | 256k; 128k under 28 GiB |
-| NVIDIA 48 GB (one card), any RAM | Qwen4-35B-A3B UD-Q4_K_XL (Strata) | ~36 GB | - | 256k |
-| NVIDIA 64 GB (one card), any RAM | Qwen4-35B-A3B UD-Q6_K (Strata) | ~51 GB | - | 256k |
-| NVIDIA 80 GB+ (one card), any RAM | Qwen4-35B-A3B Q8_0 (Strata) | ~60 GB | - | 256k |
-| Two NVIDIA 32 GB cards, any RAM | Qwen4-35B-A3B UD-Q4_K_XL (Strata, split across both) | ~36 GB | - | 256k |
+| NVIDIA 8 GB, 28 GiB+ RAM | Qwen4-35B-A3B UD-Q4_K_XL (Strata) | ~36 GB | - | 64k; 256k from 56 GiB |
+| NVIDIA 12 GB, 12 GiB+ RAM | Qwen4-35B-A3B UD-Q4_K_XL (Strata); UD-IQ4_XS at 12-27 GiB | ~36 GB / ~32 GB | - | 32k at 12-27 GiB; 64k at 28-55 GiB; 256k from 56 GiB |
+| NVIDIA 16 GB, 12 GiB+ RAM | Qwen4-35B-A3B UD-Q4_K_XL (Strata); UD-IQ4_XS at 12-27 GiB | ~36 GB / ~32 GB | - | 32k at 12-27 GiB; 64k at 28-55 GiB; 256k from 56 GiB |
+| NVIDIA 24 GB, any RAM | Muse Glimmer 1.5 30B UD-Q4_K_XL plus DFlash-2 | ~17.6 GB | - | 131k |
+| NVIDIA 32 GB (one card), any RAM | Muse Glimmer 1.5 30B UD-Q4_K_XL plus DFlash-2 | ~17.6 GB | - | 131k |
+| NVIDIA 48 GB (one card), any RAM | Muse Glimmer 1.5 30B UD-Q4_K_XL plus DFlash-2 | ~17.6 GB | - | 131k |
+| NVIDIA 64 GB (one card), any RAM | Muse Glimmer 1.5 30B UD-Q4_K_XL plus DFlash-2 | ~17.6 GB | - | 131k |
+| NVIDIA 80 GB+ (one card), any RAM | Muse Glimmer 1.5 30B UD-Q4_K_XL plus DFlash-2 | ~17.6 GB | - | 131k |
+| Two NVIDIA 32 GB Volta cards, any RAM | Muse Glimmer 1.5 30B UD-Q4_K_XL plus DFlash-2 | ~17.6 GB | - | 262k |
 | No GPU, CPU without AVX2 | Qwen4-35B-A3B UD-IQ4_XS (Strata, built from source) | ~32 GB | - | 64k |
 | RTX 3060 12 GB, under 12 GiB or 28 GiB+ RAM | Inkling 2 Mini (Strata 0.2.22) | ~10.5 GB | - | 32k under 12 GiB; 64k from 28 GiB |
-| AMD 780M iGPU (iGPU mode), 28 GiB+ RAM | Qwen4-35B-A3B UD-IQ4_XS (llama.cpp Vulkan) | ~32 GB | - | 128k |
+| AMD 780M iGPU, Ryzen 9 7940HS brick, 32 GB RAM | Muse Glimmer 1.5 30B UD-Q4_K_XL plus DFlash-2 (llama.cpp Vulkan RADV, depth 7) | ~17.6 GB | - | 32k |
 | AMD 780M iGPU (iGPU mode), under 28 GiB RAM | Ternary-Bonsai-2-27B **PQ2_0** | ~7.2 GB | 27B (ternary) | 168k |
 | Opt-in: NVIDIA 24 GB+ and 48 GB-class RAM (`--model=flash-next`) | Qwen3.8-Flash-Next (Strata) | ~70 GB | Full | Set by Strata |
 | Fallback: NVIDIA 24 GB+, no Qwen4 | Qwen3.8-27B-UD-Q4_K_M | ~15.5 GB | Full | 168k |
@@ -120,7 +113,7 @@ reports about 30 GiB). The full policy is in [MODELS.md](MODELS.md).
 
 - Size is the model download. Strata rows also download the draft layer (~1.7 GB), and
   Strata's setup writes about 30-34 GB more next to the model.
-- Qwen4 and Inkling run with vision off. The other rows ship with vision on.
+- Qwen4 and Inkling run with vision off. The other rows ship with vision on, including the Muse Glimmer 1.5 30B rows (about 1.66 GB `mmproj` projector; opt out with `OPENMONO_VISION_ENABLED=0` or `--vision=off`).
 - A 32 GB card counts as a 24 GB-class card. Cards with 20-23 GB use the 24 GB rows for
   Qwen4 and the 16 GB fallback.
 - The RTX 3060 12 GB gets Qwen4 at 12-27 GiB and Inkling 2 Mini otherwise. See
@@ -148,11 +141,7 @@ openmono setup --cpu     # force CPU
 > On an AMD Ryzen 9 7940HS box, setup asks whether to run on the CPU (**1**) or on
 > the Radeon 780M iGPU (**2**). The iGPU choice changes a kernel setting and needs a
 > reboot. Setup remembers it, and `openmono setup --cpu` switches back to CPU mode.
-> With the iGPU and 28 GiB of RAM or more, setup installs Qwen4-35B-A3B UD-IQ4_XS on
-> llama.cpp (Vulkan) with a 128k context. The larger UD-Q4_K_XL build is opt-in
-> (`--qwen4-profile=7940hs-vulkan`) and needs 32 GiB. Under 28 GiB the iGPU gets
-> Ternary-Bonsai-2-27B PQ2_0. `openmono upgrade` keeps the box on the same kind of
-> image (CUDA, Vulkan or CPU).
+> With the iGPU and 32 GB RAM, setup installs Muse Glimmer 1.5 30B UD-Q4_K_XL plus the DFlash-2 Q4_K_M drafter on llama.cpp Vulkan RADV, draft depth 7, 32K context, flash attention on, effort medium. The previous Qwen4 Vulkan rows stay available with `--qwen4-profile=7940hs-vulkan-iq4` or `--qwen4-profile=7940hs-vulkan`. Under 28 GiB the iGPU gets Ternary-Bonsai-2-27B PQ2_0. ROCm muse-inference is the second engine on this brick; see [WHICH-MODEL.md](WHICH-MODEL.md). `openmono upgrade` keeps the box on the same kind of image (CUDA, Vulkan or CPU) and prints a setup hint when Glimmer is the new default.
 
 > [!NOTE]
 > You may see a `.NET SDK not installed` warning at the start of Phase 2 — safe to ignore. The SDK was just installed but the current shell session hasn't loaded it yet.
@@ -311,7 +300,7 @@ Intel Macs have no Metal GPU and no unified memory, so native inference is unsup
 
 ## Qwen4-35B-A3B
 
-OpenMonoAgent.ai installs Qwen4 when `scripts/qwen4.sh` matches a row in `scripts/qwen4-profiles.json`. The tested rows are one 24 GB-class GPU with 64 GB-class RAM, one 24 GB-class GPU with 32-48 GB-class RAM (`24gb-ram32`, the draft layer on at spec 4, measured under a 28 GiB memory cap: decode at 30K 204 tok/s (144 with the draft layer off), prefill about 5090 tok/s at 30K, with resident budget 16 GiB), one 12 GB-class GPU with 16 GB-class RAM (`12gb-ram16`), one 8 GB-class GPU with 32 GB-class RAM, and two 32 GB-class GPUs (`2x32gb`, Strata `--layer-split auto`, cuda12 on V100 sm_70). Larger single-card RAM and VRAM tiers scale the expert cache, resident budget, context, and quant, and are marked `untested, estimated`. Force a row:
+OpenMonoAgent.ai installs Qwen4 when `scripts/qwen4.sh` matches an auto row in `scripts/qwen4-profiles.json`. After December 2026 routing, auto Qwen4 is the 8 to 16 GB NVIDIA ladder. The tested auto rows are one 12 GB-class GPU with 16 GB-class RAM (`12gb-ram16`) and one 8 GB-class GPU with 32 GB-class RAM (`8gb-ram32`, UD-Q4_K_XL). The 24 GB, 48 GB, 64 GB, 80 GB, and two 32 GB GPU rows remain opt-in with `--qwen4-profile`. Larger single-card RAM tiers scale the expert cache, resident budget, and context, and are marked `untested, estimated`. Force a row:
 
 ```bash
 openmono setup --model=qwen4
@@ -576,7 +565,10 @@ The `OPENMONO_VISION_ENABLED=1` environment variable still works as a one-off
 override when the setting is unset. Non-interactive installs take the default:
 vision **on** for Strata (it needs ~1–2 GB extra headroom — opt out with
 `STRATA_VISION=no`) and the catalog default on llama.cpp (on when the model
-ships a projector). To toggle
+ships a projector). Muse Glimmer 1.5 30B also
+enables vision by default: setup downloads the 1.66 GB `mmproj` projector and
+`scripts/glimmer.sh` passes `--mmproj`. Opt out with `OPENMONO_VISION_ENABLED=0`
+or `--vision=off`, or start once without it with `bash scripts/glimmer.sh serve --no-vision`. To toggle
 the projector weights themselves, re-run `openmono setup` — or on an existing
 Strata install: `STRATA_VISION=yes bash scripts/strata.sh install` (reconfigures
 without re-downloading the base model).
