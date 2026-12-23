@@ -73,3 +73,6 @@ server/ui/dist/
 # --- scratch ---
 .tmp-pasted.png
 .tmp-deploy-hb/
+
+# --- local handoff notes (not committed) ---
+HANDOFF-*.md
