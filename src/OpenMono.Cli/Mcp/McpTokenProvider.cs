@@ -457,8 +457,13 @@ public sealed class McpTokenProvider : IDisposable
         }
     }
 
+    /// <summary>
+    /// True when the access token is at or past its expiry, allowing a 30-second
+    /// skew so a token that is about to lapse is refreshed before it is used.
+    /// A token with no expiry never expires.
+    /// </summary>
     private static bool IsExpired(TokenRecord record) =>
-        record.ExpiresAtUtc is { } expires && DateTimeOffset.UtcNow <= expires.AddSeconds(30);
+        record.ExpiresAtUtc is { } expires && DateTimeOffset.UtcNow >= expires.AddSeconds(-30);
 
     private static (string Verifier, string Challenge) PkcePair()
     {
@@ -474,8 +479,20 @@ public sealed class McpTokenProvider : IDisposable
 
     private static string RandomState() => Base64Url(RandomBytes(16));
 
-    private static string Sanitize(string name) =>
-        string.Join('_', name.Select(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.' ? c : '_'));
+    /// <summary>
+    /// Maps a server name to a safe directory name: invalid characters become '_',
+    /// everything else is kept as-is (so "mock-oauth" stays "mock-oauth").
+    /// </summary>
+    private static string Sanitize(string name)
+    {
+        var buffer = new char[name.Length];
+        for (var i = 0; i < name.Length; i++)
+        {
+            var c = name[i];
+            buffer[i] = char.IsLetterOrDigit(c) || c is '-' or '_' or '.' ? c : '_';
+        }
+        return new string(buffer);
+    }
 
     private static string Truncate(string text) =>
         text.Length <= 300 ? text : text[..300] + "...";

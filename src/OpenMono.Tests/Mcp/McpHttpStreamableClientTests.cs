@@ -217,7 +217,7 @@ public class McpHttpStreamableClientTests
 
         scripted.MessagePosts.Should().HaveCount(3); // initialize + initialized + tools/list
         scripted.MessagePosts[0].RequestUri!.AbsolutePath.Should().Be("/messages");
-        scripted.MessagePosts[0].RequestUri!.Query.Should().Be("session=abc");
+        scripted.MessagePosts[0].RequestUri!.Query.Should().Be("?session=abc");
     }
 
     [Fact]
@@ -290,11 +290,22 @@ public class McpHttpStreamableClientTests
             }
 
             // A POST: remember it, then deliver the next scripted response onto the stream.
+            // Notifications carry no id and must not consume a scripted response: the real
+            // server answers them with 202 and nothing on the stream. Answering one anyway
+            // would shift every later response onto the wrong request.
             MessagePosts.Add(request);
-            string? json;
-            lock (_gate)
+            var body = request.Content is null
+                ? string.Empty
+                : await request.Content.ReadAsStringAsync(cancellationToken);
+            var isNotification = !body.Contains("\"id\"");
+
+            string? json = null;
+            if (!isNotification)
             {
-                json = _responses.Count > 0 ? _responses.Dequeue() : null;
+                lock (_gate)
+                {
+                    json = _responses.Count > 0 ? _responses.Dequeue() : null;
+                }
             }
             if (json is not null && _stream is not null)
                 await WriteEventAsync(_stream, json, cancellationToken);

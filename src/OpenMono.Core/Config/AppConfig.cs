@@ -155,6 +155,12 @@ public sealed class McpServerSettings
     /// Run the OAuth 2.1 authorization-code + PKCE flow against a remote server (dynamic client
     /// registration, loopback redirect, token refresh). Only meaningful with <see cref="Url"/>.
     /// </summary>
+    /// <remarks>
+    /// The explicit name matters: the config's SnakeCaseLower policy would map the
+    /// property "OAuth" to "o_auth", splitting the acronym, so "oauth" in
+    /// settings.json would never bind.
+    /// </remarks>
+    [JsonPropertyName("oauth")]
     public bool? OAuth { get; set; }
 
     /// <summary>
