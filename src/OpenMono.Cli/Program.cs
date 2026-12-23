@@ -734,13 +734,39 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
     commands.Register(new ModelsCommand());
     commands.Register(new BtwCommand());
 
+    // Reminder scheduler: background service that injects due prompts into the
+    // session. Fires via the TUI queue (idle → wakes the blocked input reader;
+    // mid-turn → picked up at the next tool seam by the dequeue provider).
+    var promptStore = new ScheduledPromptStore(config.DataDirectory);
+    SchedulerService? scheduler = null;
+    CancellationTokenSource? currentTurnCts = null;
     var compactor = new Compactor(routingLlm, () => session.ContextSizeOr(config.Llm.ContextSize)) { Config = config };
     OpenMono.Session.ContentCache.PruneInBackground(config.DataDirectory);
     var loop = new ConversationLoop(routingLlm, tools, permissions, renderer, renderer, renderer, config, session, compactor, memoryStore,
         checkpointer: checkpointer,
         dequeuePendingUserInput: () => ansiTui?.DequeueMessage(),
         onPendingUserInputInjected: text => ansiTui?.AddUserMessage(text),
+        schedulerFactory: () => scheduler,
         reasoningProfile: () => session.Settings?.ReasoningProfile ?? OpenMono.Llm.ReasoningResolver.Profile(config, config.Llm.Endpoint, session.Model ?? config.Llm.Model));
+
+    scheduler = new SchedulerService(promptStore, async prompt =>
+    {
+        var message = prompt.BuildFiredMessage();
+        if (ansiTui is not null)
+        {
+            ansiTui.EnqueueScheduledMessage(message);
+        }
+        else
+        {
+            // Non-TUI surface: run the turn directly.
+            using var firedCts = new CancellationTokenSource();
+            currentTurnCts = firedCts;
+            try { await loop.RunTurnAsync(message, null, firedCts.Token); }
+            finally { currentTurnCts = null; }
+        }
+    });
+    commands.Register(new RemindCommand(scheduler));
+    tools.Register(new SchedulePromptTool());
 
     commands.Register(new RetryCommand(loop));
     commands.Register(new CompactCommand(loop));
@@ -777,6 +803,7 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
                     Llm = llm,
                     BackendRegistry = backendRegistry,
                     LlmClientPool = clientPool,
+                    Scheduler = scheduler,
                 };
                 await cmd.ExecuteAsync(cmdArgs, ctx, CancellationToken.None);
             }
@@ -797,6 +824,8 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
 
     renderer.WriteWelcome(config.Llm.Model, config.Llm.Endpoint);
 
+    scheduler.Start();
+
     Task? warmupTask = null;
     if (!await IsServerWarmAsync(config.Llm.Endpoint, config.Llm.ApiKey))
     {
@@ -805,8 +834,6 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
     }
 
     var lastCtrlCExitTime = DateTime.MinValue;
-
-    CancellationTokenSource? currentTurnCts = null;
 
     Console.CancelKeyPress += (_, e) =>
     {
@@ -917,6 +944,7 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
                     Llm = llm,
                     BackendRegistry = backendRegistry,
                     LlmClientPool = clientPool,
+                    Scheduler = scheduler,
                 };
                 try
                 {
@@ -1074,6 +1102,7 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
     }
 
     ansiTui?.ExitFullScreen();
+    scheduler.Dispose();
 
     await sessionManager.SaveAsync(session, CancellationToken.None);
     renderer.WriteInfo($"Session saved: {session.Id}");
