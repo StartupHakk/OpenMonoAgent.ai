@@ -120,11 +120,48 @@ public sealed class ProviderSettings
 
 public sealed class McpServerSettings
 {
-    public required string Command { get; set; }
+    /// <summary>stdio server: the executable to launch. Optional when <see cref="Url"/> is set (remote server).</summary>
+    public string? Command { get; set; }
     public string[]? Args { get; set; }
     public Dictionary<string, string>? Env { get; set; }
     public string? WorkingDirectory { get; set; }
     public bool Enabled { get; set; } = true;
+
+    /// <summary>
+    /// Remote server endpoint. When set, the server is reached over HTTP instead of a spawned
+    /// process. Supports streamable HTTP (default) and legacy HTTP+SSE via <see cref="Transport"/>.
+    /// </summary>
+    public string? Url { get; set; }
+
+    /// <summary>
+    /// Remote transport: "http" (streamable HTTP, the default for a URL), "sse" (legacy HTTP+SSE)
+    /// or "stdio". Ignored when <see cref="Url"/> is empty.
+    /// </summary>
+    public string? Transport { get; set; }
+
+    /// <summary>Extra request headers sent to a remote server (e.g. static auth headers).</summary>
+    public Dictionary<string, string>? Headers { get; set; }
+
+    /// <summary>
+    /// A static bearer token for a remote server. Prefer <see cref="TokenEnv"/> so the token
+    /// stays out of settings files; when both are set the env value wins.
+    /// </summary>
+    public string? BearerToken { get; set; }
+
+    /// <summary>Name of an environment variable holding a bearer token for a remote server.</summary>
+    public string? TokenEnv { get; set; }
+
+    /// <summary>
+    /// Run the OAuth 2.1 authorization-code + PKCE flow against a remote server (dynamic client
+    /// registration, loopback redirect, token refresh). Only meaningful with <see cref="Url"/>.
+    /// </summary>
+    public bool? OAuth { get; set; }
+
+    /// <summary>
+    /// Per-request timeout in seconds for a remote server. Defaults to 30 when unset. A value of
+    /// 0 or less disables the timeout (calls wait for the server indefinitely).
+    /// </summary>
+    public int? Timeout { get; set; }
 }
 
 public sealed class ModelPresetSettings : LlmConfig

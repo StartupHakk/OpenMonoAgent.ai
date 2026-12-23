@@ -529,6 +529,13 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
         Args = kv.Value.Args,
         Env = kv.Value.Env,
         Enabled = kv.Value.Enabled,
+        Url = kv.Value.Url,
+        Transport = kv.Value.Transport,
+        Headers = kv.Value.Headers,
+        BearerToken = kv.Value.BearerToken,
+        TokenEnv = kv.Value.TokenEnv,
+        OAuth = kv.Value.OAuth == true,
+        TimeoutSeconds = kv.Value.Timeout ?? 30,
     });
     await mcpManager.InitializeAsync(mcpConfigs, tools, CancellationToken.None);
 

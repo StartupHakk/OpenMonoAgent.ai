@@ -25,9 +25,18 @@ internal static class ProjectHeldFields
             held["mcp_servers"] = JsonSerializer.SerializeToNode(o.McpServers, JsonOptions.Default);
             foreach (var (name, m) in o.McpServers.OrderBy(kv => kv.Key, StringComparer.Ordinal))
             {
-                var line = new StringBuilder($"MCP server '{Clean(name)}' starts: {Clean(m.Command)}");
-                foreach (var a in m.Args ?? []) line.Append(' ').Append(Quote(a));
-                if (!string.IsNullOrEmpty(m.WorkingDirectory)) line.Append($"  (in {Clean(m.WorkingDirectory)})");
+                var line = new StringBuilder();
+                if (!string.IsNullOrEmpty(m.Url))
+                {
+                    line.Append($"MCP server '{Clean(name)}' connects to: {Clean(m.Url)}");
+                    if (m.OAuth == true) line.Append("  (OAuth sign-in)");
+                }
+                else
+                {
+                    line.Append($"MCP server '{Clean(name)}' starts: {Clean(m.Command ?? "")}");
+                    foreach (var a in m.Args ?? []) line.Append(' ').Append(Quote(a));
+                    if (!string.IsNullOrEmpty(m.WorkingDirectory)) line.Append($"  (in {Clean(m.WorkingDirectory)})");
+                }
                 if (m.Env is { Count: > 0 } env)
                     line.Append($"  (env: {string.Join(", ", env.Keys.Order(StringComparer.Ordinal).Select(Clean))})");
                 if (!m.Enabled) line.Append("  [disabled]");
