@@ -37,6 +37,15 @@ if (args.Length > 0 && args[0].Equals("config", StringComparison.OrdinalIgnoreCa
     return exitCode;
 }
 
+// Top-level `mcp-check` subcommand — connect the configured MCP servers, list their
+// tools, and exit. Non-interactive; OAuth sign-in runs here too.
+if (args.Length > 0 && args[0].Equals("mcp-check", StringComparison.OrdinalIgnoreCase))
+{
+    var (output, exitCode) = await McpCheckCommand.RunAsync(args[1..]);
+    Console.WriteLine(output);
+    return exitCode;
+}
+
 for (var i = 0; i < args.Length; i++)
 {
     var arg = args[i];

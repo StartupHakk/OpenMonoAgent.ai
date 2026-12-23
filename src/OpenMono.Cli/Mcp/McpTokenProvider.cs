@@ -154,20 +154,34 @@ public sealed class McpTokenProvider : IDisposable
     {
         _serverMetadata = await DiscoverServerMetadataAsync(ct);
         _resourceMetadata = await DiscoverResourceMetadataAsync(ct);
-        _registration = await LoadOrRegisterClientAsync(ct);
 
         var scopes = ResolveScopes();
         var (verifier, challenge) = PkcePair();
+        // Start the loopback listener BEFORE registering the client: some authorization
+        // servers (e.g. MeroFoundry) require the redirect_uri in the authorize request to
+        // exactly match a registered one, and the port is only known once the listener binds.
         var (redirectUri, listener) = await LoopbackListener.StartAsync(ct);
+        _registration = await LoadOrRegisterClientAsync(redirectUri, ct);
 
         try
         {
             var authorizeUrl = BuildAuthorizeUrl(redirectUri, challenge, scopes);
-            Console.WriteLine($"[mcp:{_serverName}] Opening a browser window to sign in to {_serverMetadata.Issuer ?? Origin(_serverUrl)}.");
-            OpenBrowser(authorizeUrl.ToString());
+            if (TryOpenBrowser(authorizeUrl.AbsoluteUri))
+            {
+                Console.WriteLine($"[mcp:{_serverName}] Waiting for the browser to complete sign-in to {_serverMetadata.Issuer ?? Origin(_serverUrl)}...");
+                var code = await listener.AwaitCodeAsync(ct);
+                await ExchangeCodeAsync(code, verifier, redirectUri, scopes, ct);
+                return;
+            }
 
-            var code = await listener.AwaitCodeAsync(ct);
-            await ExchangeCodeAsync(code, verifier, redirectUri, scopes, ct);
+            // No browser could be launched (headless container, no BROWSER set).
+            // Fall back to manual paste-back: print the URL, let the user open it on
+            // any machine with a browser, and have them paste the final redirect URL
+            // back here. The redirect carries the code; this process exchanges it.
+            // This works across network boundaries where the loopback listener is
+            // unreachable (containers, SSH sessions, remote hosts).
+            var codeFromUser = await AwaitCodeManuallyAsync(authorizeUrl, ct);
+            await ExchangeCodeAsync(codeFromUser, verifier, redirectUri, scopes, ct);
         }
         finally
         {
@@ -175,12 +189,70 @@ public sealed class McpTokenProvider : IDisposable
         }
     }
 
+    /// <summary>
+    /// Headless sign-in fallback: prints the authorize URL and reads the redirect URL (or
+    /// bare code) the user pastes back after signing in on another machine. Returns the
+    /// authorization code. Throws when input is closed or the paste carries no code.
+    /// </summary>
+    private async Task<string> AwaitCodeManuallyAsync(Uri authorizeUrl, CancellationToken ct)
+    {
+        Console.WriteLine();
+        Console.WriteLine($"[mcp:{_serverName}] No browser available. To sign in to {_serverMetadata?.Issuer ?? Origin(_serverUrl)}:");
+        Console.WriteLine();
+        Console.WriteLine("  1. Open this URL on any machine with a browser:");
+        Console.WriteLine();
+        // AbsoluteUri keeps %20 encoded; Uri.ToString() would decode it back to a
+        // literal space, which breaks copy-paste into terminals and browsers.
+        Console.WriteLine($"     {authorizeUrl.AbsoluteUri}");
+        Console.WriteLine();
+        Console.WriteLine("  2. Sign in. The browser will be redirected to a localhost address that fails to load.");
+        Console.WriteLine("  3. Copy the FULL address from the browser's address bar and paste it below, then press Enter.");
+        Console.WriteLine();
+        Console.Write($"[mcp:{_serverName}] Paste the redirect URL (or just the code): ");
+        Console.Out.Flush();
+
+        var line = await Console.In.ReadLineAsync(ct);
+        if (line is null)
+            throw new InvalidOperationException(
+                $"MCP server '{_serverName}': no browser available and no input to paste the sign-in redirect into "
+                + "(stdin is closed). Run interactively, or set BROWSER to a command that can open URLs.");
+
+        line = line.Trim();
+        if (line.Length == 0)
+            throw new InvalidOperationException($"MCP server '{_serverName}': empty input; the sign-in was not completed.");
+
+        // Accept either the full redirect URL or a bare code. Extract ?code=... when it's a URL.
+        var code = line;
+        var qIndex = line.IndexOf('?');
+        if (qIndex >= 0)
+        {
+            foreach (var pair in line[(qIndex + 1)..].Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var eq = pair.IndexOf('=');
+                var key = eq < 0 ? pair : pair[..eq];
+                var value = eq < 0 ? "" : Uri.UnescapeDataString(pair[(eq + 1)..]);
+                if (key == "code" && value.Length > 0) code = value;
+                if (key == "error" && value.Length > 0)
+                    throw new InvalidOperationException($"MCP server '{_serverName}': the sign-in was refused: {value}");
+            }
+        }
+
+        if (string.IsNullOrEmpty(code))
+            throw new InvalidOperationException(
+                $"MCP server '{_serverName}': the pasted input carried no authorization code. "
+                + "Paste the full redirect URL from the browser's address bar.");
+
+        return code;
+    }
+
     private async Task RefreshAsync(CancellationToken ct)
     {
         if (_token is null) throw new InvalidOperationException("no token to refresh");
 
         _serverMetadata ??= await DiscoverServerMetadataAsync(ct);
-        _registration ??= await LoadOrRegisterClientAsync(ct);
+        // Refresh uses the cached registration; if none exists, re-register with the
+        // current loopback redirect (the listener is started by the caller for sign-in).
+        _registration ??= await LoadOrRegisterClientAsync(LoopbackListener.RedirectUriPlaceholder, ct);
 
         var tokenEndpoint = _serverMetadata.TokenEndpoint
             ?? throw new InvalidOperationException("the authorization server publishes no token endpoint");
@@ -200,7 +272,7 @@ public sealed class McpTokenProvider : IDisposable
     private async Task ExchangeCodeAsync(string code, string verifier, string redirectUri, IReadOnlyList<string> scopes, CancellationToken ct)
     {
         _serverMetadata ??= await DiscoverServerMetadataAsync(ct);
-        _registration ??= await LoadOrRegisterClientAsync(ct);
+        _registration ??= await LoadOrRegisterClientAsync(redirectUri, ct);
 
         var tokenEndpoint = _serverMetadata.TokenEndpoint
             ?? throw new InvalidOperationException("the authorization server publishes no token endpoint");
@@ -280,7 +352,7 @@ public sealed class McpTokenProvider : IDisposable
         return doc is null ? null : ParseResourceMetadata(doc.Value);
     }
 
-    private async Task<ClientRegistration> LoadOrRegisterClientAsync(CancellationToken ct)
+    private async Task<ClientRegistration> LoadOrRegisterClientAsync(string redirectUri, CancellationToken ct)
     {
         var registrationPath = Path.Combine(_storeDir, "client.json");
         if (File.Exists(registrationPath))
@@ -298,10 +370,13 @@ public sealed class McpTokenProvider : IDisposable
             ?? throw new InvalidOperationException(
                 $"MCP server '{_serverName}': the authorization server publishes no registration endpoint and no client is cached");
 
+        // Register with the ACTUAL loopback redirect URI (including its ephemeral port),
+        // not a placeholder: some authorization servers (e.g. MeroFoundry) require the
+        // redirect_uri in the authorize request to exactly match a registered one.
         var payload = new Dictionary<string, object>
         {
             ["client_name"] = ClientName,
-            ["redirect_uris"] = new[] { LoopbackListener.RedirectUriPlaceholder },
+            ["redirect_uris"] = new[] { redirectUri },
             ["grant_types"] = new[] { "authorization_code", "refresh_token" },
             ["response_types"] = new[] { "code" },
             ["token_endpoint_auth_method"] = "none",
@@ -497,8 +572,38 @@ public sealed class McpTokenProvider : IDisposable
     private static string Truncate(string text) =>
         text.Length <= 300 ? text : text[..300] + "...";
 
-    private static void OpenBrowser(string url)
+    /// <summary>
+    /// Opens <paramref name="url"/> in a browser. Honors the BROWSER environment variable
+    /// (a command line, the URL appended) before falling back to the platform default.
+    /// Returns false when no browser could be launched, so the caller can decide what to do
+    /// (print the URL, fail, etc.) instead of blocking on a loopback nobody can reach.
+    /// </summary>
+    private static bool TryOpenBrowser(string url)
     {
+        var browserEnv = Environment.GetEnvironmentVariable("BROWSER");
+        if (!string.IsNullOrWhiteSpace(browserEnv))
+        {
+            try
+            {
+                var parts = browserEnv.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                var psi = new ProcessStartInfo
+                {
+                    FileName = parts[0],
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                };
+                for (var i = 1; i < parts.Length; i++) psi.ArgumentList.Add(parts[i]);
+                psi.ArgumentList.Add(url);
+                Process.Start(psi);
+                return true;
+            }
+            catch
+            {
+                // BROWSER set but unusable; fall through to the platform default.
+            }
+        }
+
         try
         {
             ProcessStartInfo psi;
@@ -511,12 +616,12 @@ public sealed class McpTokenProvider : IDisposable
             psi.RedirectStandardOutput = true;
             psi.RedirectStandardError = true;
             Process.Start(psi);
+            return true;
         }
         catch
         {
-            // No browser launcher; the URL is printed below so the user can open it by hand.
+            return false;
         }
-        Console.WriteLine(url);
     }
 
     private string TokenPath => Path.Combine(_storeDir, "token.json");
