@@ -74,5 +74,5 @@ server/ui/dist/
 .tmp-pasted.png
 .tmp-deploy-hb/
 
-# --- local handoff notes (not committed) ---
+# --- handoff docs (local only) ---
 HANDOFF-*.md
