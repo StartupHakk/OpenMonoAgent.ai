@@ -6,7 +6,7 @@ using OpenMono.Playbooks;
 
 namespace OpenMono.Rendering;
 
-public sealed class TerminalRenderer : IRenderer
+public class TerminalRenderer : IRenderer
 {
     private readonly IAnsiConsole _console;
     private bool _inAssistantResponse;
@@ -97,7 +97,7 @@ public sealed class TerminalRenderer : IRenderer
         return selected.Split(' ', 2)[0].Trim();
     }
 
-    public void WriteWelcome(string model, string endpoint)
+    public virtual void WriteWelcome(string model, string endpoint)
     {
         _console.WriteLine();
 
@@ -119,7 +119,7 @@ public sealed class TerminalRenderer : IRenderer
 
     public void ShowWaitingIndicator(string? label = null) => ShowWaitingIndicator(label, null);
 
-    public void ShowWaitingIndicator(string? label, string? agentLabel)
+    public virtual void ShowWaitingIndicator(string? label, string? agentLabel)
     {
         var baseLabel = string.IsNullOrEmpty(label) ? "Thinking" : label;
         _waitingLabel = string.IsNullOrEmpty(agentLabel) ? baseLabel : $"{agentLabel} · {baseLabel}";
@@ -150,7 +150,7 @@ public sealed class TerminalRenderer : IRenderer
 
     public void ClearWaitingIndicator() => ClearWaitingIndicator(null);
 
-    public void ClearWaitingIndicator(string? agentLabel)
+    public virtual void ClearWaitingIndicator(string? agentLabel)
     {
         var cts = Interlocked.Exchange(ref _thinkingCts, null);
         if (cts is null) return;
@@ -165,7 +165,7 @@ public sealed class TerminalRenderer : IRenderer
 
     private string? _toolProgressLabel;
 
-    public void ShowToolProgress(string label)
+    public virtual void ShowToolProgress(string label)
     {
         if (_toolProgressLabel == label) return;
         _toolProgressLabel = label;
@@ -177,7 +177,7 @@ public sealed class TerminalRenderer : IRenderer
 
     public void AppendThinking(string text) => AppendThinking(text, null);
 
-    public void AppendThinking(string text, string? agentLabel)
+    public virtual void AppendThinking(string text, string? agentLabel)
     {
         if (!_thinkingActive)
         {
@@ -195,7 +195,7 @@ public sealed class TerminalRenderer : IRenderer
 
     public void CollapseThinking(int charCount) => CollapseThinking(charCount, null);
 
-    public void CollapseThinking(int charCount, string? agentLabel)
+    public virtual void CollapseThinking(int charCount, string? agentLabel)
     {
         if (!_thinkingActive) return;
         Console.Write("\u001b[0m");
@@ -240,7 +240,7 @@ public sealed class TerminalRenderer : IRenderer
         _thinkingTask = null;
     }
 
-    public void StartAssistantResponse()
+    public virtual void StartAssistantResponse()
     {
         ClearThinkingAnimation();
         _inAssistantResponse = true;
@@ -274,7 +274,7 @@ public sealed class TerminalRenderer : IRenderer
         }
     }
 
-    public void EndAssistantResponse(TurnMetrics? metrics = null)
+    public virtual void EndAssistantResponse(TurnMetrics? metrics = null)
     {
         ClearThinkingAnimation();
         if (_inAssistantResponse)
@@ -320,50 +320,50 @@ public sealed class TerminalRenderer : IRenderer
         _console.MarkupLine($"  [dim cyan]⟐ {Markup.Escape(message)}[/]");
     }
 
-    public void WriteToolStart(string toolName, string args)
+    public virtual void WriteToolStart(string toolName, string args)
     {
         _console.MarkupLine($"  [dim]⧫[/] [bold grey]{Markup.Escape(toolName)}[/] [dim]{Markup.Escape(args)}[/]");
     }
 
-    public void WriteToolSuccess(string toolName)
+    public virtual void WriteToolSuccess(string toolName)
     {
         _console.MarkupLine($"  [green]✓[/] [dim]{Markup.Escape(toolName)}[/]");
     }
 
-    public void WriteToolError(string toolName, string error)
+    public virtual void WriteToolError(string toolName, string error)
     {
         _console.MarkupLine($"  [red]✗ {Markup.Escape(toolName)}[/][dim]: {Markup.Escape(error)}[/]");
     }
 
-    public void WriteToolDenied(string toolName, string reason)
+    public virtual void WriteToolDenied(string toolName, string reason)
     {
         _console.MarkupLine($"  [yellow]⊘ {Markup.Escape(toolName)}[/][dim]: {Markup.Escape(reason)}[/]");
     }
 
-    public void WriteWarning(string message)
+    public virtual void WriteWarning(string message)
     {
         _console.MarkupLine($"  [yellow]⚠ {Markup.Escape(message)}[/]");
     }
 
-    public void WriteError(string message)
+    public virtual void WriteError(string message)
     {
         _console.MarkupLine($"  [red]✗ Error: {Markup.Escape(message)}[/]");
     }
 
-    public void WriteInfo(string message)
+    public virtual void WriteInfo(string message)
     {
         _console.MarkupLine($"  [dim]{Markup.Escape(message)}[/]");
     }
 
     private static bool IsNonInteractive => Console.IsInputRedirected || Console.IsOutputRedirected;
 
-    public bool Interactive => !IsNonInteractive;
+    public virtual bool Interactive => !IsNonInteractive;
 
     /// <summary>Terminal mode reads prompts with a blocking line editor, so Ctrl+C stays
     /// the OS interrupt here; the cancellable-prompt scope is a TUI feature.</summary>
     public IDisposable BeginCancellablePrompts() => PromptCancelScope.None;
 
-    public Task<string> AskUserAsync(string question, CancellationToken ct)
+    public virtual Task<string> AskUserAsync(string question, CancellationToken ct)
     {
         if (IsNonInteractive)
         {
@@ -380,7 +380,7 @@ public sealed class TerminalRenderer : IRenderer
         return Task.FromResult(answer);
     }
 
-    public Task<char[]?> AskSecretAsync(string question, CancellationToken ct)
+    public virtual Task<char[]?> AskSecretAsync(string question, CancellationToken ct)
     {
         if (IsNonInteractive)
         {
@@ -403,7 +403,7 @@ public sealed class TerminalRenderer : IRenderer
     /// prompt for the number (a free-text answer that isn't a valid index is returned as-is,
     /// empty cancels).
     /// </summary>
-    public async Task<string?> SelectOptionAsync(string title, IReadOnlyList<string> options, int initial, CancellationToken ct)
+    public virtual async Task<string?> SelectOptionAsync(string title, IReadOnlyList<string> options, int initial, CancellationToken ct)
     {
         if (options.Count == 0) return null;
 
@@ -415,7 +415,7 @@ public sealed class TerminalRenderer : IRenderer
         return int.TryParse(a, out var idx) && idx >= 1 && idx <= options.Count ? options[idx - 1] : a;
     }
 
-    public Task<PermissionResponse> AskPermissionAsync(
+    public virtual Task<PermissionResponse> AskPermissionAsync(
         string toolName, string summary, CancellationToken ct)
     {
         if (IsNonInteractive)
@@ -488,7 +488,7 @@ public sealed class TerminalRenderer : IRenderer
         return Task.FromResult(key == "y" ? PermissionResponse.Allow : PermissionResponse.Deny);
     }
 
-    public Task<bool> RequestPlaybookApprovalAsync(PlaybookToolPlan plan, CancellationToken ct)
+    public virtual Task<bool> RequestPlaybookApprovalAsync(PlaybookToolPlan plan, CancellationToken ct)
     {
         if (IsNonInteractive)
         {
@@ -558,7 +558,7 @@ public sealed class TerminalRenderer : IRenderer
             _console.MarkupLine($"  [dim]… {lines.Length - maxLines} more line(s)[/]");
     }
 
-    public void WriteTodos(IReadOnlyList<Session.TodoItem> todos)
+    public virtual void WriteTodos(IReadOnlyList<Session.TodoItem> todos)
     {
         if (todos.Count == 0) return;
 
