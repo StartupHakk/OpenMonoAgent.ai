@@ -682,7 +682,7 @@ def decide(hw: dict, table: dict, override: str | None = None) -> dict:
         "tensor_split": split,
         "llama_args": llama_args,
         "parallel_slots": int(client.get("parallel_slots") or 1),
-        "omit_reasoning_effort": bool(client.get("omit_reasoning_effort", True)),
+        "omit_reasoning_effort": bool(client.get("omit_reasoning_effort", False)),
         "model_name": table.get("model_name"),
         "model_file": shards[0]["name"] if shards else None,
         "model_url": shards[0]["url"] if shards else None,

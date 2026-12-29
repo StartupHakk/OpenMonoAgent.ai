@@ -101,6 +101,12 @@ static class SystemPrompt
         // context (stack, OPENMONO.md, memory), then git and environment.
         parts.Add(Config.PromptOverrides.LoadSystemPrompt(config) ?? Base);
 
+        // Qwen4 profile option, on unless llm.repo_test_file_rule is false.
+        // A custom system prompt still gets the rule; turn the option off to drop it.
+        var testFileRule = ModelReasoningProfile.RepoTestFileRule(config.Llm, config.Llm.Model);
+        if (testFileRule is not null)
+            parts.Add(testFileRule);
+
         if (playbookRegistry is not null)
         {
             var all = playbookRegistry.All;

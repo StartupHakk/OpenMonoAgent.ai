@@ -242,7 +242,9 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
     }
 
     var reasoningProfile = OpenMono.Llm.ReasoningResolver.Profile(config, config.Llm.Endpoint, config.Llm.Model);
-    var seeded = OpenMono.Utils.ModelReasoningProfile.SessionThinking(reasoningProfile, config.Llm.ReasoningEffort);
+    var seeded = OpenMono.Utils.ModelReasoningProfile.SessionThinking(
+        reasoningProfile,
+        OpenMono.Utils.ModelReasoningProfile.SeedReasoningEffort(config.Llm, config.Llm.Model));
     session.Meta.ThinkingLevel = seeded.Level;
     session.Meta.ThinkingEnabled = seeded.Enabled;
 

@@ -72,11 +72,13 @@ public class ConfigLoaderTests : IDisposable
         try
         {
             var config = ConfigLoader.Load(_tempDir);
-            config.Llm.Temperature.Should().Be(1.0);
-            config.Llm.TopP.Should().Be(0.95);
+            config.Llm.Temperature.Should().Be(0);
+            config.Llm.TopP.Should().Be(1);
             config.Llm.TopK.Should().Be(20);
             config.Llm.PresencePenalty.Should().Be(0);
-            config.Llm.MaxOutputTokens.Should().Be(16384);
+            config.Llm.MaxOutputTokens.Should().Be(8192);
+            config.Llm.MaxTurns.Should().Be(30);
+            config.Llm.ReasoningEffort.Should().Be("high");
             config.Llm.MaxConcurrentRequests.Should().Be(1);
         }
         finally

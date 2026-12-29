@@ -58,16 +58,19 @@ public static class ConfigLoader
             RepetitionPenalty = 1.0,
         };
 
-        // Tested Qwen4-35B-A3B client settings (4 Dec 2026). Not active unless
-        // settings or OPENMONO_MODEL_PRESET select it. Install writes the same
-        // values onto llm.* for a Qwen4 profile.
+        // Qwen4-35B-A3B client settings (18 Dec 2026 gauntlet). Not active unless
+        // settings or OPENMONO_MODEL_PRESET select it. A Qwen4 model name gets
+        // the same values without activating the preset, unless the user set
+        // the key. Install writes the same values onto llm.* for a Qwen4 profile.
         config.ModelPresets["qwen4"] = new ModelPresetSettings
         {
-            Temperature = 1.0,
-            TopP = 0.95,
+            Temperature = ModelReasoningProfile.Qwen4Temperature,
+            TopP = ModelReasoningProfile.Qwen4TopP,
             TopK = 20,
             PresencePenalty = 0,
-            MaxOutputTokens = 16384,
+            MaxOutputTokens = ModelReasoningProfile.Qwen4MaxOutputTokens,
+            MaxTurns = ModelReasoningProfile.Qwen4MaxTurns,
+            ReasoningEffort = ModelReasoningProfile.Qwen4ReasoningEffort,
             MaxConcurrentRequests = 1,
             MinP = 0.0,
             RepetitionPenalty = 1.0,
@@ -428,15 +431,42 @@ public static class ConfigLoader
             // skip), whether the value was applied or rejected as invalid.
             if (temperature is { } t)
             {
-                if (t >= 0) target.Temperature = t;
+                if (t >= 0)
+                {
+                    target.Temperature = t;
+                    target.TemperatureExplicit = true;
+                }
                 else warn?.Invoke($"Ignoring llm.temperature {t}: must be >= 0");
                 fromFile.Temperature = 0;
             }
             if (topP is { } p)
             {
-                if (p > 0 && p <= 1) target.TopP = p;
+                if (p > 0 && p <= 1)
+                {
+                    target.TopP = p;
+                    target.TopPExplicit = true;
+                }
                 else warn?.Invoke($"Ignoring llm.top_p {p}: must be in (0, 1]");
                 fromFile.TopP = 0;
+            }
+            // Absent max_output_tokens must not look like the class default 16384,
+            // or a later file that omits the key would clobber an earlier value
+            // and a Qwen4 profile default could not tell "unset" from "16384".
+            var maxOutput = ReadSamplingInt(llmObj, "max_output_tokens", warn);
+            if (llmObj.TryGetProperty("max_output_tokens", out _))
+            {
+                if (maxOutput is > 0)
+                {
+                    target.MaxOutputTokens = maxOutput.Value;
+                    target.MaxOutputTokensExplicit = true;
+                }
+                else if (maxOutput is not null)
+                    warn?.Invoke($"Ignoring llm.max_output_tokens {maxOutput}: must be > 0");
+                fromFile.MaxOutputTokens = 0;
+            }
+            else
+            {
+                fromFile.MaxOutputTokens = 0;
             }
             if (topK is { } k)
             {
@@ -532,9 +562,20 @@ public static class ConfigLoader
         var active = config.ModelPresets.FirstOrDefault(p => p.Value.Active);
         if (active.Value is null) return;
         config.Llm.MergeFrom(active.Value);
-        // The built-in qwen4 preset's presence_penalty 0 is a tested value, not "unset".
+        // The built-in qwen4 preset's presence_penalty 0 and temperature 0 are
+        // tested values, not "unset". MergeFrom skips both.
         if (active.Key == "qwen4")
+        {
             config.Llm.PresencePenalty = active.Value.PresencePenalty;
+            config.Llm.Temperature = active.Value.Temperature;
+            config.Llm.TemperatureExplicit = true;
+        }
+        else if (active.Value.Temperature > 0)
+            config.Llm.TemperatureExplicit = true;
+        if (active.Value.TopP > 0)
+            config.Llm.TopPExplicit = true;
+        if (active.Value.MaxOutputTokens > 0)
+            config.Llm.MaxOutputTokensExplicit = true;
         // A preset that names a context size configures it explicitly (it caps the server value).
         if (active.Value.ContextSize is > 0)
             config.Llm.ContextSizeExplicit = true;
@@ -611,15 +652,34 @@ public static class ConfigLoader
 
         var maxOutput = Environment.GetEnvironmentVariable("OPENMONO_MAX_OUTPUT_TOKENS");
         if (!string.IsNullOrEmpty(maxOutput) && int.TryParse(maxOutput, out var maxOutVal) && maxOutVal > 0)
+        {
             config.Llm.MaxOutputTokens = maxOutVal;
+            config.Llm.MaxOutputTokensExplicit = true;
+        }
+
+        var maxTurns = Environment.GetEnvironmentVariable("OPENMONO_MAX_TURNS");
+        if (!string.IsNullOrEmpty(maxTurns) && int.TryParse(maxTurns, out var maxTurnsVal) && maxTurnsVal > 0)
+            config.Llm.MaxTurns = maxTurnsVal;
+
+        var temperatureEnv = Environment.GetEnvironmentVariable("OPENMONO_TEMPERATURE");
+        if (!string.IsNullOrEmpty(temperatureEnv)
+            && double.TryParse(temperatureEnv, NumberStyles.Float, CultureInfo.InvariantCulture, out var temperatureVal)
+            && temperatureVal >= 0)
+        {
+            config.Llm.Temperature = temperatureVal;
+            config.Llm.TemperatureExplicit = true;
+        }
 
         var stallRetries = Environment.GetEnvironmentVariable("OPENMONO_STALL_RECOVERY_RETRIES");
         if (!string.IsNullOrEmpty(stallRetries) && int.TryParse(stallRetries, out var stallRetriesVal) && stallRetriesVal >= 0)
             config.Llm.StallRecoveryRetries = stallRetriesVal;
 
         var topP = Environment.GetEnvironmentVariable("OPENMONO_TOP_P");
-        if (!string.IsNullOrEmpty(topP) && double.TryParse(topP, out var topPVal) && topPVal > 0)
+        if (!string.IsNullOrEmpty(topP) && double.TryParse(topP, NumberStyles.Float, CultureInfo.InvariantCulture, out var topPVal) && topPVal > 0 && topPVal <= 1)
+        {
             config.Llm.TopP = topPVal;
+            config.Llm.TopPExplicit = true;
+        }
 
         var topK = Environment.GetEnvironmentVariable("OPENMONO_TOP_K");
         if (!string.IsNullOrEmpty(topK) && int.TryParse(topK, out var topKVal) && topKVal > 0)
@@ -659,6 +719,20 @@ public static class ConfigLoader
         var reasoningEffort = Environment.GetEnvironmentVariable("OPENMONO_REASONING_EFFORT");
         if (!string.IsNullOrWhiteSpace(reasoningEffort))
             config.Llm.ReasoningEffort = reasoningEffort.Trim();
+
+        var testFileRule = Environment.GetEnvironmentVariable("OPENMONO_REPO_TEST_FILE_RULE");
+        if (!string.IsNullOrWhiteSpace(testFileRule))
+        {
+            switch (testFileRule.Trim().ToLowerInvariant())
+            {
+                case "1": case "true": case "yes": case "on":
+                    config.Llm.RepoTestFileRule = true;
+                    break;
+                case "0": case "false": case "no": case "off":
+                    config.Llm.RepoTestFileRule = false;
+                    break;
+            }
+        }
 
         var modelPreset = Environment.GetEnvironmentVariable("OPENMONO_MODEL_PRESET");
         if (!string.IsNullOrEmpty(modelPreset) && config.ModelPresets.TryGetValue(modelPreset, out var mp))

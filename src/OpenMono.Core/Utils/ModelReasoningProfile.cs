@@ -1,3 +1,5 @@
+using OpenMono.Config;
+
 namespace OpenMono.Utils;
 
 public enum ReasoningKind
@@ -217,16 +219,16 @@ public sealed record ModelReasoningProfile
         ThinkingTopP = 0.95,
     };
 
-    // Qwen4 on Strata v0.2.26 rejects reasoning_effort. The tested client
-    // settings already use the thinking-mode sampler (temperature 1.0, top_p 0.95)
-    // and the field is omitted on the wire.
+    // Qwen4 agent and coding loops (18 Dec 2026 gauntlet). Sampler values are
+    // applied by EffectiveSampling, including while thinking is on, so these
+    // stay null and do not override temperature 0 / top_p 1. The preferred
+    // effort is high; a probed server that does not offer "high" maps to the
+    // nearest advertised level.
     private static readonly ModelReasoningProfile _qwen4 = new()
     {
-        Kind = ReasoningKind.None,
-        DefaultEnabled = false,
-        DefaultLevel = "off",
-        ThinkingTemperature = 1.0,
-        ThinkingTopP = 0.95,
+        Kind = ReasoningKind.EffortLevels,
+        DefaultEnabled = true,
+        DefaultLevel = "high",
     };
 
     // Muse Glimmer 1.5 sends reasoning_effort. Brick default is medium; 24 GB
@@ -365,7 +367,7 @@ public sealed record ModelReasoningProfile
 
         if (lower.Contains("inkling"))
             return _inkling;
-        if (lower.Contains("qwen4") || lower.Contains("qwen-4"))
+        if (IsQwen4(modelName))
             return _qwen4;
         if (lower.Contains("glimmer") || lower.Contains("muse-glimmer"))
             return _glimmer;
@@ -378,17 +380,51 @@ public sealed record ModelReasoningProfile
     }
 
     /// <summary>
-    /// Backends known to reject the <c>reasoning_effort</c> field. Strata
-    /// v0.2.26 rejects it for Qwen4, so the field is never sent for those names.
-    /// Every other model is not on this list: the client sends the field and,
-    /// if the server rejects it, retries once without it.
+    /// True for any Qwen4-family model name, including quant filenames
+    /// (<c>Qwen4-35B-A3B-UD-Q4_K_XL.gguf</c>, <c>IQ4_XS</c>) and either spelling
+    /// <c>qwen4</c> / <c>qwen-4</c>. The backend (llama.cpp, Strata, or another
+    /// OpenAI-compatible server) is not part of the match.
     /// </summary>
-    public static bool OmitsReasoningEffort(string? modelName)
+    public static bool IsQwen4(string? modelName)
     {
         if (string.IsNullOrWhiteSpace(modelName))
             return false;
         var lower = modelName.ToLowerInvariant();
         return lower.Contains("qwen4") || lower.Contains("qwen-4");
+    }
+
+    /// <summary>Per-turn output budget for a Qwen4 agent or coding loop.</summary>
+    public const int Qwen4MaxOutputTokens = 8192;
+
+    /// <summary>Main agent turn cap for a Qwen4 model. Sub-agent caps are separate.</summary>
+    public const int Qwen4MaxTurns = 30;
+
+    /// <summary>Safety cap used when a loop does not name its own turn limit.</summary>
+    public const int DefaultAgentMaxTurns = 1000;
+
+    public const double Qwen4Temperature = 0;
+    public const double Qwen4TopP = 1;
+    public const string Qwen4ReasoningEffort = "high";
+
+    /// <summary>
+    /// Repo-fix rule appended to the system prompt for Qwen4. The official
+    /// grader fails a task that edits an existing test file.
+    /// </summary>
+    public const string Qwen4RepoTestFileRule =
+        "Do not modify existing test files unless asked. Put new tests in new files or leave them out.";
+
+    /// <summary>
+    /// Backends known to reject the <c>reasoning_effort</c> field outright.
+    /// Qwen4 was on this list for Strata v0.2.26. The 18 Dec 2026 gauntlet
+    /// sends the field (default <c>high</c>) on current Strata and on llama.cpp,
+    /// so the name is no longer a known rejector. A server that still rejects
+    /// the field is covered by <see cref="OmitReasoningEffort"/>: the client
+    /// retries that request once without it.
+    /// </summary>
+    public static bool OmitsReasoningEffort(string? modelName)
+    {
+        _ = modelName;
+        return false;
     }
 
     /// <summary>
@@ -562,5 +598,88 @@ public sealed record ModelReasoningProfile
         }
         var on = profile.DefaultEnabled && profile.DefaultLevel != "off";
         return (on, profile.DefaultLevel);
+    }
+
+    /// <summary>
+    /// Effort used to seed a new session. An explicit <c>llm.reasoning_effort</c>
+    /// wins. Otherwise a Qwen4 model starts at <see cref="Qwen4ReasoningEffort"/>.
+    /// </summary>
+    public static string? SeedReasoningEffort(LlmConfig llm, string? model)
+        => !string.IsNullOrWhiteSpace(llm.ReasoningEffort) ? llm.ReasoningEffort
+         : IsQwen4(model) ? Qwen4ReasoningEffort
+         : null;
+
+    public readonly record struct SamplingDefaults(double Temperature, double TopP, int MaxOutputTokens);
+
+    /// <summary>
+    /// Temperature, top_p, and max tokens for one agent or coding request.
+    /// A sampling override wins, then an explicit user value, then the thinking
+    /// sampler of a non-Qwen4 profile, then the Qwen4 profile, then the class default.
+    /// </summary>
+    public static SamplingDefaults EffectiveSampling(
+        LlmConfig llm,
+        string? model,
+        ModelReasoningProfile profile,
+        bool thinking,
+        SamplingConfig? samplingOverride)
+    {
+        var qwen4 = IsQwen4(model);
+
+        double temperature;
+        if (samplingOverride?.Temperature is { } overriddenTemperature)
+            temperature = overriddenTemperature;
+        else if (llm.TemperatureExplicit)
+            temperature = llm.Temperature;
+        else if (thinking && profile.ThinkingTemperature is { } thinkingTemperature)
+            temperature = thinkingTemperature;
+        else if (qwen4)
+            temperature = Qwen4Temperature;
+        else
+            temperature = llm.Temperature;
+
+        double topP;
+        if (samplingOverride?.TopP is { } overriddenTopP)
+            topP = overriddenTopP;
+        else if (llm.TopPExplicit)
+            topP = llm.TopP;
+        else if (thinking && profile.ThinkingTopP is { } thinkingTopP)
+            topP = thinkingTopP;
+        else if (qwen4)
+            topP = Qwen4TopP;
+        else
+            topP = llm.TopP;
+
+        var maxTokens = llm.MaxOutputTokensExplicit
+            ? llm.MaxOutputTokens
+            : qwen4 ? Qwen4MaxOutputTokens : llm.MaxOutputTokens;
+
+        return new SamplingDefaults(temperature, topP, maxTokens);
+    }
+
+    /// <summary>
+    /// Turn cap for a conversation loop. <paramref name="callerCap"/> is the
+    /// value the caller passed (the main loop uses <see cref="DefaultAgentMaxTurns"/>;
+    /// a sub-agent passes its own cap and keeps it). An explicit <c>llm.max_turns</c>
+    /// replaces the main-loop cap for every model. Qwen4's main loop is
+    /// <see cref="Qwen4MaxTurns"/> when the user has not set one.
+    /// </summary>
+    public static int EffectiveMaxTurns(LlmConfig llm, string? model, int callerCap)
+    {
+        if (llm.MaxTurns is > 0 && callerCap == DefaultAgentMaxTurns)
+            return llm.MaxTurns.Value;
+        if (callerCap == DefaultAgentMaxTurns && IsQwen4(model))
+            return Qwen4MaxTurns;
+        return callerCap;
+    }
+
+    /// <summary>
+    /// Qwen4 system-prompt addition, or null when the model is not Qwen4 or
+    /// <c>llm.repo_test_file_rule</c> is false.
+    /// </summary>
+    public static string? RepoTestFileRule(LlmConfig llm, string? model)
+    {
+        if (!IsQwen4(model) || llm.RepoTestFileRule == false)
+            return null;
+        return "# Tests\n" + Qwen4RepoTestFileRule;
     }
 }
