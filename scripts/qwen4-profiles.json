@@ -27,7 +27,7 @@
   "git_tag": "v0.2.29",
   "git_commit": "3f72fa282604d2405e00a73c928c5076bc0c0df0",
   "model_name": "Qwen4-35B-A3B",
-  "weights_base": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b",
+  "weights_base": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/1fd6d135325831c0cfa7178c95a564cf1eee89bc",
   "client": {
     "max_output_tokens": 16384,
     "temperature": 1.0,
@@ -126,8 +126,8 @@
       "files": [
         {
           "name": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
-          "bytes": 24719106144,
-          "sha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"
+          "bytes": 25096552544,
+          "sha256": "a890a0e126b81d9718d67d35f848c6e92d63d25e34984d4d2d663cedb40fd9ce"
         },
         {
           "name": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
