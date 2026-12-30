@@ -292,7 +292,7 @@ it are **held** until you trust that workspace:
 
 | Field | Why |
 |-------|-----|
-| `mcp_servers` | starts a process |
+| `mcp_servers` | starts a process or connects to a remote server |
 | `hooks.session_start`, `hooks.pre_tool_use`, `hooks.post_tool_use` | runs shell commands |
 | `tools.bash.pre_exec_hook` | runs before every Bash command |
 | `permissions.tools.*.allow` | approves tool calls without asking |
@@ -936,7 +936,9 @@ workspace (see [Workspace trust](#workspace-trust)).
 
 ## `mcp_servers`
 
-MCP servers started as subprocesses on session init. Each server's tools are registered as `mcp__{serverName}__{toolName}`.
+MCP servers connected on session init. Each server's tools are registered as `mcp__{serverName}__{toolName}`. A server is either **stdio** (OpenMono launches a subprocess and talks JSON-RPC over its stdin/stdout) or **remote** (OpenMono connects to an HTTP endpoint). Set `command` for a stdio server or `url` for a remote one; a server needs exactly one of the two.
+
+### stdio servers
 
 ```jsonc
 "mcp_servers": {
@@ -952,11 +954,44 @@ MCP servers started as subprocesses on session init. Each server's tools are reg
 
 | Key | Required | Description |
 |-----|----------|-------------|
-| `command` | yes | Executable to run |
+| `command` | for stdio | Executable to run |
 | `args` | no | Arguments array |
 | `env` | no | Extra environment variables |
 | `working_directory` | no | Working directory for the subprocess |
 | `enabled` | no | Set to `false` to disable without removing (default: `true`) |
+
+### Remote servers (HTTP)
+
+A server with a `url` is reached over the network instead of being spawned. The default transport is **streamable HTTP** (what current MCP servers use). Set `"transport": "sse"` only for older servers that still use the deprecated HTTP+SSE transport (protocol `2024-11-05`, the server announces a message endpoint over an event stream).
+
+```jsonc
+"mcp_servers": {
+  "merofoundry": {
+    "url": "https://platform.example.com/mcp",
+    "oauth": true
+  },
+  "internal-api": {
+    "url": "https://internal.example.com/mcp",
+    "token_env": "INTERNAL_MCP_TOKEN",
+    "timeout": 60
+  }
+}
+```
+
+| Key | Required | Description |
+|-----|----------|-------------|
+| `url` | for remote | Absolute `http(s)` endpoint of the server |
+| `transport` | no | `"http"` (streamable HTTP, the default) or `"sse"` (legacy HTTP+SSE) |
+| `oauth` | no | `true` runs the OAuth 2.1 sign-in described below (default: `false`) |
+| `bearer_token` | no | Static bearer token. Prefer `token_env` so the token stays out of settings files |
+| `token_env` | no | Name of an env variable holding a bearer token; wins over `bearer_token` when both are set |
+| `headers` | no | Extra request headers sent to the server (object of name/value pairs) |
+| `timeout` | no | Per-request timeout in seconds (default: `30`). `0` or less waits indefinitely |
+| `enabled` | no | Set to `false` to disable without removing (default: `true`) |
+
+**OAuth (`"oauth": true`)**: on first connect OpenMono discovers the server's OAuth endpoints (`/.well-known/oauth-authorization-server` and the RFC 9728 protected-resource metadata), registers itself as a native client (no client secret, RFC 7591), opens a browser window for you to sign in, and captures the redirect on a loopback port. The resulting access and refresh tokens are cached in `~/.openmono/mcp-oauth/<server>/token.json` (owner-read/write only) and renewed automatically; delete that directory to sign in again. This is the flow used by OAuth-protected MCP servers such as MeroFoundry.
+
+A remote server in a **project** settings file is a held field like a stdio server: it is not connected until you trust the workspace, and the trust prompt shows where it would send traffic.
 
 **Auto-detected servers**: `code-review-graph` is registered automatically if found in PATH with a graph DB present — no config needed.
 

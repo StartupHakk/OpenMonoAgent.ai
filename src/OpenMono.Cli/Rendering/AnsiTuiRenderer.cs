@@ -49,6 +49,14 @@ public sealed class AnsiTuiRenderer : IRenderer
     public string? DequeueMessage() => _painter.DequeueMessage();
     public int QueuedCount => _painter.QueuedCount;
 
+    /// <summary>
+    /// Injects a message from the reminder scheduler into the queue. The idle
+    /// input reader picks it up automatically (see AnsiInputReader); during an
+    /// active turn the conversation loop's dequeue provider drains it at the
+    /// next tool seam.
+    /// </summary>
+    public void EnqueueScheduledMessage(string text) => _painter.EnqueueUserMessage(text);
+
     public CancellationTokenSource? CurrentTurnCts
     {
         get => _inputReader.CurrentTurnCts;

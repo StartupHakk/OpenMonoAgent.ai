@@ -48,6 +48,7 @@ public sealed class ConversationLoop : IDisposable
     // model runs the REST of this turn under the new mode instead of finishing
     // the old one. Null on the TUI path (its /mode command flips directly).
     private readonly Func<string?>? _popPendingModeAction;
+    private readonly Func<SchedulerService?>? _schedulerFactory;
     private readonly Func<Utils.ModelReasoningProfile>? _reasoningProfile;
 
     private readonly DoomLoopDetector _doomLoop = new();
@@ -118,8 +119,10 @@ public sealed class ConversationLoop : IDisposable
         Action<string>? onPendingUserInputInjected = null,
         Func<string?>? popPendingModeAction = null,
         PermissionStore? store = null,
+        Func<SchedulerService?>? schedulerFactory = null,
         Func<Utils.ModelReasoningProfile>? reasoningProfile = null)
     {
+        _schedulerFactory = schedulerFactory;
         _llm = llm;
         _reasoningProfile = reasoningProfile;
         _tools = tools;
@@ -2356,6 +2359,7 @@ public sealed class ConversationLoop : IDisposable
         AgentDepth = _agentDepth,
         LlmClientFactory = () => _llm,
         EffectiveContext = _session.EffectiveContext,
+        Scheduler = _schedulerFactory?.Invoke(),
     };
 
     /// <summary>Runs one tool call with the operator log around it: an [OMA_TOOLCALL] /

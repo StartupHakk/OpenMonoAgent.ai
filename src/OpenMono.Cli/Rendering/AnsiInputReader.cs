@@ -955,6 +955,21 @@ internal sealed class AnsiInputReader(
                 var result = terminal.TryReadKey();
                 if (result is null)
                 {
+                    // While idle, a queued message (typed ahead, or injected by the
+                    // reminder scheduler) ends the wait the same way Enter would —
+                    // but only on an empty line, so a half-typed message is never
+                    // stolen mid-edit.
+                    if (!interactive && buf.Length == 0 && painter.QueuedCount > 0)
+                    {
+                        var injected = painter.DequeueMessage();
+                        if (injected is not null)
+                        {
+                            suggestions.HideSuggestions(""); sugVis = false; atVis = false;
+                            painter.Write($"{AnsiPainter.E}[?25l{AnsiPainter.R}");
+                            AnsiPainter.Flush();
+                            return injected;
+                        }
+                    }
                     Thread.Sleep(20);
                     continue;
                 }

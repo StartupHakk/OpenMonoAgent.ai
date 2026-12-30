@@ -42,4 +42,8 @@ public sealed class CommandContext
     /// <summary>Per-backend client cache (see <c>LlmClientPool</c>). Null in tests where
     /// the command doesn't need it.</summary>
     public Llm.LlmClientPool? LlmClientPool { get; init; }
+
+    /// <summary>Session reminder scheduler (see <c>/remind</c>). Null on surfaces
+    /// without scheduling.</summary>
+    public Session.SchedulerService? Scheduler { get; init; }
 }

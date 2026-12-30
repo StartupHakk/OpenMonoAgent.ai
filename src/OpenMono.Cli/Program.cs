@@ -25,6 +25,8 @@ var noAcp = false;
 int? acpPort = null;
 var acpOnly = false;
 var trustWorkspace = false;
+string? headlessPrompt = null;
+var headlessAutoApprove = false;
 
 if (EnvFlag_Truthy(Environment.GetEnvironmentVariable("OPENMONO_ACP_ONLY")))
     acpOnly = true;
@@ -33,6 +35,15 @@ if (EnvFlag_Truthy(Environment.GetEnvironmentVariable("OPENMONO_ACP_ONLY")))
 if (args.Length > 0 && args[0].Equals("config", StringComparison.OrdinalIgnoreCase))
 {
     var (output, exitCode) = ConfigCommand.Run(args[1..]);
+    Console.WriteLine(output);
+    return exitCode;
+}
+
+// Top-level `mcp-check` subcommand — connect the configured MCP servers, list their
+// tools, and exit. Non-interactive; OAuth sign-in runs here too.
+if (args.Length > 0 && args[0].Equals("mcp-check", StringComparison.OrdinalIgnoreCase))
+{
+    var (output, exitCode) = await McpCheckCommand.RunAsync(args[1..]);
     Console.WriteLine(output);
     return exitCode;
 }
@@ -46,6 +57,8 @@ for (var i = 0; i < args.Length; i++)
     {
         case "--endpoint" when next is not null: endpoint = next; i++; break;
         case "--model" when next is not null: model = next; i++; break;
+        case "-p" or "--prompt" when next is not null: headlessPrompt = next; i++; break;
+        case "--yes" or "-y": headlessAutoApprove = true; break;
         case "--workdir" when next is not null: workdir = next; i++; break;
         case "--config" when next is not null: configPath = next; i++; break;
         case "--verbose" or "-v": verbose = true; break;
@@ -70,6 +83,12 @@ for (var i = 0; i < args.Length; i++)
             Console.WriteLine("Options:");
             Console.WriteLine("  --endpoint <url>   LLM server endpoint (default: http://localhost:7474)");
             Console.WriteLine("  --model <name>     Model name (default: auto-detected from server via /props)");
+            Console.WriteLine("  -p, --prompt <text>  Headless one-shot: run a single turn with <text> as the prompt,");
+            Console.WriteLine("                       print the reply to stdout, save the session and exit. Use \"-\" to read the");
+            Console.WriteLine("                       prompt from stdin. Diagnostics go to stderr; permission prompts are denied");
+            Console.WriteLine("                       (pre-approve tools in settings.json). Exit 0 ok, 1 error, 130 cancelled.");
+            Console.WriteLine("  --yes, -y         With -p: auto-approve write/MCP tools for the run (no permission prompts).");
+            Console.WriteLine("                       Use only for trusted automations you control.");
             Console.WriteLine("  --workdir <path>   Working directory (default: current directory)");
             Console.WriteLine("  --config <path>    Path to settings.json override");
             Console.WriteLine("  --verbose, -v      Show LLM request/response debug info");
@@ -126,16 +145,19 @@ for (var i = 0; i < args.Length; i++)
     }
 }
 
-await RunAgentAsync(endpoint, model, workdir, configPath, verbose, showDetail, useTui, noAcp, acpPort, acpOnly, trustWorkspace);
+await RunAgentAsync(endpoint, model, workdir, configPath, verbose, showDetail, useTui, noAcp, acpPort, acpOnly, trustWorkspace, headlessPrompt, headlessAutoApprove);
 return 0;
 
 static bool EnvFlag_Truthy(string? v) =>
     v is not null && (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
 
-static async Task RunAgentAsync(string? endpoint, string? model, string? workdir, string? configPath, bool verbose = false, bool showDetail = false, bool? useTui = null, bool noAcp = false, int? acpPort = null, bool acpOnly = false, bool trustWorkspace = false)
+static async Task RunAgentAsync(string? endpoint, string? model, string? workdir, string? configPath, bool verbose = false, bool showDetail = false, bool? useTui = null, bool noAcp = false, int? acpPort = null, bool acpOnly = false, bool trustWorkspace = false, string? headlessPrompt = null, bool headlessAutoApprove = false)
 {
 
-    IRenderer renderer = new TerminalRenderer();
+    // Headless (-p/--prompt): one turn, no prompts, stdout = reply. The TUI is never
+    // enabled and the renderer routes every diagnostic to stderr.
+    var headless = !string.IsNullOrWhiteSpace(headlessPrompt);
+    IRenderer renderer = headless ? new HeadlessRenderer() : new TerminalRenderer();
     // Container mode (launcher sets OPENMONO_HOST_WORKSPACE): the container's own
     // loopback isn't the host, so outbound calls to localhost endpoints are redirected
     // to the Docker host-gateway at the HTTP call sites. Stored config stays canonical
@@ -186,7 +208,7 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
         var gate = WorkspaceTrustGate.Resolve(
             config,
             mode => ConfigLoader.Load(workdir, configPath, warn: msg => renderer.WriteWarning(msg), trustMode: mode),
-            interactive: !acpOnly && !Console.IsInputRedirected && !Console.IsOutputRedirected,
+            interactive: !acpOnly && !headless && !Console.IsInputRedirected && !Console.IsOutputRedirected,
             Console.In, Console.Out,
             msg => renderer.WriteWarning(msg));
         if (gate.Cancelled)
@@ -254,7 +276,7 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
         "tui",
         persist: s => sessionManager.SaveAsync(s, CancellationToken.None),
         reasoningProfile: () => OpenMono.Llm.ReasoningResolver.Profile(config, config.Llm.Endpoint, session.Model ?? config.Llm.Model));
-    var enableTui = !acpOnly && (useTui ?? (!Console.IsInputRedirected && !Console.IsOutputRedirected));
+    var enableTui = !acpOnly && !headless && (useTui ?? (!Console.IsInputRedirected && !Console.IsOutputRedirected));
     AnsiTuiRenderer? ansiTui = null;
     AppDomain.CurrentDomain.UnhandledException += (_, _) => ansiTui?.SafeExit();
     if (enableTui)
@@ -529,6 +551,13 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
         Args = kv.Value.Args,
         Env = kv.Value.Env,
         Enabled = kv.Value.Enabled,
+        Url = kv.Value.Url,
+        Transport = kv.Value.Transport,
+        Headers = kv.Value.Headers,
+        BearerToken = kv.Value.BearerToken,
+        TokenEnv = kv.Value.TokenEnv,
+        OAuth = kv.Value.OAuth == true,
+        TimeoutSeconds = kv.Value.Timeout ?? 30,
     });
     await mcpManager.InitializeAsync(mcpConfigs, tools, CancellationToken.None);
 
@@ -542,6 +571,9 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
         renderer.WriteError("--acp-only and --no-acp are mutually exclusive.");
         return;
     }
+
+    // Headless runs never start the ACP server: one turn, then exit.
+    if (headless) noAcp = true;
 
 
 
@@ -718,13 +750,39 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
     commands.Register(new ModelsCommand());
     commands.Register(new BtwCommand());
 
+    // Reminder scheduler: background service that injects due prompts into the
+    // session. Fires via the TUI queue (idle → wakes the blocked input reader;
+    // mid-turn → picked up at the next tool seam by the dequeue provider).
+    var promptStore = new ScheduledPromptStore(config.DataDirectory);
+    SchedulerService? scheduler = null;
+    CancellationTokenSource? currentTurnCts = null;
     var compactor = new Compactor(routingLlm, () => session.ContextSizeOr(config.Llm.ContextSize)) { Config = config };
     OpenMono.Session.ContentCache.PruneInBackground(config.DataDirectory);
     var loop = new ConversationLoop(routingLlm, tools, permissions, renderer, renderer, renderer, config, session, compactor, memoryStore,
         checkpointer: checkpointer,
         dequeuePendingUserInput: () => ansiTui?.DequeueMessage(),
         onPendingUserInputInjected: text => ansiTui?.AddUserMessage(text),
+        schedulerFactory: () => scheduler,
         reasoningProfile: () => session.Settings?.ReasoningProfile ?? OpenMono.Llm.ReasoningResolver.Profile(config, config.Llm.Endpoint, session.Model ?? config.Llm.Model));
+
+    scheduler = new SchedulerService(promptStore, async prompt =>
+    {
+        var message = prompt.BuildFiredMessage();
+        if (ansiTui is not null)
+        {
+            ansiTui.EnqueueScheduledMessage(message);
+        }
+        else
+        {
+            // Non-TUI surface: run the turn directly.
+            using var firedCts = new CancellationTokenSource();
+            currentTurnCts = firedCts;
+            try { await loop.RunTurnAsync(message, null, firedCts.Token); }
+            finally { currentTurnCts = null; }
+        }
+    });
+    commands.Register(new RemindCommand(scheduler));
+    tools.Register(new SchedulePromptTool());
 
     commands.Register(new RetryCommand(loop));
     commands.Register(new CompactCommand(loop));
@@ -761,6 +819,7 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
                     Llm = llm,
                     BackendRegistry = backendRegistry,
                     LlmClientPool = clientPool,
+                    Scheduler = scheduler,
                 };
                 await cmd.ExecuteAsync(cmdArgs, ctx, CancellationToken.None);
             }
@@ -781,6 +840,72 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
 
     renderer.WriteWelcome(config.Llm.Model, config.Llm.Endpoint);
 
+    scheduler.Start();
+
+    // ── Headless one-shot (-p/--prompt) ─────────────────────────────────────
+    // Run a single turn and exit: reply streams to stdout, everything else to
+    // stderr. Exit codes: 0 ok · 1 turn error · 130 cancelled (Ctrl+C).
+    if (headless)
+    {
+        var promptText = headlessPrompt!.Trim();
+        if (promptText == "-")
+            promptText = (await Console.In.ReadToEndAsync()).Trim();
+        if (promptText.Length == 0)
+        {
+            renderer.WriteError("headless: empty prompt (pass text after -p, or pipe it with -p -)");
+            Environment.ExitCode = 1;
+            scheduler.Dispose();
+            loop.Dispose();
+            return;
+        }
+
+        promptText = FileReferenceResolver.TransformRelativeReferences(promptText, config.WorkingDirectory);
+
+        // --yes: auto-approve write/MCP tools for this run only (never persisted).
+        if (headlessAutoApprove) session.Meta.AutoApproveWrites = true;
+
+        using var headlessCts = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) => { e.Cancel = true; headlessCts.Cancel(); };
+        currentTurnCts = headlessCts;
+
+        var headlessExit = 0;
+        try
+        {
+            await loop.RunTurnAsync(promptText, null, headlessCts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            renderer.WriteWarning("Headless run cancelled.");
+            headlessExit = 130;
+        }
+        catch (Exception ex)
+        {
+            renderer.WriteError($"Headless turn failed: {ex.Message}");
+            Log.Error("Headless turn failed", ex);
+            headlessExit = 1;
+        }
+        finally
+        {
+            currentTurnCts = null;
+            Console.Out.Flush();
+        }
+
+        try
+        {
+            await sessionManager.SaveAsync(session, CancellationToken.None);
+            renderer.WriteInfo($"Session saved: {session.Id}");
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"Headless session save failed: {ex.Message}");
+        }
+
+        scheduler.Dispose();
+        loop.Dispose();
+        Environment.ExitCode = headlessExit;
+        return;
+    }
+
     Task? warmupTask = null;
     if (!await IsServerWarmAsync(config.Llm.Endpoint, config.Llm.ApiKey))
     {
@@ -789,8 +914,6 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
     }
 
     var lastCtrlCExitTime = DateTime.MinValue;
-
-    CancellationTokenSource? currentTurnCts = null;
 
     Console.CancelKeyPress += (_, e) =>
     {
@@ -901,6 +1024,7 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
                     Llm = llm,
                     BackendRegistry = backendRegistry,
                     LlmClientPool = clientPool,
+                    Scheduler = scheduler,
                 };
                 try
                 {
@@ -1058,6 +1182,7 @@ static async Task RunAgentAsync(string? endpoint, string? model, string? workdir
     }
 
     ansiTui?.ExitFullScreen();
+    scheduler.Dispose();
 
     await sessionManager.SaveAsync(session, CancellationToken.None);
     renderer.WriteInfo($"Session saved: {session.Id}");

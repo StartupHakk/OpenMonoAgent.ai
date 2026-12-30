@@ -58,6 +58,13 @@ public sealed class ToolContext
     /// </summary>
     public OpenMono.Llm.BackendRegistry? Backends { get; init; }
 
+    /// <summary>
+    /// Session scheduler for reminders/loops (see <c>/remind</c>). Null on surfaces
+    /// without scheduling (sub-agents, ACP) — the schedule_prompt tool reports that
+    /// honestly instead of throwing.
+    /// </summary>
+    public Session.SchedulerService? Scheduler { get; init; }
+
     public ToolContext WithAgentDepth(int newDepth) => new()
     {
         ToolRegistry     = this.ToolRegistry,
@@ -82,5 +89,6 @@ public sealed class ToolContext
         LlmClientFactory = this.LlmClientFactory,
         EffectiveContext = this.EffectiveContext,
         Backends         = this.Backends,
+        Scheduler        = this.Scheduler,
     };
 }
